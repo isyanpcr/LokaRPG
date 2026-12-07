@@ -1,0 +1,878 @@
+"""Structured extractor and injector for RPG Maker MV events and System.json."""
+
+from __future__ import annotations
+
+import copy
+import re
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from rpgmv_id.inspector import read_mv_json, write_mv_json
+from rpgmv_id.logic_scanner import scan_project_logic
+from rpgmv_id.models import (
+    ChoiceGroup,
+    ChoiceItem,
+    CommandLocation,
+    DialogueBlock,
+    EncryptedOrCorruptDataError,
+    LogicScanReport,
+    MapDisplayNameEntry,
+    ParsedProject,
+    ProjectProfile,
+    ScrollBlock,
+    SystemTranslationReport,
+    TextSegment,
+    TextUnit,
+)
+
+DEFAULT_SYSTEM_DICT_PATH = (
+    Path(__file__).resolve().parents[2] / "data" / "system_messages_id.json"
+)
+
+_MAP_FILE_RE = re.compile(r"^Map\d{3}\.json$")
+_SPEAKER_TAG_RE = re.compile(r"\\n[cr]?<([^>]+)>", re.IGNORECASE)
+_TERMINAL_PUNCT_RE = re.compile(r"[.!?…][\"')\]”’]*$")
+_UNKNOWN_CHOICE_TAG_RE = re.compile(
+    r"^<(?:if|cond|hide|disable|show|enable)\b[^>]*>",
+    re.IGNORECASE,
+)
+_UNKNOWN_CHOICE_CALL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\(")
+_SHORT_SCROLL_LIMIT = 30
+
+
+def _skip_js_quote(text: str, pos: int) -> int:
+    quote = text[pos]
+    pos += 1
+    length = len(text)
+    while pos < length:
+        if text[pos] == "\\":
+            pos += 2
+        elif text[pos] == quote:
+            return pos + 1
+        else:
+            pos += 1
+    return length
+
+
+def parse_mpp_choice_prefix(raw_choice: str) -> tuple[str, str, bool]:
+    """Strip leading chained MPP_ChoiceEX `if(...)`/`en(...)` directives cleanly."""
+    pos = 0
+    length = len(raw_choice)
+
+    while pos < length:
+        ws_pos = pos
+        while ws_pos < length and raw_choice[ws_pos].isspace():
+            ws_pos += 1
+
+        if not (raw_choice.startswith("if(", ws_pos) or raw_choice.startswith("en(", ws_pos)):
+            break
+
+        scan = ws_pos + 3
+        depth = 1
+        while scan < length and depth > 0:
+            ch = raw_choice[scan]
+            if ch in ("'", '"', "`"):
+                scan = _skip_js_quote(raw_choice, scan)
+                continue
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            scan += 1
+
+        if depth != 0:
+            return "", raw_choice, False
+        pos = scan
+
+    return raw_choice[:pos], raw_choice[pos:], True
+
+
+def _is_unknown_choice_directive(text: str) -> bool:
+    stripped = text.lstrip()
+    if _UNKNOWN_CHOICE_TAG_RE.match(stripped):
+        return True
+    call_match = _UNKNOWN_CHOICE_CALL_RE.match(stripped)
+    if call_match is None:
+        return False
+
+    scan = call_match.end()
+    depth = 1
+    length = len(stripped)
+    while scan < length and depth > 0:
+        ch = stripped[scan]
+        if ch in ("'", '"', "`"):
+            scan = _skip_js_quote(stripped, scan)
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        scan += 1
+
+    if depth != 0:
+        return False
+
+    inner = stripped[call_match.end() : scan - 1]
+    rest = stripped[scan:]
+    has_code_syntax = any(tok in inner for tok in ("$", ".", "(", "=", "<", ">", "!"))
+    # Avoid false positives on choices like "Item(s)" or "Potion(s) x2".
+    return bool(rest.strip()) and (not rest[0].isspace() or has_code_syntax)
+
+
+def _parse_choice_text(
+    raw_choice: str,
+    mpp_active: bool,
+) -> tuple[str, str, bool, str | None]:
+    trimmed = raw_choice.lstrip()
+    if trimmed.startswith(("if(", "en(")):
+        if not mpp_active:
+            return "", raw_choice, True, "choice_condition_without_mpp_choice_ex"
+        prefix, visible, balanced = parse_mpp_choice_prefix(raw_choice)
+        if not balanced:
+            return "", raw_choice, True, "unbalanced_mpp_choice_condition"
+        if _is_unknown_choice_directive(visible):
+            return "", raw_choice, True, "unknown_choice_plugin_pattern"
+        return prefix, visible, False, None
+
+    if _is_unknown_choice_directive(raw_choice):
+        return "", raw_choice, True, "unknown_choice_plugin_pattern"
+
+    return "", raw_choice, False, None
+
+
+def _is_protected_text(text: str, protected_literals: frozenset[str]) -> bool:
+    stripped = text.strip()
+    if not stripped:
+        return False
+    if stripped in protected_literals:
+        return True
+    without_tag = _SPEAKER_TAG_RE.sub("", stripped, count=1).strip()
+    return bool(without_tag and without_tag in protected_literals)
+
+
+def _resolve_speaker(
+    header_params: Sequence[Any],
+    raw_lines: Sequence[str],
+    profile: ProjectProfile,
+) -> str:
+    combined = "\n".join(raw_lines)
+    tag_match = _SPEAKER_TAG_RE.search(combined)
+    if tag_match:
+        tag_speaker = tag_match.group(1).strip()
+        if tag_speaker:
+            return tag_speaker
+
+    face_name = (
+        header_params[0]
+        if len(header_params) > 0 and isinstance(header_params[0], str)
+        else ""
+    )
+    face_index = (
+        header_params[1]
+        if len(header_params) > 1 and type(header_params[1]) is int
+        else None
+    )
+
+    if face_name and face_index is not None:
+        face_key = (face_name, face_index)
+        if face_key not in profile.database.ambiguous_faces:
+            actor_name = profile.database.actor_names_by_face.get(face_key)
+            if actor_name:
+                return actor_name
+        return f"face:{face_name}_{face_index}"
+
+    return "NARRATOR"
+
+
+def _group_dialogue_lines(
+    raw_lines: Sequence[str],
+    block_id: str,
+    location_str: str,
+    file_name: str,
+    speaker: str,
+    has_choices_after: bool,
+    protected_literals: frozenset[str],
+) -> tuple[list[TextSegment], list[TextUnit]]:
+    segments: list[TextSegment] = []
+    units: list[TextUnit] = []
+    buffer: list[str] = []
+
+    def flush_buffer() -> None:
+        if not buffer:
+            return
+        joined = " ".join(line.strip() for line in buffer if line.strip())
+        if not joined:
+            segments.append(
+                TextSegment(is_spacer=True, text="", original_lines=tuple(buffer), unit_id=None)
+            )
+            buffer.clear()
+            return
+        unit_id = f"{block_id}:p{len(units)}"
+        protected = _is_protected_text(joined, protected_literals)
+        segments.append(
+            TextSegment(
+                is_spacer=False,
+                text=joined,
+                original_lines=tuple(buffer),
+                unit_id=unit_id,
+            )
+        )
+        units.append(
+            TextUnit(
+                unit_id=unit_id,
+                file_name=file_name,
+                bucket="DIALOGUE",
+                source_text=joined,
+                speaker=speaker,
+                protected_logic=protected,
+                location=location_str,
+                has_choices_after=has_choices_after,
+            )
+        )
+        buffer.clear()
+
+    for line in raw_lines:
+        if line == "":
+            flush_buffer()
+            segments.append(
+                TextSegment(is_spacer=True, text="", original_lines=("",), unit_id=None)
+            )
+        else:
+            buffer.append(line)
+
+    flush_buffer()
+    return segments, units
+
+
+def _is_short_unmerged_scroll_line(line: str) -> bool:
+    stripped = line.strip()
+    return len(stripped) < _SHORT_SCROLL_LIMIT and not _TERMINAL_PUNCT_RE.search(stripped)
+
+
+def _group_scroll_lines(
+    raw_lines: Sequence[str],
+    block_id: str,
+    location_str: str,
+    file_name: str,
+    protected_literals: frozenset[str],
+) -> tuple[list[TextSegment], list[TextUnit]]:
+    segments: list[TextSegment] = []
+    units: list[TextUnit] = []
+    buffer: list[str] = []
+
+    def flush_lines(lines_to_emit: list[str]) -> None:
+        if not lines_to_emit:
+            return
+        joined = " ".join(part.strip() for part in lines_to_emit if part.strip())
+        if not joined:
+            segments.append(
+                TextSegment(
+                    is_spacer=True,
+                    text="",
+                    original_lines=tuple(lines_to_emit),
+                    unit_id=None,
+                )
+            )
+            return
+        unit_id = f"{block_id}:p{len(units)}"
+        protected = _is_protected_text(joined, protected_literals)
+        segments.append(
+            TextSegment(
+                is_spacer=False,
+                text=joined,
+                original_lines=tuple(lines_to_emit),
+                unit_id=unit_id,
+            )
+        )
+        units.append(
+            TextUnit(
+                unit_id=unit_id,
+                file_name=file_name,
+                bucket="SCROLL",
+                source_text=joined,
+                speaker="NARRATOR",
+                protected_logic=protected,
+                location=location_str,
+            )
+        )
+
+    for line in raw_lines:
+        if line == "":
+            flush_lines(buffer)
+            buffer.clear()
+            segments.append(
+                TextSegment(is_spacer=True, text="", original_lines=("",), unit_id=None)
+            )
+        elif _is_short_unmerged_scroll_line(line):
+            flush_lines(buffer)
+            buffer.clear()
+            flush_lines([line])
+        else:
+            buffer.append(line)
+
+    flush_lines(buffer)
+    return segments, units
+
+
+def _extract_command_list(
+    cmd_list: list[Any],
+    loc: CommandLocation,
+    loc_prefix: str,
+    profile: ProjectProfile,
+    protected_literals: frozenset[str],
+    units_out: list[TextUnit],
+    dialogue_out: list[DialogueBlock],
+    choices_out: list[ChoiceGroup],
+    scroll_out: list[ScrollBlock],
+) -> None:
+    idx = 0
+    length = len(cmd_list)
+
+    while idx < length:
+        cmd = cmd_list[idx]
+        if not isinstance(cmd, dict):
+            idx += 1
+            continue
+
+        code = cmd.get("code")
+        indent = cmd.get("indent", 0)
+        params = cmd.get("parameters")
+        if not isinstance(params, list):
+            params = []
+
+        if code == 101:
+            end_idx = idx + 1
+            raw_lines: list[str] = []
+            while end_idx < length:
+                nxt = cmd_list[end_idx]
+                if not isinstance(nxt, dict) or nxt.get("code") != 401:
+                    break
+                nxt_params = nxt.get("parameters")
+                line = (
+                    nxt_params[0]
+                    if isinstance(nxt_params, list)
+                    and nxt_params
+                    and isinstance(nxt_params[0], str)
+                    else ""
+                )
+                raw_lines.append(line)
+                end_idx += 1
+
+            if not raw_lines or all(line.strip() == "" for line in raw_lines):
+                idx = end_idx
+                continue
+
+            next_cmd = cmd_list[end_idx] if end_idx < length else None
+            has_choices_after = (
+                isinstance(next_cmd, dict)
+                and next_cmd.get("code") in (102, 103, 104)
+                and next_cmd.get("indent") == indent
+            )
+            speaker = _resolve_speaker(params, raw_lines, profile)
+            block_id = f"{loc_prefix}:cmd{idx}:101"
+            cmd_loc_str = f"{loc_prefix}.list[{idx}]"
+            segments, new_units = _group_dialogue_lines(
+                raw_lines=raw_lines,
+                block_id=block_id,
+                location_str=cmd_loc_str,
+                file_name=loc.file_name,
+                speaker=speaker,
+                has_choices_after=has_choices_after,
+                protected_literals=protected_literals,
+            )
+            dialogue_out.append(
+                DialogueBlock(
+                    block_id=block_id,
+                    location=loc,
+                    header_index=idx,
+                    indent=indent,
+                    header_parameters=tuple(params),
+                    line_start_index=idx + 1,
+                    line_end_index=end_idx,
+                    speaker=speaker,
+                    has_choices_after=has_choices_after,
+                    segments=tuple(segments),
+                    paragraphs=tuple(seg.text for seg in segments if not seg.is_spacer),
+                    unit_ids=tuple(u.unit_id for u in new_units),
+                )
+            )
+            units_out.extend(new_units)
+            idx = end_idx
+            continue
+
+        if code == 102:
+            raw_choices = params[0] if params and isinstance(params[0], list) else []
+            branches_by_choice: dict[int, list[int]] = {}
+            end_404 = length - 1
+            scan = idx + 1
+            while scan < length:
+                candidate = cmd_list[scan]
+                if isinstance(candidate, dict) and candidate.get("indent") == indent:
+                    cand_code = candidate.get("code")
+                    if cand_code == 102:
+                        break
+                    if cand_code == 404:
+                        end_404 = scan
+                        break
+                    if cand_code == 402:
+                        c_params = candidate.get("parameters")
+                        if (
+                            isinstance(c_params, list)
+                            and len(c_params) >= 2
+                            and type(c_params[0]) is int
+                        ):
+                            branches_by_choice.setdefault(c_params[0], []).append(scan)
+                scan += 1
+
+            group_id = f"{loc_prefix}:cmd{idx}:102"
+            items: list[ChoiceItem] = []
+            for c_idx, raw_choice in enumerate(raw_choices):
+                raw_str = raw_choice if isinstance(raw_choice, str) else ""
+                prefix, visible, unsupported, reason = _parse_choice_text(
+                    raw_str,
+                    mpp_active=profile.plugins.mpp_choice_ex,
+                )
+                unit_id = f"{group_id}:c{c_idx}"
+                protected = _is_protected_text(visible, protected_literals)
+                items.append(
+                    ChoiceItem(
+                        index=c_idx,
+                        raw_text=raw_str,
+                        prefix=prefix,
+                        visible_text=visible,
+                        branch_indices=tuple(branches_by_choice.get(c_idx, ())),
+                        unit_id=unit_id,
+                        unsupported=unsupported,
+                        unsupported_reason=reason,
+                    )
+                )
+                units_out.append(
+                    TextUnit(
+                        unit_id=unit_id,
+                        file_name=loc.file_name,
+                        bucket="CHOICE",
+                        source_text=visible,
+                        speaker="NARRATOR",
+                        protected_logic=protected,
+                        unsupported=unsupported,
+                        unsupported_reason=reason,
+                        location=f"{loc_prefix}.list[{idx}].choices[{c_idx}]",
+                        choice_prefix=prefix,
+                        choice_index=c_idx,
+                    )
+                )
+
+            choices_out.append(
+                ChoiceGroup(
+                    group_id=group_id,
+                    location=loc,
+                    cmd_index=idx,
+                    end_index=end_404,
+                    indent=indent,
+                    items=tuple(items),
+                )
+            )
+            idx += 1
+            continue
+
+        if code == 105:
+            end_idx = idx + 1
+            raw_lines = []
+            while end_idx < length:
+                nxt = cmd_list[end_idx]
+                if not isinstance(nxt, dict) or nxt.get("code") != 405:
+                    break
+                nxt_params = nxt.get("parameters")
+                line = (
+                    nxt_params[0]
+                    if isinstance(nxt_params, list)
+                    and nxt_params
+                    and isinstance(nxt_params[0], str)
+                    else ""
+                )
+                raw_lines.append(line)
+                end_idx += 1
+
+            if not raw_lines or all(line.strip() == "" for line in raw_lines):
+                idx = end_idx
+                continue
+
+            block_id = f"{loc_prefix}:cmd{idx}:105"
+            segments, new_units = _group_scroll_lines(
+                raw_lines=raw_lines,
+                block_id=block_id,
+                location_str=f"{loc_prefix}.list[{idx}]",
+                file_name=loc.file_name,
+                protected_literals=protected_literals,
+            )
+            scroll_out.append(
+                ScrollBlock(
+                    block_id=block_id,
+                    location=loc,
+                    header_index=idx,
+                    indent=indent,
+                    line_start_index=idx + 1,
+                    line_end_index=end_idx,
+                    segments=tuple(segments),
+                )
+            )
+            units_out.extend(new_units)
+            idx = end_idx
+            continue
+
+        idx += 1
+
+
+def extract_project(
+    profile: ProjectProfile,
+    *,
+    logic_scan: LogicScanReport | None = None,
+) -> ParsedProject:
+    """Extract translatable units and structural blocks from MV Maps, CommonEvents, and Troops."""
+    scan = logic_scan if logic_scan is not None else scan_project_logic(profile)
+    protected = scan.protected_literals
+    data_dir = profile.data_dir
+
+    units: list[TextUnit] = []
+    display_names: list[MapDisplayNameEntry] = []
+    dialogue_blocks: list[DialogueBlock] = []
+    choice_groups: list[ChoiceGroup] = []
+    scroll_blocks: list[ScrollBlock] = []
+
+    for path in sorted(data_dir.glob("*.json")):
+        if not path.is_file() or not _MAP_FILE_RE.fullmatch(path.name):
+            continue
+        map_data = read_mv_json(path)
+        if not isinstance(map_data, dict):
+            continue
+
+        map_stem = path.stem
+        display_name = map_data.get("displayName")
+        if isinstance(display_name, str) and display_name.strip():
+            unit_id = f"{map_stem}:displayName"
+            display_names.append(
+                MapDisplayNameEntry(
+                    unit_id=unit_id,
+                    file_name=path.name,
+                    source_text=display_name,
+                )
+            )
+            units.append(
+                TextUnit(
+                    unit_id=unit_id,
+                    file_name=path.name,
+                    bucket="UI_MENU",
+                    source_text=display_name,
+                    speaker="NARRATOR",
+                    protected_logic=_is_protected_text(display_name, protected),
+                    location="displayName",
+                )
+            )
+
+        events = map_data.get("events")
+        if not isinstance(events, list):
+            continue
+        for ev_idx, event in enumerate(events):
+            if not isinstance(event, dict):
+                continue
+            ev_id = event.get("id", ev_idx)
+            pages = event.get("pages")
+            if not isinstance(pages, list):
+                continue
+            for page_idx, page in enumerate(pages):
+                if not isinstance(page, dict) or not isinstance(page.get("list"), list):
+                    continue
+                loc = CommandLocation(
+                    file_name=path.name,
+                    container_kind="map_event",
+                    owner_id=ev_idx,
+                    page_index=page_idx,
+                )
+                _extract_command_list(
+                    cmd_list=page["list"],
+                    loc=loc,
+                    loc_prefix=f"{map_stem}:ev{ev_id}:p{page_idx}",
+                    profile=profile,
+                    protected_literals=protected,
+                    units_out=units,
+                    dialogue_out=dialogue_blocks,
+                    choices_out=choice_groups,
+                    scroll_out=scroll_blocks,
+                )
+
+    common_path = data_dir / "CommonEvents.json"
+    if common_path.is_file():
+        common_events = read_mv_json(common_path)
+        if isinstance(common_events, list):
+            for ce_idx, entry in enumerate(common_events):
+                if not isinstance(entry, dict) or not isinstance(entry.get("list"), list):
+                    continue
+                ce_id = entry.get("id", ce_idx)
+                loc = CommandLocation(
+                    file_name="CommonEvents.json",
+                    container_kind="common_event",
+                    owner_id=ce_idx,
+                )
+                _extract_command_list(
+                    cmd_list=entry["list"],
+                    loc=loc,
+                    loc_prefix=f"CommonEvents:ce{ce_id}",
+                    profile=profile,
+                    protected_literals=protected,
+                    units_out=units,
+                    dialogue_out=dialogue_blocks,
+                    choices_out=choice_groups,
+                    scroll_out=scroll_blocks,
+                )
+
+    troops_path = data_dir / "Troops.json"
+    if troops_path.is_file():
+        troops = read_mv_json(troops_path)
+        if isinstance(troops, list):
+            for tr_idx, troop in enumerate(troops):
+                if not isinstance(troop, dict) or not isinstance(troop.get("pages"), list):
+                    continue
+                tr_id = troop.get("id", tr_idx)
+                for page_idx, page in enumerate(troop["pages"]):
+                    if not isinstance(page, dict) or not isinstance(page.get("list"), list):
+                        continue
+                    loc = CommandLocation(
+                        file_name="Troops.json",
+                        container_kind="troop_page",
+                        owner_id=tr_idx,
+                        page_index=page_idx,
+                    )
+                    _extract_command_list(
+                        cmd_list=page["list"],
+                        loc=loc,
+                        loc_prefix=f"Troops:tr{tr_id}:p{page_idx}",
+                        profile=profile,
+                        protected_literals=protected,
+                        units_out=units,
+                        dialogue_out=dialogue_blocks,
+                        choices_out=choice_groups,
+                        scroll_out=scroll_blocks,
+                    )
+
+    return ParsedProject(
+        profile=profile,
+        logic_scan=scan,
+        units=tuple(units),
+        display_names=tuple(display_names),
+        dialogue_blocks=tuple(dialogue_blocks),
+        choice_groups=tuple(choice_groups),
+        scroll_blocks=tuple(scroll_blocks),
+    )
+
+
+def translate_system_json(
+    system_path: Path,
+    *,
+    output_path: Path | None = None,
+    system_dict_path: Path | None = None,
+) -> SystemTranslationReport:
+    """Apply 0-token exact-match Indonesian translations to System.json terms."""
+    dict_file = system_dict_path or DEFAULT_SYSTEM_DICT_PATH
+    dictionary = read_mv_json(dict_file)
+    if not isinstance(dictionary, dict):
+        raise EncryptedOrCorruptDataError(
+            "invalid_system_dict",
+            f"Expected JSON object in {dict_file}",
+        )
+    system_data = read_mv_json(system_path)
+    if not isinstance(system_data, dict):
+        raise EncryptedOrCorruptDataError(
+            "invalid_system_json",
+            f"Expected JSON object in {system_path}",
+        )
+
+    terms = system_data.get("terms")
+    if not isinstance(terms, dict):
+        return SystemTranslationReport()
+
+    cmd_map: dict[str, str] = dictionary.get("commands", {})
+    msg_map: dict[str, dict[str, str]] = dictionary.get("messages", {})
+
+    messages_translated = 0
+    messages_skipped_custom = 0
+    commands_translated = 0
+    commands_skipped_custom = 0
+    commands_null_preserved = 0
+    changed = False
+
+    commands = terms.get("commands")
+    if isinstance(commands, list):
+        for idx, val in enumerate(commands):
+            if val is None:
+                commands_null_preserved += 1
+                continue
+            if not isinstance(val, str):
+                continue
+            if val in cmd_map and isinstance(cmd_map[val], str):
+                commands[idx] = cmd_map[val]
+                commands_translated += 1
+                changed = True
+            else:
+                commands_skipped_custom += 1
+
+    messages = terms.get("messages")
+    if isinstance(messages, dict):
+        for key, val in list(messages.items()):
+            if not isinstance(val, str):
+                continue
+            entry = msg_map.get(key)
+            if (
+                isinstance(entry, dict)
+                and entry.get("en") == val
+                and isinstance(entry.get("id"), str)
+            ):
+                messages[key] = entry["id"]
+                messages_translated += 1
+                changed = True
+            else:
+                messages_skipped_custom += 1
+
+    target = output_path or system_path
+    if changed or target.resolve() != system_path.resolve():
+        write_mv_json(target, system_data)
+
+    return SystemTranslationReport(
+        messages_translated=messages_translated,
+        messages_skipped_custom=messages_skipped_custom,
+        commands_translated=commands_translated,
+        commands_skipped_custom=commands_skipped_custom,
+        commands_null_preserved=commands_null_preserved,
+    )
+
+
+def _resolve_line_replacement(
+    translation: str | Sequence[str],
+) -> list[str]:
+    if isinstance(translation, str):
+        return translation.split("\n")
+    return [str(line) for line in translation]
+
+
+def _get_command_list(root_data: Any, loc: CommandLocation) -> list[Any]:
+    if loc.container_kind == "map_event":
+        assert loc.owner_id is not None and loc.page_index is not None
+        return root_data["events"][loc.owner_id]["pages"][loc.page_index]["list"]
+    if loc.container_kind == "common_event":
+        assert loc.owner_id is not None
+        return root_data[loc.owner_id]["list"]
+    if loc.container_kind == "troop_page":
+        assert loc.owner_id is not None and loc.page_index is not None
+        return root_data[loc.owner_id]["pages"][loc.page_index]["list"]
+    raise ValueError(f"Unsupported container kind for command list: {loc.container_kind}")
+
+
+def inject_project(
+    parsed: ParsedProject,
+    translations: Mapping[str, str | Sequence[str]],
+    output_data_dir: Path | None = None,
+    *,
+    translate_system: bool = True,
+    system_dict_path: Path | None = None,
+) -> SystemTranslationReport | None:
+    """Inject eligible translations into Maps, CommonEvents, Troops, and optionally System.json."""
+    src_dir = parsed.profile.data_dir
+    dst_dir = output_data_dir.resolve() if output_data_dir is not None else src_dir
+
+    eligible_ids = {
+        u.unit_id
+        for u in parsed.units
+        if not u.protected_logic and not u.unsupported and u.unit_id in translations
+    }
+
+    loaded_files: dict[str, Any] = {}
+    dirty_files: set[str] = set()
+
+    def ensure_loaded(file_name: str) -> Any:
+        if file_name not in loaded_files:
+            loaded_files[file_name] = copy.deepcopy(read_mv_json(src_dir / file_name))
+        return loaded_files[file_name]
+
+    for entry in parsed.display_names:
+        if entry.unit_id not in eligible_ids:
+            continue
+        raw = translations[entry.unit_id]
+        if not isinstance(raw, str):
+            raise TypeError(f"displayName translation must be str: {entry.unit_id}")
+        data = ensure_loaded(entry.file_name)
+        data["displayName"] = raw
+        dirty_files.add(entry.file_name)
+
+    # Apply 102/402 edits before slice replacements because slice edits can change command indices.
+    for group in parsed.choice_groups:
+        updates = [
+            item
+            for item in group.items
+            if not item.unsupported and item.unit_id in eligible_ids
+        ]
+        if not updates:
+            continue
+        data = ensure_loaded(group.location.file_name)
+        cmd_list = _get_command_list(data, group.location)
+        cmd_102 = cmd_list[group.cmd_index]
+        for item in updates:
+            assert item.unit_id is not None
+            raw = translations[item.unit_id]
+            if not isinstance(raw, str):
+                raise TypeError(f"Choice translation must be str: {item.unit_id}")
+            final_text = f"{item.prefix}{raw}"
+            cmd_102["parameters"][0][item.index] = final_text
+            for branch_idx in item.branch_indices:
+                cmd_list[branch_idx]["parameters"][1] = final_text
+        dirty_files.add(group.location.file_name)
+
+    slice_blocks: list[tuple[DialogueBlock | ScrollBlock, int]] = [
+        *((b, 401) for b in parsed.dialogue_blocks),
+        *((b, 405) for b in parsed.scroll_blocks),
+    ]
+    slice_blocks.sort(
+        key=lambda pair: (
+            pair[0].location.file_name,
+            pair[0].location.container_kind,
+            pair[0].location.owner_id if pair[0].location.owner_id is not None else -1,
+            pair[0].location.page_index if pair[0].location.page_index is not None else -1,
+            -pair[0].line_start_index,
+        )
+    )
+
+    for block, line_code in slice_blocks:
+        seg_unit_ids = [seg.unit_id for seg in block.segments if seg.unit_id is not None]
+        if not any(uid in eligible_ids for uid in seg_unit_ids):
+            continue
+
+        data = ensure_loaded(block.location.file_name)
+        cmd_list = _get_command_list(data, block.location)
+        new_commands: list[dict[str, Any]] = []
+        for seg in block.segments:
+            if seg.is_spacer:
+                new_commands.append({"code": line_code, "indent": block.indent, "parameters": [""]})
+            elif seg.unit_id is not None and seg.unit_id in eligible_ids:
+                for text_line in _resolve_line_replacement(translations[seg.unit_id]):
+                    new_commands.append(
+                        {"code": line_code, "indent": block.indent, "parameters": [text_line]}
+                    )
+            else:
+                for orig_line in seg.original_lines:
+                    new_commands.append(
+                        {"code": line_code, "indent": block.indent, "parameters": [orig_line]}
+                    )
+
+        cmd_list[block.line_start_index : block.line_end_index] = new_commands
+        dirty_files.add(block.location.file_name)
+
+    for file_name in sorted(dirty_files):
+        write_mv_json(dst_dir / file_name, loaded_files[file_name])
+
+    if translate_system:
+        return translate_system_json(
+            src_dir / "System.json",
+            output_path=dst_dir / "System.json",
+            system_dict_path=system_dict_path,
+        )
+
+    return None

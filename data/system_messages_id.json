@@ -1,0 +1,233 @@
+{
+  "commands": {
+    "Fight": "Bertarung",
+    "Escape": "Kabur",
+    "Attack": "Serang",
+    "Guard": "Bertahan",
+    "Item": "Barang",
+    "Skill": "Keahlian",
+    "Equip": "Perlengkapan",
+    "Status": "Status",
+    "Formation": "Formasi",
+    "Save": "Simpan",
+    "Game End": "Akhiri Game",
+    "Options": "Opsi",
+    "Weapon": "Senjata",
+    "Armor": "Pelindung",
+    "Key Item": "Barang Penting",
+    "Optimize": "Optimalkan",
+    "Clear": "Kosongkan",
+    "New Game": "Permainan Baru",
+    "Continue": "Lanjutkan",
+    "To Title": "Ke Layar Judul",
+    "Cancel": "Batal",
+    "Buy": "Beli",
+    "Sell": "Jual"
+  },
+  "messages": {
+    "alwaysDash": {
+      "en": "Always Dash",
+      "id": "Selalu Lari"
+    },
+    "commandRemember": {
+      "en": "Command Remember",
+      "id": "Ingat Perintah"
+    },
+    "bgmVolume": {
+      "en": "BGM Volume",
+      "id": "Volume BGM"
+    },
+    "bgsVolume": {
+      "en": "BGS Volume",
+      "id": "Volume BGS"
+    },
+    "meVolume": {
+      "en": "ME Volume",
+      "id": "Volume ME"
+    },
+    "seVolume": {
+      "en": "SE Volume",
+      "id": "Volume SE"
+    },
+    "possession": {
+      "en": "Possession",
+      "id": "Dimiliki"
+    },
+    "expTotal": {
+      "en": "Current %1",
+      "id": "%1 Saat Ini"
+    },
+    "expNext": {
+      "en": "To Next %1",
+      "id": "Ke %1 Berikutnya"
+    },
+    "saveMessage": {
+      "en": "Save to which file?",
+      "id": "Simpan ke berkas mana?"
+    },
+    "loadMessage": {
+      "en": "Load which file?",
+      "id": "Muat berkas mana?"
+    },
+    "file": {
+      "en": "File",
+      "id": "Berkas"
+    },
+    "partyName": {
+      "en": "%1's Party",
+      "id": "Rombongan %1"
+    },
+    "emerge": {
+      "en": "%1 emerged!",
+      "id": "%1 muncul!"
+    },
+    "preemptive": {
+      "en": "%1 got the upper hand!",
+      "id": "%1 mendapat giliran lebih dulu!"
+    },
+    "surprise": {
+      "en": "%1 was surprised!",
+      "id": "%1 tersergap!"
+    },
+    "escapeStart": {
+      "en": "%1 has started to escape!",
+      "id": "%1 mulai melarikan diri!"
+    },
+    "escapeFailure": {
+      "en": "However, it was unable to escape!",
+      "id": "Namun, gagal melarikan diri!"
+    },
+    "victory": {
+      "en": "%1 was victorious!",
+      "id": "%1 menang!"
+    },
+    "defeat": {
+      "en": "%1 was defeated.",
+      "id": "%1 kalah."
+    },
+    "obtainExp": {
+      "en": "%1 %2 received!",
+      "id": "Memperoleh %1 %2!"
+    },
+    "obtainGold": {
+      "en": "%1\\G found!",
+      "id": "Menemukan %1\\G!"
+    },
+    "obtainItem": {
+      "en": "%1 found!",
+      "id": "Menemukan %1!"
+    },
+    "obtainSkill": {
+      "en": "%1 learned!",
+      "id": "Mempelajari %1!"
+    },
+    "useItem": {
+      "en": "%1 uses %2!",
+      "id": "%1 menggunakan %2!"
+    },
+    "criticalToEnemy": {
+      "en": "An excellent hit!!",
+      "id": "Serangan telak!!"
+    },
+    "criticalToActor": {
+      "en": "A painful blow!!",
+      "id": "Serangan yang menyakitkan!!"
+    },
+    "actorDamage": {
+      "en": "%1 took %2 damage!",
+      "id": "%1 menerima %2 kerusakan!"
+    },
+    "actorRecovery": {
+      "en": "%1 recovered %2 %3!",
+      "id": "%1 memulihkan %2 %3!"
+    },
+    "actorGain": {
+      "en": "%1 gained %2 %3!",
+      "id": "%1 bertambah %2 %3!"
+    },
+    "actorLoss": {
+      "en": "%1 lost %2 %3!",
+      "id": "%1 kehilangan %2 %3!"
+    },
+    "actorDrain": {
+      "en": "%1 was drained of %2 %3!",
+      "id": "%1 terkuras %2 %3!"
+    },
+    "actorNoHit": {
+      "en": "Miss! %1 took no damage!",
+      "id": "Meleset! %1 tidak terluka!"
+    },
+    "actorNoDamage": {
+      "en": "%1 took no damage!",
+      "id": "%1 tidak terluka!"
+    },
+    "enemyDamage": {
+      "en": "%1 took %2 damage!",
+      "id": "%1 menerima %2 kerusakan!"
+    },
+    "enemyRecovery": {
+      "en": "%1 recovered %2 %3!",
+      "id": "%1 memulihkan %2 %3!"
+    },
+    "enemyGain": {
+      "en": "%1 gained %2 %3!",
+      "id": "%1 bertambah %2 %3!"
+    },
+    "enemyLoss": {
+      "en": "%1 lost %2 %3!",
+      "id": "%1 kehilangan %2 %3!"
+    },
+    "enemyDrain": {
+      "en": "%1 was drained of %2 %3!",
+      "id": "%1 terkuras %2 %3!"
+    },
+    "enemyNoHit": {
+      "en": "Miss! %1 took no damage!",
+      "id": "Meleset! %1 tidak terluka!"
+    },
+    "enemyNoDamage": {
+      "en": "%1 took no damage!",
+      "id": "%1 tidak terluka!"
+    },
+    "evasion": {
+      "en": "%1 evaded the attack!",
+      "id": "%1 menghindari serangan!"
+    },
+    "magicEvasion": {
+      "en": "%1 nullified the magic!",
+      "id": "%1 menangkal sihir!"
+    },
+    "magicReflection": {
+      "en": "%1 reflected the magic!",
+      "id": "%1 memantulkan sihir!"
+    },
+    "counterAttack": {
+      "en": "%1 counterattacked!",
+      "id": "%1 membalas serangan!"
+    },
+    "substitute": {
+      "en": "%1 protected %2!",
+      "id": "%1 melindungi %2!"
+    },
+    "buffAdd": {
+      "en": "%1's %2 went up!",
+      "id": "%2 %1 meningkat!"
+    },
+    "debuffAdd": {
+      "en": "%1's %2 went down!",
+      "id": "%2 %1 menurun!"
+    },
+    "buffRemove": {
+      "en": "%1's %2 returned to normal!",
+      "id": "%2 %1 kembali normal!"
+    },
+    "actionFailure": {
+      "en": "There was no effect on %1!",
+      "id": "Tidak mempan pada %1!"
+    },
+    "levelUp": {
+      "en": "%1 is now %2 %3!",
+      "id": "%1 kini menjadi %2 %3!"
+    }
+  }
+}

@@ -1,0 +1,437 @@
+"""Pre-pass String-as-Logic scanner for MV scripts, notes, and active plugins."""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+from rpgmv_id.inspector import DATABASE_TABLES, read_mv_json
+from rpgmv_id.models import (
+    LogicLiteralHit,
+    LogicScanReport,
+    LogicSourceKind,
+    ProjectProfile,
+)
+
+_MAP_FILE_RE = re.compile(r"^Map\d{3}\.json$")
+_NOTE_TABLES: tuple[str, ...] = (*DATABASE_TABLES, "Tilesets")
+_TRIVIAL_LITERAL_RE = re.compile(
+    r"^(?:[+-]?\d+(?:\.\d+)?|true|false|null|undefined)$",
+    re.IGNORECASE,
+)
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{3,8}$")
+_ASSET_EXT_RE = re.compile(
+    r"\.(?:png|jpe?g|webp|gif|ogg|m4a|wav|mp3|json|js|css|ttf|otf|woff2?)$",
+    re.IGNORECASE,
+)
+_WORD_RE = re.compile(r"[A-Za-z]{2,}")
+
+
+def _is_english_like(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped or _TRIVIAL_LITERAL_RE.fullmatch(stripped):
+        return False
+    if _HEX_COLOR_RE.fullmatch(stripped):
+        return False
+    if "/" in stripped or "\\" in stripped or _ASSET_EXT_RE.search(stripped):
+        return False
+    return bool(_WORD_RE.search(stripped))
+
+
+def _decode_js_string(raw: str) -> str:
+    escape_map = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", "'": "'", '"': '"', "`": "`"}
+    out: list[str] = []
+    idx = 0
+    length = len(raw)
+    while idx < length:
+        ch = raw[idx]
+        if ch == "\\" and idx + 1 < length:
+            nxt = raw[idx + 1]
+            if nxt in escape_map:
+                out.append(escape_map[nxt])
+                idx += 2
+                continue
+        out.append(ch)
+        idx += 1
+    return "".join(out)
+
+
+def extract_js_string_literals(code: str) -> list[str]:
+    """Extract string literals from JS snippets while ignoring comments and word apostrophes."""
+    literals: list[str] = []
+    pos = 0
+    length = len(code)
+
+    while pos < length:
+        if code.startswith("//", pos):
+            nl = code.find("\n", pos + 2)
+            pos = length if nl == -1 else nl + 1
+            continue
+        if code.startswith("/*", pos):
+            end = code.find("*/", pos + 2)
+            pos = length if end == -1 else end + 2
+            continue
+
+        quote = code[pos]
+        if quote not in ("'", '"', "`"):
+            pos += 1
+            continue
+
+        # Treat word-internal apostrophes (e.g. Player's, can't) as prose, not JS quotes.
+        if quote == "'" and pos > 0 and code[pos - 1].isalnum():
+            pos += 1
+            continue
+
+        pos += 1
+        start = pos
+        closed = False
+        while pos < length:
+            ch = code[pos]
+            if ch == "\\":
+                pos += 2
+                continue
+            if ch == "\n" and quote in ("'", '"'):
+                break
+            if quote == "`" and code.startswith("${", pos):
+                segment = _decode_js_string(code[start:pos])
+                if segment:
+                    literals.append(segment)
+                expr_start = pos + 2
+                depth = 1
+                pos = expr_start
+                while pos < length and depth > 0:
+                    if code[pos] == "{":
+                        depth += 1
+                    elif code[pos] == "}":
+                        depth -= 1
+                        if depth == 0:
+                            break
+                    elif code[pos] in ("'", '"', "`"):
+                        # Consume nested quotes so braces inside strings don't skew depth.
+                        pos = _find_quote_end(code, pos)
+                        continue
+                    pos += 1
+                literals.extend(extract_js_string_literals(code[expr_start:pos]))
+                pos += 1
+                start = pos
+                continue
+            if ch == quote:
+                val = _decode_js_string(code[start:pos])
+                if val:
+                    literals.append(val)
+                pos += 1
+                closed = True
+                break
+            pos += 1
+
+        if not closed:
+            # Unclosed '...' or "..." (e.g. stray apostrophe) must not swallow subsequent text.
+            pos = start
+
+    return literals
+
+
+def _find_quote_end(code: str, quote_pos: int) -> int:
+    quote = code[quote_pos]
+    pos = quote_pos + 1
+    length = len(code)
+    while pos < length:
+        if code[pos] == "\\":
+            pos += 2
+        elif code[pos] == "\n" and quote in ("'", '"'):
+            return pos
+        elif code[pos] == quote:
+            return pos + 1
+        else:
+            pos += 1
+    return length
+
+
+def _record_literal(
+    literal: str,
+    file_name: str,
+    source_kind: LogicSourceKind,
+    location: str,
+    protected: set[str],
+    hits: list[LogicLiteralHit],
+    counts: dict[str, int],
+) -> None:
+    stripped = literal.strip()
+    if not stripped or _TRIVIAL_LITERAL_RE.fullmatch(stripped):
+        return
+
+    protected.add(stripped)
+    hits.append(
+        LogicLiteralHit(
+            file_name=file_name,
+            source_kind=source_kind,
+            location=location,
+            literal=stripped,
+        )
+    )
+    if _is_english_like(stripped):
+        counts[source_kind] = counts.get(source_kind, 0) + 1
+
+
+def _scan_command_list(
+    cmd_list: list[Any],
+    file_name: str,
+    prefix_loc: str,
+    protected: set[str],
+    hits: list[LogicLiteralHit],
+    counts: dict[str, int],
+) -> None:
+    idx = 0
+    length = len(cmd_list)
+    while idx < length:
+        cmd = cmd_list[idx]
+        if not isinstance(cmd, dict):
+            idx += 1
+            continue
+
+        code = cmd.get("code")
+        params = cmd.get("parameters")
+        if not isinstance(params, list):
+            idx += 1
+            continue
+
+        if code == 111 and params:
+            cond_type = params[0]
+            if cond_type == 12 and len(params) >= 2 and isinstance(params[1], str):
+                for lit in extract_js_string_literals(params[1]):
+                    _record_literal(
+                        lit,
+                        file_name,
+                        "conditional_branch",
+                        f"{prefix_loc}.list[{idx}]",
+                        protected,
+                        hits,
+                        counts,
+                    )
+            elif (
+                cond_type == 4
+                and len(params) >= 4
+                and type(params[2]) is int
+                and params[2] == 1
+                and isinstance(params[3], str)
+            ):
+                _record_literal(
+                    params[3],
+                    file_name,
+                    "conditional_branch",
+                    f"{prefix_loc}.list[{idx}]",
+                    protected,
+                    hits,
+                    counts,
+                )
+            idx += 1
+            continue
+
+        if code == 355:
+            lines: list[str] = [params[0]] if params and isinstance(params[0], str) else []
+            end = idx + 1
+            while end < length:
+                nxt = cmd_list[end]
+                if not isinstance(nxt, dict) or nxt.get("code") != 655:
+                    break
+                nxt_params = nxt.get("parameters")
+                if isinstance(nxt_params, list) and nxt_params and isinstance(nxt_params[0], str):
+                    lines.append(nxt_params[0])
+                end += 1
+
+            script_text = "\n".join(lines)
+            for lit in extract_js_string_literals(script_text):
+                _record_literal(
+                    lit,
+                    file_name,
+                    "script_call",
+                    f"{prefix_loc}.list[{idx}]",
+                    protected,
+                    hits,
+                    counts,
+                )
+            idx = end
+            continue
+
+        idx += 1
+
+
+def _scan_note_text(
+    note: Any,
+    file_name: str,
+    location: str,
+    protected: set[str],
+    hits: list[LogicLiteralHit],
+    counts: dict[str, int],
+) -> None:
+    if not isinstance(note, str) or not note:
+        return
+    for lit in extract_js_string_literals(note):
+        _record_literal(lit, file_name, "note", location, protected, hits, counts)
+
+
+def _scan_plugin_value(
+    value: Any,
+    plugin_name: str,
+    param_path: str,
+    protected: set[str],
+    hits: list[LogicLiteralHit],
+    counts: dict[str, int],
+) -> None:
+    if isinstance(value, dict):
+        for k, v in value.items():
+            _scan_plugin_value(v, plugin_name, f"{param_path}.{k}", protected, hits, counts)
+        return
+    if isinstance(value, list):
+        for idx, item in enumerate(value):
+            _scan_plugin_value(item, plugin_name, f"{param_path}[{idx}]", protected, hits, counts)
+        return
+    if not isinstance(value, str):
+        return
+
+    stripped = value.strip()
+    if not stripped:
+        return
+
+    if stripped.startswith(("{", "[")):
+        try:
+            decoded = json.loads(stripped)
+        except json.JSONDecodeError:
+            decoded = None
+        if isinstance(decoded, (dict, list)):
+            _scan_plugin_value(decoded, plugin_name, param_path, protected, hits, counts)
+            return
+
+    quoted = extract_js_string_literals(stripped)
+    if quoted:
+        for lit in quoted:
+            _record_literal(lit, "plugins.js", "plugin_param", param_path, protected, hits, counts)
+    elif _is_english_like(stripped):
+        _record_literal(
+            stripped, "plugins.js", "plugin_param", param_path, protected, hits, counts
+        )
+
+
+def _scan_map_file(
+    map_path: Path,
+    protected: set[str],
+    hits: list[LogicLiteralHit],
+    counts: dict[str, int],
+) -> None:
+    map_data = read_mv_json(map_path)
+    if not isinstance(map_data, dict):
+        return
+
+    _scan_note_text(map_data.get("note"), map_path.name, "note", protected, hits, counts)
+    events = map_data.get("events")
+    if not isinstance(events, list):
+        return
+
+    for ev_idx, event in enumerate(events):
+        if not isinstance(event, dict):
+            continue
+        ev_id = event.get("id", ev_idx)
+        _scan_note_text(
+            event.get("note"), map_path.name, f"events[{ev_id}].note", protected, hits, counts
+        )
+        pages = event.get("pages")
+        if not isinstance(pages, list):
+            continue
+        for page_idx, page in enumerate(pages):
+            if isinstance(page, dict) and isinstance(page.get("list"), list):
+                _scan_command_list(
+                    page["list"],
+                    map_path.name,
+                    f"events[{ev_id}].pages[{page_idx}]",
+                    protected,
+                    hits,
+                    counts,
+                )
+
+
+def scan_project_logic(profile: ProjectProfile) -> LogicScanReport:
+    """Collect string literals from 111, 355/655, notes, and active js/plugins.js."""
+    protected: set[str] = set()
+    hits: list[LogicLiteralHit] = []
+    counts: dict[str, int] = {}
+    data_dir = profile.data_dir
+
+    for path in sorted(data_dir.glob("*.json")):
+        if not path.is_file():
+            continue
+        if _MAP_FILE_RE.fullmatch(path.name):
+            _scan_map_file(path, protected, hits, counts)
+
+    common_path = data_dir / "CommonEvents.json"
+    if common_path.is_file():
+        common_events = read_mv_json(common_path)
+        if isinstance(common_events, list):
+            for idx, entry in enumerate(common_events):
+                if isinstance(entry, dict) and isinstance(entry.get("list"), list):
+                    ce_id = entry.get("id", idx)
+                    _scan_command_list(
+                        entry["list"],
+                        "CommonEvents.json",
+                        f"commonEvents[{ce_id}]",
+                        protected,
+                        hits,
+                        counts,
+                    )
+
+    troops_path = data_dir / "Troops.json"
+    if troops_path.is_file():
+        troops = read_mv_json(troops_path)
+        if isinstance(troops, list):
+            for idx, troop in enumerate(troops):
+                if not isinstance(troop, dict) or not isinstance(troop.get("pages"), list):
+                    continue
+                troop_id = troop.get("id", idx)
+                for page_idx, page in enumerate(troop["pages"]):
+                    if isinstance(page, dict) and isinstance(page.get("list"), list):
+                        _scan_command_list(
+                            page["list"],
+                            "Troops.json",
+                            f"troops[{troop_id}].pages[{page_idx}]",
+                            protected,
+                            hits,
+                            counts,
+                        )
+
+    for table in _NOTE_TABLES:
+        table_path = data_dir / f"{table}.json"
+        if not table_path.is_file():
+            continue
+        rows = read_mv_json(table_path)
+        if not isinstance(rows, list):
+            continue
+        for idx, row in enumerate(rows):
+            if isinstance(row, dict):
+                row_id = row.get("id", idx)
+                _scan_note_text(
+                    row.get("note"),
+                    table_path.name,
+                    f"{table}[{row_id}].note",
+                    protected,
+                    hits,
+                    counts,
+                )
+
+    for plugin_name, params in profile.plugins.plugin_params.items():
+        for key, val in params.items():
+            _scan_plugin_value(
+                val,
+                plugin_name,
+                f"{plugin_name}.{key}",
+                protected,
+                hits,
+                counts,
+            )
+
+    return LogicScanReport(
+        protected_literals=frozenset(protected),
+        occurrences=tuple(hits),
+        untouched_english_like_counts=counts,
+        untouched_english_like_total=sum(counts.values()),
+    )
