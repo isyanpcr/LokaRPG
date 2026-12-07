@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+dist/
+build/
+
+# Secrets & local state
+.env
+.env.*
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+
+# Outputs & local game dumps
+patch-*.zip
+patch-delta*.json
+review*.xlsx
+coverage_report*.json
+refused_segments*.json
+local_games/

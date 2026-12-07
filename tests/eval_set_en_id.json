@@ -1,0 +1,107 @@
+[
+  {
+    "id": 1,
+    "bucket": "DIALOGUE",
+    "speaker": "Aldric",
+    "source": "Halt! Who goes there?",
+    "reference_id": "Berhenti! Siapa di sana?"
+  },
+  {
+    "id": 2,
+    "bucket": "DIALOGUE",
+    "speaker": "Lyra",
+    "source": "W-wait! I didn't mean to break it!",
+    "reference_id": "T-tunggu! Aku tidak bermaksud merusaknya!"
+  },
+  {
+    "id": 3,
+    "bucket": "DIALOGUE",
+    "speaker": "Aldric",
+    "source": "WATCH OUT! The bridge is collapsing!",
+    "reference_id": "AWAS! Jembatannya runtuh!"
+  },
+  {
+    "id": 4,
+    "bucket": "DIALOGUE",
+    "speaker": "Aldric",
+    "source": "Give \\N[2] the \\C[2]Red Potion\\C[0] right now.",
+    "reference_id": "Berikan \\C[2]Red Potion\\C[0] itu kepada \\N[2] sekarang juga."
+  },
+  {
+    "id": 5,
+    "bucket": "DIALOGUE",
+    "speaker": "King",
+    "source": "You have served this kingdom well, young knight.",
+    "reference_id": "Kau telah mengabdi dengan baik pada kerajaan ini, ksatria muda."
+  },
+  {
+    "id": 6,
+    "bucket": "DIALOGUE",
+    "speaker": "Lyra",
+    "source": "We only have \\V[1]\\G left...\\| What do we do?",
+    "reference_id": "Kita cuma punya sisa \\V[1]\\G...\\| Harus bagaimana nih?"
+  },
+  {
+    "id": 7,
+    "bucket": "DIALOGUE",
+    "speaker": "NARRATOR",
+    "source": "You found \\I[176]Red Potion inside the dusty chest.",
+    "reference_id": "Kamu menemukan \\I[176]Red Potion di dalam peti berdebu."
+  },
+  {
+    "id": 8,
+    "bucket": "CHOICE",
+    "speaker": "NARRATOR",
+    "source": "Yes, take it.",
+    "reference_id": "Ya, ambillah."
+  },
+  {
+    "id": 9,
+    "bucket": "CHOICE",
+    "speaker": "NARRATOR",
+    "source": "No, I need it.",
+    "reference_id": "Tidak, aku membutuhkannya."
+  },
+  {
+    "id": 10,
+    "bucket": "BATTLE_LOG",
+    "speaker": "NARRATOR",
+    "source": "%1 took %2 damage!",
+    "reference_id": "%1 menerima %2 kerusakan!"
+  },
+  {
+    "id": 11,
+    "bucket": "BATTLE_LOG",
+    "speaker": "NARRATOR",
+    "source": "There was no effect on %1!",
+    "reference_id": "Tidak mempan pada %1!"
+  },
+  {
+    "id": 12,
+    "bucket": "UI_MENU",
+    "speaker": "NARRATOR",
+    "source": "Back",
+    "reference_id": "Kembali"
+  },
+  {
+    "id": 13,
+    "bucket": "DIALOGUE",
+    "speaker": "Lyra",
+    "source": "Watch my back while I cast Fireball!",
+    "reference_id": "Jaga punggungku selagi aku merapal Fireball!"
+  },
+  {
+    "id": 14,
+    "bucket": "DIALOGUE",
+    "speaker": "Aldric",
+    "source": "Thank goodness you made it in time.",
+    "reference_id": "Syukurlah kamu sampai tepat waktu."
+  },
+  {
+    "id": 15,
+    "bucket": "DIALOGUE",
+    "speaker": "Lyra",
+    "source": "Damn it... Low HP! Heal me!",
+    "reference_id": "Sial... HP menipis! Sembuhkan aku!"
+  }
+]
