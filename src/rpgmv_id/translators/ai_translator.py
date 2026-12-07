@@ -1,0 +1,963 @@
+"""Stage 2 Context-Aware Batch AI Translator with sliding window and refusal recovery."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import random
+import re
+import time
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import AsyncExitStack
+from dataclasses import dataclass
+from typing import Any, Literal, Self
+
+import httpx
+
+from rpgmv_id.cache import (
+    AsyncCacheWriter,
+    TranslationCache,
+    build_cache_key,
+    hash_source_text,
+)
+from rpgmv_id.models import (
+    BatchTranslationResult,
+    CacheEntry,
+    DatabaseTerms,
+    GameStyleProfile,
+    GlossaryTerm,
+    NormalizationState,
+    ParsedProject,
+    RefusedSegment,
+    ShieldedPayload,
+    TranslatedItemResult,
+    TranslationItem,
+    ValidationIssue,
+)
+from rpgmv_id.shield import (
+    STAT_ACRONYMS,
+    collect_shield_terms,
+    normalize_for_translation,
+    restore_normalization,
+    shield_text,
+    tokenize_mv_escapes,
+    unshield_text,
+)
+from rpgmv_id.translators.ai_client import (
+    AIChatResult,
+    AIClient,
+    AIOutputFormat,
+    AIProviderConfig,
+    count_tokens_estimate,
+    detect_textual_refusal,
+    is_translategemma,
+    strip_code_fences,
+)
+from rpgmv_id.translators.base import (
+    AsyncRateLimiter,
+    CircuitBreaker,
+    CircuitBreakerOpenError,
+    TranslationBackendError,
+)
+from rpgmv_id.translators.postedit_id import _cleanup_punctuation
+from rpgmv_id.validator import validate_translation
+
+_BR_TAG_RE = re.compile(r"<BR>", re.IGNORECASE)
+
+_TRANSLATION_BATCH_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "translations": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer"},
+                    "text": {"type": "string"},
+                },
+                "required": ["id", "text"],
+                "additionalProperties": False,
+            },
+        }
+    },
+    "required": ["translations"],
+    "additionalProperties": False,
+}
+
+
+@dataclass(frozen=True)
+class _PreparedItem:
+    index: int
+    item: TranslationItem
+    state: NormalizationState
+
+
+@dataclass(frozen=True)
+class _SceneBatch:
+    indices: tuple[int, ...]
+    prev_context: tuple[str, ...]
+    next_context: tuple[str, ...]
+
+
+def filter_batch_glossary(
+    glossary: Mapping[str, GlossaryTerm],
+    texts: Sequence[str],
+) -> dict[str, GlossaryTerm]:
+    """Filter glossary terms appearing in plain TEXT spans using word boundaries."""
+    if not glossary or not texts:
+        return {}
+    plain_spans = [
+        tok.raw
+        for text in texts
+        for tok in tokenize_mv_escapes(text)
+        if tok.kind == "TEXT"
+    ]
+    if not plain_spans:
+        return {}
+    haystack = "\n".join(plain_spans)
+    matched: dict[str, GlossaryTerm] = {}
+    for term, entry in glossary.items():
+        cleaned = term.strip()
+        if not cleaned:
+            continue
+        left = r"(?<!\w)" if cleaned[0].isalnum() or cleaned[0] == "_" else ""
+        right = r"(?!\w)" if cleaned[-1].isalnum() or cleaned[-1] == "_" else ""
+        if re.search(f"{left}{re.escape(cleaned)}{right}", haystack, re.IGNORECASE):
+            matched[term] = entry
+    return matched
+
+
+def _infer_event_id_from_unit(unit_id: str, location: str) -> str:
+    if ":cmd" in unit_id:
+        return unit_id.split(":cmd", 1)[0]
+    if location == "displayName":
+        return "displayName"
+    return location
+
+
+def translation_items_from_parsed(
+    parsed: ParsedProject,
+    database: DatabaseTerms | None = None,
+) -> list[TranslationItem]:
+    """Convert extracted ParsedProject units into TranslationItems with scene metadata."""
+    db = database or parsed.profile.database
+    all_terms = collect_shield_terms(db)
+    term_patterns: list[tuple[str, re.Pattern[str]]] = []
+    for term in all_terms:
+        left = r"(?<!\w)" if term[0].isalnum() or term[0] == "_" else ""
+        right = r"(?!\w)" if term[-1].isalnum() or term[-1] == "_" else ""
+        term_patterns.append((term, re.compile(f"{left}{re.escape(term)}{right}", re.IGNORECASE)))
+
+    event_by_unit: dict[str, str] = {}
+    for block in parsed.dialogue_blocks:
+        loc = block.location
+        scene_id = f"{loc.container_kind}:{loc.owner_id}:p{loc.page_index}"
+        for uid in block.unit_ids:
+            event_by_unit[uid] = scene_id
+    for group in parsed.choice_groups:
+        loc = group.location
+        scene_id = f"{loc.container_kind}:{loc.owner_id}:p{loc.page_index}"
+        for c_item in group.items:
+            if c_item.unit_id:
+                event_by_unit[c_item.unit_id] = scene_id
+    for scroll in parsed.scroll_blocks:
+        loc = scroll.location
+        scene_id = f"{loc.container_kind}:{loc.owner_id}:p{loc.page_index}"
+        for seg in scroll.segments:
+            if seg.unit_id:
+                event_by_unit[seg.unit_id] = scene_id
+
+    built: list[TranslationItem] = []
+    for unit in parsed.units:
+        if unit.protected_logic or unit.unsupported:
+            continue
+        matched_terms = tuple(
+            term for term, pat in term_patterns if pat.search(unit.source_text) is not None
+        )
+        event_id = event_by_unit.get(unit.unit_id) or _infer_event_id_from_unit(
+            unit.unit_id,
+            unit.location,
+        )
+        built.append(
+            TranslationItem(
+                unit_id=unit.unit_id,
+                source_text=unit.source_text,
+                bucket=unit.bucket,
+                speaker=unit.speaker,
+                protected_terms=matched_terms,
+                file_name=unit.file_name,
+                event_id=event_id,
+            )
+        )
+    return built
+
+
+def _scene_key(item: TranslationItem) -> tuple[str, str | None]:
+    return (item.file_name, item.event_id)
+
+
+def _effective_output_format(
+    config: AIProviderConfig,
+) -> Literal["json_schema", "jsonl", "plain_text"]:
+    if config.provider == "ollama" and is_translategemma(config.model_id):
+        return "plain_text"
+    fmt: AIOutputFormat = config.output_format
+    if fmt != "auto":
+        return fmt
+    if config.provider in ("gemini", "ollama", "openrouter"):
+        return "json_schema"
+    return "jsonl"
+
+
+def _parse_batch_output(
+    raw_text: str,
+    *,
+    fmt: Literal["json_schema", "jsonl", "plain_text"],
+    expected_count: int,
+) -> dict[int, str]:
+    cleaned = strip_code_fences(raw_text)
+    if not cleaned:
+        return {}
+
+    if fmt == "plain_text":
+        if expected_count != 1:
+            return {}
+        return {0: cleaned}
+
+    parsed_map: dict[int, str] = {}
+    if fmt == "json_schema":
+        try:
+            obj = json.loads(cleaned)
+        except json.JSONDecodeError:
+            return {}
+        if isinstance(obj, dict) and isinstance(obj.get("translations"), list):
+            for entry in obj["translations"]:
+                if (
+                    isinstance(entry, dict)
+                    and type(entry.get("id")) is int
+                    and isinstance(entry.get("text"), str)
+                ):
+                    parsed_map[entry["id"]] = entry["text"]
+            return parsed_map
+        if (
+            isinstance(obj, dict)
+            and type(obj.get("id")) is int
+            and isinstance(obj.get("text"), str)
+        ):
+            return {obj["id"]: obj["text"]}
+        return {}
+
+    # JSONL fallback: parse line-by-line so partial valid lines survive corrupted siblings.
+    for line in cleaned.splitlines():
+        row_text = line.strip()
+        if not row_text:
+            continue
+        try:
+            entry = json.loads(row_text)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(entry, dict) and isinstance(entry.get("translations"), list):
+            for item in entry["translations"]:
+                if (
+                    isinstance(item, dict)
+                    and type(item.get("id")) is int
+                    and isinstance(item.get("text"), str)
+                ):
+                    parsed_map[item["id"]] = item["text"]
+        elif (
+            isinstance(entry, dict)
+            and type(entry.get("id")) is int
+            and isinstance(entry.get("text"), str)
+        ):
+            parsed_map[entry["id"]] = entry["text"]
+    return parsed_map
+
+
+def _effective_protected_terms(
+    item: TranslationItem,
+    style_profile: GameStyleProfile | None,
+    normalized_body: str,
+) -> tuple[str, ...]:
+    terms: set[str] = {
+        t.strip()
+        for t in item.protected_terms
+        if t.strip() and t.strip().upper() not in STAT_ACRONYMS
+    }
+    if style_profile is None:
+        return tuple(sorted(terms, key=lambda t: (-len(t), t)))
+
+    lower_glossary = {k.strip().lower(): (k.strip(), v) for k, v in style_profile.glossary.items()}
+    # Remove any term explicitly overridden as 'translate' in Stage 1/human YAML profile.
+    filtered: set[str] = set()
+    for term in terms:
+        entry = lower_glossary.get(term.lower())
+        if entry is not None and entry[1].mode == "translate":
+            continue
+        filtered.add(term)
+
+    # Also protect active glossary 'keep' terms found in the current item body.
+    active = filter_batch_glossary(style_profile.glossary, [normalized_body])
+    for term, entry in active.items():
+        cleaned = term.strip()
+        if cleaned and entry.mode == "keep" and cleaned.upper() not in STAT_ACRONYMS:
+            filtered.add(cleaned)
+
+    return tuple(sorted(filtered, key=lambda t: (-len(t), t)))
+
+
+class AITranslator:
+    """Mode 2 Context-Aware AI Batch Translator implementing TranslatorBackend."""
+
+    def __init__(
+        self,
+        config: AIProviderConfig,
+        *,
+        style_profile: GameStyleProfile | None = None,
+        cache: TranslationCache | None = None,
+        client: AIClient | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+        circuit_breaker: CircuitBreaker | None = None,
+        rate_limiter: AsyncRateLimiter | None = None,
+        sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        clock: Callable[[], float] = time.monotonic,
+        rng: Callable[[], float] = random.random,
+        max_batch_items: int = 20,
+        max_batch_tokens: int = 2000,
+        prev_context_lines: int = 5,
+        next_context_lines: int = 2,
+        max_singleton_retries: int = 2,
+        prompt_ver: str = "v1",
+    ) -> None:
+        self.config = config
+        self.provider_name = config.provider
+        self.model_id = config.model_id
+        self.style_profile = style_profile
+        self.cache = cache
+        self._owns_client = client is None
+        self._client = client or AIClient(
+            config,
+            transport=transport,
+            circuit_breaker=circuit_breaker,
+            rate_limiter=rate_limiter,
+            sleep_fn=sleep_fn,
+            clock=clock,
+            rng=rng,
+        )
+        self.max_batch_items = max(1, max_batch_items)
+        self.max_batch_tokens = max(100, max_batch_tokens)
+        self.prev_context_lines = max(0, prev_context_lines)
+        self.next_context_lines = max(0, next_context_lines)
+        self.max_singleton_retries = max(0, max_singleton_retries)
+        self.prompt_ver = prompt_ver
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self.aclose()
+
+    async def aclose(self) -> None:
+        """Close the owned AIClient instance."""
+        if self._owns_client:
+            await self._client.aclose()
+
+    @staticmethod
+    def _effective_speaker_id(item: TranslationItem) -> str:
+        return f"{item.speaker}->{item.addressee}" if item.addressee else item.speaker
+
+    def _build_key(self, item: TranslationItem) -> str:
+        glossary_h = self.style_profile.glossary_hash() if self.style_profile else "none"
+        pronoun_h = self.style_profile.pronoun_matrix_hash() if self.style_profile else "none"
+        style_h = self.style_profile.style_guide_hash() if self.style_profile else "none"
+        return build_cache_key(
+            mode="ai_cerdas",
+            provider=self.config.provider,
+            model_id=self.config.model_id,
+            prompt_ver=self.prompt_ver,
+            glossary_hash=glossary_h,
+            pronoun_matrix_hash=pronoun_h,
+            style_guide_hash=style_h,
+            speaker_id=self._effective_speaker_id(item),
+            context_bucket=item.bucket,
+            normalized_source=item.source_text,
+        )
+
+    def _build_scene_batches(
+        self,
+        all_items: Sequence[TranslationItem],
+        pending_indices: Sequence[int],
+        *,
+        effective_max_items: int,
+    ) -> list[_SceneBatch]:
+        if not pending_indices:
+            return []
+
+        groups: list[list[int]] = []
+        cur_group: list[int] = []
+        cur_tokens = 0
+        cur_scene: tuple[str, str | None] | None = None
+
+        for pos in pending_indices:
+            item = all_items[pos]
+            scene = _scene_key(item)
+            toks, _ = count_tokens_estimate(item.source_text, self.config.model_id)
+            scene_changed = cur_scene is not None and scene != cur_scene
+            over_limits = bool(cur_group) and (
+                len(cur_group) >= effective_max_items or cur_tokens + toks > self.max_batch_tokens
+            )
+            if scene_changed or over_limits:
+                groups.append(cur_group)
+                cur_group = [pos]
+                cur_tokens = toks
+                cur_scene = scene
+            else:
+                cur_group.append(pos)
+                cur_tokens += toks
+                cur_scene = scene
+
+        if cur_group:
+            groups.append(cur_group)
+
+        batches: list[_SceneBatch] = []
+        for group in groups:
+            batch_scene = _scene_key(all_items[group[0]])
+            first_pos = group[0]
+            last_pos = group[-1]
+
+            prev_lines: list[str] = []
+            scan = first_pos - 1
+            while scan >= 0 and len(prev_lines) < self.prev_context_lines:
+                cand = all_items[scan]
+                if _scene_key(cand) != batch_scene:
+                    break
+                if cand.source_text.strip():
+                    prev_lines.append(f"[{cand.speaker}] {cand.source_text}")
+                scan -= 1
+            prev_lines.reverse()
+
+            next_lines: list[str] = []
+            scan = last_pos + 1
+            while scan < len(all_items) and len(next_lines) < self.next_context_lines:
+                cand = all_items[scan]
+                if _scene_key(cand) != batch_scene:
+                    break
+                if cand.source_text.strip():
+                    next_lines.append(f"[{cand.speaker}] {cand.source_text}")
+                scan += 1
+
+            batches.append(
+                _SceneBatch(
+                    indices=tuple(group),
+                    prev_context=tuple(prev_lines),
+                    next_context=tuple(next_lines),
+                )
+            )
+        return batches
+
+    def _build_prompts(
+        self,
+        prepared: Sequence[_PreparedItem],
+        payloads: Sequence[ShieldedPayload],
+        *,
+        fmt: Literal["json_schema", "jsonl", "plain_text"],
+        prev_context: Sequence[str],
+        next_context: Sequence[str],
+    ) -> tuple[str, str]:
+        tone_hint = (
+            self.style_profile.genre_and_tone
+            if self.style_profile
+            else "Natural Indonesian RPG localization."
+        )
+
+        raw_texts = [p.state.normalized_body for p in prepared]
+        active_glossary = (
+            filter_batch_glossary(self.style_profile.glossary, raw_texts)
+            if self.style_profile
+            else {}
+        )
+        glossary_hints: list[str] = []
+        for term, entry in sorted(active_glossary.items()):
+            if entry.mode == "translate":
+                glossary_hints.append(f'"{term}" => "{entry.target}"')
+            else:
+                glossary_hints.append(f'"{term}" => keep verbatim')
+
+        if fmt == "plain_text":
+            system_prompt = (
+                f"Translate the English RPG line to Indonesian ({tone_hint}). "
+                "Preserve every tag such as <N1>, <V1>, <C1>, <T0> verbatim. "
+                "Output ONLY the translated Indonesian line."
+            )
+            only = prepared[0]
+            only_payload = payloads[0]
+            parts = [f"Text: {only_payload.masked_text}"]
+            if glossary_hints:
+                parts.append("Glossary: " + "; ".join(glossary_hints))
+            only_tags = {
+                k: v for k, v in sorted(only_payload.inline_map.items()) if k.startswith("<T")
+            }
+            if only_tags:
+                parts.append("Keep tags: " + ", ".join(f"{k}={v}" for k, v in only_tags.items()))
+            if self.style_profile:
+                pr = self.style_profile.resolve_pronouns(only.item.speaker, only.item.addressee)
+                if pr is not None:
+                    parts.append(
+                        f"Speaker {only.item.speaker} pronouns: "
+                        f"{pr.self_pronoun}/{pr.other_pronoun} ({pr.tone})"
+                    )
+            return system_prompt, "\n".join(parts)
+
+        if fmt == "json_schema":
+            fmt_instr = (
+                'Return ONLY valid JSON matching {"translations": [{"id": int, "text": str}]}.'
+            )
+        else:
+            fmt_instr = (
+                'Return ONLY JSON Lines, one object per line: {"id": <int>, "text": "<str>"}. '
+                "Do NOT insert <BR> unless <BR> appears in that item's input text."
+            )
+
+        system_prompt = (
+            f"You are an expert EN->ID RPG localizer. Style: {tone_hint} "
+            f"{fmt_instr} Preserve all <N*>, <V*>, <C*>, <I*>, <F*>, <G*>, <P*>, <Y*>, <T*> tags "
+            "exactly in natural Indonesian syntax. Never omit items or include context lines."
+        )
+
+        target_rows: list[dict[str, Any]] = []
+        for local_id, (prep, payload) in enumerate(zip(prepared, payloads)):
+            text_for_llm = payload.masked_text
+            if fmt == "jsonl":
+                text_for_llm = text_for_llm.replace("\r\n", "<BR>").replace("\n", "<BR>")
+            row: dict[str, Any] = {
+                "id": local_id,
+                "bucket": prep.item.bucket,
+                "speaker": prep.item.speaker,
+                "text": text_for_llm,
+            }
+            if prep.item.addressee:
+                row["addressee"] = prep.item.addressee
+            item_tags = {k: v for k, v in sorted(payload.inline_map.items()) if k.startswith("<T")}
+            if item_tags:
+                row["tags"] = item_tags
+            if self.style_profile:
+                pr = self.style_profile.resolve_pronouns(prep.item.speaker, prep.item.addressee)
+                if pr is not None:
+                    row["pronouns"] = {
+                        "self": pr.self_pronoun,
+                        "other": pr.other_pronoun,
+                        "tone": pr.tone,
+                    }
+            if "pronouns" not in row and prep.item.speaker_style:
+                row["style"] = prep.item.speaker_style
+            target_rows.append(row)
+
+        sections: list[str] = []
+        if glossary_hints:
+            sections.append("<glossary>\n" + "\n".join(glossary_hints) + "\n</glossary>")
+        if prev_context:
+            sections.append(
+                "<prev_context>\n" + "\n".join(prev_context) + "\n</prev_context>"
+            )
+        if next_context:
+            sections.append(
+                "<next_context>\n" + "\n".join(next_context) + "\n</next_context>"
+            )
+
+        sections.append(
+            "TARGET ITEMS TO TRANSLATE:\n"
+            + "\n".join(json.dumps(r, ensure_ascii=False) for r in target_rows)
+        )
+        return system_prompt, "\n\n".join(sections)
+
+    async def _commit_valid_results(
+        self,
+        writer: AsyncCacheWriter | None,
+        accepted: Sequence[tuple[TranslationItem, TranslatedItemResult]],
+    ) -> None:
+        if writer is None or not accepted:
+            return
+        entries = [
+            CacheEntry(
+                cache_key=self._build_key(item),
+                source_hash=hash_source_text(item.source_text),
+                context_bucket=item.bucket,
+                speaker_id=self._effective_speaker_id(item),
+                mode="ai_cerdas",
+                provider=self.config.provider,
+                model_id=self.config.model_id,
+                source_text=item.source_text,
+                translated_text=res.translated_text,
+                origin="ai_cerdas",
+                qa_flags=res.qa_flags,
+            )
+            for item, res in accepted
+        ]
+        await writer.upsert_translations(entries)
+
+    def _quarantine_items(
+        self,
+        items: Sequence[_PreparedItem],
+        *,
+        results_by_unit: dict[str, TranslatedItemResult],
+        refused_by_unit: dict[str, RefusedSegment],
+        stats: dict[str, int],
+        is_refusal: bool,
+        reason: str = "",
+        detail: str = "",
+        issues: tuple[ValidationIssue, ...] = (),
+    ) -> None:
+        flags: tuple[str, ...] = (
+            ("refused_by_provider", "quarantined_fallback_en")
+            if is_refusal
+            else ("quarantined_fallback_en",)
+        )
+        for prep in items:
+            results_by_unit[prep.item.unit_id] = TranslatedItemResult(
+                unit_id=prep.item.unit_id,
+                source_text=prep.item.source_text,
+                translated_text=prep.item.source_text,
+                origin="ai_cerdas",
+                qa_flags=flags,
+                quarantined=True,
+                issues=issues,
+            )
+            stats["quarantined"] = stats.get("quarantined", 0) + 1
+            if is_refusal:
+                stats["refused"] = stats.get("refused", 0) + 1
+                refused_by_unit[prep.item.unit_id] = RefusedSegment(
+                    unit_id=prep.item.unit_id,
+                    file_name=prep.item.file_name,
+                    speaker=prep.item.speaker,
+                    reason=reason or "refused_by_provider",
+                    detail=detail,
+                    source_text=prep.item.source_text,
+                )
+
+    async def _execute_subbatch(
+        self,
+        sub_prepared: list[_PreparedItem],
+        *,
+        fmt: Literal["json_schema", "jsonl", "plain_text"],
+        prev_context: tuple[str, ...],
+        next_context: tuple[str, ...],
+        writer: AsyncCacheWriter | None,
+        results_by_unit: dict[str, TranslatedItemResult],
+        refused_by_unit: dict[str, RefusedSegment],
+        stats: dict[str, int],
+        singleton_attempt: int = 0,
+    ) -> None:
+        if not sub_prepared:
+            return
+
+        payloads = [
+            shield_text(
+                prep.state.normalized_body,
+                mode="ai",
+                protected_terms=_effective_protected_terms(
+                    prep.item,
+                    self.style_profile,
+                    prep.state.normalized_body,
+                ),
+                normalize=False,
+                ignore_case=prep.state.was_all_caps,
+            )
+            for prep in sub_prepared
+        ]
+        system_prompt, user_prompt = self._build_prompts(
+            sub_prepared,
+            payloads,
+            fmt=fmt,
+            prev_context=prev_context,
+            next_context=next_context,
+        )
+
+        schema = _TRANSLATION_BATCH_SCHEMA if fmt == "json_schema" else None
+        chat_res: AIChatResult | None = None
+        transport_error: str | None = None
+        transport_status: int | None = None
+
+        try:
+            self._client.circuit_breaker.ensure_closed()
+            stats["api_calls"] = stats.get("api_calls", 0) + 1
+            chat_res = await self._client.complete(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                stage="translator",
+                json_schema=schema,
+                schema_name="translation_batch",
+            )
+        except CircuitBreakerOpenError as exc:
+            transport_error = str(exc)
+        except TranslationBackendError as exc:
+            transport_error = str(exc)
+            transport_status = exc.status_code
+
+        if transport_error is not None:
+            # Split only on 413 Payload Too Large; never amplify rate limits or auth/5xx errors.
+            if transport_status == 413 and len(sub_prepared) > 1:
+                mid = len(sub_prepared) // 2
+                for slice_items in (sub_prepared[:mid], sub_prepared[mid:]):
+                    await self._execute_subbatch(
+                        slice_items,
+                        fmt=fmt,
+                        prev_context=(),
+                        next_context=(),
+                        writer=writer,
+                        results_by_unit=results_by_unit,
+                        refused_by_unit=refused_by_unit,
+                        stats=stats,
+                        singleton_attempt=0,
+                    )
+                return
+            self._quarantine_items(
+                sub_prepared,
+                results_by_unit=results_by_unit,
+                refused_by_unit=refused_by_unit,
+                stats=stats,
+                is_refusal=False,
+            )
+            return
+
+        batch_refused_reason: str | None = None
+        batch_refused_detail = ""
+        parsed_texts: dict[int, str] = {}
+        batch_was_refused = False
+
+        assert chat_res is not None
+        if chat_res.refused:
+            batch_was_refused = True
+            batch_refused_reason = chat_res.refusal_reason or "provider_refusal"
+            batch_refused_detail = chat_res.refusal_detail
+        else:
+            parsed_texts = _parse_batch_output(
+                chat_res.text,
+                fmt=fmt,
+                expected_count=len(sub_prepared),
+            )
+
+        accepted_for_cache: list[tuple[TranslationItem, TranslatedItemResult]] = []
+        failed_entries: list[
+            tuple[_PreparedItem, bool, str | None, str, tuple[ValidationIssue, ...]]
+        ] = []
+
+        for local_id, (prep, payload) in enumerate(zip(sub_prepared, payloads)):
+            raw_cand = parsed_texts.get(local_id)
+            if raw_cand is None:
+                if batch_was_refused:
+                    failed_entries.append(
+                        (prep, True, batch_refused_reason, batch_refused_detail, ())
+                    )
+                else:
+                    failed_entries.append((prep, False, "missing_or_malformed_item", "", ()))
+                continue
+
+            decoded = _BR_TAG_RE.sub("\n", raw_cand) if fmt == "jsonl" else raw_cand
+            soft_refusal = detect_textual_refusal(decoded)
+            if soft_refusal is not None:
+                failed_entries.append((prep, True, soft_refusal, decoded[:200], ()))
+                continue
+
+            unshielded = unshield_text(decoded, payload, restore_norm=False)
+            # Only clean punctuation spacing; never run Mode 1 PostEditor register overrides.
+            cleaned_body = _cleanup_punctuation(unshielded)
+            candidate = restore_normalization(cleaned_body, prep.state)
+            validation = validate_translation(
+                prep.item.source_text,
+                candidate,
+                bucket=prep.item.bucket,
+            )
+            if not validation.valid:
+                failed_entries.append((prep, False, None, "", validation.issues))
+                continue
+
+            ok_res = TranslatedItemResult(
+                unit_id=prep.item.unit_id,
+                source_text=prep.item.source_text,
+                translated_text=candidate,
+                origin="ai_cerdas",
+            )
+            results_by_unit[prep.item.unit_id] = ok_res
+            accepted_for_cache.append((prep.item, ok_res))
+
+        await self._commit_valid_results(writer, accepted_for_cache)
+
+        if not failed_entries:
+            return
+
+        # Downgrade to jsonl only when strict schema text was returned unparseable, not on refusal.
+        schema_parse_failed = (
+            fmt == "json_schema" and not chat_res.refused and not parsed_texts
+        )
+        retry_fmt: Literal["json_schema", "jsonl", "plain_text"] = (
+            "jsonl" if schema_parse_failed else fmt
+        )
+
+        if len(sub_prepared) > 1:
+            # Reset sliding-window context cleanly and binary-split remaining failed subset.
+            failed_preps = [entry[0] for entry in failed_entries]
+            if len(failed_preps) == 1:
+                await self._execute_subbatch(
+                    failed_preps,
+                    fmt=retry_fmt,
+                    prev_context=(),
+                    next_context=(),
+                    writer=writer,
+                    results_by_unit=results_by_unit,
+                    refused_by_unit=refused_by_unit,
+                    stats=stats,
+                    singleton_attempt=0,
+                )
+                return
+
+            mid = len(failed_preps) // 2
+            await self._execute_subbatch(
+                failed_preps[:mid],
+                fmt=retry_fmt,
+                prev_context=(),
+                next_context=(),
+                writer=writer,
+                results_by_unit=results_by_unit,
+                refused_by_unit=refused_by_unit,
+                stats=stats,
+                singleton_attempt=0,
+            )
+            await self._execute_subbatch(
+                failed_preps[mid:],
+                fmt=retry_fmt,
+                prev_context=(),
+                next_context=(),
+                writer=writer,
+                results_by_unit=results_by_unit,
+                refused_by_unit=refused_by_unit,
+                stats=stats,
+                singleton_attempt=0,
+            )
+            return
+
+        prep, is_refusal, fail_reason, fail_detail, fail_issues = failed_entries[0]
+        if (
+            singleton_attempt < self.max_singleton_retries
+            and self._client.circuit_breaker.state != "open"
+        ):
+            await self._execute_subbatch(
+                [prep],
+                fmt=retry_fmt,
+                prev_context=(),
+                next_context=(),
+                writer=writer,
+                results_by_unit=results_by_unit,
+                refused_by_unit=refused_by_unit,
+                stats=stats,
+                singleton_attempt=singleton_attempt + 1,
+            )
+            return
+
+        # Terminal quarantine: pass original English through unchanged and never cache refusal.
+        self._quarantine_items(
+            [prep],
+            results_by_unit=results_by_unit,
+            refused_by_unit=refused_by_unit,
+            stats=stats,
+            is_refusal=is_refusal,
+            reason=fail_reason or "",
+            detail=fail_detail,
+            issues=fail_issues,
+        )
+
+    async def translate_batch(self, items: Sequence[TranslationItem]) -> BatchTranslationResult:
+        """Translate items using cache lookup, scene sliding window, and safe recovery."""
+        stats: dict[str, int] = {
+            "cache_hits": 0,
+            "api_calls": 0,
+            "quarantined": 0,
+            "refused": 0,
+        }
+        results_by_unit: dict[str, TranslatedItemResult] = {}
+        refused_by_unit: dict[str, RefusedSegment] = {}
+        prepared_by_index: dict[int, _PreparedItem] = {}
+        non_noise: list[tuple[int, TranslationItem, NormalizationState, str]] = []
+
+        for idx, item in enumerate(items):
+            state = normalize_for_translation(item.source_text)
+            if state.skip_translation:
+                results_by_unit[item.unit_id] = TranslatedItemResult(
+                    unit_id=item.unit_id,
+                    source_text=item.source_text,
+                    translated_text=item.source_text,
+                    origin="ai_cerdas",
+                )
+            else:
+                non_noise.append((idx, item, state, self._build_key(item)))
+
+        batch_cached: dict[str, CacheEntry] = {}
+        if self.cache is not None and non_noise:
+            batch_cached = self.cache.get_translations_batch([k for _, _, _, k in non_noise])
+
+        tm_memo: dict[tuple[str, str], CacheEntry | None] = {}
+        pending_indices: list[int] = []
+        for idx, item, state, cache_key in non_noise:
+            if self.cache is not None:
+                cached = batch_cached.get(cache_key)
+                if cached is None:
+                    tm_key = (hash_source_text(item.source_text), item.bucket)
+                    if tm_key not in tm_memo:
+                        tm_memo[tm_key] = self.cache.lookup_human_tm(*tm_key)
+                    cached = tm_memo[tm_key]
+                if cached is not None:
+                    stats["cache_hits"] += 1
+                    results_by_unit[item.unit_id] = TranslatedItemResult(
+                        unit_id=item.unit_id,
+                        source_text=item.source_text,
+                        translated_text=cached.translated_text,
+                        origin=cached.origin,
+                        qa_flags=cached.qa_flags,
+                        from_cache=True,
+                    )
+                    continue
+
+            prepared_by_index[idx] = _PreparedItem(index=idx, item=item, state=state)
+            pending_indices.append(idx)
+
+        fmt = _effective_output_format(self.config)
+        eff_max_items = 1 if fmt == "plain_text" else self.max_batch_items
+        scene_batches = self._build_scene_batches(
+            items,
+            pending_indices,
+            effective_max_items=eff_max_items,
+        )
+
+        semaphore = asyncio.Semaphore(self.config.resolved_concurrency())
+
+        async with AsyncExitStack() as stack:
+            writer: AsyncCacheWriter | None = None
+            if self.cache is not None and scene_batches:
+                writer = await stack.enter_async_context(self.cache.async_writer())
+
+            async def run_batch(batch: _SceneBatch) -> None:
+                async with semaphore:
+                    sub_prepared = [prepared_by_index[i] for i in batch.indices]
+                    await self._execute_subbatch(
+                        sub_prepared,
+                        fmt=fmt,
+                        prev_context=batch.prev_context,
+                        next_context=batch.next_context,
+                        writer=writer,
+                        results_by_unit=results_by_unit,
+                        refused_by_unit=refused_by_unit,
+                        stats=stats,
+                    )
+
+            if scene_batches:
+                await asyncio.gather(*(run_batch(b) for b in scene_batches))
+
+        ordered = tuple(results_by_unit[item.unit_id] for item in items)
+        ordered_refused = tuple(
+            refused_by_unit[item.unit_id]
+            for item in items
+            if item.unit_id in refused_by_unit
+        )
+        return BatchTranslationResult(
+            results=ordered,
+            stats=stats,
+            refused_segments=ordered_refused,
+        )

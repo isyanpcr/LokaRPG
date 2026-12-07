@@ -591,6 +591,7 @@ class FreeGoogleTranslator:
                 mode="free_html",
                 protected_terms=rep.protected_terms,
                 normalize=False,
+                ignore_case=states_by_unit[rep.unit_id].was_all_caps,
             )
             for rep in unique_reps
         ]
@@ -635,11 +636,13 @@ class FreeGoogleTranslator:
                     last_issues = validation.issues
 
                 if self.circuit_breaker.state != "open":
+                    member_state = states_by_unit[member.unit_id]
                     plain_payload = shield_text(
-                        states_by_unit[member.unit_id].normalized_body,
+                        member_state.normalized_body,
                         mode="free_plain",
                         protected_terms=member.protected_terms,
                         normalize=False,
+                        ignore_case=member_state.was_all_caps,
                     )
                     tier2_pending.append((member, plain_payload, last_issues))
                 else:

@@ -13,11 +13,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Self
 
+from pydantic import SecretStr
+
 from rpgmv_id.models import (
     CacheEntry,
     CacheSecurityError,
     JobRecord,
     UnitProgressRecord,
+    canonical_json_sha256,
 )
 
 _SQLITE_MAX_PARAMS = 500
@@ -181,14 +184,7 @@ def hash_source_text(normalized_source: str) -> str:
 
 def hash_canonical_json(data: Any) -> str:
     """Compute deterministic SHA-256 hex digest of JSON-serializable metadata."""
-    encoded = json.dumps(
-        data,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-        allow_nan=False,
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
+    return canonical_json_sha256(data)
 
 
 def build_cache_key(
@@ -237,6 +233,11 @@ def _is_secret_key_name(key: str) -> bool:
 
 def assert_no_secrets(value: Any, *, field_path: str = "config") -> None:
     """Reject secret keys or credential patterns before persisting job configuration."""
+    if isinstance(value, SecretStr):
+        raise CacheSecurityError(
+            f"Refusing to persist SecretStr value in SQLite: {field_path}"
+        )
+
     if isinstance(value, Mapping):
         for k, v in value.items():
             key_str = str(k)

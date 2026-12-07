@@ -1,0 +1,464 @@
+"""Stage 1 Auto-Profiler: stratified MV sampling, glossary defaults, and YAML style guide."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import random
+import re
+import time
+from collections import Counter
+from collections.abc import Awaitable, Callable, Mapping
+from typing import Any
+
+import httpx
+
+from rpgmv_id.models import (
+    DirectedPronounRule,
+    GameStyleProfile,
+    GlossaryConfidence,
+    GlossaryMode,
+    GlossaryTerm,
+    ParsedProject,
+    PronounRule,
+    TextUnit,
+)
+from rpgmv_id.shield import SHIELD_TERM_TABLES, STAT_ACRONYMS, normalize_for_translation
+from rpgmv_id.translators.ai_client import (
+    AIClient,
+    AIProviderConfig,
+    AIRefusalError,
+    UnsupportedModelStageError,
+    is_translategemma,
+    strip_code_fences,
+)
+
+_MAP_NUM_RE = re.compile(r"^Map(\d{3})\.json$")
+_PROFILER_TERM_TABLES: tuple[str, ...] = ("Actors", *SHIELD_TERM_TABLES)
+
+_PROFILER_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "genre_and_tone": {"type": "string"},
+        "pronoun_entries": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "speaker_id": {"type": "string"},
+                    "self_pronoun": {"type": "string"},
+                    "other_pronoun": {"type": "string"},
+                    "tone": {"type": "string"},
+                    "addressee_overrides": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "addressee_id": {"type": "string"},
+                                "self_pronoun": {"type": "string"},
+                                "other_pronoun": {"type": "string"},
+                                "tone": {"type": "string"},
+                            },
+                            "required": [
+                                "addressee_id",
+                                "self_pronoun",
+                                "other_pronoun",
+                                "tone",
+                            ],
+                            "additionalProperties": False,
+                        },
+                    },
+                },
+                "required": [
+                    "speaker_id",
+                    "self_pronoun",
+                    "other_pronoun",
+                    "tone",
+                    "addressee_overrides",
+                ],
+                "additionalProperties": False,
+            },
+        },
+        "glossary_entries": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "term": {"type": "string"},
+                    "target": {"type": "string"},
+                    "mode": {"type": "string"},
+                    "confidence": {"type": "string"},
+                    "category": {"type": "string"},
+                },
+                "required": ["term", "target", "mode", "confidence", "category"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["genre_and_tone", "pronoun_entries", "glossary_entries"],
+    "additionalProperties": False,
+}
+
+
+class AIProfilerError(RuntimeError):
+    """Raised when Stage 1 Auto-Profiler fails to produce a valid style profile."""
+
+
+def _pick_diverse_units(units: list[TextUnit], limit: int) -> list[TextUnit]:
+    """Select units deterministically across distinct files and speakers."""
+    if limit <= 0 or not units:
+        return []
+    by_group: dict[tuple[str, str], list[TextUnit]] = {}
+    for unit in units:
+        by_group.setdefault((unit.file_name, unit.speaker), []).append(unit)
+
+    selected: list[TextUnit] = []
+    offsets = {key: 0 for key in by_group}
+    keys = list(by_group.keys())
+    while len(selected) < limit:
+        added_round = False
+        for key in keys:
+            idx = offsets[key]
+            bucket = by_group[key]
+            if idx < len(bucket):
+                selected.append(bucket[idx])
+                offsets[key] = idx + 1
+                added_round = True
+                if len(selected) >= limit:
+                    break
+        if not added_round:
+            break
+    return selected
+
+
+def build_profiler_sample(parsed: ParsedProject, max_samples: int = 36) -> list[TextUnit]:
+    """Build a deterministic stratified sample across early/mid/late maps and CommonEvents."""
+    if max_samples <= 0:
+        return []
+
+    eligible = [
+        u
+        for u in parsed.units
+        if u.bucket == "DIALOGUE"
+        and not u.protected_logic
+        and not u.unsupported
+        and not normalize_for_translation(u.source_text).skip_translation
+    ]
+    if len(eligible) <= max_samples:
+        return eligible
+
+    by_map: dict[str, list[TextUnit]] = {}
+    common_units: list[TextUnit] = []
+    troop_units: list[TextUnit] = []
+
+    for unit in eligible:
+        if _MAP_NUM_RE.fullmatch(unit.file_name):
+            by_map.setdefault(unit.file_name, []).append(unit)
+        elif unit.file_name == "CommonEvents.json":
+            common_units.append(unit)
+        else:
+            troop_units.append(unit)
+
+    sorted_maps = sorted(by_map.keys())
+    early_units: list[TextUnit] = []
+    mid_units: list[TextUnit] = []
+    late_units: list[TextUnit] = []
+
+    if len(sorted_maps) == 1:
+        only_units = by_map[sorted_maps[0]]
+        third = max(1, len(only_units) // 3)
+        early_units = only_units[:third]
+        mid_units = only_units[third : 2 * third]
+        late_units = only_units[2 * third :]
+    elif len(sorted_maps) == 2:
+        early_units = by_map[sorted_maps[0]]
+        late_units = by_map[sorted_maps[1]]
+    elif len(sorted_maps) >= 3:
+        m = len(sorted_maps)
+        cut1 = m // 3
+        cut2 = (2 * m) // 3
+        for fname in sorted_maps[:cut1]:
+            early_units.extend(by_map[fname])
+        for fname in sorted_maps[cut1:cut2]:
+            mid_units.extend(by_map[fname])
+        for fname in sorted_maps[cut2:]:
+            late_units.extend(by_map[fname])
+
+    strata: list[list[TextUnit]] = [
+        s for s in (early_units, mid_units, late_units, common_units) if s
+    ]
+    if not strata and troop_units:
+        strata = [troop_units]
+    if not strata:
+        return eligible[:max_samples]
+
+    picked_ids: set[str] = set()
+    chosen: list[TextUnit] = []
+    per_stratum = max(1, max_samples // len(strata))
+    for stratum in strata:
+        for unit in _pick_diverse_units(stratum, per_stratum):
+            if unit.unit_id not in picked_ids:
+                picked_ids.add(unit.unit_id)
+                chosen.append(unit)
+
+    if len(chosen) < max_samples:
+        remaining = [u for u in eligible if u.unit_id not in picked_ids]
+        for unit in _pick_diverse_units(remaining, max_samples - len(chosen)):
+            picked_ids.add(unit.unit_id)
+            chosen.append(unit)
+
+    return chosen[:max_samples]
+
+
+def collect_speaker_roster(parsed: ParsedProject) -> dict[str, int]:
+    """Collect dialogue speaker frequencies from extracted units."""
+    counts = Counter(
+        u.speaker
+        for u in parsed.units
+        if u.bucket == "DIALOGUE" and not u.protected_logic and not u.unsupported
+    )
+    return dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
+
+
+def _parse_pronoun_rule(raw: Mapping[str, Any]) -> PronounRule:
+    overrides_raw = raw.get("addressee_overrides", {})
+    overrides: dict[str, DirectedPronounRule] = {}
+    if isinstance(overrides_raw, Mapping):
+        for addressee, rule_val in overrides_raw.items():
+            if isinstance(rule_val, Mapping):
+                overrides[str(addressee)] = DirectedPronounRule(
+                    self_pronoun=str(rule_val.get("self_pronoun") or "aku"),
+                    other_pronoun=str(rule_val.get("other_pronoun") or "kamu"),
+                    tone=str(rule_val.get("tone") or ""),
+                )
+    elif isinstance(overrides_raw, list):
+        for item in overrides_raw:
+            if isinstance(item, Mapping) and item.get("addressee_id"):
+                overrides[str(item["addressee_id"])] = DirectedPronounRule(
+                    self_pronoun=str(item.get("self_pronoun") or "aku"),
+                    other_pronoun=str(item.get("other_pronoun") or "kamu"),
+                    tone=str(item.get("tone") or ""),
+                )
+
+    return PronounRule(
+        self_pronoun=str(raw.get("self_pronoun") or "aku"),
+        other_pronoun=str(raw.get("other_pronoun") or "kamu"),
+        tone=str(raw.get("tone") or ""),
+        addressee_overrides=overrides,
+    )
+
+
+def _normalize_mode(val: Any) -> GlossaryMode:
+    return "translate" if str(val or "").strip().lower() == "translate" else "keep"
+
+
+def _normalize_confidence(val: Any) -> GlossaryConfidence:
+    return "low" if str(val or "").strip().lower() == "low" else "high"
+
+
+def _parse_profiler_response(raw_text: str, parsed: ParsedProject) -> GameStyleProfile:
+    try:
+        data = json.loads(strip_code_fences(raw_text))
+    except json.JSONDecodeError as exc:
+        raise AIProfilerError(f"Auto-Profiler returned invalid JSON: {exc}") from exc
+
+    if not isinstance(data, dict):
+        raise AIProfilerError("Auto-Profiler JSON root must be an object")
+
+    genre = str(data.get("genre_and_tone") or "").strip()
+    if not genre:
+        raise AIProfilerError("Auto-Profiler omitted genre_and_tone")
+
+    pronoun_matrix: dict[str, PronounRule] = {}
+    pm_dict = data.get("pronoun_matrix")
+    pm_list = data.get("pronoun_entries")
+    if isinstance(pm_dict, Mapping):
+        for speaker, val in pm_dict.items():
+            if isinstance(val, Mapping):
+                pronoun_matrix[str(speaker)] = _parse_pronoun_rule(val)
+    if isinstance(pm_list, list):
+        for entry in pm_list:
+            if isinstance(entry, Mapping) and entry.get("speaker_id"):
+                pronoun_matrix[str(entry["speaker_id"])] = _parse_pronoun_rule(entry)
+
+    glossary: dict[str, GlossaryTerm] = {}
+    gl_dict = data.get("glossary")
+    gl_list = data.get("glossary_entries")
+    if isinstance(gl_dict, Mapping):
+        for term, val in gl_dict.items():
+            cleaned = str(term).strip()
+            if not cleaned or not isinstance(val, Mapping):
+                continue
+            glossary[cleaned] = GlossaryTerm(
+                target=str(val.get("target") or cleaned),
+                mode=_normalize_mode(val.get("mode", "keep")),
+                confidence=_normalize_confidence(val.get("confidence", "high")),
+                category=str(val.get("category") or ""),
+            )
+    if isinstance(gl_list, list):
+        for entry in gl_list:
+            if not isinstance(entry, Mapping):
+                continue
+            cleaned = str(entry.get("term") or "").strip()
+            if not cleaned:
+                continue
+            glossary[cleaned] = GlossaryTerm(
+                target=str(entry.get("target") or cleaned),
+                mode=_normalize_mode(entry.get("mode", "keep")),
+                confidence=_normalize_confidence(entry.get("confidence", "high")),
+                category=str(entry.get("category") or ""),
+            )
+
+    # Default database entities (Items, Skills, Enemies, Classes, States, MapInfos, Actors) to keep.
+    existing_lower = {k.lower() for k in glossary}
+    for table in _PROFILER_TERM_TABLES:
+        for raw_term in parsed.profile.database.terms_by_table.get(table, ()):
+            term = raw_term.strip()
+            if not term or term.upper() in STAT_ACRONYMS:
+                continue
+            if term.lower() not in existing_lower:
+                glossary[term] = GlossaryTerm(
+                    target=term,
+                    mode="keep",
+                    confidence="high",
+                    category=table,
+                )
+                existing_lower.add(term.lower())
+
+    return GameStyleProfile(
+        version=1,
+        game_title=parsed.profile.game_title,
+        genre_and_tone=genre,
+        pronoun_matrix=pronoun_matrix,
+        glossary=glossary,
+    )
+
+
+def _build_profiler_prompts(
+    parsed: ParsedProject,
+    sample: list[TextUnit],
+    roster: dict[str, int],
+    *,
+    include_schema_shape: bool = False,
+) -> tuple[str, str]:
+    shape_hint = (
+        ' Output keys: "genre_and_tone" (str), "pronoun_entries" '
+        '([{"speaker_id": str, "self_pronoun": str, "other_pronoun": str, "tone": str, '
+        '"addressee_overrides": [{"addressee_id": str, "self_pronoun": str, '
+        '"other_pronoun": str, "tone": str}]}]), and "glossary_entries" '
+        '([{"term": str, "target": str, "mode": "keep"|"translate", '
+        '"confidence": "high"|"low", "category": str}]).'
+        if include_schema_shape
+        else ""
+    )
+    system_prompt = (
+        "You are an expert RPG localization director analyzing an English RPG Maker MV game "
+        "before translating it into natural Indonesian. Return ONLY valid JSON matching the "
+        "schema. Determine genre_and_tone, per-speaker Indonesian pronoun rules (self_pronoun, "
+        "other_pronoun, tone, plus addressee_overrides when status/relationship differs), and "
+        "glossary entries. Keep canonical proper nouns, skills, items, and locations as 'keep' "
+        "unless clearly descriptive, and mark uncertain invented lore terms as "
+        f"confidence='low'.{shape_hint}"
+    )
+
+    db_summary = {
+        table: list(parsed.profile.database.terms_by_table.get(table, ()))[:60]
+        for table in _PROFILER_TERM_TABLES
+        if parsed.profile.database.terms_by_table.get(table)
+    }
+    sample_lines = [
+        {
+            "file": u.file_name,
+            "speaker": u.speaker,
+            "text": u.source_text,
+        }
+        for u in sample
+    ]
+    user_payload = {
+        "game_title": parsed.profile.game_title,
+        "speaker_counts": roster,
+        "database_terms": db_summary,
+        "dialogue_sample": sample_lines,
+    }
+    return system_prompt, json.dumps(user_payload, ensure_ascii=False)
+
+
+class GameStyleProfiler:
+    """Stage 1 Auto-Profiler extracting narrative style, pronoun matrix, and glossary."""
+
+    def __init__(
+        self,
+        config: AIProviderConfig,
+        *,
+        client: AIClient | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+        sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        clock: Callable[[], float] = time.monotonic,
+        rng: Callable[[], float] = random.random,
+    ) -> None:
+        self.config = config
+        self._owns_client = client is None
+        self._client = client
+        self._transport = transport
+        self._sleep_fn = sleep_fn
+        self._clock = clock
+        self._rng = rng
+
+    async def profile_project(
+        self,
+        parsed: ParsedProject,
+        *,
+        max_samples: int = 36,
+    ) -> GameStyleProfile:
+        """Analyze stratified dialogue samples and DB terms to build a GameStyleProfile."""
+        if self.config.provider == "ollama" and is_translategemma(self.config.model_id):
+            raise UnsupportedModelStageError(
+                "translategemma cannot run Stage 1 Auto-Profiler; "
+                "use a general reasoning/chat model"
+            )
+
+        use_schema = self.config.output_format == "json_schema" or (
+            self.config.output_format == "auto"
+            and self.config.provider in ("gemini", "ollama", "openrouter")
+        )
+        schema = _PROFILER_SCHEMA if use_schema else None
+        sample = build_profiler_sample(parsed, max_samples=max_samples)
+        roster = collect_speaker_roster(parsed)
+        system_prompt, user_prompt = _build_profiler_prompts(
+            parsed,
+            sample,
+            roster,
+            include_schema_shape=not use_schema,
+        )
+
+        if self._client is not None:
+            res = await self._client.complete(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                stage="profiler",
+                json_schema=schema,
+                schema_name="game_style_profile",
+            )
+        else:
+            async with AIClient(
+                self.config,
+                transport=self._transport,
+                sleep_fn=self._sleep_fn,
+                clock=self._clock,
+                rng=self._rng,
+            ) as client:
+                res = await client.complete(
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    stage="profiler",
+                    json_schema=schema,
+                    schema_name="game_style_profile",
+                )
+
+        if res.refused:
+            raise AIRefusalError(
+                res.refusal_reason or "profiler_refused",
+                res.refusal_detail,
+            )
+
+        return _parse_profiler_response(res.text, parsed)

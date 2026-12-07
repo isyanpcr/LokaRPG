@@ -709,6 +709,7 @@ def shield_text(
     mode: ShieldMode = "free_plain",
     protected_terms: Iterable[str] = (),
     normalize: bool = True,
+    ignore_case: bool | None = None,
 ) -> ShieldedPayload:
     """Normalize and mask MV escape codes and optional database terms."""
     if normalize:
@@ -734,7 +735,8 @@ def shield_text(
         )
     )
     tokens = tokenize_mv_escapes(state.normalized_body)
-    items = split_text_with_terms(tokens, sorted_terms, ignore_case=state.was_all_caps)
+    case_insensitive = state.was_all_caps if ignore_case is None else ignore_case
+    items = split_text_with_terms(tokens, sorted_terms, ignore_case=case_insensitive)
 
     pair_map: dict[str, tuple[str, str, bool, bool]] = {}
     if mode == "free_html":

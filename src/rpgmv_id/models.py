@@ -2,10 +2,25 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+def canonical_json_sha256(data: Any) -> str:
+    """Compute deterministic SHA-256 hex digest of JSON-serializable metadata."""
+    encoded = json.dumps(
+        data,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 class ProjectInspectionError(Exception):
@@ -421,6 +436,22 @@ class TranslationItem(BaseModel):
     speaker: str = "NARRATOR"
     speaker_style: str | None = None
     protected_terms: tuple[str, ...] = ()
+    file_name: str = ""
+    event_id: str | None = None
+    addressee: str | None = None
+
+
+class RefusedSegment(BaseModel):
+    """Unit blocked by a provider safety filter or AI refusal heuristic."""
+
+    model_config = ConfigDict(frozen=True)
+
+    unit_id: str
+    file_name: str = ""
+    speaker: str = "NARRATOR"
+    reason: str
+    detail: str = ""
+    source_text: str
 
 
 class TranslatedItemResult(BaseModel):
@@ -445,3 +476,156 @@ class BatchTranslationResult(BaseModel):
 
     results: tuple[TranslatedItemResult, ...]
     stats: dict[str, int] = Field(default_factory=dict)
+    refused_segments: tuple[RefusedSegment, ...] = ()
+
+
+AIProviderKind = Literal[
+    "openai_compat",
+    "deepseek",
+    "groq",
+    "openrouter",
+    "gemini",
+    "ollama",
+]
+GlossaryMode = Literal["keep", "translate"]
+GlossaryConfidence = Literal["high", "low"]
+
+
+class CostEstimate(BaseModel):
+    """Pre-run token and USD cost estimate with prefix-cache and expansion bounds."""
+
+    model_config = ConfigDict(frozen=True)
+
+    provider: AIProviderKind
+    model_id: str
+    input_tokens: int = Field(ge=0)
+    estimated_output_tokens_min: int = Field(ge=0)
+    estimated_output_tokens_max: int = Field(ge=0)
+    min_usd: float = Field(ge=0.0)
+    max_usd: float = Field(ge=0.0)
+    pricing_table_date: str
+    tokenizer_backend: Literal["tiktoken", "heuristic"]
+
+
+class DirectedPronounRule(BaseModel):
+    """Pronoun pair and tone used when speaking to a specific addressee."""
+
+    model_config = ConfigDict(frozen=True)
+
+    self_pronoun: str
+    other_pronoun: str
+    tone: str = ""
+
+
+class PronounRule(BaseModel):
+    """Default speaker pronoun profile plus optional directed addressee overrides."""
+
+    model_config = ConfigDict(frozen=True)
+
+    self_pronoun: str
+    other_pronoun: str
+    tone: str = ""
+    addressee_overrides: dict[str, DirectedPronounRule] = Field(default_factory=dict)
+
+
+class GlossaryTerm(BaseModel):
+    """Glossary entry produced by Stage 1 Auto-Profiler or edited by the user."""
+
+    model_config = ConfigDict(frozen=True)
+
+    target: str
+    mode: GlossaryMode = "keep"
+    confidence: GlossaryConfidence = "high"
+    category: str = ""
+
+
+class GameStyleProfile(BaseModel):
+    """Human-editable narrative style guide, pronoun matrix, and glossary."""
+
+    model_config = ConfigDict(frozen=True)
+
+    version: int = 1
+    game_title: str = ""
+    genre_and_tone: str
+    pronoun_matrix: dict[str, PronounRule] = Field(default_factory=dict)
+    glossary: dict[str, GlossaryTerm] = Field(default_factory=dict)
+
+    @field_validator("pronoun_matrix", "glossary", mode="before")
+    @classmethod
+    def _coerce_null_mappings(cls, value: Any) -> Any:
+        return {} if value is None else value
+
+    def resolve_pronouns(
+        self,
+        speaker_id: str,
+        addressee_id: str | None = None,
+    ) -> DirectedPronounRule | None:
+        """Resolve effective pronouns for a speaker and optional addressee."""
+        rule = self.pronoun_matrix.get(speaker_id)
+        if rule is None:
+            return None
+        if addressee_id and addressee_id in rule.addressee_overrides:
+            return rule.addressee_overrides[addressee_id]
+        return DirectedPronounRule(
+            self_pronoun=rule.self_pronoun,
+            other_pronoun=rule.other_pronoun,
+            tone=rule.tone,
+        )
+
+    def to_yaml(self) -> str:
+        """Serialize the style profile into clean human-editable YAML."""
+        return yaml.safe_dump(
+            self.model_dump(mode="json"),
+            sort_keys=False,
+            allow_unicode=True,
+        )
+
+    @classmethod
+    def from_yaml(cls, raw_yaml: str) -> Self:
+        """Parse and validate a GameStyleProfile from YAML text."""
+        loaded = yaml.safe_load(raw_yaml)
+        if not isinstance(loaded, dict):
+            raise TypeError("Expected mapping at root of GameStyleProfile YAML")
+        return cls.model_validate(loaded)
+
+    def to_json(self) -> str:
+        """Serialize the style profile into formatted JSON."""
+        return json.dumps(self.model_dump(mode="json"), ensure_ascii=False, indent=2)
+
+    @classmethod
+    def from_json(cls, raw_json: str) -> Self:
+        """Parse and validate a GameStyleProfile from JSON text."""
+        return cls.model_validate_json(raw_json)
+
+    def save_yaml(self, path: Path) -> None:
+        """Write YAML representation to disk using UTF-8 encoding."""
+        path.write_text(self.to_yaml(), encoding="utf-8")
+
+    @classmethod
+    def load_yaml(cls, path: Path) -> Self:
+        """Load and validate a GameStyleProfile YAML file."""
+        return cls.from_yaml(path.read_text(encoding="utf-8"))
+
+    def glossary_hash(self) -> str:
+        """Deterministic SHA-256 digest of glossary entries for cache keying."""
+        payload = {k: v.model_dump(mode="json") for k, v in sorted(self.glossary.items())}
+        return canonical_json_sha256(payload)
+
+    def pronoun_matrix_hash(self) -> str:
+        """Deterministic SHA-256 digest of pronoun matrix for cache keying."""
+        payload = {k: v.model_dump(mode="json") for k, v in sorted(self.pronoun_matrix.items())}
+        return canonical_json_sha256(payload)
+
+    def style_guide_hash(self) -> str:
+        """Deterministic SHA-256 digest of narrative tone/version settings."""
+        return canonical_json_sha256(
+            {
+                "version": self.version,
+                "game_title": self.game_title,
+                "genre_and_tone": self.genre_and_tone,
+            }
+        )
+
+    def profile_hash(self) -> str:
+        """Deterministic SHA-256 digest of the complete style profile."""
+        return canonical_json_sha256(self.model_dump(mode="json"))
