@@ -1,0 +1,879 @@
+"""SQLite WAL translation cache, Translation Memory, and single-writer async queue."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import re
+import sqlite3
+import threading
+from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Self
+
+from rpgmv_id.models import (
+    CacheEntry,
+    CacheSecurityError,
+    JobRecord,
+    UnitProgressRecord,
+)
+
+_SQLITE_MAX_PARAMS = 500
+
+_SECRET_EXACT_KEYS: frozenset[str] = frozenset(
+    {
+        "api_key",
+        "apikey",
+        "access_key",
+        "secret",
+        "password",
+        "passwd",
+        "token",
+        "auth_tokens",
+        "access_tokens",
+        "refresh_tokens",
+        "authorization",
+        "bearer",
+        "credential",
+        "credentials",
+        "private_key",
+    }
+)
+_SECRET_KEY_SUBSTRINGS: tuple[str, ...] = (
+    "api_key",
+    "apikey",
+    "access_key",
+    "secret",
+    "password",
+    "passwd",
+    "private_key",
+    "credential",
+)
+_SAFE_TOKEN_KEYS: frozenset[str] = frozenset(
+    {
+        "max_tokens",
+        "max_output_tokens",
+        "max_completion_tokens",
+        "prompt_tokens",
+        "completion_tokens",
+        "token_limit",
+        "token_budget",
+        "tokens_per_minute",
+        "tokenizer",
+        "token_shield_mode",
+        "tokens",
+    }
+)
+_SECRET_VALUE_RE = re.compile(
+    r"(?:sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|ghp_[A-Za-z0-9]{20,}"
+    r"|gho_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|gsk_[A-Za-z0-9]{20,}"
+    r"|hf_[A-Za-z0-9]{20,}|Bearer\s+[A-Za-z0-9._+/=-]{16,})",
+    re.IGNORECASE,
+)
+
+_SCHEMA_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS translations (
+        cache_key TEXT PRIMARY KEY,
+        source_hash TEXT NOT NULL,
+        context_bucket TEXT NOT NULL,
+        speaker_id TEXT NOT NULL,
+        mode TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        source_text TEXT NOT NULL,
+        translated_text TEXT NOT NULL,
+        origin TEXT NOT NULL CHECK(origin IN ('draft_mt', 'ai_cerdas', 'human_edit')),
+        qa_flags TEXT NOT NULL DEFAULT '[]',
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_translations_tm
+        ON translations (source_hash, context_bucket, origin)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS jobs (
+        job_id TEXT PRIMARY KEY,
+        project_root TEXT NOT NULL,
+        mode TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        config_json TEXT NOT NULL,
+        total_units INTEGER NOT NULL,
+        completed_units INTEGER NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS job_unit_progress (
+        job_id TEXT NOT NULL,
+        unit_id TEXT NOT NULL,
+        file_name TEXT NOT NULL,
+        cache_key TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('pending', 'translated', 'quarantined', 'skipped')),
+        error_detail TEXT,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (job_id, unit_id),
+        FOREIGN KEY (job_id) REFERENCES jobs(job_id) ON DELETE CASCADE
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_job_progress_status
+        ON job_unit_progress (job_id, status)
+    """,
+)
+
+_UPSERT_GUARDED_SQL = """
+INSERT INTO translations (
+    cache_key, source_hash, context_bucket, speaker_id,
+    mode, provider, model_id, source_text, translated_text,
+    origin, qa_flags, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(cache_key) DO UPDATE SET
+    source_hash = excluded.source_hash,
+    context_bucket = excluded.context_bucket,
+    speaker_id = excluded.speaker_id,
+    mode = excluded.mode,
+    provider = excluded.provider,
+    model_id = excluded.model_id,
+    source_text = excluded.source_text,
+    translated_text = excluded.translated_text,
+    origin = excluded.origin,
+    qa_flags = excluded.qa_flags,
+    updated_at = excluded.updated_at
+WHERE translations.origin != 'human_edit';
+"""
+
+_UPSERT_UNCONDITIONAL_SQL = """
+INSERT INTO translations (
+    cache_key, source_hash, context_bucket, speaker_id,
+    mode, provider, model_id, source_text, translated_text,
+    origin, qa_flags, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(cache_key) DO UPDATE SET
+    source_hash = excluded.source_hash,
+    context_bucket = excluded.context_bucket,
+    speaker_id = excluded.speaker_id,
+    mode = excluded.mode,
+    provider = excluded.provider,
+    model_id = excluded.model_id,
+    source_text = excluded.source_text,
+    translated_text = excluded.translated_text,
+    origin = excluded.origin,
+    qa_flags = excluded.qa_flags,
+    updated_at = excluded.updated_at;
+"""
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def hash_source_text(normalized_source: str) -> str:
+    """Compute SHA-256 hex digest of normalized source text."""
+    return hashlib.sha256(normalized_source.encode("utf-8")).hexdigest()
+
+
+def hash_canonical_json(data: Any) -> str:
+    """Compute deterministic SHA-256 hex digest of JSON-serializable metadata."""
+    encoded = json.dumps(
+        data,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def build_cache_key(
+    mode: str,
+    provider: str,
+    model_id: str,
+    prompt_ver: str,
+    glossary_hash: str,
+    pronoun_matrix_hash: str,
+    style_guide_hash: str,
+    speaker_id: str,
+    context_bucket: str,
+    normalized_source: str,
+) -> str:
+    """Build a collision-free SHA-256 cache key across all translation dimensions."""
+    payload = json.dumps(
+        [
+            mode,
+            provider,
+            model_id,
+            prompt_ver,
+            glossary_hash,
+            pronoun_matrix_hash,
+            style_guide_hash,
+            speaker_id,
+            context_bucket,
+            normalized_source,
+        ],
+        ensure_ascii=False,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _is_secret_key_name(key: str) -> bool:
+    normalized = key.strip().lower().replace("-", "_")
+    if normalized in _SAFE_TOKEN_KEYS:
+        return False
+    if normalized in _SECRET_EXACT_KEYS:
+        return True
+    if any(sub in normalized for sub in _SECRET_KEY_SUBSTRINGS):
+        return True
+    return "token" in normalized and not normalized.endswith("_tokens")
+
+
+def assert_no_secrets(value: Any, *, field_path: str = "config") -> None:
+    """Reject secret keys or credential patterns before persisting job configuration."""
+    if isinstance(value, Mapping):
+        for k, v in value.items():
+            key_str = str(k)
+            child_path = f"{field_path}.{key_str}"
+            if _is_secret_key_name(key_str):
+                raise CacheSecurityError(
+                    f"Refusing to persist secret key in SQLite: {child_path}"
+                )
+            assert_no_secrets(v, field_path=child_path)
+        return
+
+    if isinstance(value, (list, tuple)):
+        for idx, item in enumerate(value):
+            assert_no_secrets(item, field_path=f"{field_path}[{idx}]")
+        return
+
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped.startswith(("{", "[")):
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError:
+                parsed = None
+            if isinstance(parsed, (dict, list)):
+                assert_no_secrets(parsed, field_path=field_path)
+                return
+        if _SECRET_VALUE_RE.search(value):
+            raise CacheSecurityError(
+                f"Refusing to persist credential-like value in SQLite: {field_path}"
+            )
+
+
+def _row_to_cache_entry(row: sqlite3.Row) -> CacheEntry:
+    raw_flags = json.loads(row["qa_flags"])
+    flags = tuple(str(f) for f in raw_flags) if isinstance(raw_flags, list) else ()
+    return CacheEntry(
+        cache_key=row["cache_key"],
+        source_hash=row["source_hash"],
+        context_bucket=row["context_bucket"],
+        speaker_id=row["speaker_id"],
+        mode=row["mode"],
+        provider=row["provider"],
+        model_id=row["model_id"],
+        source_text=row["source_text"],
+        translated_text=row["translated_text"],
+        origin=row["origin"],
+        qa_flags=flags,
+        updated_at=row["updated_at"],
+    )
+
+
+def _row_to_job_record(row: sqlite3.Row) -> JobRecord:
+    return JobRecord(
+        job_id=row["job_id"],
+        project_root=row["project_root"],
+        mode=row["mode"],
+        provider=row["provider"],
+        model_id=row["model_id"],
+        status=row["status"],
+        config_json=row["config_json"],
+        total_units=row["total_units"],
+        completed_units=row["completed_units"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
+
+
+def _row_to_progress_record(row: sqlite3.Row) -> UnitProgressRecord:
+    return UnitProgressRecord(
+        job_id=row["job_id"],
+        unit_id=row["unit_id"],
+        file_name=row["file_name"],
+        cache_key=row["cache_key"],
+        status=row["status"],
+        error_detail=row["error_detail"],
+        updated_at=row["updated_at"],
+    )
+
+
+def _dedup_translation_batch(
+    entries: Sequence[CacheEntry],
+    allow_overwrite_human: bool,
+) -> list[CacheEntry]:
+    deduped: dict[str, CacheEntry] = {}
+    for entry in entries:
+        existing = deduped.get(entry.cache_key)
+        if existing is None or allow_overwrite_human or existing.origin != "human_edit":
+            deduped[entry.cache_key] = entry
+    return list(deduped.values())
+
+
+class AsyncCacheWriter:
+    """Single-writer asyncio.Queue coordinator preventing SQLite lock contention."""
+
+    def __init__(self, cache: TranslationCache, *, max_batch_size: int = 64) -> None:
+        self._cache = cache
+        self._max_batch_size = max(1, max_batch_size)
+        self._queue: asyncio.Queue[
+            tuple[str, Any, bool, asyncio.Future[Any]] | None
+        ] = asyncio.Queue()
+        self._task: asyncio.Task[None] | None = None
+        self._closed = False
+
+    async def __aenter__(self) -> Self:
+        self._task = asyncio.create_task(self._writer_loop())
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self.close()
+
+    async def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        task = self._task
+        if task is None:
+            return
+        self._queue.put_nowait(None)
+        try:
+            await task
+        except BaseException:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            raise
+        finally:
+            self._task = None
+
+    async def _submit(self, op: str, payload: Any, flag: bool = False) -> Any:
+        if self._closed or self._task is None or self._task.done():
+            raise RuntimeError("AsyncCacheWriter is not active")
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[Any] = loop.create_future()
+        await self._queue.put((op, payload, flag, fut))
+        return await fut
+
+    async def upsert_translations(
+        self,
+        entries: Sequence[CacheEntry],
+        *,
+        allow_overwrite_human: bool = False,
+    ) -> int:
+        return int(await self._submit("upsert_translations", list(entries), allow_overwrite_human))
+
+    async def mark_unit_progress(self, updates: Sequence[UnitProgressRecord]) -> None:
+        await self._submit("mark_unit_progress", list(updates))
+
+    async def update_job_status(self, job_id: str, status: str) -> None:
+        await self._submit("update_job_status", (job_id, status))
+
+    async def flush(self) -> None:
+        await self._submit("flush", None)
+
+    async def _writer_loop(self) -> None:
+        while True:
+            first = await self._queue.get()
+            if first is None:
+                return
+
+            batch: list[tuple[str, Any, bool, asyncio.Future[Any]]] = [first]
+            stop_after = False
+            while len(batch) < self._max_batch_size:
+                try:
+                    nxt = self._queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                if nxt is None:
+                    stop_after = True
+                    break
+                batch.append(nxt)
+
+            await self._dispatch_batch(batch)
+            if stop_after:
+                return
+
+    async def _dispatch_batch(
+        self,
+        batch: list[tuple[str, Any, bool, asyncio.Future[Any]]],
+    ) -> None:
+        def execute_batch() -> list[Any]:
+            results: list[Any] = [None] * len(batch)
+
+            def run_ops(conn: sqlite3.Connection) -> None:
+                idx = 0
+                while idx < len(batch):
+                    op, payload, flag, _ = batch[idx]
+                    if op == "upsert_translations":
+                        # Execute each caller's batch in the shared tx for exact row counts.
+                        results[idx] = self._cache._upsert_translations_in_tx(
+                            conn,
+                            payload,
+                            allow_overwrite_human=flag,
+                        )
+                        idx += 1
+                        continue
+
+                    if op == "mark_unit_progress":
+                        merged_updates: list[UnitProgressRecord] = list(payload)
+                        end = idx + 1
+                        while end < len(batch) and batch[end][0] == "mark_unit_progress":
+                            merged_updates.extend(batch[end][1])
+                            end += 1
+                        self._cache._mark_unit_progress_in_tx(conn, merged_updates)
+                        idx = end
+                        continue
+
+                    if op == "update_job_status":
+                        job_id, status = payload
+                        self._cache._update_job_status_in_tx(conn, job_id, status)
+                    idx += 1
+
+            self._cache._run_write_tx(run_ops)
+            return results
+
+        try:
+            results = await asyncio.to_thread(execute_batch)
+        except (sqlite3.Error, OSError, ValueError, TypeError, RuntimeError) as exc:
+            for _, _, _, fut in batch:
+                if not fut.done():
+                    fut.set_exception(exc)
+        except BaseException as exc:
+            for _, _, _, fut in batch:
+                if not fut.done():
+                    fut.set_exception(exc)
+            raise
+        else:
+            for idx, (_, _, _, fut) in enumerate(batch):
+                if not fut.done():
+                    fut.set_result(results[idx])
+
+
+class TranslationCache:
+    """Thread-safe SQLite WAL translation cache, TM store, and resumable job tracker."""
+
+    def __init__(self, db_path: Path | str) -> None:
+        self.db_path = Path(db_path) if str(db_path) != ":memory:" else db_path
+        if isinstance(self.db_path, Path):
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            conn_target = str(self.db_path)
+        else:
+            conn_target = str(db_path)
+
+        # isolation_level=None avoids implicit SQLite transactions before BEGIN IMMEDIATE.
+        self._conn = sqlite3.connect(
+            conn_target,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        self._conn.row_factory = sqlite3.Row
+        self._lock = threading.RLock()
+        self._closed = False
+        try:
+            self._init_pragmas_and_schema()
+        except BaseException:
+            self._conn.close()
+            self._closed = True
+            raise
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            try:
+                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            except sqlite3.Error:
+                pass
+            self._conn.close()
+            self._closed = True
+
+    def async_writer(self, *, max_batch_size: int = 64) -> AsyncCacheWriter:
+        """Create an async single-writer queue bound to this cache instance."""
+        return AsyncCacheWriter(self, max_batch_size=max_batch_size)
+
+    def _init_pragmas_and_schema(self) -> None:
+        with self._lock:
+            # Set busy_timeout first so WAL mode acquisition honors the 15s wait budget.
+            self._conn.execute("PRAGMA busy_timeout=15000;")
+            self._conn.execute("PRAGMA journal_mode=WAL;")
+            self._conn.execute("PRAGMA synchronous=NORMAL;")
+            self._conn.execute("PRAGMA foreign_keys=ON;")
+            self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                for stmt in _SCHEMA_STATEMENTS:
+                    self._conn.execute(stmt)
+                self._conn.execute("COMMIT;")
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK;")
+                raise
+
+    def get_pragmas(self) -> dict[str, Any]:
+        """Inspect active SQLite PRAGMA settings."""
+        with self._lock:
+            return {
+                "journal_mode": self._conn.execute("PRAGMA journal_mode;").fetchone()[0],
+                "synchronous": self._conn.execute("PRAGMA synchronous;").fetchone()[0],
+                "busy_timeout": self._conn.execute("PRAGMA busy_timeout;").fetchone()[0],
+                "foreign_keys": self._conn.execute("PRAGMA foreign_keys;").fetchone()[0],
+            }
+
+    def _run_write_tx(self, fn: Callable[[sqlite3.Connection], Any]) -> Any:
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                result = fn(self._conn)
+                self._conn.execute("COMMIT;")
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK;")
+                raise
+            return result
+
+    def _upsert_translations_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        entries: Sequence[CacheEntry],
+        *,
+        allow_overwrite_human: bool,
+    ) -> int:
+        deduped = _dedup_translation_batch(entries, allow_overwrite_human)
+        if not deduped:
+            return 0
+
+        now = _utc_now_iso()
+        rows = [
+            (
+                e.cache_key,
+                e.source_hash,
+                e.context_bucket,
+                e.speaker_id,
+                e.mode,
+                e.provider,
+                e.model_id,
+                e.source_text,
+                e.translated_text,
+                e.origin,
+                json.dumps(list(e.qa_flags), ensure_ascii=False),
+                e.updated_at or now,
+            )
+            for e in deduped
+        ]
+        sql = _UPSERT_UNCONDITIONAL_SQL if allow_overwrite_human else _UPSERT_GUARDED_SQL
+        cursor = conn.executemany(sql, rows)
+        return max(cursor.rowcount, 0)
+
+    def upsert_translations(
+        self,
+        entries: Sequence[CacheEntry],
+        *,
+        allow_overwrite_human: bool = False,
+    ) -> int:
+        """Insert or update cached translations while protecting human_edit rows."""
+        return int(
+            self._run_write_tx(
+                lambda conn: self._upsert_translations_in_tx(
+                    conn, entries, allow_overwrite_human=allow_overwrite_human
+                )
+            )
+        )
+
+    def get_translation(self, cache_key: str) -> CacheEntry | None:
+        """Fetch one cached translation by composite cache_key."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM translations WHERE cache_key = ?;",
+                (cache_key,),
+            ).fetchone()
+            return _row_to_cache_entry(row) if row is not None else None
+
+    def get_translations_batch(self, cache_keys: Sequence[str]) -> dict[str, CacheEntry]:
+        """Fetch cached translations in SQLite parameter-limit-safe chunks."""
+        unique_keys = list(dict.fromkeys(cache_keys))
+        if not unique_keys:
+            return {}
+        results: dict[str, CacheEntry] = {}
+        with self._lock:
+            for start in range(0, len(unique_keys), _SQLITE_MAX_PARAMS):
+                chunk = unique_keys[start : start + _SQLITE_MAX_PARAMS]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = self._conn.execute(
+                    f"SELECT * FROM translations WHERE cache_key IN ({placeholders});",
+                    chunk,
+                ).fetchall()
+                for row in rows:
+                    results[row["cache_key"]] = _row_to_cache_entry(row)
+        return results
+
+    def lookup_human_tm(self, source_hash: str, context_bucket: str) -> CacheEntry | None:
+        """Look up latest human_edit translation across runs for source_hash + bucket."""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT * FROM translations
+                WHERE source_hash = ? AND context_bucket = ? AND origin = 'human_edit'
+                ORDER BY updated_at DESC, rowid DESC
+                LIMIT 1;
+                """,
+                (source_hash, context_bucket),
+            ).fetchone()
+            return _row_to_cache_entry(row) if row is not None else None
+
+    def create_job(
+        self,
+        job_id: str,
+        project_root: str | Path,
+        mode: str,
+        provider: str,
+        model_id: str,
+        config: Mapping[str, Any] | str = "",
+        *,
+        status: str = "running",
+        total_units: int = 0,
+    ) -> JobRecord:
+        """Persist a new translation job after verifying config contains no secrets."""
+        if isinstance(config, str):
+            stripped = config.strip()
+            if not stripped:
+                parsed_config: dict[str, Any] = {}
+            else:
+                decoded = json.loads(stripped)
+                if not isinstance(decoded, dict):
+                    raise ValueError("Job config JSON string must decode to an object")
+                parsed_config = decoded
+        else:
+            parsed_config = dict(config)
+
+        assert_no_secrets(parsed_config, field_path="config")
+        config_json = json.dumps(
+            parsed_config,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+
+        now = _utc_now_iso()
+        record = JobRecord(
+            job_id=job_id,
+            project_root=str(project_root),
+            mode=mode,
+            provider=provider,
+            model_id=model_id,
+            status=status,
+            config_json=config_json,
+            total_units=total_units,
+            completed_units=0,
+            created_at=now,
+            updated_at=now,
+        )
+
+        def write_job(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                """
+                INSERT INTO jobs (
+                    job_id, project_root, mode, provider, model_id,
+                    status, config_json, total_units, completed_units,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    record.job_id,
+                    record.project_root,
+                    record.mode,
+                    record.provider,
+                    record.model_id,
+                    record.status,
+                    record.config_json,
+                    record.total_units,
+                    record.completed_units,
+                    record.created_at,
+                    record.updated_at,
+                ),
+            )
+
+        self._run_write_tx(write_job)
+        return record
+
+    def _sync_completed_units(
+        self,
+        conn: sqlite3.Connection,
+        job_ids: Sequence[str],
+        now: str,
+    ) -> None:
+        for j_id in dict.fromkeys(job_ids):
+            conn.execute(
+                """
+                UPDATE jobs
+                SET completed_units = (
+                    SELECT COUNT(*) FROM job_unit_progress
+                    WHERE job_id = ? AND status IN ('translated', 'quarantined', 'skipped')
+                ),
+                updated_at = ?
+                WHERE job_id = ?;
+                """,
+                (j_id, now, j_id),
+            )
+
+    def register_job_units(
+        self,
+        job_id: str,
+        units: Sequence[UnitProgressRecord],
+    ) -> None:
+        """Register initial units idempotently without overwriting completed rows."""
+        if not units:
+            return
+        for u in units:
+            if u.job_id != job_id:
+                raise ValueError(
+                    f"Unit {u.unit_id!r} belongs to job {u.job_id!r}, expected {job_id!r}"
+                )
+
+        now = _utc_now_iso()
+        rows = [
+            (
+                job_id,
+                u.unit_id,
+                u.file_name,
+                u.cache_key,
+                u.status,
+                u.error_detail,
+                u.updated_at or now,
+            )
+            for u in units
+        ]
+
+        def write_units(conn: sqlite3.Connection) -> None:
+            conn.executemany(
+                """
+                INSERT INTO job_unit_progress (
+                    job_id, unit_id, file_name, cache_key, status, error_detail, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(job_id, unit_id) DO NOTHING;
+                """,
+                rows,
+            )
+            if any(u.status != "pending" for u in units):
+                self._sync_completed_units(conn, (job_id,), now)
+
+        self._run_write_tx(write_units)
+
+    def _mark_unit_progress_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        updates: Sequence[UnitProgressRecord],
+    ) -> None:
+        if not updates:
+            return
+        now = _utc_now_iso()
+        rows = [
+            (
+                u.job_id,
+                u.unit_id,
+                u.file_name,
+                u.cache_key,
+                u.status,
+                u.error_detail,
+                u.updated_at or now,
+            )
+            for u in updates
+        ]
+        conn.executemany(
+            """
+            INSERT INTO job_unit_progress (
+                job_id, unit_id, file_name, cache_key, status, error_detail, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(job_id, unit_id) DO UPDATE SET
+                file_name = excluded.file_name,
+                cache_key = excluded.cache_key,
+                status = excluded.status,
+                error_detail = excluded.error_detail,
+                updated_at = excluded.updated_at;
+            """,
+            rows,
+        )
+        self._sync_completed_units(conn, [u.job_id for u in updates], now)
+
+    def mark_unit_progress(self, updates: Sequence[UnitProgressRecord]) -> None:
+        """Update per-unit status and recompute job completed_units atomically."""
+        self._run_write_tx(lambda conn: self._mark_unit_progress_in_tx(conn, updates))
+
+    def _update_job_status_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        job_id: str,
+        status: str,
+    ) -> None:
+        conn.execute(
+            "UPDATE jobs SET status = ?, updated_at = ? WHERE job_id = ?;",
+            (status, _utc_now_iso(), job_id),
+        )
+
+    def update_job_status(self, job_id: str, status: str) -> None:
+        """Transition a translation job to a new lifecycle status."""
+        self._run_write_tx(lambda conn: self._update_job_status_in_tx(conn, job_id, status))
+
+    def get_job(self, job_id: str) -> JobRecord | None:
+        """Return persisted JobRecord if present."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM jobs WHERE job_id = ?;",
+                (job_id,),
+            ).fetchone()
+            return _row_to_job_record(row) if row is not None else None
+
+    def get_resumable_units(self, job_id: str) -> tuple[UnitProgressRecord, ...]:
+        """Return all pending units for a job in original registration order."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM job_unit_progress
+                WHERE job_id = ? AND status = 'pending'
+                ORDER BY rowid ASC;
+                """,
+                (job_id,),
+            ).fetchall()
+            return tuple(_row_to_progress_record(r) for r in rows)
+
+    def list_job_progress(self, job_id: str) -> tuple[UnitProgressRecord, ...]:
+        """Return all unit progress rows for a job in registration order."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM job_unit_progress
+                WHERE job_id = ?
+                ORDER BY rowid ASC;
+                """,
+                (job_id,),
+            ).fetchall()
+            return tuple(_row_to_progress_record(r) for r in rows)
+
+    def delete_job(self, job_id: str) -> None:
+        """Delete a job and cascade-delete its progress rows."""
+        self._run_write_tx(
+            lambda conn: conn.execute("DELETE FROM jobs WHERE job_id = ?;", (job_id,))
+        )

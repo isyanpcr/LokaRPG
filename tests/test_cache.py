@@ -1,0 +1,590 @@
+from __future__ import annotations
+
+import asyncio
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from rpgmv_id.cache import (
+    TranslationCache,
+    assert_no_secrets,
+    build_cache_key,
+    hash_canonical_json,
+    hash_source_text,
+)
+from rpgmv_id.models import (
+    CacheEntry,
+    CacheSecurityError,
+    JobRecord,
+    UnitProgressRecord,
+)
+
+
+def _sample_entry(
+    source_text: str = "Halt! Who goes there?",
+    translated_text: str = "Berhenti! Siapa di sana?",
+    *,
+    mode: str = "free_plain",
+    provider: str = "google_gtx",
+    model_id: str = "gtx",
+    prompt_ver: str = "v1",
+    glossary_hash: str = "g1",
+    pronoun_hash: str = "p1",
+    style_hash: str = "s1",
+    speaker_id: str = "Aldric",
+    context_bucket: str = "DIALOGUE",
+    origin: str = "draft_mt",
+    qa_flags: tuple[str, ...] = (),
+    updated_at: str = "2026-12-08T00:00:00Z",
+) -> CacheEntry:
+    cache_key = build_cache_key(
+        mode=mode,
+        provider=provider,
+        model_id=model_id,
+        prompt_ver=prompt_ver,
+        glossary_hash=glossary_hash,
+        pronoun_matrix_hash=pronoun_hash,
+        style_guide_hash=style_hash,
+        speaker_id=speaker_id,
+        context_bucket=context_bucket,
+        normalized_source=source_text,
+    )
+    return CacheEntry(
+        cache_key=cache_key,
+        source_hash=hash_source_text(source_text),
+        context_bucket=context_bucket,
+        speaker_id=speaker_id,
+        mode=mode,
+        provider=provider,
+        model_id=model_id,
+        source_text=source_text,
+        translated_text=translated_text,
+        origin=origin,  # type: ignore[arg-type]
+        qa_flags=qa_flags,
+        updated_at=updated_at,
+    )
+
+
+def test_wal_pragmas_and_schema_initialized(tmp_path: Path) -> None:
+    db_path = tmp_path / "state" / "translator.db"
+    with TranslationCache(db_path) as cache:
+        pragmas = cache.get_pragmas()
+        assert pragmas["journal_mode"].lower() == "wal"
+        assert pragmas["synchronous"] == 1
+        assert pragmas["busy_timeout"] == 15000
+        assert pragmas["foreign_keys"] == 1
+
+    with sqlite3.connect(db_path) as raw_conn:
+        indexes = {
+            row[0]
+            for row in raw_conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index'"
+            ).fetchall()
+        }
+        tables = {
+            row[0]
+            for row in raw_conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+    assert {"translations", "jobs", "job_unit_progress"}.issubset(tables)
+    assert "idx_translations_tm" in indexes
+
+
+def test_concurrent_async_workers_via_single_writer_queue(tmp_path: Path) -> None:
+    db_path = tmp_path / "async_wal.db"
+
+    async def run_concurrent_workers() -> None:
+        with TranslationCache(db_path) as cache:
+            total_units = 60
+            cache.create_job(
+                job_id="job-async-1",
+                project_root=tmp_path / "game",
+                mode="ai",
+                provider="openai",
+                model_id="gpt-4o-mini",
+                config={"temperature": 0.2, "max_tokens": 1024},
+                total_units=total_units,
+            )
+            initial_units = [
+                UnitProgressRecord(
+                    job_id="job-async-1",
+                    unit_id=f"u{i}",
+                    file_name="Map001.json",
+                    cache_key=build_cache_key(
+                        "ai",
+                        "openai",
+                        "gpt-4o-mini",
+                        "v1",
+                        "g1",
+                        "p1",
+                        "s1",
+                        "Aldric",
+                        "DIALOGUE",
+                        f"Line {i}",
+                    ),
+                    status="pending",
+                    updated_at="2026-12-08T00:00:00Z",
+                )
+                for i in range(total_units)
+            ]
+            cache.register_job_units("job-async-1", initial_units)
+
+            async with cache.async_writer(max_batch_size=8) as writer:
+
+                async def worker(worker_id: int) -> list[int]:
+                    counts: list[int] = []
+                    for offset in range(3):
+                        idx = worker_id * 3 + offset
+                        entry = _sample_entry(
+                            source_text=f"Line {idx}",
+                            translated_text=f"Baris {idx}",
+                            mode="ai",
+                            provider="openai",
+                            model_id="gpt-4o-mini",
+                            origin="ai_cerdas",
+                        )
+                        counts.append(await writer.upsert_translations([entry]))
+                        await writer.mark_unit_progress(
+                            [
+                                UnitProgressRecord(
+                                    job_id="job-async-1",
+                                    unit_id=f"u{idx}",
+                                    file_name="Map001.json",
+                                    cache_key=entry.cache_key,
+                                    status="translated",
+                                    updated_at="2026-12-08T00:00:01Z",
+                                )
+                            ]
+                        )
+                        # Interleave concurrent WAL reads while writes are in flight.
+                        _ = cache.get_job("job-async-1")
+                    return counts
+
+                all_counts = await asyncio.gather(*(worker(w) for w in range(20)))
+                assert all(c == [1, 1, 1] for c in all_counts)
+
+                await writer.update_job_status("job-async-1", "completed")
+                await writer.flush()
+
+            with pytest.raises(RuntimeError):
+                await writer.flush()
+
+            job = cache.get_job("job-async-1")
+            assert isinstance(job, JobRecord)
+            assert job.status == "completed"
+            assert job.completed_units == total_units
+            assert cache.get_resumable_units("job-async-1") == ()
+            for idx in range(total_units):
+                expected_key = build_cache_key(
+                    "ai",
+                    "openai",
+                    "gpt-4o-mini",
+                    "v1",
+                    "g1",
+                    "p1",
+                    "s1",
+                    "Aldric",
+                    "DIALOGUE",
+                    f"Line {idx}",
+                )
+                row = cache.get_translation(expected_key)
+                assert row is not None
+                assert row.translated_text == f"Baris {idx}"
+
+    asyncio.run(run_concurrent_workers())
+
+
+def test_async_writer_propagates_errors_and_reports_exact_coalesced_counts(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "async_err.db"
+
+    async def run_test() -> None:
+        with TranslationCache(db_path) as cache:
+            locked_human = _sample_entry(
+                source_text="Locked",
+                translated_text="Manual",
+                origin="human_edit",
+            )
+            fresh = _sample_entry(
+                source_text="Fresh",
+                translated_text="Segar",
+                origin="draft_mt",
+            )
+            cache.upsert_translations([locked_human])
+
+            async with cache.async_writer(max_batch_size=8) as writer:
+                c1, c2 = await asyncio.gather(
+                    writer.upsert_translations(
+                        [
+                            _sample_entry(
+                                source_text="Locked",
+                                translated_text="MT",
+                                origin="draft_mt",
+                            )
+                        ]
+                    ),
+                    writer.upsert_translations([fresh]),
+                )
+                assert c1 == 0
+                assert c2 == 1
+
+                # FK violation inside async writer must surface to caller without hanging.
+                with pytest.raises(sqlite3.IntegrityError):
+                    await writer.mark_unit_progress(
+                        [
+                            UnitProgressRecord(
+                                job_id="missing-job",
+                                unit_id="u0",
+                                file_name="Map001.json",
+                                cache_key="ck",
+                                status="translated",
+                            )
+                        ]
+                    )
+                # Writer loop remains healthy after catching the transaction error.
+                await writer.flush()
+
+    asyncio.run(run_test())
+
+
+def test_build_cache_key_isolates_all_dimensions_and_delimiter_shifts() -> None:
+    base_args = (
+        "free_plain",
+        "google_gtx",
+        "gtx",
+        "v1",
+        hash_canonical_json({"Red Potion": "Red Potion"}),
+        hash_canonical_json({"Aldric": "formal"}),
+        hash_canonical_json({"tone": "rpg"}),
+        "Aldric",
+        "DIALOGUE",
+        "Back",
+    )
+    base_key = build_cache_key(*base_args)
+    assert len(base_key) == 64
+    assert base_key == build_cache_key(*base_args)
+
+    # Every component change must produce a distinct SHA-256 key.
+    mutations = [
+        ("ai",) + base_args[1:],
+        base_args[:1] + ("ollama",) + base_args[2:],
+        base_args[:2] + ("qwen2.5:7b",) + base_args[3:],
+        base_args[:3] + ("v2",) + base_args[4:],
+        base_args[:4] + (hash_canonical_json({"Red Potion": "Ramuan"}),) + base_args[5:],
+        base_args[:5] + (hash_canonical_json({"Aldric": "casual"}),) + base_args[6:],
+        base_args[:6] + (hash_canonical_json({"tone": "visual_novel"}),) + base_args[7:],
+        base_args[:7] + ("Lyra",) + base_args[8:],
+        base_args[:8] + ("UI_MENU",) + base_args[9:],
+        base_args[:9] + ("Back!",),
+    ]
+    all_keys = {base_key, *(build_cache_key(*m) for m in mutations)}
+    assert len(all_keys) == len(mutations) + 1
+
+    # Delimiter collision resistance: ("a|b", "c") != ("a", "b|c").
+    k1 = build_cache_key("m", "p", "id", "v", "g", "pm", "sg", "a|b", "DIALOGUE", "c")
+    k2 = build_cache_key("m", "p", "id", "v", "g", "pm", "sg", "a", "DIALOGUE", "b|c")
+    assert k1 != k2
+
+
+def test_human_edit_protection_and_explicit_override(tmp_path: Path) -> None:
+    db_path = tmp_path / "human_guard.db"
+    human_entry = _sample_entry(
+        translated_text="Terjemahan manual terbaik.",
+        origin="human_edit",
+        qa_flags=("reviewed",),
+        updated_at="2026-12-08T01:00:00Z",
+    )
+    draft_attempt = _sample_entry(
+        translated_text="Draf otomatis jelek.",
+        origin="draft_mt",
+        updated_at="2026-12-08T02:00:00Z",
+    )
+    ai_attempt = _sample_entry(
+        translated_text="Terjemahan AI cerdas.",
+        origin="ai_cerdas",
+        updated_at="2026-12-08T03:00:00Z",
+    )
+    excel_override = _sample_entry(
+        translated_text="Revisi Excel terbaru.",
+        origin="human_edit",
+        qa_flags=("excel_import",),
+        updated_at="2026-12-08T04:00:00Z",
+    )
+
+    with TranslationCache(db_path) as cache:
+        cache.upsert_translations([human_entry])
+        cache.upsert_translations([draft_attempt, ai_attempt])
+
+        stored = cache.get_translation(human_entry.cache_key)
+        assert stored is not None
+        assert stored.translated_text == "Terjemahan manual terbaik."
+        assert stored.origin == "human_edit"
+        assert stored.qa_flags == ("reviewed",)
+
+        # Mixed same-batch conflict: human_edit must win over draft_mt when override is False.
+        new_human = _sample_entry(
+            source_text="New line",
+            translated_text="Edit manusia baru",
+            origin="human_edit",
+        )
+        same_batch_draft = _sample_entry(
+            source_text="New line",
+            translated_text="Draf menimpa",
+            origin="draft_mt",
+        )
+        cache.upsert_translations([new_human, same_batch_draft])
+        stored_new = cache.get_translation(new_human.cache_key)
+        assert stored_new is not None
+        assert stored_new.translated_text == "Edit manusia baru"
+
+        # Reverse same-batch conflict [draft_mt, human_edit] upgrades to human_edit.
+        rev_draft = _sample_entry(
+            source_text="Upgrade line",
+            translated_text="Draf awal",
+            origin="draft_mt",
+        )
+        rev_human = _sample_entry(
+            source_text="Upgrade line",
+            translated_text="Edit manusia menang",
+            origin="human_edit",
+        )
+        cache.upsert_translations([rev_draft, rev_human])
+        stored_rev = cache.get_translation(rev_human.cache_key)
+        assert stored_rev is not None
+        assert stored_rev.translated_text == "Edit manusia menang"
+        assert stored_rev.origin == "human_edit"
+
+        # Cross-call upgrade from draft_mt to human_edit works with default override=False.
+        draft_first = _sample_entry(
+            source_text="Cross call",
+            translated_text="Draf pertama",
+            origin="draft_mt",
+        )
+        human_later = _sample_entry(
+            source_text="Cross call",
+            translated_text="Revisi manusia",
+            origin="human_edit",
+        )
+        cache.upsert_translations([draft_first])
+        cache.upsert_translations([human_later])
+        stored_cc = cache.get_translation(draft_first.cache_key)
+        assert stored_cc is not None
+        assert stored_cc.origin == "human_edit"
+
+        cache.upsert_translations([excel_override], allow_overwrite_human=True)
+        updated = cache.get_translation(human_entry.cache_key)
+        assert updated is not None
+        assert updated.translated_text == "Revisi Excel terbaru."
+        assert updated.qa_flags == ("excel_import",)
+
+
+def test_get_translations_batch_handles_empty_dedup_and_over_thousand_keys(tmp_path: Path) -> None:
+    entries = [
+        _sample_entry(source_text=f"Item {i}", translated_text=f"Barang {i}")
+        for i in range(1200)
+    ]
+    with TranslationCache(tmp_path / "batch.db") as cache:
+        assert cache.get_translations_batch([]) == {}
+        cache.upsert_translations(entries)
+
+        keys = [e.cache_key for e in entries]
+        duplicated_plus_missing = keys + keys[:50] + ["nonexistent_key"]
+        fetched = cache.get_translations_batch(duplicated_plus_missing)
+        assert len(fetched) == 1200
+        assert fetched[entries[0].cache_key].translated_text == "Barang 0"
+        assert fetched[entries[1199].cache_key].translated_text == "Barang 1199"
+
+
+def test_lookup_human_tm_across_runs_and_context_buckets(tmp_path: Path) -> None:
+    db_path = tmp_path / "tm.db"
+    src = "Back"
+    src_hash = hash_source_text(src)
+
+    choice_human = _sample_entry(
+        source_text=src,
+        translated_text="Mundur",
+        mode="free_plain",
+        provider="google_gtx",
+        context_bucket="CHOICE",
+        origin="human_edit",
+        updated_at="2026-12-08T01:00:00Z",
+    )
+    ui_draft = _sample_entry(
+        source_text=src,
+        translated_text="Kembali (draf)",
+        mode="free_plain",
+        provider="google_gtx",
+        context_bucket="UI_MENU",
+        origin="draft_mt",
+        updated_at="2026-12-08T02:00:00Z",
+    )
+
+    with TranslationCache(db_path) as cache:
+        cache.upsert_translations([choice_human, ui_draft])
+
+    # Reopen DB in a different run (AI mode / different provider / different cache_key).
+    with TranslationCache(db_path) as cache2:
+        ai_run_key = build_cache_key(
+            "ai",
+            "ollama",
+            "qwen2.5",
+            "v2",
+            "g2",
+            "p2",
+            "s2",
+            "NARRATOR",
+            "CHOICE",
+            src,
+        )
+        assert ai_run_key != choice_human.cache_key
+        assert cache2.get_translation(ai_run_key) is None
+
+        tm_hit = cache2.lookup_human_tm(src_hash, "CHOICE")
+        assert tm_hit is not None
+        assert tm_hit.translated_text == "Mundur"
+        assert tm_hit.origin == "human_edit"
+
+        # draft_mt in UI_MENU must NOT be returned as human TM.
+        assert cache2.lookup_human_tm(src_hash, "UI_MENU") is None
+        assert cache2.lookup_human_tm(src_hash, "DIALOGUE") is None
+
+
+def test_job_progress_resume_after_reopen_and_foreign_key_cascade(tmp_path: Path) -> None:
+    db_path = tmp_path / "resume.db"
+    units = [
+        UnitProgressRecord(
+            job_id="job-resume",
+            unit_id=f"u{i}",
+            file_name="Map001.json",
+            cache_key=f"ck{i}",
+            status="pending",
+            updated_at="2026-12-08T00:00:00Z",
+        )
+        for i in range(1, 6)
+    ]
+
+    with TranslationCache(db_path) as cache:
+        cache.create_job(
+            job_id="job-resume",
+            project_root=tmp_path / "mv_game",
+            mode="free_plain",
+            provider="google_gtx",
+            model_id="gtx",
+            config={"delay": 0.5, "shield_mode": "free_plain"},
+            total_units=5,
+        )
+        cache.register_job_units("job-resume", units)
+        cache.mark_unit_progress(
+            [
+                units[0].model_copy(update={"status": "translated"}),
+                units[1].model_copy(update={"status": "skipped"}),
+                units[2].model_copy(
+                    update={"status": "quarantined", "error_detail": "layer1_token_mismatch"}
+                ),
+            ]
+        )
+        cache.update_job_status("job-resume", "paused")
+        # Re-registering on resume must not clobber already finished units.
+        cache.register_job_units("job-resume", units)
+
+    with TranslationCache(db_path) as resumed:
+        job = resumed.get_job("job-resume")
+        assert job is not None
+        assert job.status == "paused"
+        assert job.total_units == 5
+        assert job.completed_units == 3
+
+        pending = resumed.get_resumable_units("job-resume")
+        assert [u.unit_id for u in pending] == ["u4", "u5"]
+
+        all_progress = resumed.list_job_progress("job-resume")
+        assert [u.status for u in all_progress] == [
+            "translated",
+            "skipped",
+            "quarantined",
+            "pending",
+            "pending",
+        ]
+        assert all_progress[2].error_detail == "layer1_token_mismatch"
+
+        with pytest.raises(ValueError):
+            resumed.register_job_units(
+                "job-resume",
+                [units[0].model_copy(update={"job_id": "other-job"})],
+            )
+
+        resumed.delete_job("job-resume")
+        assert resumed.get_job("job-resume") is None
+        assert resumed.list_job_progress("job-resume") == ()
+
+
+def test_secret_guardrail_blocks_credentials_and_allows_safe_config_and_prose(
+    tmp_path: Path,
+) -> None:
+    # Safe LLM config keys and RPG dialogue mentioning "secret"/"token" must succeed.
+    assert_no_secrets(
+        {
+            "model": "gpt-4o-mini",
+            "max_tokens": 1024,
+            "prompt_tokens": 500,
+            "tokenizer": "cl100k_base",
+            "token_limit": 4096,
+            "token_budget": 10000,
+        }
+    )
+
+    bad_configs = [
+        {"api_key": "sk-12345"},
+        {"nested": {"openai_api_key": "abc"}},
+        {"x_local_token": "tok-abc"},
+        {"auth_tokens": ["a"]},
+        {"access_key": "aws-123"},
+        {"client_secret": "xyz"},
+        {"password": "hunter2"},
+        {"token": "raw-token"},
+        {"custom_field": "sk-abcdefghijklmnop123456"},
+        {"groq_key": "gsk_abcdefghijklmnopqrstuv"},
+        {"hf_key": "hf_abcdefghijklmnopqrstuv"},
+        {"headers_note": "Bearer abcdefghijklmnopqrstuvwxyz+/=="},
+        '{"api_key": "embedded-json"}',
+    ]
+    db_path = tmp_path / "sec.db"
+    with TranslationCache(db_path) as cache:
+        for idx, bad in enumerate(bad_configs):
+            with pytest.raises(CacheSecurityError):
+                cache.create_job(
+                    job_id=f"bad-{idx}",
+                    project_root=tmp_path,
+                    mode="ai",
+                    provider="openai",
+                    model_id="gpt-4o-mini",
+                    config=bad,  # type: ignore[arg-type]
+                    total_units=1,
+                )
+
+        with pytest.raises(ValueError):
+            cache.create_job(
+                job_id="bad-raw-str",
+                project_root=tmp_path,
+                mode="ai",
+                provider="openai",
+                model_id="gpt-4o-mini",
+                config="api_key=raw_non_json",
+                total_units=1,
+            )
+
+        # Fantasy RPG dialogue with "secret" and "token" must store cleanly in translations.
+        rpg_line = _sample_entry(
+            source_text="Give the king's secret token to the guard!",
+            translated_text="Berikan tanda rahasia raja kepada penjaga!",
+            origin="human_edit",
+        )
+        cache.upsert_translations([rpg_line])
+        assert cache.get_translation(rpg_line.cache_key) is not None
+
+    with TranslationCache(":memory:") as mem_cache:
+        mem_cache.upsert_translations([_sample_entry()])
+        assert mem_cache.get_translation(_sample_entry().cache_key) is not None

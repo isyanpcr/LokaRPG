@@ -84,6 +84,8 @@ LogicSourceKind = Literal["conditional_branch", "script_call", "note", "plugin_p
 UnitBucket = Literal["DIALOGUE", "CHOICE", "SCROLL", "UI_MENU", "BATTLE_LOG"]
 ContainerKind = Literal["map_display_name", "map_event", "common_event", "troop_page"]
 ShieldMode = Literal["free_html", "free_plain", "ai"]
+TranslationOrigin = Literal["draft_mt", "ai_cerdas", "human_edit"]
+JobUnitStatus = Literal["pending", "translated", "quarantined", "skipped"]
 EscapeTokenKind = Literal[
     "TEXT",
     "ESCAPE_LITERAL",
@@ -351,3 +353,58 @@ class ValidationBatchReport(BaseModel):
     total_checked: int = 0
     total_passed: int = 0
     total_quarantined: int = 0
+
+
+class CacheSecurityError(ValueError):
+    """Raised when credentials or secret keys are passed into cache job config."""
+
+
+class CacheEntry(BaseModel):
+    """Cached translation row with origin tracking and QA metadata."""
+
+    model_config = ConfigDict(frozen=True)
+
+    cache_key: str
+    source_hash: str
+    context_bucket: str
+    speaker_id: str
+    mode: str
+    provider: str
+    model_id: str
+    source_text: str
+    translated_text: str
+    origin: TranslationOrigin
+    qa_flags: tuple[str, ...] = ()
+    updated_at: str = ""
+
+
+class JobRecord(BaseModel):
+    """Persistent translation job metadata (never storing API credentials)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    job_id: str
+    project_root: str
+    mode: str
+    provider: str
+    model_id: str
+    status: str
+    config_json: str
+    total_units: int = Field(ge=0)
+    completed_units: int = Field(ge=0)
+    created_at: str
+    updated_at: str
+
+
+class UnitProgressRecord(BaseModel):
+    """Per-unit progress record enabling crash-safe job resume."""
+
+    model_config = ConfigDict(frozen=True)
+
+    job_id: str
+    unit_id: str
+    file_name: str
+    cache_key: str
+    status: JobUnitStatus = "pending"
+    error_detail: str | None = None
+    updated_at: str = ""
