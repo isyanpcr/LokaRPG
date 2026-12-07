@@ -1,4 +1,4 @@
-"""Pydantic models and preflight exceptions for RPG Maker MV inspection and parsing."""
+"""Pydantic models and exceptions for MV inspection, parsing, shielding, and validation."""
 
 from __future__ import annotations
 
@@ -81,8 +81,21 @@ class ProjectProfile(BaseModel):
 
 
 LogicSourceKind = Literal["conditional_branch", "script_call", "note", "plugin_param"]
-UnitBucket = Literal["DIALOGUE", "CHOICE", "SCROLL", "UI_MENU"]
+UnitBucket = Literal["DIALOGUE", "CHOICE", "SCROLL", "UI_MENU", "BATTLE_LOG"]
 ContainerKind = Literal["map_display_name", "map_event", "common_event", "troop_page"]
+ShieldMode = Literal["free_html", "free_plain", "ai"]
+EscapeTokenKind = Literal[
+    "TEXT",
+    "ESCAPE_LITERAL",
+    "ESCAPE_NESTED",
+    "ESCAPE_CORE",
+    "ESCAPE_COLOR",
+    "ESCAPE_SIZE",
+    "ESCAPE_WAIT_PAIR",
+    "ESCAPE_CARET",
+    "ESCAPE_YANFLY",
+    "ESCAPE_PRINTF",
+]
 
 
 class LogicLiteralHit(BaseModel):
@@ -243,3 +256,98 @@ class ParsedProject(BaseModel):
     dialogue_blocks: tuple[DialogueBlock, ...] = ()
     choice_groups: tuple[ChoiceGroup, ...] = ()
     scroll_blocks: tuple[ScrollBlock, ...] = ()
+
+
+class EscapeToken(BaseModel):
+    """Single tokenized plain-text span or MV/Yanfly escape control code."""
+
+    model_config = ConfigDict(frozen=True)
+
+    kind: EscapeTokenKind
+    raw: str
+    code_key: str = ""
+
+
+class StutterMarker(BaseModel):
+    """Sentence- and word-indexed stutter marker for Indonesian prefix restoration."""
+
+    model_config = ConfigDict(frozen=True)
+
+    sentence_index: int
+    word_index: int = 0
+    upper_initial: bool
+
+
+class NormalizationState(BaseModel):
+    """Reversible outer metadata, casing, and stutter state around translation."""
+
+    model_config = ConfigDict(frozen=True)
+
+    original_text: str
+    normalized_body: str
+    skip_translation: bool = False
+    leading_spaces: str = ""
+    trailing_spaces: str = ""
+    leading_namebox: str = ""
+    leading_ornaments: str = ""
+    trailing_ornaments: str = ""
+    trailing_caret: str = ""
+    was_all_caps: bool = False
+    stutters: tuple[StutterMarker, ...] = ()
+
+
+class ShieldedPayload(BaseModel):
+    """Masked text and placeholder restoration maps produced by Escape Shield."""
+
+    model_config = ConfigDict(frozen=True)
+
+    mode: ShieldMode
+    masked_text: str
+    skip_translation: bool = False
+    normalization: NormalizationState
+    inline_map: dict[str, str] = Field(default_factory=dict)
+    pair_map: dict[str, tuple[str, str, bool, bool]] = Field(default_factory=dict)
+
+
+class ValidationIssue(BaseModel):
+    """Single validation failure produced by the 3-layer or structural check."""
+
+    model_config = ConfigDict(frozen=True)
+
+    layer: Literal[1, 2, 3, "structure"]
+    code: str
+    message: str
+
+
+class ValidationResult(BaseModel):
+    """Result of validating one translation unit or event command list."""
+
+    model_config = ConfigDict(frozen=True)
+
+    valid: bool
+    issues: tuple[ValidationIssue, ...] = ()
+
+
+class QuarantinedUnit(BaseModel):
+    """Translation unit rejected by the validator and reverted to English."""
+
+    model_config = ConfigDict(frozen=True)
+
+    unit_id: str
+    file_name: str
+    bucket: UnitBucket
+    source_text: str
+    candidate_text: str
+    issues: tuple[ValidationIssue, ...]
+
+
+class ValidationBatchReport(BaseModel):
+    """Batch validation summary separating accepted translations from quarantined rows."""
+
+    model_config = ConfigDict(frozen=True)
+
+    accepted_translations: dict[str, str] = Field(default_factory=dict)
+    quarantined_units: tuple[QuarantinedUnit, ...] = ()
+    total_checked: int = 0
+    total_passed: int = 0
+    total_quarantined: int = 0
