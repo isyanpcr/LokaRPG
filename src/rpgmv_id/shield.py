@@ -469,7 +469,7 @@ def collect_shield_terms(database: DatabaseTerms) -> tuple[str, ...]:
     return tuple(sorted(terms, key=lambda t: (-len(t), t)))
 
 
-def _split_text_with_terms(
+def split_text_with_terms(
     tokens: Sequence[EscapeToken],
     terms: Sequence[str],
     *,
@@ -708,9 +708,13 @@ def shield_text(
     *,
     mode: ShieldMode = "free_plain",
     protected_terms: Iterable[str] = (),
+    normalize: bool = True,
 ) -> ShieldedPayload:
     """Normalize and mask MV escape codes and optional database terms."""
-    state = normalize_for_translation(text)
+    if normalize:
+        state = normalize_for_translation(text)
+    else:
+        state = NormalizationState(original_text=text, normalized_body=text)
     if state.skip_translation:
         return ShieldedPayload(
             mode=mode,
@@ -730,7 +734,7 @@ def shield_text(
         )
     )
     tokens = tokenize_mv_escapes(state.normalized_body)
-    items = _split_text_with_terms(tokens, sorted_terms, ignore_case=state.was_all_caps)
+    items = split_text_with_terms(tokens, sorted_terms, ignore_case=state.was_all_caps)
 
     pair_map: dict[str, tuple[str, str, bool, bool]] = {}
     if mode == "free_html":
@@ -752,8 +756,13 @@ def shield_text(
     )
 
 
-def unshield_text(translated_masked: str, payload: ShieldedPayload) -> str:
-    """Restore masked placeholders/tags and re-apply normalization state."""
+def unshield_text(
+    translated_masked: str,
+    payload: ShieldedPayload,
+    *,
+    restore_norm: bool = True,
+) -> str:
+    """Restore masked placeholders/tags and optionally re-apply normalization state."""
     if payload.skip_translation:
         return payload.normalization.original_text
 
@@ -824,7 +833,9 @@ def unshield_text(translated_masked: str, payload: ShieldedPayload) -> str:
     else:
         raise ValueError(f"Unsupported shield mode: {payload.mode}")
 
-    return restore_normalization(body, payload.normalization)
+    if restore_norm:
+        return restore_normalization(body, payload.normalization)
+    return body
 
 
 def make_dedup_key(

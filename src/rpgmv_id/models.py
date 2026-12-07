@@ -408,3 +408,40 @@ class UnitProgressRecord(BaseModel):
     status: JobUnitStatus = "pending"
     error_detail: str | None = None
     updated_at: str = ""
+
+
+class TranslationItem(BaseModel):
+    """Input unit handed to a TranslatorBackend implementation."""
+
+    model_config = ConfigDict(frozen=True)
+
+    unit_id: str
+    source_text: str
+    bucket: UnitBucket
+    speaker: str = "NARRATOR"
+    speaker_style: str | None = None
+    protected_terms: tuple[str, ...] = ()
+
+
+class TranslatedItemResult(BaseModel):
+    """Translated (or quarantined) output for one TranslationItem."""
+
+    model_config = ConfigDict(frozen=True)
+
+    unit_id: str
+    source_text: str
+    translated_text: str
+    origin: TranslationOrigin
+    qa_flags: tuple[str, ...] = ()
+    from_cache: bool = False
+    quarantined: bool = False
+    issues: tuple[ValidationIssue, ...] = ()
+
+
+class BatchTranslationResult(BaseModel):
+    """Batch translation output paired with execution telemetry counters."""
+
+    model_config = ConfigDict(frozen=True)
+
+    results: tuple[TranslatedItemResult, ...]
+    stats: dict[str, int] = Field(default_factory=dict)

@@ -1,0 +1,105 @@
+default_register: santai
+
+formal_speakers:
+  - King
+  - Queen
+  - Princess
+  - Prince
+  - General
+  - Commander
+  - Captain
+  - Elder
+  - Lord
+  - Lady
+  - Duke
+  - Duchess
+  - Baron
+  - Bishop
+  - Priest
+  - Archmage
+  - Butler
+  - Advisor
+  - Chancellor
+  - Mayor
+  - Master
+  - Sensei
+
+formal_face_names: []
+
+registers:
+  santai:
+    - pattern: "milik Anda"
+      replacement: "milikmu"
+      preserve_initial_case: true
+    - pattern: "punya Anda"
+      replacement: "milikmu"
+      preserve_initial_case: true
+    - pattern: "diri Anda"
+      replacement: "dirimu"
+      preserve_initial_case: true
+    - pattern: "Saya"
+      replacement: "Aku"
+      preserve_initial_case: true
+    - pattern: "Anda"
+      replacement: "Kamu"
+      preserve_initial_case: true
+  netral:
+    - pattern: "diri Anda"
+      replacement: "diri Anda"
+      preserve_initial_case: true
+  formal: []
+
+calques:
+  global:
+    - pattern: "Poin kesehatan"
+      replacement: "HP"
+    - pattern: "Titik kesehatan"
+      replacement: "HP"
+    - pattern: "Poin nyawa"
+      replacement: "HP"
+    - pattern: "Poin sihir"
+      replacement: "MP"
+    - pattern: "Titik sihir"
+      replacement: "MP"
+    - pattern: "Poin mana"
+      replacement: "MP"
+    - pattern: "Poin pengalaman"
+      replacement: "EXP"
+    - pattern: "Titik pengalaman"
+      replacement: "EXP"
+    - pattern: "Naik tingkat"
+      replacement: "Naik Level"
+    - pattern: "Tingkat atas"
+      replacement: "Naik Level"
+  by_bucket:
+    BATTLE_LOG:
+      - pattern: "Tidak ada efek pada"
+        replacement: "Tidak mempan pada"
+      - pattern: "Tidak ada efek!"
+        replacement: "Tidak mempan!"
+      - pattern: "Tidak ada efek"
+        replacement: "Tidak mempan"
+    UI_MENU:
+      - pattern: "Lengkapi"
+        replacement: "Pasang"
+
+interjections_and_honorifics:
+  - pattern: "Hey"
+    replacement: "Hei"
+    preserve_initial_case: true
+  - pattern: "Lord"
+    replacement: "Tuan"
+    preserve_initial_case: true
+  - pattern: "Sir"
+    replacement: "Tuan"
+    preserve_initial_case: true
+  - pattern: "Lady"
+    replacement: "Nyonya"
+    preserve_initial_case: true
+  - pattern: "Miss"
+    replacement: "Nona"
+    next_capitalized: true
+    case_sensitive: true
+    preserve_initial_case: true
+
+capitalize_after_color_at_sentence_start: true
