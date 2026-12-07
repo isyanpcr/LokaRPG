@@ -7,31 +7,18 @@ compact tanpa perubahan AST atau tipe data (int vs float).
 
 from __future__ import annotations
 
-import json
 import sys
 import tempfile
 from pathlib import Path
 
-
-def assert_strict_equal(a, b, path: str = "$") -> None:
-    if type(a) is not type(b):
-        raise AssertionError(f"Type mismatch at {path}: {type(a).__name__} != {type(b).__name__}")
-    if isinstance(a, dict):
-        if list(a.keys()) != list(b.keys()):
-            raise AssertionError(f"Key order/set mismatch at {path}")
-        for k in a:
-            assert_strict_equal(a[k], b[k], f"{path}.{k}")
-    elif isinstance(a, list):
-        if len(a) != len(b):
-            raise AssertionError(f"List length mismatch at {path}: {len(a)} != {len(b)}")
-        for i, (x, y) in enumerate(zip(a, b)):
-            assert_strict_equal(x, y, f"{path}[{i}]")
-    else:
-        if a != b:
-            raise AssertionError(f"Value mismatch at {path}: {a!r} != {b!r}")
+from rpgmv_id.inspector import assert_strict_json_equal, read_mv_json, write_mv_json
 
 
 def run_roundtrip(data_dir: Path) -> int:
+    if not data_dir.is_dir():
+        print(f"[ERROR] Direktori data tidak ditemukan: {data_dir}")
+        return 1
+
     json_files = sorted(data_dir.glob("*.json"))
     if not json_files:
         print(f"[ERROR] Tidak ada file .json di: {data_dir}")
@@ -40,22 +27,13 @@ def run_roundtrip(data_dir: Path) -> int:
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
         for src in json_files:
-            raw_bytes = src.read_bytes()
-            had_bom = raw_bytes.startswith(b"\xef\xbb\xbf")
-            parsed = json.loads(raw_bytes.decode("utf-8-sig"))
+            had_bom = src.read_bytes().startswith(b"\xef\xbb\xbf")
+            parsed = read_mv_json(src)
 
             dst = tmp_dir / src.name
-            with dst.open("w", encoding="utf-8", newline="\n") as f:
-                json.dump(parsed, f, ensure_ascii=False, separators=(",", ":"))
-
-            out_bytes = dst.read_bytes()
-            if out_bytes.startswith(b"\xef\xbb\xbf"):
-                raise AssertionError(f"Output memiliki BOM: {src.name}")
-            if b"\n" in out_bytes:
-                raise AssertionError(f"Output bukan single-line compact: {src.name}")
-
-            reparsed = json.loads(out_bytes.decode("utf-8"))
-            assert_strict_equal(parsed, reparsed)
+            out_bytes = write_mv_json(dst, parsed)
+            reparsed = read_mv_json(dst)
+            assert_strict_json_equal(parsed, reparsed)
             bom_note = " (input punya BOM -> dibersihkan)" if had_bom else ""
             print(f"[OK] {src.name} ({len(out_bytes)} bytes){bom_note}")
 
@@ -64,5 +42,6 @@ def run_roundtrip(data_dir: Path) -> int:
 
 
 if __name__ == "__main__":
-    target = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("tests/fixtures/sample_mv_game/www/data")
+    default_target = Path("tests/fixtures/sample_mv_game/www/data")
+    target = Path(sys.argv[1]) if len(sys.argv) > 1 else default_target
     raise SystemExit(run_roundtrip(target))
