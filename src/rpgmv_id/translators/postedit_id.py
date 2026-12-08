@@ -97,13 +97,20 @@ def _capitalize_leading_word(text: str) -> str:
 class PostEditor:
     """Applies register pronouns, RPG calque fixes, and punctuation polish safely."""
 
-    def __init__(self, rules_path: Path | None = None) -> None:
+    def __init__(
+        self,
+        rules_path: Path | None = None,
+        *,
+        default_register: RegisterKind | None = None,
+    ) -> None:
         path = rules_path or DEFAULT_POSTEDIT_RULES_PATH
         raw = yaml.safe_load(path.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
             raise TypeError(f"Expected mapping in post-edit rules: {path}")
 
-        self.default_register: RegisterKind = raw.get("default_register", "santai")
+        self.default_register: RegisterKind = (
+            default_register or raw.get("default_register", "santai")
+        )
         self.formal_speakers: frozenset[str] = frozenset(
             str(s).strip().lower() for s in raw.get("formal_speakers", [])
         )

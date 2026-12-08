@@ -1,0 +1,923 @@
+from __future__ import annotations
+
+import json
+import zipfile
+from pathlib import Path
+from urllib.parse import parse_qs
+
+import httpx
+import openpyxl
+import pytest
+
+from rpgmv_id.builder import (
+    apply_delta_patch,
+    build_coverage_report,
+    build_patch_zip,
+    export_delta_patch,
+    export_mtool_json,
+    export_review_xlsx,
+    import_mtool_json,
+    import_review_xlsx,
+)
+from rpgmv_id.cache import TranslationCache, build_cache_key, hash_source_text
+from rpgmv_id.cli import _resolve_cached_translations
+from rpgmv_id.cli import main as cli_main
+from rpgmv_id.inspector import inspect_project, read_mv_json, write_mv_json
+from rpgmv_id.models import (
+    CacheEntry,
+    DeltaPatchEntry,
+    DeltaPatchFile,
+    GameStyleProfile,
+    GlossaryTerm,
+    TextUnit,
+)
+from rpgmv_id.parser import extract_project
+from rpgmv_id.qa import check_unit_qa, run_qa
+from rpgmv_id.validator import verify_structure_invariant
+
+FIXTURE_ROOT = Path(__file__).resolve().parent / "fixtures" / "sample_mv_game"
+
+
+def _copy_fixture_game(dst_root: Path) -> Path:
+    src_data = FIXTURE_ROOT / "www" / "data"
+    dst_www = dst_root / "www"
+    (dst_www / "data").mkdir(parents=True)
+    (dst_www / "js" / "plugins").mkdir(parents=True)
+    (dst_www / "fonts").mkdir(parents=True)
+
+    for src_file in src_data.glob("*.json"):
+        (dst_www / "data" / src_file.name).write_bytes(src_file.read_bytes())
+
+    for rel in (Path("js") / "plugins.js", Path("fonts") / "gamefont.css"):
+        src_p = FIXTURE_ROOT / "www" / rel
+        if src_p.is_file():
+            (dst_www / rel).write_bytes(src_p.read_bytes())
+    return dst_root
+
+
+def _make_unit(
+    uid: str,
+    src: str,
+    *,
+    bucket: str = "DIALOGUE",
+    speaker: str = "Aldric",
+    file_name: str = "Map001.json",
+    location: str = "Map001:ev1:p0.list[1]",
+) -> TextUnit:
+    return TextUnit(
+        unit_id=uid,
+        file_name=file_name,
+        bucket=bucket,  # type: ignore[arg-type]
+        source_text=src,
+        speaker=speaker,
+        location=location,
+    )
+
+
+def test_qa_five_checks_catch_defects_without_false_positives() -> None:
+    profile = GameStyleProfile(
+        genre_and_tone="Fantasy RPG",
+        glossary={
+            "Aldric": GlossaryTerm(target="Aldric", mode="keep", confidence="high"),
+            "sword": GlossaryTerm(target="pedang", mode="translate", confidence="high"),
+            "attack": GlossaryTerm(target="serang", mode="translate", confidence="high"),
+        },
+    )
+
+    # 1. Untranslated / still English vs exempt short/loanword items & stopword fallback.
+    u_en = _make_unit("u_en", "The ancient knight walks across the burning bridge.")
+    flags_en = {i.code for i in check_unit_qa(u_en, u_en.source_text, style_profile=profile)}
+    assert "qa_untranslated_exact" in flags_en
+
+    u_still = _make_unit("u_still", "Please tell the village elder about this crisis now.")
+    flags_still = {
+        i.code
+        for i in check_unit_qa(
+            u_still,
+            "You should tell the village elder about what happened right now.",
+            style_profile=profile,
+            force_no_lingua=True,
+        )
+    }
+    assert "qa_still_english" in flags_still
+
+    # Real lingua-language-detector check when English leaks with mixed words.
+    flags_lingua = {
+        i.code
+        for i in check_unit_qa(
+            u_still,
+            "Please inform the captain about everything inside the tower.",
+            style_profile=profile,
+        )
+    }
+    assert "qa_still_english" in flags_lingua
+
+    # Short strings (< 3 words) and loanwords / protected terms must NOT false-trigger.
+    u_short = _make_unit("u_short", "Save", bucket="UI_MENU")
+    assert check_unit_qa(u_short, "Save", style_profile=profile) == []
+
+    u_ok_go = _make_unit("u_go", "Go", bucket="CHOICE")
+    assert check_unit_qa(u_ok_go, "Pergi", style_profile=profile) == []
+
+    # 2. Abnormal length ratio (>=25ch vs <25ch).
+    u_long = _make_unit("u_long", "Enter the dark cavern and retrieve the sacred amulet quickly.")
+    assert {
+        i.code for i in check_unit_qa(u_long, "Masuk cepat.")
+    } & {"qa_length_ratio"}
+    assert {
+        i.code
+        for i in check_unit_qa(
+            u_long,
+            "Masuklah ke gua gelap itu " + ("dengan sangat hati-hati sekali " * 8),
+        )
+    } & {"qa_length_ratio"}
+
+    # 3. Lost numbers & emotional punctuation (ignoring MV escape token indices like \N[1], \C[2]).
+    u_num = _make_unit("u_num", r"\N[1] took \C[2]500 damage from 2 traps!??")
+    assert check_unit_qa(u_num, r"\N[1] menerima \C[2]500 kerusakan dari 2 jebakan!??") == []
+    num_flags = {
+        i.code
+        for i in check_unit_qa(u_num, r"\N[1] menerima \C[2]banyak kerusakan dari jebakan.")
+    }
+    assert "qa_lost_number" in num_flags
+    assert "qa_punctuation_drift" in num_flags
+
+    # 4. Indonesian affix-aware glossary check (keep + translate prefix/suffixes).
+    u_gloss = _make_unit("u_gloss", "Aldric will attack with the iron sword!")
+    ok_affix = check_unit_qa(
+        u_gloss,
+        "Aldric akan menyerang dengan pedangnya yang tajam!",
+        style_profile=profile,
+    )
+    assert ok_affix == []
+    bad_gloss = {
+        i.code
+        for i in check_unit_qa(
+            u_gloss,
+            "Kesatria itu bertarung menggunakan senjata besi!",
+            style_profile=profile,
+        )
+    }
+    assert "qa_glossary_mismatch" in bad_gloss
+
+    # 5. Repetition check catches spam but exempts Indonesian 2x reduplication and laughter.
+    u_redup = _make_unit(
+        "u_redup",
+        "Walk quietly through the dark forest while watching the shadows carefully.",
+    )
+    assert (
+        check_unit_qa(
+            u_redup,
+            "Berjalanlah pelan-pelan melewati hutan gelap sambil hati-hati melihat bayangan "
+            "yang muncul tiba-tiba. Hahahaha!",
+        )
+        == []
+    )
+    u_spam = _make_unit(
+        "u_spam",
+        "Explain what the ancient prophecy says about the fallen hero today.",
+    )
+    spam_flags = {
+        i.code
+        for i in check_unit_qa(
+            u_spam,
+            "ramalan kuno kuno kuno kuno kuno kuno kuno kuno kuno kuno kuno kuno.",
+        )
+    }
+    assert "qa_repetition" in spam_flags
+
+
+def test_qa_run_qa_aggregates_unit_flags_and_counts() -> None:
+    profile = inspect_project(FIXTURE_ROOT)
+    parsed = extract_project(profile)
+    translations = {u.unit_id: u.source_text for u in parsed.units}
+    # Untranslated long sentence will be flagged while short "Yes, take it." might or might not.
+    first_dlg = next(u for u in parsed.units if u.bucket == "DIALOGUE")
+    translations[first_dlg.unit_id] = first_dlg.source_text
+
+    report = run_qa(parsed, translations)
+    assert report.total_checked >= 1
+    assert first_dlg.unit_id in report.unit_flags
+    assert report.total_flagged == len(report.unit_flags)
+    assert sum(report.flag_counts.values()) >= report.total_flagged
+
+
+def test_build_patch_zip_allowlist_manifest_checksums_and_cara_pasang(tmp_path: Path) -> None:
+    game_root = _copy_fixture_game(tmp_path)
+    # Place disallowed secret/cache artifacts inside game root to verify allowlist exclusion.
+    (game_root / ".env").write_text("GEMINI_API_KEY=secret-do-not-zip", encoding="utf-8")
+    (game_root / "translation_cache.db").write_bytes(b"sqlite-junk")
+
+    profile = inspect_project(game_root)
+    parsed = extract_project(profile)
+    translations = {
+        u.unit_id: u.source_text
+        for u in parsed.units
+        if not u.protected_logic and not u.unsupported
+    }
+    first_dlg = next(u for u in parsed.units if u.bucket == "DIALOGUE")
+    translations[first_dlg.unit_id] = (
+        r"\n<Aldric>Berhenti! Apakah kamu membawa \C[2]Red Potion\C[0] "
+        r"yang \N[2] minta? Kita hanya punya \V[1]\G tersisa!"
+    )
+
+    out_zip = tmp_path / "dist" / "patch-id.zip"
+    zip_path, manifest = build_patch_zip(parsed, translations, out_zip)
+    assert zip_path.is_file()
+    assert manifest["game_title"] == profile.game_title
+    assert manifest["data_prefix"] == "www/data"
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        names = set(zf.namelist())
+        assert "manifest.json" in names
+        assert "CARA_PASANG.txt" in names
+        assert "www/data/Map001.json" in names
+        assert "www/data/System.json" in names
+        # MapInfos.json (untouched), .env, and .db MUST never be included.
+        assert "www/data/MapInfos.json" not in names
+        assert ".env" not in names
+        assert "translation_cache.db" not in names
+
+        cara = zf.read("CARA_PASANG.txt").decode("utf-8")
+        assert "backup" in cara.lower() or "cadangkan" in cara.lower()
+        assert "www/data" in cara
+
+        z_manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+        file_entries = {e["archive_path"]: e for e in z_manifest["files"]}
+        assert "www/data/Map001.json" in file_entries
+        assert file_entries["www/data/Map001.json"]["orig_sha256"] != (
+            file_entries["www/data/Map001.json"]["patched_sha256"]
+        )
+        patched_map = json.loads(zf.read("www/data/Map001.json").decode("utf-8"))
+        orig_map = read_mv_json(profile.data_dir / "Map001.json")
+        assert verify_structure_invariant(
+            orig_map["events"][1]["pages"][0]["list"],
+            patched_map["events"][1]["pages"][0]["list"],
+        ).valid
+
+
+def test_delta_patch_export_and_reapply_across_shifted_event_index(tmp_path: Path) -> None:
+    v1_root = _copy_fixture_game(tmp_path / "v1_game")
+    p1 = inspect_project(v1_root)
+    parsed1 = extract_project(p1)
+
+    target_unit = next(
+        u for u in parsed1.units if u.bucket == "DIALOGUE" and "Thank goodness!" in u.source_text
+    )
+    delta_path = tmp_path / "patch-delta.json"
+    delta = export_delta_patch(
+        parsed1,
+        {target_unit.unit_id: r"\n<Lyra>Syukurlah!\. T-tunggu...\| AWAS! Ada bahaya!\^"},
+        delta_path,
+    )
+    assert len(delta.entries) == 1
+
+    # Simulate minor v1.1 game update inserting a new command ahead of the dialogue (index shift!).
+    v2_root = _copy_fixture_game(tmp_path / "v2_game")
+    v2_map_path = v2_root / "www" / "data" / "Map001.json"
+    v2_map = read_mv_json(v2_map_path)
+    cmd_list = v2_map["events"][1]["pages"][0]["list"]
+    cmd_list.insert(0, {"code": 117, "indent": 0, "parameters": [1]})
+    write_mv_json(v2_map_path, v2_map)
+
+    out_zip = tmp_path / "v2_patch.zip"
+    _, _, matched = apply_delta_patch(v2_root, delta_path, out_zip, force_fallback_font=True)
+    assert matched == 1
+    with zipfile.ZipFile(out_zip, "r") as zf:
+        patched_v2 = json.loads(zf.read("www/data/Map001.json").decode("utf-8"))
+        assert "Ada bahaya!" in json.dumps(patched_v2)
+
+
+def test_xlsx_formula_safety_priority_sort_and_human_edit_cache_roundtrip(tmp_path: Path) -> None:
+    game_root = _copy_fixture_game(tmp_path)
+    profile = inspect_project(game_root)
+    parsed = extract_project(profile)
+
+    u0, u1, u2 = [u for u in parsed.units if not u.protected_logic and not u.unsupported][:3]
+    translations = {
+        u0.unit_id: "-50 HP",
+        u1.unit_id: "=BOSS= +10 ATK",
+        u2.unit_id: "Baris aman sekali.",
+    }
+    qa_report = run_qa(parsed, translations)
+    # Mark u1 as flagged/quarantined so priority sort pushes u1 ahead of clean u2.
+    xlsx_path = tmp_path / "review.xlsx"
+    export_review_xlsx(
+        parsed,
+        translations,
+        xlsx_path,
+        qa_report=qa_report,
+        quarantined_unit_ids={u1.unit_id},
+    )
+
+    wb = openpyxl.load_workbook(xlsx_path, data_only=False)
+    ws = wb.active
+    assert ws is not None
+    rows = list(ws.iter_rows(values_only=False))
+    headers = [c.value for c in rows[0]]
+    assert headers == [
+        "unit_id",
+        "file_name",
+        "location",
+        "bucket",
+        "speaker",
+        "source_en",
+        "translation_id",
+        "qa_flags",
+        "status",
+    ]
+    data_rows = rows[1:]
+    # Priority sorting puts quarantined u1 first, and formula-like strings stay type 's'.
+    assert data_rows[0][0].value == u1.unit_id
+    by_uid = {r[0].value: r for r in data_rows}
+    assert by_uid[u0.unit_id][6].value == "-50 HP"
+    assert by_uid[u0.unit_id][6].data_type == "s"
+    assert by_uid[u1.unit_id][6].value == "=BOSS= +10 ATK"
+    assert by_uid[u1.unit_id][6].data_type == "s"
+
+    # Simulate translator editing u2 in Excel, importing, then overwriting that human edit again.
+    by_uid[u2.unit_id][6].value = "Suntingan manusia 1"
+    wb.save(xlsx_path)
+
+    db_path = tmp_path / "review.db"
+    with TranslationCache(db_path) as cache:
+        count1 = import_review_xlsx(xlsx_path, cache, parsed=parsed)
+        assert count1 >= 1
+        hit1 = cache.lookup_human_tm(hash_source_text(u2.source_text), u2.bucket)
+        assert hit1 is not None
+        assert hit1.translated_text == "Suntingan manusia 1"
+
+        by_uid[u2.unit_id][6].value = "Suntingan manusia 2"
+        wb.save(xlsx_path)
+        count2 = import_review_xlsx(xlsx_path, cache, parsed=parsed, allow_overwrite_human=True)
+        assert count2 >= 1
+        tm_hit = cache.lookup_human_tm(hash_source_text(u2.source_text), u2.bucket)
+        assert tm_hit is not None
+        assert tm_hit.translated_text == "Suntingan manusia 2"
+
+
+def test_mtool_json_interop_and_coverage_report(tmp_path: Path) -> None:
+    game_root = _copy_fixture_game(tmp_path)
+    # Add code 356 plugin command, code 108 comment, and a js/plugins/DummyPlugin.js script.
+    map_path = game_root / "www" / "data" / "Map001.json"
+    map_data = read_mv_json(map_path)
+    map_data["events"][1]["pages"][0]["list"].insert(
+        0, {"code": 356, "indent": 0, "parameters": ['QuestLog "Open the Golden Gate"']}
+    )
+    map_data["events"][1]["pages"][0]["list"].insert(
+        1, {"code": 108, "indent": 0, "parameters": ["Guard patrols silver gate here"]}
+    )
+    write_mv_json(map_path, map_data)
+    (game_root / "www" / "js" / "plugins" / "CustomHud.js").write_text(
+        'var HUD_LABEL = "Hero Health Status";\n',
+        encoding="utf-8",
+    )
+    plugins_js = game_root / "www" / "js" / "plugins.js"
+    plugins_js.write_text(
+        "var $plugins = "
+        + json.dumps([{"name": "CustomHud", "status": True, "description": "", "parameters": {}}])
+        + ";\n",
+        encoding="utf-8",
+    )
+
+    profile = inspect_project(game_root)
+    parsed = extract_project(profile)
+    u0 = next(u for u in parsed.units if u.bucket == "DIALOGUE" and "\\" not in u.source_text)
+    translations = {u0.unit_id: "Halo pengelana!"}
+
+    mtool_path = tmp_path / "ManualTransFile.json"
+    export_mtool_json(parsed, translations, mtool_path)
+    mtool_data = json.loads(mtool_path.read_text(encoding="utf-8"))
+    assert mtool_data[u0.source_text] == "Halo pengelana!"
+
+    mtool_data[u0.source_text] = "Halo kawan!"
+    u_esc = next(u for u in parsed.units if r"\N[2]" in u.source_text)
+    mtool_data[u_esc.source_text] = "Terjemahan tanpa kode variabel"
+    mtool_path.write_text(json.dumps(mtool_data, ensure_ascii=False), encoding="utf-8")
+    imported = import_mtool_json(mtool_path, parsed)
+    assert imported[u0.unit_id] == "Halo kawan!"
+    assert u_esc.unit_id not in imported
+
+    cov = build_coverage_report(parsed, imported)
+    assert cov.mapinfos_untouched is True
+    assert cov.untouched_logic_counts.get("script_call", 0) >= 1
+    assert cov.untouched_logic_counts.get("plugin_command", 0) >= 1
+    assert cov.untouched_logic_counts.get("comment", 0) >= 1
+    assert cov.untouched_logic_counts.get("plugin_script", 0) >= 1
+
+
+def test_cli_mv_id_end_to_end_scan_translate_export_import_delta(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    game_root = _copy_fixture_game(tmp_path / "game")
+    db_path = tmp_path / "work.db"
+    zip_path = tmp_path / "patch-id.zip"
+    delta_path = tmp_path / "patch-delta.json"
+    xlsx_path = tmp_path / "review.xlsx"
+    report_path = tmp_path / "coverage_report.json"
+    mtool_path = tmp_path / "ManualTransFile.json"
+
+    def free_handler(request: httpx.Request) -> httpx.Response:
+        if "clients5.google.com" in str(request.url):
+            queries = parse_qs(request.content.decode("utf-8"))["q"]
+            return httpx.Response(200, json=[f"ID: {q}" for q in queries])
+        return httpx.Response(200, json=[[["ID fallback", "x", None, None]], None, "en"])
+
+    assert cli_main(["scan", str(game_root), "--provider", "gemini"]) == 0
+    scan_out = capsys.readouterr().out
+    assert "Silverbrook" in scan_out
+
+    assert (
+        cli_main(
+            [
+                "translate",
+                str(game_root),
+                "--mode",
+                "free",
+                "--register",
+                "netral",
+                "--db",
+                str(db_path),
+            ],
+            transport=httpx.MockTransport(free_handler),
+        )
+        == 0
+    )
+
+    assert (
+        cli_main(
+            [
+                "export",
+                str(game_root),
+                "--db",
+                str(db_path),
+                "--zip",
+                str(zip_path),
+                "--delta",
+                str(delta_path),
+                "--xlsx",
+                str(xlsx_path),
+                "--report",
+                str(report_path),
+                "--mtool",
+                str(mtool_path),
+            ]
+        )
+        == 0
+    )
+    assert zip_path.is_file()
+    assert delta_path.is_file()
+    assert xlsx_path.is_file()
+    assert report_path.is_file()
+    assert mtool_path.is_file()
+
+    # Edit plain prose row in review.xlsx -> import-xlsx -> re-export -> verifies human edit wins.
+    wb = openpyxl.load_workbook(xlsx_path)
+    ws = wb.active
+    assert ws is not None
+    target_row = next(
+        r
+        for r in range(2, ws.max_row + 1)
+        if "\\" not in str(ws.cell(row=r, column=6).value or "")
+        and "dungeon" in str(ws.cell(row=r, column=6).value or "").lower()
+    )
+    ws.cell(row=target_row, column=7, value="Teks Revisi Manual")
+    wb.save(xlsx_path)
+    wb.close()
+
+    assert cli_main(["import-xlsx", str(game_root), str(xlsx_path), "--db", str(db_path)]) == 0
+    zip_after = tmp_path / "patch-id-after.zip"
+    assert cli_main(["export", str(game_root), "--db", str(db_path), "--zip", str(zip_after)]) == 0
+    with zipfile.ZipFile(zip_after, "r") as zf:
+        all_text = "".join(
+            zf.read(n).decode("utf-8", errors="ignore")
+            for n in zf.namelist()
+            if n.endswith(".json")
+        )
+        assert "Teks Revisi Manual" in all_text
+
+    # Also test import-mtool CLI command cleanly.
+    mtool_data = json.loads(mtool_path.read_text(encoding="utf-8"))
+    mtool_data["Let's go! The dungeon ahead is dangerous."] = "Ayo jalan lewat MTool!"
+    mtool_path.write_text(json.dumps(mtool_data, ensure_ascii=False), encoding="utf-8")
+    assert cli_main(["import-mtool", str(game_root), str(mtool_path), "--db", str(db_path)]) == 0
+
+    delta_zip = tmp_path / "delta-applied.zip"
+    assert (
+        cli_main(["apply-delta", str(game_root), str(delta_path), "--out", str(delta_zip)]) == 0
+    )
+    assert delta_zip.is_file()
+
+
+def test_qa_regression_protected_phrases_lingua_clitics_and_numbers() -> None:
+    profile = GameStyleProfile(
+        genre_and_tone="Fantasy RPG",
+        glossary={
+            "Aldric": GlossaryTerm(target="Aldric", mode="keep", confidence="high"),
+            "Red Potion": GlossaryTerm(target="Red Potion", mode="keep", confidence="high"),
+            "Attack": GlossaryTerm(target="Attack", mode="keep", confidence="high"),
+            "Poison": GlossaryTerm(target="Poison", mode="keep", confidence="high"),
+            "sword": GlossaryTerm(target="pedang", mode="translate", confidence="high"),
+            "attack": GlossaryTerm(target="serang", mode="translate", confidence="high"),
+            "strong": GlossaryTerm(target="kuat", mode="translate", confidence="high"),
+        },
+    )
+    db_terms = ("Potion of Healing", "Iron Sword", "Leather Armor", "Fire Scroll", "Wait and See")
+
+    # Multi-word DB terms must NOT strip 'of'/'and' or confuse lingua on ID equipment lines.
+    u_shop = _make_unit("u_shop", "Buy the Iron Sword, Leather Armor, and Fire Scroll here!")
+    assert (
+        check_unit_qa(
+            u_shop,
+            "Beli Iron Sword, Leather Armor, Fire Scroll!",
+            style_profile=profile,
+            protected_terms=db_terms,
+        )
+        == []
+    )
+    u_potion = _make_unit("u_pot", "Take the Potion of Healing and wait for my signal now.")
+    assert (
+        check_unit_qa(
+            u_potion,
+            "You take the potion of healing and wait for signal.",
+            style_profile=profile,
+            protected_terms=db_terms,
+            force_no_lingua=True,
+        )
+    )
+
+    # Mixed EN/ID failures must be caught by lingua + expanded stopwords.
+    u_mix = _make_unit("u_mix", "Go to the castle and find the secret key right now.")
+    assert {
+        i.code
+        for i in check_unit_qa(
+            u_mix,
+            "Pergi ke castle and find the secret key.",
+            style_profile=profile,
+        )
+    } & {"qa_still_english"}
+    assert {
+        i.code
+        for i in check_unit_qa(
+            _make_unit("u_dl", "You must defeat the Dark Lord inside this fortress now."),
+            "Kamu harus defeat the Dark Lord now.",
+            style_profile=profile,
+        )
+    } & {"qa_still_english"}
+
+    # Generic title-case DB nouns don't false-trigger on lowercase English verbs/nouns,
+    # while keep-terms allow Indonesian clitics and require plain_dst presence (not escapes).
+    u_gen = _make_unit("u_gen", "They might attack us with poison inside the swamp!")
+    assert check_unit_qa(u_gen, "Mereka bisa menyerang kita di rawa!", style_profile=profile) == []
+
+    u_shout = _make_unit("u_shout", "DRINK RED POTION! Now!")
+    assert (
+        check_unit_qa(u_shout, "Minum Red Potion! Sekarang!", style_profile=profile) == []
+    )
+    u_clitic = _make_unit("u_cl", "Aldric held his sword tightly to stay strong!")
+    assert (
+        check_unit_qa(
+            u_clitic,
+            "Aldricmu menggenggam pedangku dengan kekuatan!",
+            style_profile=profile,
+        )
+        == []
+    )
+    u_hide = _make_unit("u_hide", "Aldric will save the town today.")
+    assert {
+        i.code
+        for i in check_unit_qa(
+            u_hide,
+            r"\n<Aldric>Kesatria itu akan menyelamatkan kota hari ini.",
+            style_profile=profile,
+        )
+    } & {"qa_glossary_mismatch"}
+
+    # Affixes: -kannya and decimal vs thousands groups.
+    u_aff = _make_unit("u_aff", "Aldric will attack 1,000,000 slimes with 0.125 speed.")
+    assert (
+        check_unit_qa(
+            u_aff,
+            "Aldric akan menyerangkannya pada 1.000.000 slime berkecepatan 0,125.",
+            style_profile=profile,
+        )
+        == []
+    )
+
+
+def test_import_xlsx_preserves_untouched_drafts_and_speaker_specificity(tmp_path: Path) -> None:
+    game_root = _copy_fixture_game(tmp_path / "game")
+    profile = inspect_project(game_root)
+    parsed = extract_project(profile)
+    units = [
+        u
+        for u in parsed.units
+        if not u.protected_logic and not u.unsupported and "\\" not in u.source_text
+    ]
+    u_edit, u_untouched = units[0], units[1]
+
+    db_path = tmp_path / "work.db"
+    xlsx_path = tmp_path / "review.xlsx"
+
+    def free_handler(request: httpx.Request) -> httpx.Response:
+        queries = parse_qs(request.content.decode("utf-8"))["q"]
+        return httpx.Response(200, json=[f"Draf: {q}" for q in queries])
+
+    assert (
+        cli_main(
+            ["translate", str(game_root), "--mode", "free", "--db", str(db_path)],
+            transport=httpx.MockTransport(free_handler),
+        )
+        == 0
+    )
+
+    with TranslationCache(db_path) as cache:
+        latest = cache.get_latest_job_for_project(profile.project_root, prefer_completed=True)
+        assert latest is not None
+        prog_map = cache.get_unit_progress_map(latest.job_id)
+        entries = cache.get_translations_batch([p.cache_key for p in prog_map.values()])
+        raw_map = {
+            uid: entries[p.cache_key].translated_text
+            for uid, p in prog_map.items()
+            if p.cache_key in entries
+        }
+
+    export_review_xlsx(parsed, raw_map, xlsx_path)
+    wb = openpyxl.load_workbook(xlsx_path)
+    ws = wb.active
+    assert ws is not None
+    edited_row = next(
+        r for r in range(2, ws.max_row + 1) if ws.cell(row=r, column=1).value == u_edit.unit_id
+    )
+    ws.cell(row=edited_row, column=7, value="Suntingan khusus editor")
+    wb.save(xlsx_path)
+    wb.close()
+
+    with TranslationCache(db_path) as cache:
+        imported = import_review_xlsx(xlsx_path, cache, parsed=parsed)
+        assert imported == 1
+        edit_entry = cache.get_translations_batch([prog_map[u_edit.unit_id].cache_key])[
+            prog_map[u_edit.unit_id].cache_key
+        ]
+        untouched_entry = cache.get_translations_batch([prog_map[u_untouched.unit_id].cache_key])[
+            prog_map[u_untouched.unit_id].cache_key
+        ]
+        assert edit_entry.origin == "human_edit"
+        assert edit_entry.translated_text == "Suntingan khusus editor"
+        assert untouched_entry.origin == "draft_mt"
+
+    # Speaker-specific manual XLSX edits must beat speaker-agnostic human_tm.
+    sp_db = tmp_path / "speaker_tm.db"
+    u_alice = _make_unit("sp_a", "Same battle cry!", speaker="Alice")
+    u_bob = _make_unit("sp_b", "Same battle cry!", speaker="Bob")
+    synthetic_parsed = parsed.model_copy(update={"units": (u_alice, u_bob)})
+    with TranslationCache(sp_db) as sp_cache:
+        sp_cache.upsert_translations(
+            [
+                CacheEntry(
+                    cache_key=build_cache_key(
+                        mode="human",
+                        provider="manual",
+                        model_id="xlsx",
+                        prompt_ver="v1",
+                        glossary_hash="none",
+                        pronoun_matrix_hash="none",
+                        style_guide_hash="none",
+                        speaker_id="Alice",
+                        context_bucket="DIALOGUE",
+                        normalized_source="Same battle cry!",
+                    ),
+                    source_hash=hash_source_text("Same battle cry!"),
+                    context_bucket="DIALOGUE",
+                    speaker_id="Alice",
+                    mode="human",
+                    provider="manual",
+                    model_id="xlsx",
+                    source_text="Same battle cry!",
+                    translated_text="Teriakan Alice!",
+                    origin="human_edit",
+                ),
+                CacheEntry(
+                    cache_key=build_cache_key(
+                        mode="human",
+                        provider="manual",
+                        model_id="xlsx",
+                        prompt_ver="v1",
+                        glossary_hash="none",
+                        pronoun_matrix_hash="none",
+                        style_guide_hash="none",
+                        speaker_id="Bob",
+                        context_bucket="DIALOGUE",
+                        normalized_source="Same battle cry!",
+                    ),
+                    source_hash=hash_source_text("Same battle cry!"),
+                    context_bucket="DIALOGUE",
+                    speaker_id="Bob",
+                    mode="human",
+                    provider="manual",
+                    model_id="xlsx",
+                    source_text="Same battle cry!",
+                    translated_text="Teriakan Bob!",
+                    origin="human_edit",
+                ),
+            ]
+        )
+        resolved, _ = _resolve_cached_translations(synthetic_parsed, sp_cache)
+        assert resolved["sp_a"] == "Teriakan Alice!"
+        assert resolved["sp_b"] == "Teriakan Bob!"
+
+
+def test_delta_quarantines_invalid_escapes_and_handles_cross_file_bucket(tmp_path: Path) -> None:
+    game_root = _copy_fixture_game(tmp_path / "game")
+    p = inspect_project(game_root)
+    parsed = extract_project(p)
+    u_esc = next(u for u in parsed.units if r"\N[2]" in u.source_text)
+    u_plain = next(
+        u for u in parsed.units if u.bucket == "DIALOGUE" and "\\" not in u.source_text
+    )
+
+    delta_file = DeltaPatchFile(
+        schema_version=1,
+        game_title=p.game_title,
+        entries=(
+            DeltaPatchEntry(
+                file_name=u_esc.file_name,
+                unit_id=u_esc.unit_id,
+                location=u_esc.location,
+                source_hash=hash_source_text(u_esc.source_text),
+                translation=r"Kode \N[2] tanpa token lain",
+                bucket=u_esc.bucket,
+                speaker=u_esc.speaker,
+            ),
+            DeltaPatchEntry(
+                file_name="OtherMap.json",
+                unit_id="OtherMap:ev9:p0",
+                location="OtherMap:ev9",
+                source_hash=hash_source_text(u_plain.source_text),
+                translation="Dipindah dari peta lain!",
+                bucket="DIALOGUE",
+                speaker=u_plain.speaker,
+            ),
+        ),
+    )
+    delta_path = tmp_path / "patch-delta.json"
+    delta_path.write_text(json.dumps(delta_file.model_dump(mode="json")), encoding="utf-8")
+
+    out_zip = tmp_path / "patched.zip"
+    _, _, matched = apply_delta_patch(game_root, delta_path, out_zip, force_fallback_font=True)
+    assert matched == 1
+    with zipfile.ZipFile(out_zip, "r") as zf:
+        common_text = zf.read("www/data/CommonEvents.json").decode("utf-8")
+        assert "Dipindah dari peta lain!" in common_text
+
+
+def test_cli_free_short_phrases_register_ai_mode_and_error_guards(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    game_root = _copy_fixture_game(tmp_path / "game")
+    # Inject a short phrase unit ('Wait!') and a noise unit ('...') cleanly into CommonEvents.
+    ce_path = game_root / "www" / "data" / "CommonEvents.json"
+    ce_data = read_mv_json(ce_path)
+    ce_data[1]["list"].insert(0, {"code": 401, "indent": 0, "parameters": ["Wait!"]})
+    ce_data[1]["list"].insert(0, {"code": 101, "indent": 0, "parameters": ["Actor1", 0, 0, 2]})
+    ce_data[1]["list"].insert(0, {"code": 401, "indent": 0, "parameters": ["..."]})
+    ce_data[1]["list"].insert(0, {"code": 101, "indent": 0, "parameters": ["Actor1", 0, 0, 2]})
+    write_mv_json(ce_path, ce_data)
+
+    db_free = tmp_path / "free.db"
+    call_counter = {"free_calls": 0}
+
+    def free_handler(request: httpx.Request) -> httpx.Response:
+        call_counter["free_calls"] += 1
+        queries = parse_qs(request.content.decode("utf-8"))["q"]
+        return httpx.Response(200, json=[f"ID: {q}" for q in queries])
+
+    assert (
+        cli_main(
+            [
+                "translate",
+                str(game_root),
+                "--mode",
+                "free",
+                "--register",
+                "santai",
+                "--db",
+                str(db_free),
+            ],
+            transport=httpx.MockTransport(free_handler),
+        )
+        == 0
+    )
+    first_calls = call_counter["free_calls"]
+    assert first_calls >= 1
+
+    # Different --register must bypass cached entries from 'santai'.
+    assert (
+        cli_main(
+            [
+                "translate",
+                str(game_root),
+                "--mode",
+                "free",
+                "--register",
+                "formal",
+                "--db",
+                str(db_free),
+            ],
+            transport=httpx.MockTransport(free_handler),
+        )
+        == 0
+    )
+    assert call_counter["free_calls"] > first_calls
+
+    report_path = tmp_path / "cov.json"
+    zip_path = tmp_path / "out.zip"
+    assert (
+        cli_main(
+            [
+                "export",
+                str(game_root),
+                "--db",
+                str(db_free),
+                "--zip",
+                str(zip_path),
+                "--report",
+                str(report_path),
+            ]
+        )
+        == 0
+    )
+    cov_data = json.loads(report_path.read_text(encoding="utf-8"))
+    assert cov_data["translated_percent"] == 100.0
+    assert cov_data["system_report"] is not None
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        ce_patched = zf.read("www/data/CommonEvents.json").decode("utf-8")
+        assert "Tunggu!" in ce_patched
+
+    # Missing cloud API key fails preflight cleanly without traceback.
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    assert cli_main(["translate", str(game_root), "--mode", "ai", "--provider", "gemini"]) == 1
+    assert "GEMINI_API_KEY" in capsys.readouterr().err
+
+    # AI mode end-to-end saves default style_profile.yaml and never leaks secret key.
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaFakeSecretKey99999")
+    db_ai = tmp_path / "ai.db"
+
+    def ai_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        sys_text = body.get("systemInstruction", {}).get("parts", [{}])[0].get("text", "")
+        if "localization director" in sys_text:
+            payload = {
+                "genre_and_tone": "Fantasi",
+                "pronoun_entries": [],
+                "glossary_entries": [],
+            }
+            return httpx.Response(
+                200,
+                json={"candidates": [{"content": {"parts": [{"text": json.dumps(payload)}]}}]},
+            )
+        user_text = body["contents"][0]["parts"][0]["text"]
+        rows = [
+            json.loads(line)
+            for line in user_text.splitlines()
+            if line.strip().startswith("{")
+        ]
+        trans = [{"id": r["id"], "text": f"AI: {r['text']}"} for r in rows]
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {"content": {"parts": [{"text": json.dumps({"translations": trans})}]}}
+                ]
+            },
+        )
+
+    assert (
+        cli_main(
+            [
+                "translate",
+                str(game_root),
+                "--mode",
+                "ai",
+                "--provider",
+                "gemini",
+                "--register",
+                "formal",
+                "--db",
+                str(db_ai),
+            ],
+            transport=httpx.MockTransport(ai_handler),
+        )
+        == 0
+    )
+    default_profile = game_root / ".rpgmv_id" / "style_profile.yaml"
+    assert default_profile.is_file()
+    with TranslationCache(db_ai) as ai_cache:
+        job = ai_cache.get_latest_job_for_project(game_root, prefer_completed=True)
+        assert job is not None
+        assert "AIzaFakeSecretKey99999" not in job.config_json
+        assert json.loads(job.config_json)["register"] == "formal"

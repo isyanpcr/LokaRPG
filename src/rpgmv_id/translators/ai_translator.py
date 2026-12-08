@@ -327,6 +327,7 @@ class AITranslator:
         next_context_lines: int = 2,
         max_singleton_retries: int = 2,
         prompt_ver: str = "v1",
+        register: Literal["santai", "netral", "formal"] | None = None,
     ) -> None:
         self.config = config
         self.provider_name = config.provider
@@ -349,6 +350,7 @@ class AITranslator:
         self.next_context_lines = max(0, next_context_lines)
         self.max_singleton_retries = max(0, max_singleton_retries)
         self.prompt_ver = prompt_ver
+        self.register = register
 
     async def __aenter__(self) -> Self:
         return self
@@ -360,6 +362,11 @@ class AITranslator:
         """Close the owned AIClient instance."""
         if self._owns_client:
             await self._client.aclose()
+
+    @property
+    def effective_prompt_ver(self) -> str:
+        """Return prompt version tag including any explicit register override."""
+        return f"{self.prompt_ver}:{self.register}" if self.register else self.prompt_ver
 
     @staticmethod
     def _effective_speaker_id(item: TranslationItem) -> str:
@@ -373,7 +380,7 @@ class AITranslator:
             mode="ai_cerdas",
             provider=self.config.provider,
             model_id=self.config.model_id,
-            prompt_ver=self.prompt_ver,
+            prompt_ver=self.effective_prompt_ver,
             glossary_hash=glossary_h,
             pronoun_matrix_hash=pronoun_h,
             style_guide_hash=style_h,
@@ -468,6 +475,12 @@ class AITranslator:
             if self.style_profile
             else "Natural Indonesian RPG localization."
         )
+        if self.register == "santai":
+            tone_hint += " Default register when no override applies: santai (aku/kamu)."
+        elif self.register == "netral":
+            tone_hint += " Default register when no override applies: netral (aku/Anda)."
+        elif self.register == "formal":
+            tone_hint += " Default register when no override applies: formal (saya/Anda)."
 
         raw_texts = [p.state.normalized_body for p in prepared]
         active_glossary = (

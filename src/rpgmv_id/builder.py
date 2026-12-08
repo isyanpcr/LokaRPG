@@ -1,0 +1,832 @@
+"""Output patch ZIP builder, delta patcher, coverage report, Excel review, and MTool interop."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import tempfile
+import zipfile
+from collections import defaultdict, deque
+from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, get_args
+
+import openpyxl
+
+from rpgmv_id.cache import TranslationCache, assert_no_secrets, build_cache_key, hash_source_text
+from rpgmv_id.inspector import inspect_project, read_mv_json
+from rpgmv_id.layout import apply_layout
+from rpgmv_id.models import (
+    CacheEntry,
+    CoverageQuarantinedItem,
+    CoverageReport,
+    DeltaPatchEntry,
+    DeltaPatchFile,
+    LayoutPlan,
+    LayoutReport,
+    ParsedProject,
+    QAReport,
+    QuarantinedUnit,
+    RefusedSegment,
+    SystemTranslationReport,
+    TextUnit,
+    UnitBucket,
+)
+from rpgmv_id.parser import extract_project, inject_project
+from rpgmv_id.validator import validate_batch, validate_translation, verify_structure_invariant
+
+logger = logging.getLogger(__name__)
+_VALID_BUCKETS: frozenset[str] = frozenset(get_args(UnitBucket))
+
+
+def _coerce_bucket(raw: str) -> UnitBucket:
+    if raw in _VALID_BUCKETS:
+        return raw  # type: ignore[return-value]
+    return "DIALOGUE"
+
+
+class OutputBuildError(RuntimeError):
+    """Raised when structural validation fails prior to packaging output patches."""
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _verify_event_file_invariants(orig_path: Path, patched_path: Path, file_name: str) -> None:
+    orig = read_mv_json(orig_path)
+    patched = read_mv_json(patched_path)
+
+    cmd_pairs: list[tuple[str, list[Any], list[Any]]] = []
+    if file_name == "CommonEvents.json":
+        if isinstance(orig, list) and isinstance(patched, list):
+            if len(orig) != len(patched):
+                raise OutputBuildError(f"Array length changed in {file_name}")
+            for idx, (o_ev, p_ev) in enumerate(zip(orig, patched, strict=True)):
+                if (
+                    isinstance(o_ev, dict)
+                    and isinstance(p_ev, dict)
+                    and isinstance(o_ev.get("list"), list)
+                    and isinstance(p_ev.get("list"), list)
+                ):
+                    cmd_pairs.append((f"commonEvents[{idx}]", o_ev["list"], p_ev["list"]))
+    elif file_name == "Troops.json":
+        if isinstance(orig, list) and isinstance(patched, list):
+            if len(orig) != len(patched):
+                raise OutputBuildError(f"Array length changed in {file_name}")
+            for idx, (o_tr, p_tr) in enumerate(zip(orig, patched, strict=True)):
+                if (
+                    isinstance(o_tr, dict)
+                    and isinstance(p_tr, dict)
+                    and isinstance(o_tr.get("pages"), list)
+                    and isinstance(p_tr.get("pages"), list)
+                ):
+                    if len(o_tr["pages"]) != len(p_tr["pages"]):
+                        raise OutputBuildError(f"Page count changed in {file_name} troops[{idx}]")
+                    for p_idx, (o_pg, p_pg) in enumerate(
+                        zip(o_tr["pages"], p_tr["pages"], strict=True)
+                    ):
+                        if (
+                            isinstance(o_pg, dict)
+                            and isinstance(p_pg, dict)
+                            and isinstance(o_pg.get("list"), list)
+                            and isinstance(p_pg.get("list"), list)
+                        ):
+                            cmd_pairs.append(
+                                (f"troops[{idx}].pages[{p_idx}]", o_pg["list"], p_pg["list"])
+                            )
+    else:
+        if (
+            isinstance(orig, dict)
+            and isinstance(patched, dict)
+            and isinstance(orig.get("events"), list)
+            and isinstance(patched.get("events"), list)
+        ):
+            if len(orig["events"]) != len(patched["events"]):
+                raise OutputBuildError(f"Event array length changed in {file_name}")
+            for idx, (o_ev, p_ev) in enumerate(
+                zip(orig["events"], patched["events"], strict=True)
+            ):
+                if (
+                    isinstance(o_ev, dict)
+                    and isinstance(p_ev, dict)
+                    and isinstance(o_ev.get("pages"), list)
+                    and isinstance(p_ev.get("pages"), list)
+                ):
+                    if len(o_ev["pages"]) != len(p_ev["pages"]):
+                        raise OutputBuildError(f"Page count changed in {file_name} events[{idx}]")
+                    for p_idx, (o_pg, p_pg) in enumerate(
+                        zip(o_ev["pages"], p_ev["pages"], strict=True)
+                    ):
+                        if (
+                            isinstance(o_pg, dict)
+                            and isinstance(p_pg, dict)
+                            and isinstance(o_pg.get("list"), list)
+                            and isinstance(p_pg.get("list"), list)
+                        ):
+                            cmd_pairs.append(
+                                (f"events[{idx}].pages[{p_idx}]", o_pg["list"], p_pg["list"])
+                            )
+
+    for label, o_list, p_list in cmd_pairs:
+        res = verify_structure_invariant(o_list, p_list)
+        if not res.valid:
+            first = res.issues[0]
+            raise OutputBuildError(
+                f"Structure check failed in {file_name} ({label}): {first.code} - {first.message}"
+            )
+
+
+def _cara_pasang_text(game_title: str, rel_prefix: str) -> str:
+    title = game_title or "RPG Maker MV"
+    return (
+        f"CARA PASANG PATCH BAHASA INDONESIA - {title}\n"
+        f"{'=' * 56}\n\n"
+        f"1. PENTING: Lakukan BACKUP (cadangkan) folder '{rel_prefix}/' asli\n"
+        f"   di folder instalasi game Anda sebelum mengekstrak patch ini.\n"
+        f"2. Ekstrak seluruh isi file ZIP ini ke folder utama game\n"
+        f"   (folder yang sejajar dengan '{rel_prefix.split('/')[0]}/' atau file .exe game).\n"
+        f"3. Saat diminta konfirmasi menimpa (overwrite) file di '{rel_prefix}/',\n"
+        f"   pilih 'Yes to All' / 'Replace'.\n"
+        f"4. Jika ingin mengembalikan bahasa asli, hapus '{rel_prefix}/' yang sudah\n"
+        f"   ditimpa lalu kembalikan folder backup Anda.\n\n"
+        f"Catatan: Patch ini hanya memuat file JSON data yang berubah dan tidak\n"
+        f"menyertakan database terjemahan lokal ataupun kredensial API.\n"
+    )
+
+
+def build_patch_zip(
+    parsed: ParsedProject,
+    translations: Mapping[str, str],
+    output_zip_path: Path,
+    *,
+    layout_plan: LayoutPlan | None = None,
+    translate_system: bool = True,
+    system_dict_path: Path | None = None,
+    font_path_override: Path | None = None,
+    force_fallback_font: bool = False,
+) -> tuple[Path, dict[str, Any]]:
+    """Verify structure invariants and package a strict-allowlist `patch-id.zip`."""
+    plan = layout_plan or apply_layout(
+        parsed,
+        translations,
+        font_path_override=font_path_override,
+        force_fallback_font=force_fallback_font,
+    )
+    src_data_dir = parsed.profile.data_dir
+    rel_prefix = src_data_dir.relative_to(parsed.profile.project_root).as_posix()
+
+    with tempfile.TemporaryDirectory() as tmp_dir_str:
+        staging_dir = Path(tmp_dir_str)
+        sys_report = inject_project(
+            parsed,
+            plan.translations,
+            output_data_dir=staging_dir,
+            translate_system=translate_system,
+            system_dict_path=system_dict_path,
+            paginated_blocks=plan.paginated_blocks,
+        )
+
+        file_records: list[dict[str, Any]] = []
+        staged_payloads: list[tuple[str, bytes]] = []
+        for staged_file in sorted(staging_dir.glob("*.json")):
+            if not staged_file.is_file() or staged_file.name == "MapInfos.json":
+                continue
+            orig_file = src_data_dir / staged_file.name
+            if not orig_file.is_file():
+                continue
+            orig_bytes = orig_file.read_bytes()
+            patched_bytes = staged_file.read_bytes()
+            orig_sha = _sha256_bytes(orig_bytes)
+            patched_sha = _sha256_bytes(patched_bytes)
+            if orig_sha == patched_sha:
+                continue
+
+            if staged_file.name != "System.json":
+                _verify_event_file_invariants(orig_file, staged_file, staged_file.name)
+
+            archive_path = f"{rel_prefix}/{staged_file.name}"
+            staged_payloads.append((archive_path, patched_bytes))
+            file_records.append(
+                {
+                    "archive_path": archive_path,
+                    "file_name": staged_file.name,
+                    "orig_sha256": orig_sha,
+                    "patched_sha256": patched_sha,
+                    "bytes_size": len(patched_bytes),
+                }
+            )
+
+    manifest: dict[str, Any] = {
+        "schema_version": 1,
+        "engine": "RPG Maker MV",
+        "game_title": parsed.profile.game_title,
+        "data_prefix": rel_prefix,
+        "created_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "active_plugins": list(parsed.profile.plugins.active_plugins),
+        "system_report": sys_report.model_dump(mode="json") if sys_report else None,
+        "files": file_records,
+    }
+    assert_no_secrets(manifest, field_path="manifest")
+
+    out_path = output_zip_path.resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_bytes = json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")
+    cara_bytes = _cara_pasang_text(parsed.profile.game_title, rel_prefix).encode("utf-8")
+
+    with tempfile.NamedTemporaryFile(
+        dir=out_path.parent,
+        prefix=".patch-id-",
+        suffix=".zip.tmp",
+        delete=False,
+    ) as tmp_f:
+        tmp_zip_path = Path(tmp_f.name)
+    try:
+        with zipfile.ZipFile(tmp_zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for archive_path, payload_bytes in staged_payloads:
+                zf.writestr(archive_path, payload_bytes)
+            zf.writestr("manifest.json", manifest_bytes)
+            zf.writestr("CARA_PASANG.txt", cara_bytes)
+        os.replace(tmp_zip_path, out_path)
+    finally:
+        if tmp_zip_path.exists():
+            tmp_zip_path.unlink(missing_ok=True)
+
+    return out_path, manifest
+
+
+def export_delta_patch(
+    parsed: ParsedProject,
+    translations: Mapping[str, str],
+    output_path: Path,
+) -> DeltaPatchFile:
+    """Export portable community `patch-delta.json` containing hashes and translations only."""
+    entries: list[DeltaPatchEntry] = []
+    for unit in parsed.units:
+        if unit.protected_logic or unit.unsupported or unit.unit_id not in translations:
+            continue
+        entries.append(
+            DeltaPatchEntry(
+                file_name=unit.file_name,
+                unit_id=unit.unit_id,
+                location=unit.location,
+                source_hash=hash_source_text(unit.source_text),
+                translation=translations[unit.unit_id],
+                bucket=unit.bucket,
+                speaker=unit.speaker,
+            )
+        )
+
+    delta = DeltaPatchFile(
+        schema_version=1,
+        game_title=parsed.profile.game_title,
+        entries=tuple(entries),
+    )
+    out = output_path.resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(
+        json.dumps(delta.model_dump(mode="json"), ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    return delta
+
+
+def _pop_matching_delta_entry(
+    queue: deque[DeltaPatchEntry] | None,
+    unit: TextUnit,
+) -> DeltaPatchEntry | None:
+    if not queue:
+        return None
+    for idx, entry in enumerate(queue):
+        bucket_ok = not entry.bucket or entry.bucket == unit.bucket
+        speaker_ok = not entry.speaker or entry.speaker == unit.speaker
+        if bucket_ok and speaker_ok:
+            del queue[idx]
+            return entry
+    for idx, entry in enumerate(queue):
+        if not entry.bucket or entry.bucket == unit.bucket:
+            del queue[idx]
+            return entry
+    return None
+
+
+def apply_delta_patch(
+    game_root: Path,
+    delta_path: Path,
+    output_zip_path: Path,
+    *,
+    font_path_override: Path | None = None,
+    force_fallback_font: bool = False,
+) -> tuple[Path, dict[str, Any], int]:
+    """Re-apply `patch-delta.json` to a target game dir with source_hash shift fallback."""
+    profile = inspect_project(game_root)
+    parsed = extract_project(profile)
+    delta = DeltaPatchFile.model_validate_json(delta_path.read_text(encoding="utf-8"))
+
+    exact_map: dict[tuple[str, str, str], DeltaPatchEntry] = {}
+    file_hash_queues: dict[tuple[str, str], deque[DeltaPatchEntry]] = defaultdict(deque)
+    global_hash_queues: dict[str, deque[DeltaPatchEntry]] = defaultdict(deque)
+
+    for entry in delta.entries:
+        exact_map[(entry.file_name, entry.unit_id, entry.source_hash)] = entry
+        file_hash_queues[(entry.file_name, entry.source_hash)].append(entry)
+        global_hash_queues[entry.source_hash].append(entry)
+
+    matched_translations: dict[str, str] = {}
+    matched_units: set[str] = set()
+
+    # Pass 1: exact (file_name, unit_id, source_hash) matches.
+    for unit in parsed.units:
+        if unit.protected_logic or unit.unsupported:
+            continue
+        src_hash = hash_source_text(unit.source_text)
+        exact_hit = exact_map.get((unit.file_name, unit.unit_id, src_hash))
+        if exact_hit is not None:
+            matched_translations[unit.unit_id] = exact_hit.translation
+            matched_units.add(unit.unit_id)
+            q_file = file_hash_queues[(unit.file_name, src_hash)]
+            if exact_hit in q_file:
+                q_file.remove(exact_hit)
+            q_global = global_hash_queues[src_hash]
+            if exact_hit in q_global:
+                q_global.remove(exact_hit)
+
+    # Pass 2: same-file (file_name, source_hash) fallback when event indices shifted.
+    for unit in parsed.units:
+        if unit.protected_logic or unit.unsupported or unit.unit_id in matched_units:
+            continue
+        src_hash = hash_source_text(unit.source_text)
+        chosen = _pop_matching_delta_entry(file_hash_queues.get((unit.file_name, src_hash)), unit)
+        if chosen is not None:
+            matched_translations[unit.unit_id] = chosen.translation
+            matched_units.add(unit.unit_id)
+            q_global = global_hash_queues[src_hash]
+            if chosen in q_global:
+                q_global.remove(chosen)
+
+    # Pass 3: global source_hash fallback across refactored files.
+    for unit in parsed.units:
+        if unit.protected_logic or unit.unsupported or unit.unit_id in matched_units:
+            continue
+        src_hash = hash_source_text(unit.source_text)
+        chosen = _pop_matching_delta_entry(global_hash_queues.get(src_hash), unit)
+        if chosen is not None:
+            matched_translations[unit.unit_id] = chosen.translation
+            matched_units.add(unit.unit_id)
+
+    val_report = validate_batch(parsed, matched_translations)
+    if val_report.quarantined_units:
+        logger.warning(
+            "Quarantined %d invalid delta entry(s) before patch packaging",
+            len(val_report.quarantined_units),
+        )
+    valid_translations = val_report.accepted_translations
+
+    plan = apply_layout(
+        parsed,
+        valid_translations,
+        font_path_override=font_path_override,
+        force_fallback_font=force_fallback_font,
+    )
+    zip_path, manifest = build_patch_zip(
+        parsed,
+        valid_translations,
+        output_zip_path,
+        layout_plan=plan,
+    )
+    return zip_path, manifest, len(valid_translations)
+
+
+def build_coverage_report(
+    parsed: ParsedProject,
+    translations: Mapping[str, str],
+    *,
+    qa_report: QAReport | None = None,
+    quarantined_items: Sequence[QuarantinedUnit | RefusedSegment | CoverageQuarantinedItem] = (),
+    system_report: SystemTranslationReport | None = None,
+    layout_report: LayoutReport | None = None,
+) -> CoverageReport:
+    """Summarize translation coverage, quarantine/refusal details, QA, and untouched logic."""
+    eligible_units = [u for u in parsed.units if not u.protected_logic and not u.unsupported]
+    units_by_id = {u.unit_id: u for u in eligible_units}
+
+    quarantined_list: list[CoverageQuarantinedItem] = []
+    quarantined_ids: set[str] = set()
+    for item in quarantined_items:
+        if isinstance(item, CoverageQuarantinedItem):
+            cov_item = item
+        elif isinstance(item, RefusedSegment):
+            cov_item = CoverageQuarantinedItem(
+                unit_id=item.unit_id,
+                file_name=item.file_name,
+                location=units_by_id[item.unit_id].location
+                if item.unit_id in units_by_id
+                else "",
+                reason=f"{item.reason}: {item.detail}".strip(": "),
+            )
+        else:
+            unit_obj = units_by_id.get(item.unit_id)
+            cov_item = CoverageQuarantinedItem(
+                unit_id=item.unit_id,
+                file_name=item.file_name,
+                location=unit_obj.location if unit_obj else "",
+                reason="; ".join(f"{iss.code}" for iss in item.issues) or "quarantined",
+            )
+        quarantined_list.append(cov_item)
+        quarantined_ids.add(cov_item.unit_id)
+
+    translated_count = sum(
+        1 for u in eligible_units if u.unit_id in translations and u.unit_id not in quarantined_ids
+    )
+    total = len(eligible_units)
+    pct = round((translated_count / total) * 100.0, 2) if total > 0 else 0.0
+
+    return CoverageReport(
+        game_title=parsed.profile.game_title,
+        total_units=total,
+        translated_units=translated_count,
+        translated_percent=pct,
+        quarantined_count=len(quarantined_list),
+        quarantined_items=tuple(quarantined_list),
+        qa_flagged_count=qa_report.total_flagged if qa_report else 0,
+        qa_flag_counts=dict(qa_report.flag_counts) if qa_report else {},
+        system_report=system_report,
+        layout_report=layout_report,
+        mapinfos_untouched=True,
+        untouched_logic_counts=dict(parsed.logic_scan.untouched_english_like_counts),
+        untouched_logic_total=parsed.logic_scan.untouched_english_like_total,
+    )
+
+
+def _write_str_cell(ws: Any, row: int, col: int, value: str) -> None:
+    cell = ws.cell(row=row, column=col)
+    cell.value = value
+    cell.data_type = "s"
+    cell.number_format = "@"
+
+
+_XLSX_HEADERS: tuple[str, ...] = (
+    "unit_id",
+    "file_name",
+    "location",
+    "bucket",
+    "speaker",
+    "source_en",
+    "translation_id",
+    "qa_flags",
+    "status",
+)
+
+
+def export_review_xlsx(
+    parsed: ParsedProject,
+    translations: Mapping[str, str],
+    output_path: Path,
+    *,
+    qa_report: QAReport | None = None,
+    quarantined_unit_ids: Sequence[str] | set[str] | frozenset[str] = (),
+) -> Path:
+    """Export formula-safe `.xlsx` review sheet sorted with quarantined and flagged rows first."""
+    q_set = set(quarantined_unit_ids)
+    eligible = [u for u in parsed.units if not u.protected_logic and not u.unsupported]
+
+    indexed_rows: list[tuple[tuple[int, int], tuple[str, ...]]] = []
+    for idx, unit in enumerate(eligible):
+        flags = qa_report.unit_flags.get(unit.unit_id, ()) if qa_report else ()
+        is_q = unit.unit_id in q_set
+        has_flags = bool(flags)
+        if is_q:
+            priority = 0
+            status = "quarantined"
+        elif has_flags:
+            priority = 1
+            status = "flagged"
+        elif unit.unit_id in translations:
+            priority = 2
+            status = "translated"
+        else:
+            priority = 3
+            status = "pending"
+
+        row_vals = (
+            unit.unit_id,
+            unit.file_name,
+            unit.location,
+            unit.bucket,
+            unit.speaker,
+            unit.source_text,
+            translations.get(unit.unit_id, ""),
+            ",".join(flags),
+            status,
+        )
+        indexed_rows.append(((priority, idx), row_vals))
+
+    indexed_rows.sort(key=lambda pair: pair[0])
+
+    wb = openpyxl.Workbook()
+    try:
+        ws = wb.active
+        assert ws is not None
+        ws.title = "Review"
+
+        for col_idx, header in enumerate(_XLSX_HEADERS, start=1):
+            _write_str_cell(ws, 1, col_idx, header)
+
+        for r_idx, (_, vals) in enumerate(indexed_rows, start=2):
+            for col_idx, val in enumerate(vals, start=1):
+                _write_str_cell(ws, r_idx, col_idx, val)
+
+        out = output_path.resolve()
+        out.parent.mkdir(parents=True, exist_ok=True)
+        wb.save(out)
+        return out
+    finally:
+        wb.close()
+
+
+def _should_skip_existing_import(
+    dst_str: str,
+    *,
+    src_hash: str,
+    bucket_str: str,
+    manual_key: str,
+    job_key: str | None,
+    existing_entries: Mapping[str, CacheEntry],
+    human_tm: Mapping[tuple[str, str], CacheEntry],
+    non_human_texts: Mapping[tuple[str, str], set[str]],
+) -> bool:
+    existing_manual = existing_entries.get(manual_key)
+    if existing_manual is not None:
+        return existing_manual.translated_text == dst_str
+    tm_hit = human_tm.get((src_hash, bucket_str))
+    if tm_hit is not None and tm_hit.translated_text == dst_str:
+        return True
+    existing_job = existing_entries.get(job_key) if job_key else None
+    if existing_job is not None and existing_job.translated_text == dst_str:
+        return True
+    return dst_str in non_human_texts.get((src_hash, bucket_str), set())
+
+
+def import_review_xlsx(
+    xlsx_path: Path,
+    cache: TranslationCache,
+    *,
+    parsed: ParsedProject | None = None,
+    allow_overwrite_human: bool = True,
+) -> int:
+    """Import human translations from `.xlsx` into SQLite cache as `human_edit`."""
+    wb = openpyxl.load_workbook(xlsx_path, data_only=False)
+    try:
+        ws = wb.active
+        if ws is None:
+            return 0
+
+        rows_iter = ws.iter_rows(values_only=True)
+        header_row = next(rows_iter, None)
+        if header_row is None:
+            return 0
+        col_map = {
+            str(name).strip(): idx
+            for idx, name in enumerate(header_row)
+            if name is not None
+        }
+        required = ("unit_id", "bucket", "speaker", "source_en", "translation_id")
+        if any(req not in col_map for req in required):
+            raise ValueError(f"Missing required XLSX columns in {xlsx_path}")
+
+        prog_map = {}
+        if parsed is not None:
+            latest_job = cache.get_latest_job_for_project(
+                parsed.profile.project_root,
+                prefer_completed=True,
+            )
+            if latest_job is not None:
+                prog_map = cache.get_unit_progress_map(latest_job.job_id)
+
+        candidates: list[tuple[str, str, str, str, str, str, str | None]] = []
+        lookup_keys: list[str] = []
+        for row in rows_iter:
+            uid = row[col_map["unit_id"]]
+            bucket = row[col_map["bucket"]]
+            speaker = row[col_map["speaker"]]
+            src_en = row[col_map["source_en"]]
+            dst_id = row[col_map["translation_id"]]
+
+            if not uid or not src_en or dst_id is None:
+                continue
+            dst_str = str(dst_id)
+            if not dst_str.strip():
+                continue
+
+            uid_str = str(uid)
+            bucket_str = str(bucket or "DIALOGUE")
+            speaker_str = str(speaker or "NARRATOR")
+            src_str = str(src_en)
+
+            validation = validate_translation(
+                src_str,
+                dst_str,
+                bucket=_coerce_bucket(bucket_str),
+            )
+            if not validation.valid:
+                logger.warning(
+                    "Skipping invalid XLSX row for %s: %s",
+                    uid_str,
+                    "; ".join(iss.code for iss in validation.issues),
+                )
+                continue
+
+            manual_key = build_cache_key(
+                mode="human",
+                provider="manual",
+                model_id="xlsx",
+                prompt_ver="v1",
+                glossary_hash="none",
+                pronoun_matrix_hash="none",
+                style_guide_hash="none",
+                speaker_id=speaker_str,
+                context_bucket=bucket_str,
+                normalized_source=src_str,
+            )
+            job_key = (
+                prog_map[uid_str].cache_key
+                if uid_str in prog_map and prog_map[uid_str].cache_key
+                else None
+            )
+            lookup_keys.append(manual_key)
+            if job_key is not None and job_key != manual_key:
+                lookup_keys.append(job_key)
+            candidates.append(
+                (uid_str, bucket_str, speaker_str, src_str, dst_str, manual_key, job_key)
+            )
+    finally:
+        wb.close()
+
+    if not candidates:
+        return 0
+
+    existing_entries = cache.get_translations_batch(lookup_keys)
+    human_tm = cache.get_human_edits_by_source_and_bucket()
+    non_human_texts = cache.get_non_human_texts_by_source_and_bucket()
+
+    to_upsert: list[CacheEntry] = []
+    imported_units = 0
+    for _uid, bucket_str, speaker_str, src_str, dst_str, manual_key, job_key in candidates:
+        src_hash = hash_source_text(src_str)
+        if _should_skip_existing_import(
+            dst_str,
+            src_hash=src_hash,
+            bucket_str=bucket_str,
+            manual_key=manual_key,
+            job_key=job_key,
+            existing_entries=existing_entries,
+            human_tm=human_tm,
+            non_human_texts=non_human_texts,
+        ):
+            continue
+
+        keys_to_write = [manual_key]
+        if job_key is not None and job_key not in keys_to_write:
+            keys_to_write.append(job_key)
+
+        for key in keys_to_write:
+            to_upsert.append(
+                CacheEntry(
+                    cache_key=key,
+                    source_hash=src_hash,
+                    context_bucket=bucket_str,
+                    speaker_id=speaker_str,
+                    mode="human",
+                    provider="manual",
+                    model_id="xlsx",
+                    source_text=src_str,
+                    translated_text=dst_str,
+                    origin="human_edit",
+                )
+            )
+        imported_units += 1
+
+    if to_upsert:
+        cache.upsert_translations(to_upsert, allow_overwrite_human=allow_overwrite_human)
+    return imported_units
+
+
+def export_mtool_json(
+    parsed: ParsedProject,
+    translations: Mapping[str, str],
+    output_path: Path,
+) -> Path:
+    """Export flat MTool `ManualTransFile.json` (`source_text -> translated_text`)."""
+    flat: dict[str, str] = {}
+    for unit in parsed.units:
+        if unit.protected_logic or unit.unsupported or unit.unit_id not in translations:
+            continue
+        flat[unit.source_text] = translations[unit.unit_id]
+
+    out = output_path.resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(flat, ensure_ascii=False, indent=2), encoding="utf-8")
+    return out
+
+
+def import_mtool_json(
+    mtool_path: Path,
+    parsed: ParsedProject,
+    cache: TranslationCache | None = None,
+    *,
+    allow_overwrite_human: bool = True,
+) -> dict[str, str]:
+    """Import MTool flat key-value JSON back into `unit_id -> translation` mapping."""
+    raw = json.loads(mtool_path.read_text(encoding="utf-8-sig"))
+    if not isinstance(raw, dict):
+        raise TypeError(f"Expected JSON object in MTool file: {mtool_path}")
+
+    mapped: dict[str, str] = {}
+    candidates: list[tuple[TextUnit, str, str, str | None]] = []
+    prog_map = {}
+    lookup_keys: list[str] = []
+    if cache is not None:
+        latest_job = cache.get_latest_job_for_project(
+            parsed.profile.project_root,
+            prefer_completed=True,
+        )
+        if latest_job is not None:
+            prog_map = cache.get_unit_progress_map(latest_job.job_id)
+
+    for unit in parsed.units:
+        if unit.protected_logic or unit.unsupported:
+            continue
+        val = raw.get(unit.source_text)
+        if not isinstance(val, str) or not val.strip():
+            continue
+        validation = validate_translation(unit.source_text, val, bucket=unit.bucket)
+        if not validation.valid:
+            logger.warning(
+                "Skipping invalid MTool entry for %s: %s",
+                unit.unit_id,
+                "; ".join(iss.code for iss in validation.issues),
+            )
+            continue
+        mapped[unit.unit_id] = val
+        if cache is not None:
+            mtool_key = build_cache_key(
+                mode="human",
+                provider="manual",
+                model_id="mtool",
+                prompt_ver="v1",
+                glossary_hash="none",
+                pronoun_matrix_hash="none",
+                style_guide_hash="none",
+                speaker_id=unit.speaker,
+                context_bucket=unit.bucket,
+                normalized_source=unit.source_text,
+            )
+            prog = prog_map.get(unit.unit_id)
+            job_key = prog.cache_key if prog is not None and prog.cache_key else None
+            lookup_keys.append(mtool_key)
+            if job_key is not None and job_key != mtool_key:
+                lookup_keys.append(job_key)
+            candidates.append((unit, val, mtool_key, job_key))
+
+    if cache is not None and candidates:
+        existing_entries = cache.get_translations_batch(lookup_keys)
+        human_tm = cache.get_human_edits_by_source_and_bucket()
+        non_human_texts = cache.get_non_human_texts_by_source_and_bucket()
+        entries: list[CacheEntry] = []
+        for unit, val, mtool_key, job_key in candidates:
+            src_hash = hash_source_text(unit.source_text)
+            if _should_skip_existing_import(
+                val,
+                src_hash=src_hash,
+                bucket_str=unit.bucket,
+                manual_key=mtool_key,
+                job_key=job_key,
+                existing_entries=existing_entries,
+                human_tm=human_tm,
+                non_human_texts=non_human_texts,
+            ):
+                continue
+            keys_to_write = [mtool_key]
+            if job_key is not None and job_key not in keys_to_write:
+                keys_to_write.append(job_key)
+            for key in keys_to_write:
+                entries.append(
+                    CacheEntry(
+                        cache_key=key,
+                        source_hash=src_hash,
+                        context_bucket=unit.bucket,
+                        speaker_id=unit.speaker,
+                        mode="human",
+                        provider="manual",
+                        model_id="mtool",
+                        source_text=unit.source_text,
+                        translated_text=val,
+                        origin="human_edit",
+                    )
+                )
+        if entries:
+            cache.upsert_translations(entries, allow_overwrite_human=allow_overwrite_human)
+    return mapped

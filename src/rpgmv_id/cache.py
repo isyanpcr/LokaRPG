@@ -878,3 +878,65 @@ class TranslationCache:
         self._run_write_tx(
             lambda conn: conn.execute("DELETE FROM jobs WHERE job_id = ?;", (job_id,))
         )
+
+    def get_latest_job_for_project(
+        self,
+        project_root: str | Path,
+        *,
+        prefer_completed: bool = False,
+    ) -> JobRecord | None:
+        """Fetch the most recently updated translation job for a project root."""
+        resolved = str(Path(project_root).resolve())
+        order_clause = (
+            "CASE WHEN status = 'completed' THEN 0 ELSE 1 END, updated_at DESC, rowid DESC"
+            if prefer_completed
+            else "updated_at DESC, rowid DESC"
+        )
+        with self._lock:
+            row = self._conn.execute(
+                f"""
+                SELECT * FROM jobs
+                WHERE project_root = ? OR project_root = ?
+                ORDER BY {order_clause}
+                LIMIT 1;
+                """,
+                (resolved, str(project_root)),
+            ).fetchone()
+            return _row_to_job_record(row) if row is not None else None
+
+    def get_unit_progress_map(self, job_id: str) -> dict[str, UnitProgressRecord]:
+        """Return `{unit_id: UnitProgressRecord}` for a job."""
+        return {rec.unit_id: rec for rec in self.list_job_progress(job_id)}
+
+    def get_human_edits_by_source_and_bucket(self) -> dict[tuple[str, str], CacheEntry]:
+        """Return latest human_edit CacheEntry per `(source_hash, context_bucket)`."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM translations
+                WHERE origin = 'human_edit'
+                ORDER BY updated_at ASC, rowid ASC;
+                """
+            ).fetchall()
+        out: dict[tuple[str, str], CacheEntry] = {}
+        for row in rows:
+            entry = _row_to_cache_entry(row)
+            out[(entry.source_hash, entry.context_bucket)] = entry
+        return out
+
+    def get_non_human_texts_by_source_and_bucket(self) -> dict[tuple[str, str], set[str]]:
+        """Return existing non-human translated strings indexed by `(source_hash, bucket)`."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT source_hash, context_bucket, translated_text
+                FROM translations
+                WHERE origin != 'human_edit';
+                """
+            ).fetchall()
+        out: dict[tuple[str, str], set[str]] = {}
+        for row in rows:
+            out.setdefault((row["source_hash"], row["context_bucket"]), set()).add(
+                row["translated_text"]
+            )
+        return out

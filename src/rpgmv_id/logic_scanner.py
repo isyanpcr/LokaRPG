@@ -287,6 +287,42 @@ def _scan_command_list(
             idx = end
             continue
 
+        if code == 356:
+            cmd_str = params[0] if params and isinstance(params[0], str) else ""
+            quoted_args = extract_js_string_literals(cmd_str)
+            if quoted_args:
+                for lit in quoted_args:
+                    _record_literal(
+                        lit,
+                        file_name,
+                        "plugin_command",
+                        f"{prefix_loc}.list[{idx}]",
+                        protected,
+                        hits,
+                        counts,
+                    )
+            elif _is_english_like(cmd_str):
+                counts["plugin_command"] = counts.get("plugin_command", 0) + 1
+            idx += 1
+            continue
+
+        if code == 108:
+            c_lines = [params[0]] if params and isinstance(params[0], str) else []
+            end = idx + 1
+            while end < length:
+                nxt = cmd_list[end]
+                if not isinstance(nxt, dict) or nxt.get("code") != 408:
+                    break
+                nxt_params = nxt.get("parameters")
+                if isinstance(nxt_params, list) and nxt_params and isinstance(nxt_params[0], str):
+                    c_lines.append(nxt_params[0])
+                end += 1
+            comment_text = "\n".join(c_lines).strip()
+            if _is_english_like(comment_text):
+                counts["comment"] = counts.get("comment", 0) + 1
+            idx = end
+            continue
+
         idx += 1
 
 
@@ -469,6 +505,21 @@ def scan_project_logic(profile: ProjectProfile) -> LogicScanReport:
                 hits,
                 counts,
             )
+
+    plugins_dir = profile.app_root / "js" / "plugins"
+    if plugins_dir.is_dir():
+        resolved_plugins_dir = plugins_dir.resolve()
+        for plugin_name in profile.plugins.active_plugins:
+            plugin_js = (plugins_dir / f"{plugin_name}.js").resolve()
+            if not plugin_js.is_relative_to(resolved_plugins_dir) or not plugin_js.is_file():
+                continue
+            try:
+                js_text = plugin_js.read_bytes().decode("utf-8-sig", errors="strict")
+            except UnicodeDecodeError:
+                continue
+            for lit in extract_js_string_literals(js_text):
+                if _is_english_like(lit):
+                    counts["plugin_script"] = counts.get("plugin_script", 0) + 1
 
     return LogicScanReport(
         protected_literals=frozenset(protected),

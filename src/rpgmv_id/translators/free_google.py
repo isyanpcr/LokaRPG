@@ -520,6 +520,7 @@ class FreeGoogleTranslator:
             "quarantined": 0,
         }
         results_by_unit: dict[str, TranslatedItemResult] = {}
+        short_phrase_items: list[TranslationItem] = []
         dedup_groups: dict[tuple[str, str, str, tuple[str, ...]], list[TranslationItem]] = {}
         states_by_unit: dict[str, NormalizationState] = {}
 
@@ -566,6 +567,7 @@ class FreeGoogleTranslator:
                 restored = restore_normalization(static_hit, state)
                 final_static = self._finalize_candidate(item, restored)
                 stats["short_phrase_hits"] += 1
+                short_phrase_items.append(item)
                 results_by_unit[item.unit_id] = TranslatedItemResult(
                     unit_id=item.unit_id,
                     source_text=item.source_text,
@@ -711,6 +713,24 @@ class FreeGoogleTranslator:
                     )
 
         new_cache_entries: list[CacheEntry] = []
+        for sp_item in short_phrase_items:
+            if self.cache is not None:
+                sp_res = results_by_unit[sp_item.unit_id]
+                new_cache_entries.append(
+                    CacheEntry(
+                        cache_key=self._build_key(sp_item, "free_html"),
+                        source_hash=hash_source_text(sp_item.source_text),
+                        context_bucket=sp_item.bucket,
+                        speaker_id=sp_item.speaker,
+                        mode="free_html",
+                        provider=self.provider_name,
+                        model_id=self.model_id,
+                        source_text=sp_item.source_text,
+                        translated_text=sp_res.translated_text,
+                        origin="draft_mt",
+                        qa_flags=sp_res.qa_flags,
+                    )
+                )
         for group in dedup_groups.values():
             for member in group:
                 member_res = results_by_unit[member.unit_id]

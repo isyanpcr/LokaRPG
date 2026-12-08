@@ -95,7 +95,15 @@ class ProjectProfile(BaseModel):
     data_files: tuple[str, ...] = ()
 
 
-LogicSourceKind = Literal["conditional_branch", "script_call", "note", "plugin_param"]
+LogicSourceKind = Literal[
+    "conditional_branch",
+    "script_call",
+    "plugin_command",
+    "comment",
+    "note",
+    "plugin_param",
+    "plugin_script",
+]
 UnitBucket = Literal["DIALOGUE", "CHOICE", "SCROLL", "UI_MENU", "BATTLE_LOG"]
 ContainerKind = Literal["map_display_name", "map_event", "common_event", "troop_page"]
 ShieldMode = Literal["free_html", "free_plain", "ai"]
@@ -696,3 +704,93 @@ class LayoutPlan(BaseModel):
     translations: dict[str, str] = Field(default_factory=dict)
     paginated_blocks: dict[str, tuple[tuple[str, ...], ...]] = Field(default_factory=dict)
     report: LayoutReport
+
+
+QAFlagCode = Literal[
+    "qa_untranslated_exact",
+    "qa_high_english_overlap",
+    "qa_still_english",
+    "qa_length_ratio",
+    "qa_empty_translation",
+    "qa_lost_number",
+    "qa_punctuation_drift",
+    "qa_glossary_mismatch",
+    "qa_repetition",
+]
+
+
+class QAIssue(BaseModel):
+    """Single non-LLM linguistic QA finding attached to a translated unit."""
+
+    model_config = ConfigDict(frozen=True)
+
+    unit_id: str
+    code: QAFlagCode
+    detail: str
+
+
+class QAReport(BaseModel):
+    """Aggregated linguistic QA flags and counts across a project."""
+
+    model_config = ConfigDict(frozen=True)
+
+    unit_flags: dict[str, tuple[QAFlagCode, ...]] = Field(default_factory=dict)
+    issues: tuple[QAIssue, ...] = ()
+    total_checked: int = 0
+    total_flagged: int = 0
+    flag_counts: dict[str, int] = Field(default_factory=dict)
+
+
+class DeltaPatchEntry(BaseModel):
+    """Single copyright-safe translation delta entry keyed by unit and source_hash."""
+
+    model_config = ConfigDict(frozen=True)
+
+    file_name: str
+    unit_id: str
+    location: str
+    source_hash: str
+    translation: str
+    bucket: str = ""
+    speaker: str = ""
+
+
+class DeltaPatchFile(BaseModel):
+    """Portable community delta patch JSON structure (no original copyrighted assets)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    schema_version: int = 1
+    game_title: str = ""
+    entries: tuple[DeltaPatchEntry, ...] = ()
+
+
+class CoverageQuarantinedItem(BaseModel):
+    """Quarantined, refused, or fallback item recorded in a coverage report."""
+
+    model_config = ConfigDict(frozen=True)
+
+    unit_id: str
+    file_name: str = ""
+    location: str = ""
+    reason: str
+
+
+class CoverageReport(BaseModel):
+    """End-to-end coverage, quarantine, QA, and untouched-logic summary."""
+
+    model_config = ConfigDict(frozen=True)
+
+    game_title: str = ""
+    total_units: int = 0
+    translated_units: int = 0
+    translated_percent: float = 0.0
+    quarantined_count: int = 0
+    quarantined_items: tuple[CoverageQuarantinedItem, ...] = ()
+    qa_flagged_count: int = 0
+    qa_flag_counts: dict[str, int] = Field(default_factory=dict)
+    system_report: SystemTranslationReport | None = None
+    layout_report: LayoutReport | None = None
+    mapinfos_untouched: bool = True
+    untouched_logic_counts: dict[str, int] = Field(default_factory=dict)
+    untouched_logic_total: int = 0
