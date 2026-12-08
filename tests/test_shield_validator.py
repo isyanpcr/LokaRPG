@@ -382,3 +382,44 @@ def test_stutter_across_pause_escapes_double_stutters_all_caps_terms_and_literal
     assert lit_state.normalized_body == r"Power\\^"
     assert validate_translation(r"Power\\^ Now!\^", r"Daya\\^ Sekarang!\^").valid is True
 
+
+def test_yanfly_namebox_protection_and_free_html_void_spacing() -> None:
+    """Protect Yanfly nameboxes intact and restore lost spaces around unshielded void tags."""
+    src = (
+        r"\n<Raka>Halt, \N[1]! Are you carrying the \C[2]Red Potion\C[0] "
+        r"that \N[2] asked for?"
+    )
+    payload = shield_text(src, mode="free_html")
+    assert payload.normalization.leading_namebox == r"\n<Raka>"
+    assert "Raka" not in payload.masked_text
+
+    # Simulate Google dropping whitespace around <x id="..."/> void tags.
+    n1_id = next(k for k, v in payload.inline_map.items() if v == r"\N[1]")
+    c2_id = next(iter(payload.pair_map))
+    n2_id = next(k for k, v in payload.inline_map.items() if v == r"\N[2]")
+    gt_html = (
+        f'Berhenti,<x id="{n1_id}"/>! Apakah kamu membawa'
+        f'<b id="{c2_id}">Ramuan Merah</b>itu<x id="{n2_id}"/>diminta?'
+    )
+    restored = unshield_text(gt_html, payload)
+    assert restored == (
+        r"\n<Raka>Berhenti, \N[1]! Apakah kamu membawa \C[2]Ramuan Merah\C[0] "
+        r"itu \N[2] diminta?"
+    )
+    assert validate_translation(src, restored).valid is True
+
+    # Mid-line / alternate Yanfly nameboxes stay shielded in free_html and required by validator.
+    mid_src = r"\nc<Lina>Look! \nr<Alden>Watch out!"
+    mid_payload = shield_text(mid_src, mode="free_html")
+    assert "Lina" not in mid_payload.masked_text
+    assert "Alden" not in mid_payload.masked_text
+    assert unshield_text(mid_payload.masked_text, mid_payload) == mid_src
+    assert validate_translation(src, r"Berhenti, \N[1]!").valid is False
+
+    # Tight source escapes without space (\I[102]Moonlit) must stay tight after unshielding.
+    tight_src = r"Equip \I[102]Moonlit Blade!"
+    tight_payload = shield_text(tight_src, mode="free_html")
+    icon_id = next(k for k, v in tight_payload.inline_map.items() if v == r"\I[102]")
+    tight_restored = unshield_text(f'Pasang<x id="{icon_id}"/>Moonlit Blade!', tight_payload)
+    assert tight_restored == r"Pasang \I[102]Moonlit Blade!"
+

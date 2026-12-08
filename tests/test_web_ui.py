@@ -71,7 +71,7 @@ async def test_web_ui_html_csp_static_assets_and_zero_external_cdns() -> None:
         assert "<title>LokaRPG</title>" in html
         assert "<h1>LokaRPG</h1>" in html
         assert "Lokalisasi RPG Maker MV (EN &rarr; ID)" in html
-        assert '<span class="version-label">v0.2.0</span>' in html
+        assert '<span class="version-label">v0.2.1</span>' in html
         assert f'<script nonce="{nonce}">window.__LOCAL_TOKEN__ = "ui-tok-123";</script>' in html
         assert "/static/styles.css" in html
         assert "/static/app.js" in html
@@ -223,7 +223,7 @@ async def test_web_api_estimate_scan_breakdown_telemetry_and_summary(tmp_path: P
 
 
 def test_run_bat_packaging_version_and_indonesian_readme() -> None:
-    assert rpgmv_id.__version__ == "0.2.0"
+    assert rpgmv_id.__version__ == "0.2.1"
     with pytest.raises(TypeError):
         GameStyleProfile.from_yaml("- item\n")
 
@@ -237,7 +237,7 @@ def test_run_bat_packaging_version_and_indonesian_readme() -> None:
         assert "rpgmv_id" in res_path.parts
 
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "0.2.0"
+    assert pyproject["project"]["version"] == "0.2.1"
     scripts = pyproject["project"]["scripts"]
     assert scripts["lokarpg"] == "rpgmv_id.cli:main"
     assert scripts["mv-id"] == "rpgmv_id.cli:main"

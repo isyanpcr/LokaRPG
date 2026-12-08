@@ -80,6 +80,8 @@ possessive_clitics:
     - hadiah
     - kota
     - desa
+    - HP
+    - ponsel
 
 casual_dialogue_rules:
   - pattern: "sehingga"

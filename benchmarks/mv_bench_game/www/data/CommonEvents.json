@@ -1,0 +1,168 @@
+[
+  null,
+  {
+    "id": 1,
+    "name": "bench_bm_010",
+    "list": [
+      {
+        "code": 101,
+        "indent": 0,
+        "parameters": [
+          "Actor1",
+          0,
+          0,
+          2
+        ]
+      },
+      {
+        "code": 401,
+        "indent": 0,
+        "parameters": [
+          "Only \\V[2] days remain until the \\C[14]Starlight Festival\\C[0] begins."
+        ]
+      },
+      {
+        "code": 0,
+        "indent": 0,
+        "parameters": []
+      }
+    ]
+  },
+  {
+    "id": 2,
+    "name": "bench_bm_011",
+    "list": [
+      {
+        "code": 101,
+        "indent": 0,
+        "parameters": [
+          "Actor1",
+          0,
+          0,
+          2
+        ]
+      },
+      {
+        "code": 401,
+        "indent": 0,
+        "parameters": [
+          "\\n<Aldric>Did \\N[4] really bring \\I[18]Herbal Tea for both of us?"
+        ]
+      },
+      {
+        "code": 0,
+        "indent": 0,
+        "parameters": []
+      }
+    ]
+  },
+  {
+    "id": 3,
+    "name": "bench_bm_012",
+    "list": [
+      {
+        "code": 101,
+        "indent": 0,
+        "parameters": [
+          "",
+          0,
+          0,
+          2
+        ]
+      },
+      {
+        "code": 401,
+        "indent": 0,
+        "parameters": [
+          "Speak to \\C[3]\\N[5]\\C[0] twice if the bridge stays locked\\."
+        ]
+      },
+      {
+        "code": 0,
+        "indent": 0,
+        "parameters": []
+      }
+    ]
+  },
+  {
+    "id": 4,
+    "name": "bench_bm_013",
+    "list": [
+      {
+        "code": 101,
+        "indent": 0,
+        "parameters": [
+          "Actor1",
+          0,
+          0,
+          2
+        ]
+      },
+      {
+        "code": 401,
+        "indent": 0,
+        "parameters": [
+          "Bring \\V[7] Moonstones to \\N[1] at the \\C[2]Observatory\\C[0]!"
+        ]
+      },
+      {
+        "code": 0,
+        "indent": 0,
+        "parameters": []
+      }
+    ]
+  },
+  {
+    "id": 5,
+    "name": "bench_bm_014",
+    "list": [
+      {
+        "code": 101,
+        "indent": 0,
+        "parameters": [
+          "Actor1",
+          0,
+          0,
+          2
+        ]
+      },
+      {
+        "code": 401,
+        "indent": 0,
+        "parameters": [
+          "\\n<Kael>Careful now, \\N[1]\\.\\. Look at the \\C[1]crimson seal\\C[0]!"
+        ]
+      },
+      {
+        "code": 0,
+        "indent": 0,
+        "parameters": []
+      }
+    ]
+  },
+  {
+    "id": 6,
+    "name": "CommonLogicTrap",
+    "list": [
+      {
+        "code": 355,
+        "indent": 0,
+        "parameters": [
+          "$gameMessage.setBackground(1);"
+        ]
+      },
+      {
+        "code": 655,
+        "indent": 0,
+        "parameters": [
+          "$gameVariables.setValue(3, 'Enter the Gate');"
+        ]
+      },
+      {
+        "code": 0,
+        "indent": 0,
+        "parameters": []
+      }
+    ]
+  }
+]

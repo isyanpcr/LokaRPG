@@ -1,9 +1,9 @@
-# LokaRPG (`v0.2.0`)
+# LokaRPG (`v0.2.1`)
 
 [![CI](https://github.com/isyanpcr/LokaRPG/actions/workflows/ci.yml/badge.svg)](https://github.com/isyanpcr/LokaRPG/actions/workflows/ci.yml)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)
 ![License: MIT](https://img.shields.io/badge/License-MIT-15803D)
-![Version v0.2.0](https://img.shields.io/badge/Version-v0.2.0-16A34A)
+![Version v0.2.1](https://img.shields.io/badge/Version-v0.2.1-16A34A)
 
 **LokaRPG** adalah alat penerjemah otomatis khusus game **RPG Maker MV dari Bahasa Inggris ke Bahasa Indonesia (EN &rarr; ID)** yang menjaga keutuhan kode kontrol MV, logika event, dan tata letak kotak dialog.
 
@@ -136,44 +136,57 @@ lokarpg apply-delta "<folder-game-asli>" patch-delta.json --out patch-id.zip
 | **Klitik `-ku`/`-mu` & Diksi Alami** | `I must finish my study first, so that I can guide Alden tomorrow!` | `Aku harus menyelesaikan studi aku dulu, sehingga aku dapat memandu Alden besok!` | `Aku harus menyelesaikan studiku dulu, jadi aku bisa memandu Alden besok!` |
 | **Anti-Kliping & Auto-Pagination** | Kalimat panjang >4 baris atau melebihi lebar kotak `816px` dengan portrait | Teks keluar batas kanan / menimpa jendela pilihan | Dibungkus berdasar piksel (`safety_margin` `0.85` / `0.82` fallback) dan dipecah aman ke halaman `101+401` berikutnya |
 
-### Comparative Benchmark (EN &rarr; ID)
+### Real-Tool Head-to-Head Benchmark (`EN` &rarr; `ID`, `v0.2.1`)
 
-Pengukuran objektif pada `80` baris kurasi RPG Maker MV ([dataset_en_id_mv.json](benchmarks/dataset_en_id_mv.json)) melawan Google `clients5` langsung serta baseline regex-shield generik menggunakan `Pillow font.getlength()` (`safety_margin=0.85`), validator 3-lapis, QA `v0.2.0`, dan `chrF` (6-gram karakter vs referensi manusia):
+Pengukuran langsung (*head-to-head*) pada folder game RPG Maker MV sintetis ([`benchmarks/mv_bench_game/`](benchmarks/mv_bench_game/): `80` baris kurasi + jebakan skrip `111`/`355`/`655`/`356`/`108`, `MapInfos.json`, `MPP_ChoiceEX`, namebox Yanfly `\n<...>`, dan kotak dialog >4 baris) menggunakan mesin Python `3.13` secara *headless*:
 
-| Pipeline | Escape Code Preservation | Layout & 4-Line Safety | Forbidden Word/Format Free | Punctuation & Emoji Parity | Naturalness (`chrF`) | Throughput | API Cost |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Raw Google Translate (`clients5`) | 100.0% | 31.2% | 98.8% | 100.0% | 68.47 | 20.7 lines/s | $0.00 |
-| Standard Regex-Shield MT Baseline | 100.0% | 31.2% | 98.8% | 100.0% | 67.93 | 58.9 lines/s | $0.00 |
-| **`LokaRPG` / `rpgmv-id-translator` v0.2.0 (Mode Gratis)** | 100.0% | 100.0% | 100.0% | 100.0% | 77.09 | 20.0 lines/s | $0.00 |
+| Tool / Pipeline | Commit | Coverage | Logic & `MapInfos` Safety | Escape & Namebox Preservation | Layout & 4-Line Safety | Forbidden Word/Format Free | Naturalness (`chrF`) | Catatan Hasil Eksekusi (`live`) |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| [**`LokaRPG` v0.2.1 (Mode Gratis)**](https://github.com/isyanpcr/LokaRPG) | `0.2.1` | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **76.21** | Selesai bersih *headless* (`3.43s`) |
+| [huchukato/RPGM-Translator-Tool](https://github.com/huchukato/RPGM-Translator-Tool) | `66709f32` | 16.2% | 100.0% | 95.0% | 32.5% | 100.0% | 18.71 | Selesai *headless* (`70.65s`); cakupan parsial & tanpa auto-wrap |
+| [davide97l/rpgmaker-mv-translator](https://github.com/davide97l/rpgmaker-mv-translator) | `9f262321` | N/A | N/A | N/A | N/A | N/A | N/A | Gagal di Python 3.13 (`httpx`/`googletrans`: `No module named 'cgi'`) |
+| [Lord0fTurk/RPGMLocalizer](https://github.com/Lord0fTurk/RPGMLocalizer) | `25218088` | N/A | N/A | N/A | N/A | N/A | N/A | Gagal *headless* (`src/core/parsers/base.py:3` mengimpor `PyQt6`) |
 
-Lihat laporan lengkap beserta sampel berdampingan di [benchmarks/REPORT.md](benchmarks/REPORT.md). Untuk mereproduksi benchmark secara lokal:
+#### Feature Comparison Matrix
+
+| Kapabilitas | `LokaRPG` `v0.2.1` | `huchukato/RPGM-Translator-Tool` | `Lord0fTurk/RPGMLocalizer` | `davide97l/rpgmaker-mv-translator` |
+|---|:---:|:---:|:---:|:---:|
+| Pelindung Logika MV (`111`/`355`/`655`/`MapInfos`) | ✅ (`100.0%`) | ✅ (`100.0%` pada sampel) | N/A (gagal *headless*) | N/A (gagal Python 3.13) |
+| Shield Namebox Yanfly `\n<...>` & Kode Kontrol MV | ✅ (`100.0%`) | Sebagian (`95.0%`) | N/A | N/A |
+| Pembungkusan Piksel & Auto-Pagination 4 Baris | ✅ (`100.0%`) | ❌ (`32.5%` muat kotak) | N/A | N/A |
+| Post-Edit Alami `EN`&rarr;`ID` (`-ku`/`-mu`, Anti-Kalke) | ✅ (`76.21 chrF`) | ❌ (tanpa post-edit ID) | N/A | N/A |
+| CLI *Headless* Python `3.11`–`3.13` + Web UI Lokal | ✅ (`lokarpg` / `mv-id` + Web UI) | ✅ (CLI) | ❌ (terikat GUI `PyQt6`) | ❌ (dependensi `cgi` usang) |
+| Mode Gratis (`$0`) + Mode AI Cerdas (BYOK / Ollama) | ✅ | Terbatas | N/A | Mode gratis saja |
+
+Lihat laporan lengkap beserta sampel berdampingan di [benchmarks/REPORT.md](benchmarks/REPORT.md) dan metrik mentah di [benchmarks/results.json](benchmarks/results.json). Untuk mereproduksi benchmark secara lokal:
 
 ```bash
-python benchmarks/run_benchmark.py          # Jalankan live terhadap Google clients5
-python benchmarks/run_benchmark.py --offline # Smoke test deterministik tanpa internet
+python benchmarks/run_real_tools_benchmark.py           # Benchmark head-to-head real-tool (live)
+python benchmarks/run_real_tools_benchmark.py --offline # Smoke test deterministik tanpa internet
+python benchmarks/run_benchmark.py --offline            # Benchmark baseline vs Google clients5 (offline)
 ```
 
-### Ringkasan Automated Test Suite (`135 passed`, 100% Offline)
+### Ringkasan Automated Test Suite (`138 passed`, 100% Offline)
 
 | Modul | Berkas Uji | Jumlah Lolos | Fokus Verifikasi |
 |---|---|---|---|
 | Inspector & Preflight | `tests/test_inspector.py` | 20 | Deteksi `www/data`, MZ/Enigma guard, Strict JSON BOM, font/plugin |
 | Parser & Logic Scanner | `tests/test_parser.py`, `tests/test_roundtrip.py` | 13 | Ekstraksi `101/401`, `102/402`, `105/405`, pelindung `355/111/note` |
-| Escape Shield & Validator | `tests/test_shield_validator.py` | 11 | Shielding HTML/AI, stutter/ALL-CAPS, 3-layer invariant guard |
+| Escape Shield & Validator | `tests/test_shield_validator.py` | 12 | Shielding `\n<...>`/HTML/spasi tag, stutter/ALL-CAPS, 3-layer invariant guard |
 | SQLite Cache & TM | `tests/test_cache.py` | 9 | WAL concurrency, human-edit guard, secret guardrail |
-| Mode Gratis & Post-Edit ID | `tests/test_free_translator.py` | 22 | `clients5` query params, `gtx` fallback, klitik `-ku`/`-mu`, kalke/dekade, invalidasi hash |
+| Mode Gratis & Post-Edit ID | `tests/test_free_translator.py` | 23 | `clients5` query params, `gtx` fallback, klitik `-ku`/`-mu`, kalke/elipsis, invalidasi hash |
 | Mode AI & Auto-Profiler | `tests/test_ai_translator.py` | 18 | Gemini/DeepSeek/Groq/OpenRouter/Ollama, 3-tier kasualitas, pragmatik EN&rarr;ID |
-| Layout Engine (`Pillow`) | `tests/test_layout.py` | 13 | Normalisasi ASCII, `font.getlength()`, pagination & safety margin |
+| Layout Engine (`Pillow`) | `tests/test_layout.py` | 13 | Normalisasi ASCII, `font.getlength()`, pagination & safety margin `0.85`/`0.82` |
 | QA, Builder & CLI (`lokarpg`/`mv-id`) | `tests/test_qa_builder_cli.py` | 12 | QA EN&rarr;ID (kata terlarang, tanda baca, emoji, hapax), `patch-id.zip`, `patch-delta.json`, `.xlsx`, MTool |
 | Web API, Keamanan & Web UI | `tests/test_web_api.py`, `tests/test_web_ui.py` | 14 | 3-layer localhost auth, SSE cooldown retry, DPI Windows, nonce CSP |
-| Benchmark Suite (`EN->ID`) | `tests/test_benchmark.py` | 3 | Skema dataset 80 baris, `chrF`, runner offline & ekspor `REPORT.md`/`results.json` |
-| **Total** | **12 berkas uji** | **135 passed** | Berjalan di Python `3.11`, `3.12`, dan `3.13` (GitHub Actions CI) |
+| Benchmark Suite (`EN->ID`) | `tests/test_benchmark.py` | 4 | Skema dataset 80 baris, `chrF`, real-tool fixture & ekspor `REPORT.md`/`results.json` |
+| **Total** | **12 berkas uji** | **138 passed** | Berjalan di Python `3.11`, `3.12`, dan `3.13` (GitHub Actions CI) |
 
 ### Menjalankan Pengujian Secara Lokal
 
 ```bash
 pytest -v
-ruff check src tests scripts/spike_roundtrip.py benchmarks/run_benchmark.py
-ruff check --select E501 src tests scripts/spike_roundtrip.py benchmarks/run_benchmark.py
+ruff check src tests scripts/spike_roundtrip.py benchmarks/
+ruff check --select E501 src tests scripts/spike_roundtrip.py benchmarks/
 node --check src/rpgmv_id/web/static/app.js
 ```

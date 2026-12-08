@@ -1,0 +1,43 @@
+[
+  null,
+  {
+    "id": 1,
+    "name": "Aldric",
+    "nickname": "Knight",
+    "faceName": "Actor1",
+    "faceIndex": 0,
+    "profile": ""
+  },
+  {
+    "id": 2,
+    "name": "Lyra",
+    "nickname": "Scholar",
+    "faceName": "Actor1",
+    "faceIndex": 1,
+    "profile": ""
+  },
+  {
+    "id": 3,
+    "name": "Kael",
+    "nickname": "Scout",
+    "faceName": "Actor1",
+    "faceIndex": 2,
+    "profile": ""
+  },
+  {
+    "id": 4,
+    "name": "Rina",
+    "nickname": "Alchemist",
+    "faceName": "Actor1",
+    "faceIndex": 3,
+    "profile": ""
+  },
+  {
+    "id": 5,
+    "name": "Raka",
+    "nickname": "Watchman",
+    "faceName": "Actor1",
+    "faceIndex": 4,
+    "profile": ""
+  }
+]

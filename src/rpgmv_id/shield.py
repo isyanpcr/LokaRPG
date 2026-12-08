@@ -64,7 +64,12 @@ _HTML_BOLD_RE = re.compile(
     r"<\s*b\s+id\s*=\s*['\"]?(\d+)['\"]?\s*>(.*?)<\s*/\s*b\s*>",
     re.IGNORECASE | re.DOTALL,
 )
+_HTML_BOLD_SPLIT_RE = re.compile(
+    r"(<\s*b\s+id\s*=\s*['\"]?\d+['\"]?\s*>.*?<\s*/\s*b\s*>)",
+    re.IGNORECASE | re.DOTALL,
+)
 _HTML_VOID_RE = re.compile(r"<\s*x\s+id\s*=\s*['\"]?(\d+)['\"]?\s*/?\s*>", re.IGNORECASE)
+_HTML_VOID_SPLIT_RE = re.compile(r"(<\s*x\s+id\s*=\s*['\"]?\d+['\"]?\s*/?\s*>)", re.IGNORECASE)
 _AI_TAG_RE = re.compile(r"<\s*([A-Za-z]+\d+)\s*>")
 
 
@@ -519,12 +524,36 @@ def _find_matching_color_reset(
     return None
 
 
+def _item_ends_with_space(item: tuple[bool, EscapeToken | str]) -> bool:
+    is_term, payload = item
+    if is_term:
+        return False
+    assert isinstance(payload, EscapeToken)
+    return payload.kind == "TEXT" and bool(payload.raw) and payload.raw[-1].isspace()
+
+
+def _item_starts_with_space(item: tuple[bool, EscapeToken | str]) -> bool:
+    is_term, payload = item
+    if is_term:
+        return False
+    assert isinstance(payload, EscapeToken)
+    return payload.kind == "TEXT" and bool(payload.raw) and payload.raw[0].isspace()
+
+
 def _mask_free_html(
     items: Sequence[tuple[bool, EscapeToken | str]],
-) -> tuple[str, dict[str, str], dict[str, tuple[str, str, bool, bool]]]:
+) -> tuple[
+    str,
+    dict[str, str],
+    dict[str, tuple[str, str, bool, bool]],
+    dict[str, tuple[bool, bool]],
+    dict[str, tuple[bool, bool]],
+]:
     next_id = 0
     inline_map: dict[str, str] = {}
     pair_map: dict[str, tuple[str, str, bool, bool]] = {}
+    void_spacing: dict[str, tuple[bool, bool]] = {}
+    pair_outer_spacing: dict[str, tuple[bool, bool]] = {}
     close_indices: dict[int, str] = {}
     open_stack: list[str] = []
     out: list[str] = []
@@ -540,6 +569,10 @@ def _mask_free_html(
             tag_id = str(next_id)
             next_id += 1
             inline_map[tag_id] = payload
+            void_spacing[tag_id] = (
+                _item_ends_with_space(items[idx - 1]) if idx > 0 else False,
+                _item_starts_with_space(items[idx + 1]) if idx + 1 < len(items) else False,
+            )
             out.append(f'<x id="{tag_id}"/>')
             continue
 
@@ -563,6 +596,12 @@ def _mask_free_html(
                 had_lead = inner_joined.startswith(" ")
                 had_trail = inner_joined.endswith(" ")
                 pair_map[tag_id] = (payload.raw, close_tok.raw, had_lead, had_trail)
+                pair_outer_spacing[tag_id] = (
+                    _item_ends_with_space(items[idx - 1]) if idx > 0 else False,
+                    _item_starts_with_space(items[close_idx + 1])
+                    if close_idx + 1 < len(items)
+                    else False,
+                )
                 close_indices[close_idx] = tag_id
                 open_stack.append(tag_id)
                 out.append(f'<b id="{tag_id}">')
@@ -571,9 +610,13 @@ def _mask_free_html(
         tag_id = str(next_id)
         next_id += 1
         inline_map[tag_id] = payload.raw
+        void_spacing[tag_id] = (
+            _item_ends_with_space(items[idx - 1]) if idx > 0 else False,
+            _item_starts_with_space(items[idx + 1]) if idx + 1 < len(items) else False,
+        )
         out.append(f'<x id="{tag_id}"/>')
 
-    return "".join(out), inline_map, pair_map
+    return "".join(out), inline_map, pair_map, void_spacing, pair_outer_spacing
 
 
 def _mask_free_plain(
@@ -739,8 +782,10 @@ def shield_text(
     items = split_text_with_terms(tokens, sorted_terms, ignore_case=case_insensitive)
 
     pair_map: dict[str, tuple[str, str, bool, bool]] = {}
+    void_spacing: dict[str, tuple[bool, bool]] = {}
+    pair_outer_spacing: dict[str, tuple[bool, bool]] = {}
     if mode == "free_html":
-        masked, inline_map, pair_map = _mask_free_html(items)
+        masked, inline_map, pair_map, void_spacing, pair_outer_spacing = _mask_free_html(items)
     elif mode == "free_plain":
         masked, inline_map = _mask_free_plain(items, state.normalized_body)
     elif mode == "ai":
@@ -755,7 +800,99 @@ def shield_text(
         normalization=state,
         inline_map=inline_map,
         pair_map=pair_map,
+        void_spacing=void_spacing,
+        pair_outer_spacing=pair_outer_spacing,
     )
+
+
+def _needs_leading_space(prev_txt: str, had_before: bool) -> bool:
+    return (
+        had_before
+        and bool(prev_txt)
+        and not prev_txt[-1].isspace()
+        and bool(re.search(r"[A-Za-z0-9,;:.!?)\]]$", prev_txt))
+    )
+
+
+def _needs_trailing_space(next_part: str, had_after: bool) -> bool:
+    return had_after and bool(next_part) and not next_part[0].isspace() and next_part[0].isalnum()
+
+
+def _restore_bold_tags_with_spacing(
+    body: str,
+    pair_map: dict[str, tuple[str, str, bool, bool]],
+    pair_outer_spacing: dict[str, tuple[bool, bool]],
+) -> str:
+    while _HTML_BOLD_RE.search(body):
+        parts = _HTML_BOLD_SPLIT_RE.split(body)
+        if len(parts) == 1:
+            break
+        rebuilt: list[str] = []
+        changed = False
+        for idx, part in enumerate(parts):
+            if idx % 2 == 0:
+                rebuilt.append(part)
+                continue
+            m = _HTML_BOLD_RE.fullmatch(part)
+            if m is None:
+                rebuilt.append(part)
+                continue
+            changed = True
+            tag_id, inner = m.group(1), m.group(2)
+            entry = pair_map.get(tag_id)
+            if entry is None:
+                rebuilt.append(inner)
+                continue
+            open_code, close_code, had_lead, had_trail = entry
+            if not had_lead:
+                inner = inner.lstrip(" ")
+            if not had_trail:
+                inner = inner.rstrip(" ")
+            had_before, had_after = pair_outer_spacing.get(tag_id, (False, False))
+            if _needs_leading_space("".join(rebuilt), had_before):
+                rebuilt.append(" ")
+            rebuilt.append(f"{open_code}{inner}{close_code}")
+            next_part = parts[idx + 1] if idx + 1 < len(parts) else ""
+            if _needs_trailing_space(next_part, had_after):
+                rebuilt.append(" ")
+        updated = "".join(rebuilt)
+        if not changed or updated == body:
+            break
+        body = updated
+    return body
+
+
+def _restore_void_tags_with_spacing(
+    body: str,
+    inline_map: dict[str, str],
+    void_spacing: dict[str, tuple[bool, bool]],
+) -> str:
+    parts = _HTML_VOID_SPLIT_RE.split(body)
+    if len(parts) == 1:
+        return body
+
+    rebuilt: list[str] = []
+    for idx, part in enumerate(parts):
+        if idx % 2 == 0:
+            rebuilt.append(part)
+            continue
+        id_match = _HTML_VOID_RE.fullmatch(part)
+        if id_match is None:
+            rebuilt.append(part)
+            continue
+        tag_id = id_match.group(1)
+        orig = inline_map.get(tag_id)
+        if orig is None:
+            rebuilt.append(part)
+            continue
+        had_before, had_after = void_spacing.get(tag_id, (False, False))
+        if _needs_leading_space("".join(rebuilt), had_before):
+            rebuilt.append(" ")
+        rebuilt.append(orig)
+        next_part = parts[idx + 1] if idx + 1 < len(parts) else ""
+        if _needs_trailing_space(next_part, had_after):
+            rebuilt.append(" ")
+    return "".join(rebuilt)
 
 
 def unshield_text(
@@ -771,31 +908,16 @@ def unshield_text(
     body = translated_masked
     if payload.mode == "free_html":
         body = html.unescape(body)
-
-        def repl_bold(match: re.Match[str]) -> str:
-            tag_id = match.group(1)
-            inner = match.group(2)
-            entry = payload.pair_map.get(tag_id)
-            if entry is None:
-                return inner
-            open_code, close_code, had_lead, had_trail = entry
-            if not had_lead:
-                inner = inner.lstrip(" ")
-            if not had_trail:
-                inner = inner.rstrip(" ")
-            return f"{open_code}{inner}{close_code}"
-
-        # Repeat in case bold tags wrap nested bold spans, then restore inline <x> tags.
-        while _HTML_BOLD_RE.search(body):
-            updated = _HTML_BOLD_RE.sub(repl_bold, body)
-            if updated == body:
-                break
-            body = updated
-
-        def repl_void(match: re.Match[str]) -> str:
-            return payload.inline_map.get(match.group(1), match.group(0))
-
-        body = _HTML_VOID_RE.sub(repl_void, body)
+        body = _restore_bold_tags_with_spacing(
+            body,
+            payload.pair_map,
+            payload.pair_outer_spacing,
+        )
+        body = _restore_void_tags_with_spacing(
+            body,
+            payload.inline_map,
+            payload.void_spacing,
+        )
     elif payload.mode == "free_plain":
         # Restore ZXC and sentinel digits before dummy names so adjacent tokens get word bounds.
         opaque_items = [

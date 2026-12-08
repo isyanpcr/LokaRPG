@@ -163,3 +163,74 @@ def test_offline_benchmark_runner_and_cli_artifacts(tmp_path: Path) -> None:
     assert "benchmarks/run_benchmark.py" in report_txt
     assert "LokaRPG" in report_txt
     assert "Side-by-Side" in report_txt or "Perbandingan" in report_txt
+    # Sample cells containing <...> tags must be safely wrapped in inline code backticks.
+    escape_row = next(ln for ln in report_txt.splitlines() if ln.startswith("| `escape_codes` |"))
+    assert escape_row.count("`") >= 8
+    assert r" `<Raka>" not in escape_row
+    assert r"\n<Raka>" in escape_row
+
+
+def test_mv_bench_game_fixture_and_real_tool_evaluator_offline(tmp_path: Path) -> None:
+    """Verify mv_bench_game fixture & offline real-tool evaluator metrics and safety gates."""
+    from rpgmv_id.inspector import inspect_project
+    from rpgmv_id.parser import extract_project
+
+    game_dir = REPO_ROOT / "benchmarks" / "mv_bench_game"
+    assert (game_dir / "www" / "data" / "Map001.json").is_file()
+    assert (game_dir / "www" / "data" / "CommonEvents.json").is_file()
+    assert (game_dir / "www" / "data" / "MapInfos.json").is_file()
+    assert (game_dir / "www" / "js" / "plugins.js").is_file()
+    assert (game_dir / "www" / "fonts" / "gamefont.css").is_file()
+
+    profile = inspect_project(game_dir)
+    parsed = extract_project(profile)
+    assert profile.plugins.mpp_choice_ex is True
+    assert parsed.logic_scan.occurrences
+
+    real_runner = REPO_ROOT / "benchmarks" / "run_real_tools_benchmark.py"
+    if not real_runner.is_file():
+        raise FileNotFoundError(f"Missing real-tool benchmark runner: {real_runner}")
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(real_runner),
+            "--offline",
+            "--output-dir",
+            str(tmp_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+    payload = json.loads((tmp_path / "results.json").read_text(encoding="utf-8"))
+    assert payload["mode"] == "offline"
+    tools = {t["key"]: t for t in payload["tools"]}
+    assert "lokarpg" in tools
+    loka_m = tools["lokarpg"]["metrics"]
+    assert loka_m["logic_safety_pct"] == 100.0
+    assert loka_m["escape_preservation_pct"] == 100.0
+    assert loka_m["layout_safety_pct"] == 100.0
+    assert loka_m["forbidden_free_pct"] == 100.0
+    assert loka_m["coverage_pct"] == 100.0
+    base_m = tools["unsafe_baseline"]["metrics"]
+    assert base_m["logic_safety_pct"] < 100.0
+    assert base_m["forbidden_free_pct"] < 100.0
+    assert (tmp_path / "REPORT.md").is_file()
+
+    # Verify _rmtree_force deletes read-only .git pack-style artifacts cleanly on Windows.
+    spec = importlib.util.spec_from_file_location("rpgmv_real_bench_runner", real_runner)
+    assert spec is not None and spec.loader is not None
+    real_mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = real_mod
+    spec.loader.exec_module(real_mod)
+
+    ro_root = tmp_path / "ro_clone"
+    pack_dir = ro_root / ".git" / "objects" / "pack"
+    pack_dir.mkdir(parents=True)
+    ro_file = pack_dir / "pack-test.pack"
+    ro_file.write_bytes(b"PACK")
+    ro_file.chmod(0o444)
+    real_mod._rmtree_force(ro_root)
+    assert not ro_root.exists()

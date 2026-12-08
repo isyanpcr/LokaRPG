@@ -1,26 +1,26 @@
-# EN->ID Comparative Benchmark Report (`LokaRPG` v0.2.0)
+# EN->ID Head-to-Head Real-Tool Benchmark Report (`LokaRPG` v0.2.1)
 
-- **Generated (UTC)**: `2026-12-08T07:24:56+00:00`
+- **Generated (UTC)**: `2026-12-08T07:48:28+00:00`
 - **Execution Mode**: `live`
-- **Dataset**: `80` curated RPG Maker MV EN->ID lines (`benchmarks/dataset_en_id_mv.json`)
-- **Layout Measurement**: `TextWidthMeasurer` (backend: `pillow_truetype`, `safety_margin=0.85`)
-- **Reproduce Locally**: `python benchmarks/run_benchmark.py` (or `--offline` for CI smoke check)
+- **Fixture Game**: `benchmarks/mv_bench_game/` (`80` curated lines + `111`/`355`/`655`/`356`/`108` logic traps, `MapInfos.json`, `MPP_ChoiceEX`, Yanfly nameboxes, >4-line boxes)
+- **Reproduce Locally**: `python benchmarks/run_real_tools_benchmark.py` (or `--offline` for CI smoke check)
 
-## Objective Comparison Table
+## Real-Tool Head-to-Head Comparison
 
-| Pipeline | Escape Code Preservation | Layout & 4-Line Safety | Forbidden Word/Format Free | Punctuation & Emoji Parity | Naturalness (`chrF`) | Throughput | API Cost |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Raw Google Translate (`clients5`) | 100.0% | 31.2% | 98.8% | 100.0% | 68.47 | 20.7 lines/s | $0.00 |
-| Standard Regex-Shield MT Baseline | 100.0% | 31.2% | 98.8% | 100.0% | 67.93 | 58.9 lines/s | $0.00 |
-| **`LokaRPG` / `rpgmv-id-translator` v0.2.0 (Mode Gratis)** | 100.0% | 100.0% | 100.0% | 100.0% | 77.09 | 20.0 lines/s | $0.00 |
+| Tool / Pipeline | GitHub / Commit | Coverage | Logic & `MapInfos` Safety | Escape & Namebox Preservation | Layout & 4-Line Safety | Forbidden Word/Format Free | Naturalness (`chrF`) | Notes |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| [**`LokaRPG` v0.2.1 (Mode Gratis)**](https://github.com/isyanpcr/LokaRPG) (`0.2.1`) | `0.2.1` | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 76.21 | Ran cleanly headlessly |
+| [davide97l/rpgmaker-mv-translator](https://github.com/davide97l/rpgmaker-mv-translator) (`9f262321`) | `9f262321` | N/A | N/A | N/A | N/A | N/A | N/A | Failed (``    from ._models import Request, Response \|   File "<BENCH_TMP>\Lib\site-packages\httpx\_models.py", line 1, in <module> \|     import cgi \| ModuleNotFoundError: No module named 'cgi'``) |
+| [huchukato/RPGM-Translator-Tool](https://github.com/huchukato/RPGM-Translator-Tool) (`66709f32`) | `66709f32` | 16.2% | 100.0% | 95.0% | 32.5% | 100.0% | 18.71 | Ran cleanly headlessly |
+| [Lord0fTurk/RPGMLocalizer](https://github.com/Lord0fTurk/RPGMLocalizer) (`25218088`) | `25218088` | N/A | N/A | N/A | N/A | N/A | N/A | Failed (``    from .base import BaseParser \|   File "<BENCH_TMP>\src\core\parsers\base.py", line 3, in <module> \|     from PyQt6.QtCore import QObject, pyqtSignal as Signal \| ModuleNotFoundError: No module named 'PyQt6'``) |
 
-## Perbandingan Sampel Side-by-Side (EN -> ID)
+## Side-by-Side Output Samples (`www/data/`)
 
-| Kategori | Sumber (`EN`) | Raw Google | LokaRPG v0.2.0 |
-|---|---|---|---|
-| `escape_codes` | `\n<Raka>Halt, \N[1]! Are you carrying the \C[2]Red Potion\C[0] that \N[2] asked for?` | \n<Raka>Berhenti, \N[1]! Apakah Anda membawa \C[2]Ramuan Merah\C[0] yang diminta \N[2]? | \n<Raka>Berhenti,\N[1]! Apakah kamu membawa \C[2]Ramuan Merah\C[0] itu\N[2] diminta? |
-| `mpp_choice_ex` | `if(s[1]) Accept the secret mission` | if(s[1]) Terima misi rahasia | if(s[1]) Terima misi rahasia |
-| `indonesian_possessives_casual` | `I must finish my study first, so that I can guide Alden tomorrow!` | Aku harus menyelesaikan studiku dulu, agar aku bisa membimbing Alden besok! | Aku harus menyelesaikan studiku dulu, agar aku bisa membimbing Alden besok! |
-| `loanword_tech_traps` | `Take a quick selfie with your smartphone before sending that email!` | Ambil selfie cepat dengan ponsel cerdas Anda sebelum mengirim email itu! | Ambil selfie cepat dengan ponsel cerdas kamu sebelum mengirim email itu! |
-| `punctuation_emoji_parity` | `Wait... did that statue just blink at me?` | Tunggu...apakah patung itu hanya berkedip ke arahku? | Tunggu...apakah patung itu hanya berkedip ke arahku? |
-| `rpg_short_ui` | `Equip` | Melengkapi | Pasang |
+| Kategori | Sumber (`EN`) | LokaRPG v0.2.1 (Mode Gratis) |
+|---|---|---|
+| `escape_codes` | `\n<Raka>Halt, \N[1]! Are you carrying the \C[2]Red Potion\C[0] that \N[2] asked for?` | `\n<Raka>Berhenti, \N[1]! Apakah kamu membawa \C[2]Red Potion\C[0] itu \N[2] diminta?` |
+| `mpp_choice_ex` | `if(s[1]) Accept the secret mission` | `if(s[1]) Terima misi rahasia` |
+| `indonesian_possessives_casual` | `I must finish my study first, so that I can guide Alden tomorrow!` | `Aku harus menyelesaikan studiku dulu, agar aku bisa membimbing Alden besok!` |
+| `loanword_tech_traps` | `Take a quick selfie with your smartphone before sending that email!` | `Ambil selfie cepat dengan HPmu sebelum mengirim email itu!` |
+| `punctuation_emoji_parity` | `Wait... did that statue just blink at me?` | `Tunggu... apakah patung itu hanya berkedip ke arahku?` |
+| `rpg_short_ui` | `Equip` | `Perlengkapan` |

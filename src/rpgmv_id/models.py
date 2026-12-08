@@ -333,6 +333,8 @@ class ShieldedPayload(BaseModel):
     normalization: NormalizationState
     inline_map: dict[str, str] = Field(default_factory=dict)
     pair_map: dict[str, tuple[str, str, bool, bool]] = Field(default_factory=dict)
+    void_spacing: dict[str, tuple[bool, bool]] = Field(default_factory=dict)
+    pair_outer_spacing: dict[str, tuple[bool, bool]] = Field(default_factory=dict)
 
 
 class ValidationIssue(BaseModel):

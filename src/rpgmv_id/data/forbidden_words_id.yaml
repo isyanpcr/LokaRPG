@@ -1,4 +1,10 @@
 replacements:
+  - pattern: "ponsel cerdas"
+    replacement: "HP"
+    preserve_initial_case: false
+  - pattern: "telepon pintar"
+    replacement: "HP"
+    preserve_initial_case: false
   - pattern: "telepon genggam"
     replacement: "HP"
     preserve_initial_case: false
@@ -40,6 +46,8 @@ qa_forbidden_words:
   - '\b(?:seksi|kecil|lama|cepat)\s+sekali\b'
   - '\bswafoto\b'
   - '\bgawai\b'
+  - '\bponsel\s+cerdas\b'
+  - '\btelepon\s+pintar\b'
   - '\btelepon\s+genggam\b'
   - '\bsurel\b'
   - '\bdaring\b'

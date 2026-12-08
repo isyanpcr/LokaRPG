@@ -1413,3 +1413,21 @@ def test_postedit_replaces_forbidden_tech_words_decades_and_busts_cache(
         bucket="DIALOGUE",
     )
     assert emoticon_line == "Bagus :D! Lucu :3 dan aman :), bukan? Pukul 10: 30 ya!"
+
+
+def test_postedit_v021_spacing_ellipsis_and_smartphone_clitics() -> None:
+    """Verify comma->escape spacing, ellipsis->word spacing, and ponsel cerdas -> HPmu."""
+    editor = PostEditor()
+    assert editor.postedit(
+        r"Berhenti,\N[1]! Tunggu...apakah itu benar...?! Jangan...",
+        bucket="DIALOGUE",
+    ) == r"Berhenti, \N[1]! Tunggu... apakah itu benar...?! Jangan..."
+
+    assert editor.postedit(
+        "Cek ponsel cerdas kamu dan telepon pintar aku sekarang!",
+        bucket="DIALOGUE",
+    ) == "Cek HPmu dan HPku sekarang!"
+
+    assert editor.postedit("Simpan di ponsel kamu dulu.", bucket="DIALOGUE") == (
+        "Simpan di ponselmu dulu."
+    )

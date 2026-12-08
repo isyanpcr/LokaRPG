@@ -205,6 +205,38 @@ _OFFLINE_LEXICAL_SUBS: tuple[tuple[str, str], ...] = (
     (r"\bListen closely, because\b", "Dengarkan baik-baik, karena"),
     (r"\bEvery merchant between\b", "Setiap pedagang di antara"),
     (r"\bRemember to pack\b", "Ingatlah untuk mengemas"),
+    (r"\bHalt\b", "Berhenti"),
+    (r"\bHold on\b", "Tunggu sebentar"),
+    (r"\bWait\b", "Tunggu"),
+    (r"\bYour current reward\b", "Hadiah Anda saat ini"),
+    (r"\bStep\b", "Melangkah"),
+    (r"(?i)\bWatch out\b", "Awas"),
+    (r"\bdealt\b", "memberi"),
+    (r"\bdays remain\b", "hari tersisa"),
+    (r"\breally bring\b", "benar-benar membawa"),
+    (r"\bSpeak to\b", "Bicara dengan"),
+    (r"\bBring\b", "Bawa"),
+    (r"\bCareful now\b", "Hati-hati sekarang"),
+    (r"\bEven after\b", "Bahkan setelah"),
+    (r"\bThe council debated\b", "Dewan berdebat"),
+    (r"\bIf the generator\b", "Kalau inti generator"),
+    (r"\bWe searched\b", "Kami mencari"),
+    (r"\bShould any\b", "Kalau ada"),
+    (r"\bNobody in\b", "Tidak ada di"),
+    (r"\bPlace the crystal\b", "Taruh prisma kristal"),
+    (r"\bOnce the festival\b", "Begitu festival"),
+    (r"\bPlease forgive\b", "Maafkan"),
+    (r"\bGreat teamwork\b", "Kerja sama bagus"),
+    (r"\bDon't look\b", "Jangan melihat"),
+    (r"\bSafe travels\b", "Hati-hati di jalan"),
+    (r"\bVictory feast\b", "Pesta kemenangan"),
+    (r"\bWhat was that sound\b", "Suara apa barusan"),
+    (r"\bCute stray kitten\b", "Anak kucing liar lucu"),
+    (r"\bTrust\b", "Percaya"),
+    (r"\band enter the portal\b", "dan masuk ke portal"),
+    (r"\bThe guild forum stays\b", "Forum guild tetap"),
+    (r"\bwireless\b", "nirkabel"),
+    (r"\bdied\b", "mati"),
 )
 
 
@@ -632,6 +664,13 @@ def _escape_md_cell(text: str) -> str:
     return text.replace("\n---\n", " / ").replace("\n", " ").replace("|", r"\|")
 
 
+def _format_md_code_cell(text: str) -> str:
+    cleaned = _escape_md_cell(text)
+    if "`" in cleaned:
+        return f"`` {cleaned} ``"
+    return f"`{cleaned}`"
+
+
 def _format_report_md(results: dict[str, Any]) -> str:
     rows = results["pipelines"]
     lines = [
@@ -681,9 +720,9 @@ def _format_report_md(results: dict[str, Any]) -> str:
     )
     for sample in results["samples"]:
         lines.append(
-            f"| `{sample['category']}` | `{_escape_md_cell(sample['source_en'])}` | "
-            f"{_escape_md_cell(sample['raw_google'])} | "
-            f"{_escape_md_cell(sample['lokarpg'])} |"
+            f"| `{sample['category']}` | {_format_md_code_cell(sample['source_en'])} | "
+            f"{_format_md_code_cell(sample['raw_google'])} | "
+            f"{_format_md_code_cell(sample['lokarpg'])} |"
         )
     lines.append("")
     return "\n".join(lines)

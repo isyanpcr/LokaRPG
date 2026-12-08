@@ -26,6 +26,7 @@ RegisterKind = Literal["santai", "netral", "formal"]
 _LEADING_NAMEBOX_RE = re.compile(r"^\\(?:nd[cr]?|nt[cr]?|n[cr]?)<[^>]+>$", re.IGNORECASE)
 _SPACE_BEFORE_PUNCT_RE = re.compile(r"[ \t]+([?!,;]|:(?![)D(\[/PpOo*]|3(?![0-9])))")
 _SPACE_BEFORE_ELLIPSIS_RE = re.compile(r"[ \t]+(\.{3}|…)")
+_ELLIPSIS_BEFORE_WORD_RE = re.compile(r"(\.{3}|…)(?=[A-Za-z0-9])")
 _SPACE_BEFORE_PERIOD_RE = re.compile(r"[ \t]+(\.)(?!\.)")
 _MULTI_SPACE_RE = re.compile(r" {2,}")
 _SENTENCE_END_RE = re.compile(r"[.!?…][\"')\]”’]*$")
@@ -175,6 +176,7 @@ def _apply_compiled_rules(
 def _cleanup_punctuation(text: str) -> str:
     out = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", text)
     out = _SPACE_BEFORE_ELLIPSIS_RE.sub(r"\1", out)
+    out = _ELLIPSIS_BEFORE_WORD_RE.sub(r"\1 ", out)
     out = _SPACE_BEFORE_PERIOD_RE.sub(r"\1", out)
     lead_len = len(out) - len(out.lstrip(" \t"))
     return out[:lead_len] + _MULTI_SPACE_RE.sub(" ", out[lead_len:])
@@ -325,6 +327,15 @@ class PostEditor:
 
             assert isinstance(payload, EscapeToken)
             if payload.kind != "TEXT":
+                if (
+                    out
+                    and (
+                        payload.kind == "ESCAPE_CORE"
+                        or (payload.kind == "ESCAPE_COLOR" and payload.code_key != "\\c[0]")
+                    )
+                    and re.search(r"[,;]$", out[-1])
+                ):
+                    out.append(" ")
                 out.append(payload.raw)
                 if payload.kind == "ESCAPE_YANFLY" and _LEADING_NAMEBOX_RE.match(payload.raw):
                     continue
@@ -341,12 +352,6 @@ class PostEditor:
                 continue
 
             span = payload.raw
-            if (
-                self._possessive_clitics is not None
-                and register in self._possessive_clitics.registers
-                and bucket.strip().upper() in self._possessive_clitics.buckets
-            ):
-                span = _apply_possessive_clitics(span, self._possessive_clitics)
             span = _apply_compiled_rules(
                 span,
                 reg_rules,
@@ -377,6 +382,12 @@ class PostEditor:
                 bucket=bucket,
                 span_starts_sentence=at_sentence_start,
             )
+            if (
+                self._possessive_clitics is not None
+                and register in self._possessive_clitics.registers
+                and bucket.strip().upper() in self._possessive_clitics.buckets
+            ):
+                span = _apply_possessive_clitics(span, self._possessive_clitics)
             if self._decade_fix_enabled:
                 span = _DECADE_FIX_RE.sub(lambda m: f"tahun {m.group(1)}an", span)
             span = _cleanup_punctuation(span)

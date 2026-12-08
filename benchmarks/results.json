@@ -1,49 +1,64 @@
 {
-  "version": "0.2.0",
-  "generated_utc": "2026-12-08T07:24:56+00:00",
+  "version": "0.2.1",
+  "generated_utc": "2026-12-08T07:48:28+00:00",
   "mode": "live",
   "total_items": 80,
-  "layout_backend": "pillow_truetype",
-  "safety_margin": 0.85,
-  "pipelines": [
-    {
-      "key": "raw_google",
-      "label": "Raw Google Translate (`clients5`)",
-      "total_items": 80,
-      "escape_preservation_pct": 100.0,
-      "layout_safety_pct": 31.2,
-      "forbidden_free_pct": 98.8,
-      "parity_pct": 100.0,
-      "chrf": 68.47,
-      "throughput_lps": 20.7,
-      "elapsed_sec": 3.87,
-      "api_cost_usd": 0.0
-    },
-    {
-      "key": "regex_shield",
-      "label": "Standard Regex-Shield MT Baseline",
-      "total_items": 80,
-      "escape_preservation_pct": 100.0,
-      "layout_safety_pct": 31.2,
-      "forbidden_free_pct": 98.8,
-      "parity_pct": 100.0,
-      "chrf": 67.93,
-      "throughput_lps": 58.9,
-      "elapsed_sec": 1.36,
-      "api_cost_usd": 0.0
-    },
+  "tools": [
     {
       "key": "lokarpg",
-      "label": "**`LokaRPG` / `rpgmv-id-translator` v0.2.0 (Mode Gratis)**",
-      "total_items": 80,
-      "escape_preservation_pct": 100.0,
-      "layout_safety_pct": 100.0,
-      "forbidden_free_pct": 100.0,
-      "parity_pct": 100.0,
-      "chrf": 77.09,
-      "throughput_lps": 20.0,
-      "elapsed_sec": 4.0,
-      "api_cost_usd": 0.0
+      "name": "**`LokaRPG` v0.2.1 (Mode Gratis)**",
+      "url": "https://github.com/isyanpcr/LokaRPG",
+      "commit": "0.2.1",
+      "status": "ok",
+      "error": "",
+      "elapsed_sec": 3.43,
+      "metrics": {
+        "coverage_pct": 100.0,
+        "logic_safety_pct": 100.0,
+        "escape_preservation_pct": 100.0,
+        "layout_safety_pct": 100.0,
+        "forbidden_free_pct": 100.0,
+        "chrf": 76.21,
+        "logic_notes": []
+      }
+    },
+    {
+      "key": "davide97l",
+      "name": "davide97l/rpgmaker-mv-translator",
+      "url": "https://github.com/davide97l/rpgmaker-mv-translator",
+      "commit": "9f262321939dac9bc8e1ab0a9096eb1e16efe55b",
+      "status": "failed",
+      "error": "    from ._models import Request, Response |   File \"<BENCH_TMP>\\Lib\\site-packages\\httpx\\_models.py\", line 1, in <module> |     import cgi | ModuleNotFoundError: No module named 'cgi'",
+      "elapsed_sec": 17.78,
+      "metrics": null
+    },
+    {
+      "key": "huchukato",
+      "name": "huchukato/RPGM-Translator-Tool",
+      "url": "https://github.com/huchukato/RPGM-Translator-Tool",
+      "commit": "66709f328637ad0b114fe92a454ae761a6a80d06",
+      "status": "ok",
+      "error": "",
+      "elapsed_sec": 70.65,
+      "metrics": {
+        "coverage_pct": 16.2,
+        "logic_safety_pct": 100.0,
+        "escape_preservation_pct": 95.0,
+        "layout_safety_pct": 32.5,
+        "forbidden_free_pct": 100.0,
+        "chrf": 18.71,
+        "logic_notes": []
+      }
+    },
+    {
+      "key": "lordofturk",
+      "name": "Lord0fTurk/RPGMLocalizer",
+      "url": "https://github.com/Lord0fTurk/RPGMLocalizer",
+      "commit": "25218088f07656fc0e7a92b2373cc15955d0ec21",
+      "status": "failed",
+      "error": "    from .base import BaseParser |   File \"<BENCH_TMP>\\src\\core\\parsers\\base.py\", line 3, in <module> |     from PyQt6.QtCore import QObject, pyqtSignal as Signal | ModuleNotFoundError: No module named 'PyQt6'",
+      "elapsed_sec": 17.72,
+      "metrics": null
     }
   ],
   "samples": [
@@ -51,17 +66,13 @@
       "id": "bm_001",
       "category": "escape_codes",
       "source_en": "\\n<Raka>Halt, \\N[1]! Are you carrying the \\C[2]Red Potion\\C[0] that \\N[2] asked for?",
-      "raw_google": "\\n<Raka>Berhenti, \\N[1]! Apakah Anda membawa \\C[2]Ramuan Merah\\C[0] yang diminta \\N[2]?",
-      "regex_shield": "\\n<Raka>Berhenti, \\N[1]! Apakah Anda membawa Ramuan \\C[2]Red\\C[0] yang diminta \\N[2]?",
-      "lokarpg": "\\n<Raka>Berhenti,\\N[1]! Apakah kamu membawa\n\\C[2]Ramuan Merah\\C[0] itu\\N[2] diminta?",
+      "lokarpg": "\\n<Raka>Berhenti, \\N[1]! Apakah kamu membawa \\C[2]Red Potion\\C[0] itu \\N[2] diminta?",
       "reference_id": "\\n<Raka>Berhenti, \\N[1]! Apakah kamu membawa \\C[2]Red Potion\\C[0] yang diminta \\N[2]?"
     },
     {
       "id": "bm_015",
       "category": "mpp_choice_ex",
       "source_en": "if(s[1]) Accept the secret mission",
-      "raw_google": "if(s[1]) Terima misi rahasia",
-      "regex_shield": "if(s[1]) Terima misi rahasia",
       "lokarpg": "if(s[1]) Terima misi rahasia",
       "reference_id": "if(s[1]) Terima misi rahasia"
     },
@@ -69,36 +80,28 @@
       "id": "bm_037",
       "category": "indonesian_possessives_casual",
       "source_en": "I must finish my study first, so that I can guide Alden tomorrow!",
-      "raw_google": "Aku harus menyelesaikan studiku dulu, agar aku bisa membimbing Alden besok!",
-      "regex_shield": "Aku harus menyelesaikan studiku dulu, agar aku bisa membimbing Alden besok!",
-      "lokarpg": "Aku harus menyelesaikan studiku dulu,\nagar aku bisa membimbing Alden besok!",
+      "lokarpg": "Aku harus menyelesaikan studiku dulu, agar aku bisa membimbing Alden besok!",
       "reference_id": "Aku harus menyelesaikan studiku dulu, jadi aku bisa memandu Alden besok!"
     },
     {
       "id": "bm_051",
       "category": "loanword_tech_traps",
       "source_en": "Take a quick selfie with your smartphone before sending that email!",
-      "raw_google": "Ambil selfie cepat dengan ponsel cerdas Anda sebelum mengirim email itu!",
-      "regex_shield": "Ambil selfie cepat dengan ponsel cerdas Anda sebelum mengirim email itu!",
-      "lokarpg": "Ambil selfie cepat dengan ponsel cerdas\nkamu sebelum mengirim email itu!",
+      "lokarpg": "Ambil selfie cepat dengan HPmu sebelum mengirim email itu!",
       "reference_id": "Ambil selfie cepat pakai HP kamu sebelum mengirim email itu!"
     },
     {
       "id": "bm_061",
       "category": "punctuation_emoji_parity",
       "source_en": "Wait... did that statue just blink at me?",
-      "raw_google": "Tunggu...apakah patung itu hanya berkedip ke arahku?",
-      "regex_shield": "Tunggu...apakah patung itu hanya berkedip ke arahku?",
-      "lokarpg": "Tunggu...apakah patung itu hanya\nberkedip ke arahku?",
+      "lokarpg": "Tunggu... apakah patung itu hanya berkedip ke arahku?",
       "reference_id": "Tunggu... apa patung itu barusan mengedip ke arahku?"
     },
     {
       "id": "bm_074",
       "category": "rpg_short_ui",
       "source_en": "Equip",
-      "raw_google": "Melengkapi",
-      "regex_shield": "Melengkapi",
-      "lokarpg": "Pasang",
+      "lokarpg": "Perlengkapan",
       "reference_id": "Pasang"
     }
   ]
