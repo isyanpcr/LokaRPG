@@ -258,6 +258,21 @@ def build_patch_zip(
     return out_path, manifest
 
 
+def _atomic_write_text(path: Path, text: str) -> Path:
+    out = path.resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{out.name}.", suffix=".tmp", dir=out.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+            handle.write(text)
+        os.replace(tmp_path, out)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return out
+
+
 def export_delta_patch(
     parsed: ParsedProject,
     translations: Mapping[str, str],
@@ -285,11 +300,9 @@ def export_delta_patch(
         game_title=parsed.profile.game_title,
         entries=tuple(entries),
     )
-    out = output_path.resolve()
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(
+    _atomic_write_text(
+        output_path,
         json.dumps(delta.model_dump(mode="json"), ensure_ascii=False, indent=2),
-        encoding="utf-8",
     )
     return delta
 
@@ -541,7 +554,14 @@ def export_review_xlsx(
 
         out = output_path.resolve()
         out.parent.mkdir(parents=True, exist_ok=True)
-        wb.save(out)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{out.name}.", suffix=".tmp", dir=out.parent)
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            wb.save(tmp_path)
+            os.replace(tmp_path, out)
+        finally:
+            tmp_path.unlink(missing_ok=True)
         return out
     finally:
         wb.close()
@@ -726,10 +746,10 @@ def export_mtool_json(
             continue
         flat[unit.source_text] = translations[unit.unit_id]
 
-    out = output_path.resolve()
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(flat, ensure_ascii=False, indent=2), encoding="utf-8")
-    return out
+    return _atomic_write_text(
+        output_path,
+        json.dumps(flat, ensure_ascii=False, indent=2),
+    )
 
 
 def import_mtool_json(
@@ -830,3 +850,100 @@ def import_mtool_json(
         if entries:
             cache.upsert_translations(entries, allow_overwrite_human=allow_overwrite_human)
     return mapped
+
+
+def resolve_cached_translations(
+    parsed: ParsedProject,
+    cache: TranslationCache,
+    *,
+    job_id: str | None = None,
+) -> tuple[dict[str, str], list[CoverageQuarantinedItem]]:
+    """Resolve effective cached translations and quarantined items respecting human edits."""
+    if job_id is not None:
+        prog_map = cache.get_unit_progress_map(job_id)
+    else:
+        latest_job = cache.get_latest_job_for_project(
+            parsed.profile.project_root,
+            prefer_completed=True,
+        )
+        prog_map = cache.get_unit_progress_map(latest_job.job_id) if latest_job else {}
+
+    job_entries = cache.get_translations_batch([rec.cache_key for rec in prog_map.values()])
+    human_tm = cache.get_human_edits_by_source_and_bucket()
+
+    translations: dict[str, str] = {}
+    quarantined_items: list[CoverageQuarantinedItem] = []
+
+    manual_keys: dict[str, tuple[str, str]] = {}
+    for unit in parsed.units:
+        if unit.protected_logic or unit.unsupported:
+            continue
+        k_xlsx = build_cache_key(
+            mode="human",
+            provider="manual",
+            model_id="xlsx",
+            prompt_ver="v1",
+            glossary_hash="none",
+            pronoun_matrix_hash="none",
+            style_guide_hash="none",
+            speaker_id=unit.speaker,
+            context_bucket=unit.bucket,
+            normalized_source=unit.source_text,
+        )
+        k_mtool = build_cache_key(
+            mode="human",
+            provider="manual",
+            model_id="mtool",
+            prompt_ver="v1",
+            glossary_hash="none",
+            pronoun_matrix_hash="none",
+            style_guide_hash="none",
+            speaker_id=unit.speaker,
+            context_bucket=unit.bucket,
+            normalized_source=unit.source_text,
+        )
+        manual_keys[unit.unit_id] = (k_xlsx, k_mtool)
+
+    manual_batch = cache.get_translations_batch(
+        [key for pair in manual_keys.values() for key in pair]
+    )
+
+    for unit in parsed.units:
+        if unit.protected_logic or unit.unsupported:
+            continue
+        prog = prog_map.get(unit.unit_id)
+        job_entry: CacheEntry | None = job_entries.get(prog.cache_key) if prog else None
+        if job_entry is not None and job_entry.origin == "human_edit":
+            translations[unit.unit_id] = job_entry.translated_text
+            continue
+
+        k_xlsx, k_mtool = manual_keys[unit.unit_id]
+        manual_hit = manual_batch.get(k_xlsx) or manual_batch.get(k_mtool)
+        if manual_hit is not None:
+            translations[unit.unit_id] = manual_hit.translated_text
+            continue
+
+        tm_hit = human_tm.get((hash_source_text(unit.source_text), unit.bucket))
+        if tm_hit is not None:
+            translations[unit.unit_id] = tm_hit.translated_text
+            continue
+
+        if prog is not None and prog.status == "skipped":
+            translations[unit.unit_id] = unit.source_text
+            continue
+
+        if prog is not None and prog.status == "quarantined":
+            quarantined_items.append(
+                CoverageQuarantinedItem(
+                    unit_id=unit.unit_id,
+                    file_name=unit.file_name,
+                    location=unit.location,
+                    reason=prog.error_detail or "quarantined",
+                )
+            )
+            continue
+
+        if job_entry is not None:
+            translations[unit.unit_id] = job_entry.translated_text
+
+    return translations, quarantined_items

@@ -40,12 +40,43 @@ _DEFAULT_BASE_URLS: dict[AIProviderKind, str] = {
     "ollama": "http://localhost:11434",
 }
 
+ENV_KEY_BY_PROVIDER: dict[str, tuple[str, ...]] = {
+    "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    "deepseek": ("DEEPSEEK_API_KEY",),
+    "groq": ("GROQ_API_KEY",),
+    "openrouter": ("OPENROUTER_API_KEY",),
+    "openai_compat": ("OPENAI_API_KEY",),
+    "ollama": (),
+}
+
+DEFAULT_MODEL_BY_PROVIDER: dict[AIProviderKind, str] = {
+    "gemini": "gemini-2.5-flash-lite",
+    "deepseek": "deepseek-flash",
+    "groq": "openai/gpt-oss-20b",
+    "openrouter": "google/gemini-2.5-flash-lite",
+    "openai_compat": "gpt-4o-mini",
+    "ollama": "qwen3:8b",
+}
+
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
 _CODE_FENCE_RE = re.compile(r"^```(?:jsonl?|text)?\s*|\s*```$", re.IGNORECASE)
 _SECRET_TOKEN_RE = re.compile(
-    r"(?:Bearer\s+[A-Za-z0-9._+/=-]{8,}|sk-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{12,}"
-    r"|gsk_[A-Za-z0-9]{8,}|hf_[A-Za-z0-9]{8,}|ghp_[A-Za-z0-9]{8,}|gho_[A-Za-z0-9]{8,}"
+    r"(?:Bearer\s+[A-Za-z0-9._+/=-]{6,}"
+    r"|sk-(?:or-v1-|proj-)?[A-Za-z0-9._-]{8,}"
+    r"|AIza[0-9A-Za-z_-]{8,}"
+    r"|gsk_[A-Za-z0-9]{8,}"
+    r"|hf_[A-Za-z0-9]{8,}"
+    r"|ghp_[A-Za-z0-9]{8,}"
+    r"|gho_[A-Za-z0-9]{8,}"
     r"|github_pat_[A-Za-z0-9_]{8,})",
+    re.IGNORECASE,
+)
+_QUERY_TOKEN_RE = re.compile(
+    r"([?&](?:token|access_token|api_key|key)=)([^&\s\"']+)",
+    re.IGNORECASE,
+)
+_HEADER_KV_RE = re.compile(
+    r"((?:x-goog-api-key|x-local-token|authorization)\s*[=:]\s*(?:Bearer\s+)?)([^\s,;]+)",
     re.IGNORECASE,
 )
 _TEXT_REFUSAL_RE = re.compile(
@@ -184,7 +215,9 @@ def sanitize_error_text(text: str, secret_value: str | None = None) -> str:
     cleaned = text
     if secret_value:
         cleaned = cleaned.replace(secret_value, "[REDACTED]")
-    return _SECRET_TOKEN_RE.sub("[REDACTED]", cleaned)
+    cleaned = _SECRET_TOKEN_RE.sub("[REDACTED]", cleaned)
+    cleaned = _HEADER_KV_RE.sub(r"\1[REDACTED]", cleaned)
+    return _QUERY_TOKEN_RE.sub(r"\1[REDACTED]", cleaned)
 
 
 def _lookup_pricing(provider: AIProviderKind, model_id: str) -> _ModelPricing:

@@ -1,0 +1,369 @@
+"""FastAPI local HTTP+SSE backend with strict loopback defenses."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import json
+import secrets
+import sqlite3
+import threading
+import zipfile
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml
+from fastapi import FastAPI, Request, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from openpyxl.utils.exceptions import InvalidFileException
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from rpgmv_id.builder import OutputBuildError
+from rpgmv_id.models import (
+    AIProviderKind,
+    CredentialStatus,
+    JobSnapshot,
+    ProjectInspectionError,
+    WebScanSummary,
+)
+from rpgmv_id.translators.ai_client import (
+    AIRefusalError,
+    UnsupportedModelStageError,
+    sanitize_error_text,
+)
+from rpgmv_id.translators.base import TranslationBackendError
+from rpgmv_id.translators.postedit_id import RegisterKind
+from rpgmv_id.translators.profiler import AIProfilerError
+from rpgmv_id.web.job_manager import (
+    ArtifactKind,
+    JobConflictError,
+    JobManager,
+    JobNotFoundError,
+    ScanNotFoundError,
+)
+from rpgmv_id.web.security import (
+    DEFAULT_WEB_PORT,
+    MAX_XLSX_BYTES,
+    MAX_ZIP_BYTES,
+    CredentialStore,
+    LocalSecurityMiddleware,
+    UnsafeArchiveError,
+    read_upload_bounded,
+)
+
+FolderPickerFn = Callable[[], Awaitable[str | None] | str | None]
+_PROVIDER_ADAPTER: TypeAdapter[AIProviderKind] = TypeAdapter(AIProviderKind)
+_TK_PICKER_LOCK = threading.Lock()
+
+
+def _safe_json_for_html_script(value: str) -> str:
+    return (
+        json.dumps(value)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+    )
+
+
+class _ScanJsonBody(BaseModel):
+    project_path: str = Field(min_length=1)
+    provider: AIProviderKind = "gemini"
+    model: str | None = None
+
+
+class _CredentialBody(BaseModel):
+    provider: AIProviderKind
+    api_key: str = Field(min_length=1)
+    persist: Literal["session", "keyring"] = "session"
+
+
+class _ProfileBody(BaseModel):
+    scan_id: str
+    provider: AIProviderKind = "gemini"
+    model: str | None = None
+    base_url: str | None = None
+
+
+class _StartJobBody(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    scan_id: str
+    mode: Literal["free", "ai"]
+    style_register: RegisterKind | None = Field(default=None, alias="register")
+    provider: AIProviderKind = "gemini"
+    model: str | None = None
+    base_url: str | None = None
+    profile_yaml: str | None = None
+
+
+def _pick_folder_tkinter() -> str | None:
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+    except ImportError:
+        return None
+    with _TK_PICKER_LOCK:
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            return None
+        try:
+            root.withdraw()
+            root.attributes("-topmost", True)
+            chosen = filedialog.askdirectory(title="Select RPG Maker MV Game Folder")
+            return str(chosen) if chosen else None
+        finally:
+            root.destroy()
+
+
+def create_app(
+    *,
+    port: int = DEFAULT_WEB_PORT,
+    session_token: str | None = None,
+    credential_store: CredentialStore | None = None,
+    job_manager: JobManager | None = None,
+    folder_picker: FolderPickerFn | None = None,
+    transport: Any = None,
+    keepalive_interval: float = 15.0,
+    allow_sse_query_token: bool = True,
+) -> FastAPI:
+    """Build the hardened local FastAPI application for `mv-id web`."""
+    token = session_token or secrets.token_urlsafe(32)
+    store = credential_store or (
+        job_manager.credential_store if job_manager is not None else CredentialStore()
+    )
+    manager = job_manager or JobManager(
+        credential_store=store,
+        transport=transport,
+        keepalive_interval=keepalive_interval,
+    )
+    allowed_origins = frozenset(
+        {
+            f"http://127.0.0.1:{port}",
+            f"http://localhost:{port}",
+        }
+    )
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            await manager.shutdown()
+
+    app = FastAPI(
+        title="RPGMV ID Translator",
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+        lifespan=lifespan,
+    )
+
+    @app.exception_handler(ScanNotFoundError)
+    @app.exception_handler(JobNotFoundError)
+    async def _handle_not_found(_req: Request, exc: LookupError) -> JSONResponse:
+        return JSONResponse({"detail": sanitize_error_text(str(exc))}, status_code=404)
+
+    @app.exception_handler(JobConflictError)
+    async def _handle_conflict(_req: Request, exc: JobConflictError) -> JSONResponse:
+        return JSONResponse({"detail": sanitize_error_text(str(exc))}, status_code=409)
+
+    @app.exception_handler(UnsafeArchiveError)
+    @app.exception_handler(ProjectInspectionError)
+    @app.exception_handler(UnsupportedModelStageError)
+    @app.exception_handler(yaml.YAMLError)
+    @app.exception_handler(zipfile.BadZipFile)
+    @app.exception_handler(InvalidFileException)
+    @app.exception_handler(sqlite3.Error)
+    @app.exception_handler(OSError)
+    @app.exception_handler(ValueError)
+    async def _handle_bad_request(_req: Request, exc: Exception) -> JSONResponse:
+        return JSONResponse({"detail": sanitize_error_text(str(exc))}, status_code=400)
+
+    @app.exception_handler(AIProfilerError)
+    @app.exception_handler(AIRefusalError)
+    @app.exception_handler(TranslationBackendError)
+    @app.exception_handler(OutputBuildError)
+    async def _handle_backend_error(_req: Request, exc: Exception) -> JSONResponse:
+        return JSONResponse({"detail": sanitize_error_text(str(exc))}, status_code=502)
+
+    @app.get("/", response_class=HTMLResponse)
+    async def index() -> HTMLResponse:
+        nonce = secrets.token_urlsafe(16)
+        token_literal = _safe_json_for_html_script(token)
+        html = (
+            "<!doctype html>"
+            '<html lang="id"><head><meta charset="utf-8">'
+            "<title>RPG Maker MV ID Translator</title>"
+            f'<script nonce="{nonce}">window.__LOCAL_TOKEN__ = {token_literal};</script>'
+            "</head><body><h1>RPG Maker MV EN-&gt;ID Backend Ready</h1></body></html>"
+        )
+        csp = (
+            f"default-src 'self'; script-src 'self' 'nonce-{nonce}'; "
+            "style-src 'self'; connect-src 'self'; object-src 'none'; "
+            "base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+        )
+        return HTMLResponse(content=html, headers={"Content-Security-Policy": csp})
+
+    async def _pick_folder_async() -> str | None:
+        if folder_picker is None:
+            return await asyncio.to_thread(_pick_folder_tkinter)
+        res = folder_picker()
+        if inspect.isawaitable(res):
+            return await res
+        return res
+
+    @app.post("/api/pick-folder")
+    async def pick_folder_route() -> dict[str, str | None]:
+        chosen = await _pick_folder_async()
+        return {"path": str(chosen) if chosen else None}
+
+    @app.post("/api/scan", response_model=WebScanSummary)
+    async def scan_project(request: Request) -> WebScanSummary:
+        content_type = request.headers.get("content-type", "").lower()
+        if "multipart/form-data" in content_type:
+            form = await request.form()
+            upload = form.get("file")
+            if not isinstance(upload, UploadFile) and not hasattr(upload, "read"):
+                raise ValueError("Missing uploaded ZIP file in multipart form")
+            raw_provider = form.get("provider")
+            provider_str = "gemini" if raw_provider is None else raw_provider
+            if not isinstance(provider_str, str) or not provider_str.strip():
+                raise ValueError("Invalid provider form field")
+            provider = _PROVIDER_ADAPTER.validate_python(provider_str.strip())
+            model_raw = form.get("model")
+            model_id = (
+                model_raw.strip() if isinstance(model_raw, str) and model_raw.strip() else None
+            )
+            zip_bytes = await read_upload_bounded(
+                upload,  # type: ignore[arg-type]
+                max_bytes=MAX_ZIP_BYTES,
+                label="Uploaded ZIP archive",
+            )
+            return await manager.register_scan(
+                zip_bytes=zip_bytes,
+                provider=provider,
+                model_id=model_id,
+            )
+
+        raw_json = await request.json()
+        body = _ScanJsonBody.model_validate(raw_json)
+        cleaned_path = body.project_path.strip()
+        if not cleaned_path:
+            raise ValueError("Project path must not be empty")
+        return await manager.register_scan(
+            project_path=Path(cleaned_path),
+            provider=body.provider,
+            model_id=body.model,
+        )
+
+    @app.get("/api/credentials", response_model=dict[str, CredentialStatus])
+    async def list_credentials() -> dict[str, CredentialStatus]:
+        return store.list_statuses()
+
+    @app.post("/api/credentials", response_model=CredentialStatus)
+    async def save_credential(body: _CredentialBody) -> CredentialStatus:
+        store.set_key(body.provider, body.api_key, persist=body.persist)
+        return store.get_status(body.provider)
+
+    @app.delete("/api/credentials/{provider}", response_model=CredentialStatus)
+    async def remove_credential(provider: AIProviderKind) -> CredentialStatus:
+        store.delete_key(provider)
+        return store.get_status(provider)
+
+    @app.post("/api/profile")
+    async def build_style_profile(body: _ProfileBody) -> dict[str, str]:
+        prof = await manager.run_profiler(
+            scan_id=body.scan_id,
+            provider=body.provider,
+            model_id=body.model,
+            base_url=body.base_url,
+        )
+        return {
+            "profile_yaml": prof.to_yaml(),
+            "glossary_hash": prof.glossary_hash(),
+            "pronoun_matrix_hash": prof.pronoun_matrix_hash(),
+            "style_guide_hash": prof.style_guide_hash(),
+        }
+
+    @app.post("/api/jobs", response_model=JobSnapshot)
+    async def start_translation_job(body: _StartJobBody) -> JobSnapshot:
+        return await manager.start_job(
+            scan_id=body.scan_id,
+            mode=body.mode,
+            register=body.style_register,
+            provider=body.provider,
+            model_id=body.model,
+            base_url=body.base_url,
+            profile_yaml=body.profile_yaml,
+        )
+
+    @app.post("/api/jobs/{job_id}/pause", response_model=JobSnapshot)
+    async def pause_translation_job(job_id: str) -> JobSnapshot:
+        return manager.pause_job(job_id)
+
+    @app.post("/api/jobs/{job_id}/resume", response_model=JobSnapshot)
+    async def resume_translation_job(job_id: str) -> JobSnapshot:
+        return manager.resume_job(job_id)
+
+    @app.post("/api/jobs/{job_id}/cancel", response_model=JobSnapshot)
+    async def cancel_translation_job(job_id: str) -> JobSnapshot:
+        return manager.cancel_job(job_id)
+
+    @app.get("/api/jobs/{job_id}", response_model=JobSnapshot)
+    async def get_job_status(job_id: str) -> JobSnapshot:
+        return manager.get_snapshot(job_id)
+
+    @app.get("/api/jobs/{job_id}/events")
+    async def stream_job_events(job_id: str) -> StreamingResponse:
+        manager.get_snapshot(job_id)
+
+        async def _event_stream() -> AsyncIterator[str]:
+            async for event_name, payload in manager.subscribe(job_id):
+                if event_name == "keepalive":
+                    yield ": keepalive\n\n"
+                else:
+                    yield f"event: {event_name}\ndata: {payload}\n\n"
+
+        return StreamingResponse(
+            _event_stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-store",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @app.get("/api/jobs/{job_id}/download/{artifact}")
+    async def download_job_artifact(job_id: str, artifact: ArtifactKind) -> FileResponse:
+        path, filename, media_type = await manager.get_artifact_path(job_id, artifact)
+        return FileResponse(path=path, filename=filename, media_type=media_type)
+
+    @app.post("/api/jobs/{job_id}/import-xlsx")
+    async def import_job_xlsx(job_id: str, file: UploadFile) -> dict[str, int]:
+        raw_bytes = await read_upload_bounded(
+            file,
+            max_bytes=MAX_XLSX_BYTES,
+            label="Uploaded XLSX file",
+        )
+        if not raw_bytes:
+            raise ValueError("Uploaded XLSX file is empty")
+        imported = await manager.import_xlsx_for_job(job_id, raw_bytes)
+        return {"imported_rows": imported}
+
+    # Wrap security middlewares LIFO: TrustedHost outermost, LocalSecurity inner.
+    app.add_middleware(
+        LocalSecurityMiddleware,
+        allowed_origins=allowed_origins,
+        session_token=token,
+        allow_sse_query_token=allow_sse_query_token,
+    )
+    app.add_middleware(
+        TrustedHostMiddleware,
+        allowed_hosts=["127.0.0.1", "localhost"],
+        www_redirect=False,
+    )
+    return app

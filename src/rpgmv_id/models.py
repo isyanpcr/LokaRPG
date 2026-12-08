@@ -794,3 +794,67 @@ class CoverageReport(BaseModel):
     mapinfos_untouched: bool = True
     untouched_logic_counts: dict[str, int] = Field(default_factory=dict)
     untouched_logic_total: int = 0
+
+
+WebJobStatus = Literal["queued", "running", "paused", "completed", "cancelled", "failed"]
+CredentialSource = Literal["session", "keyring", "env", "none"]
+
+
+class CredentialStatus(BaseModel):
+    """Non-secret provider credential status without raw key exposure."""
+
+    model_config = ConfigDict(frozen=True)
+
+    provider: AIProviderKind
+    configured: bool
+    source: CredentialSource
+    keyring_available: bool
+
+
+class WebScanSummary(BaseModel):
+    """Project inspection and AI cost summary returned by `POST /api/scan`."""
+
+    model_config = ConfigDict(frozen=True)
+
+    scan_id: str
+    game_title: str
+    project_root: str
+    data_dir: str
+    translatable_units: int
+    dialogue_blocks: int
+    choice_groups: int
+    scroll_blocks: int
+    untouched_logic_total: int
+    active_plugins: tuple[str, ...] = ()
+    provider: AIProviderKind
+    model_id: str
+    estimated_cost: CostEstimate
+    style_profile_yaml: str | None = None
+
+
+class JobSnapshot(BaseModel):
+    """Live web translation job progress and artifact status snapshot."""
+
+    model_config = ConfigDict(
+        frozen=True,
+        populate_by_name=True,
+        serialize_by_alias=True,
+    )
+
+    job_id: str
+    scan_id: str
+    mode: Literal["free", "ai"]
+    provider: str
+    model_id: str
+    style_register: str | None = Field(default=None, alias="register")
+    status: WebJobStatus
+    total_units: int = 0
+    completed_units: int = 0
+    translated_units: int = 0
+    quarantined_units: int = 0
+    skipped_units: int = 0
+    qa_flagged_units: int = 0
+    current_file: str = ""
+    artifacts_ready: bool = False
+    artifacts_dirty: bool = False
+    error: str | None = None

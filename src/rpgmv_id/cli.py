@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import copy
 import json
+import logging
 import os
+import secrets
 import sys
 import tempfile
 import uuid
+import webbrowser
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -26,20 +30,18 @@ from rpgmv_id.builder import (
     export_review_xlsx,
     import_mtool_json,
     import_review_xlsx,
+    resolve_cached_translations,
 )
 from rpgmv_id.cache import TranslationCache, build_cache_key, hash_source_text
 from rpgmv_id.inspector import inspect_project
 from rpgmv_id.layout import apply_layout
 from rpgmv_id.models import (
     AIProviderKind,
-    CacheEntry,
     CacheSecurityError,
-    CoverageQuarantinedItem,
     EncryptedOrCorruptDataError,
     GameStyleProfile,
     JobUnitStatus,
     NotMVProjectError,
-    ParsedProject,
     SystemTranslationReport,
     UnitProgressRecord,
 )
@@ -47,6 +49,8 @@ from rpgmv_id.parser import extract_project, translate_system_json
 from rpgmv_id.qa import run_qa
 from rpgmv_id.shield import normalize_for_translation
 from rpgmv_id.translators.ai_client import (
+    DEFAULT_MODEL_BY_PROVIDER,
+    ENV_KEY_BY_PROVIDER,
     AIProviderConfig,
     AIRefusalError,
     UnsupportedModelStageError,
@@ -58,24 +62,16 @@ from rpgmv_id.translators.base import TranslationBackendError
 from rpgmv_id.translators.free_google import FreeGoogleTranslator
 from rpgmv_id.translators.postedit_id import PostEditor, RegisterKind
 from rpgmv_id.translators.profiler import AIProfilerError, GameStyleProfiler
+from rpgmv_id.web.security import (
+    DEFAULT_WEB_HOST,
+    DEFAULT_WEB_PORT,
+    CredentialStore,
+    SecretRedactingFilter,
+    find_available_port,
+)
+from rpgmv_id.web.server import create_app
 
-ENV_KEY_BY_PROVIDER: dict[str, tuple[str, ...]] = {
-    "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
-    "deepseek": ("DEEPSEEK_API_KEY",),
-    "groq": ("GROQ_API_KEY",),
-    "openrouter": ("OPENROUTER_API_KEY",),
-    "openai_compat": ("OPENAI_API_KEY",),
-    "ollama": (),
-}
-
-DEFAULT_MODEL_BY_PROVIDER: dict[AIProviderKind, str] = {
-    "gemini": "gemini-2.5-flash-lite",
-    "deepseek": "deepseek-flash",
-    "groq": "openai/gpt-oss-20b",
-    "openrouter": "google/gemini-2.5-flash-lite",
-    "openai_compat": "gpt-4o-mini",
-    "ollama": "qwen3:8b",
-}
+_resolve_cached_translations = resolve_cached_translations
 
 
 def _resolve_api_key(provider: AIProviderKind) -> SecretStr | None:
@@ -94,96 +90,6 @@ def _load_style_profile(profile_path: Path | None) -> GameStyleProfile | None:
     if profile_path is not None and profile_path.is_file():
         return GameStyleProfile.load_yaml(profile_path)
     return None
-
-
-def _resolve_cached_translations(
-    parsed: ParsedProject,
-    cache: TranslationCache,
-) -> tuple[dict[str, str], list[CoverageQuarantinedItem]]:
-    latest_job = cache.get_latest_job_for_project(
-        parsed.profile.project_root,
-        prefer_completed=True,
-    )
-    prog_map = cache.get_unit_progress_map(latest_job.job_id) if latest_job else {}
-    job_entries = cache.get_translations_batch([rec.cache_key for rec in prog_map.values()])
-    human_tm = cache.get_human_edits_by_source_and_bucket()
-
-    translations: dict[str, str] = {}
-    quarantined_items: list[CoverageQuarantinedItem] = []
-
-    manual_keys: dict[str, tuple[str, str]] = {}
-    for unit in parsed.units:
-        if unit.protected_logic or unit.unsupported:
-            continue
-        k_xlsx = build_cache_key(
-            mode="human",
-            provider="manual",
-            model_id="xlsx",
-            prompt_ver="v1",
-            glossary_hash="none",
-            pronoun_matrix_hash="none",
-            style_guide_hash="none",
-            speaker_id=unit.speaker,
-            context_bucket=unit.bucket,
-            normalized_source=unit.source_text,
-        )
-        k_mtool = build_cache_key(
-            mode="human",
-            provider="manual",
-            model_id="mtool",
-            prompt_ver="v1",
-            glossary_hash="none",
-            pronoun_matrix_hash="none",
-            style_guide_hash="none",
-            speaker_id=unit.speaker,
-            context_bucket=unit.bucket,
-            normalized_source=unit.source_text,
-        )
-        manual_keys[unit.unit_id] = (k_xlsx, k_mtool)
-
-    manual_batch = cache.get_translations_batch(
-        [key for pair in manual_keys.values() for key in pair]
-    )
-
-    for unit in parsed.units:
-        if unit.protected_logic or unit.unsupported:
-            continue
-        prog = prog_map.get(unit.unit_id)
-        job_entry: CacheEntry | None = job_entries.get(prog.cache_key) if prog else None
-        if job_entry is not None and job_entry.origin == "human_edit":
-            translations[unit.unit_id] = job_entry.translated_text
-            continue
-
-        k_xlsx, k_mtool = manual_keys[unit.unit_id]
-        manual_hit = manual_batch.get(k_xlsx) or manual_batch.get(k_mtool)
-        if manual_hit is not None:
-            translations[unit.unit_id] = manual_hit.translated_text
-            continue
-
-        tm_hit = human_tm.get((hash_source_text(unit.source_text), unit.bucket))
-        if tm_hit is not None:
-            translations[unit.unit_id] = tm_hit.translated_text
-            continue
-
-        if prog is not None and prog.status == "skipped":
-            translations[unit.unit_id] = unit.source_text
-            continue
-
-        if prog is not None and prog.status == "quarantined":
-            quarantined_items.append(
-                CoverageQuarantinedItem(
-                    unit_id=unit.unit_id,
-                    file_name=unit.file_name,
-                    location=unit.location,
-                    reason=prog.error_detail or "quarantined",
-                )
-            )
-            continue
-
-        if job_entry is not None:
-            translations[unit.unit_id] = job_entry.translated_text
-
-    return translations, quarantined_items
 
 
 def _cmd_scan(args: argparse.Namespace) -> int:
@@ -562,6 +468,59 @@ def _cmd_apply_delta(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_web(
+    args: argparse.Namespace,
+    *,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> int:
+    import uvicorn
+    import uvicorn.config
+
+    host = str(args.host or DEFAULT_WEB_HOST).strip()
+    if host not in ("127.0.0.1", "localhost"):
+        raise ValueError(f"Refusing non-loopback host bind {host!r}; use 127.0.0.1 or localhost")
+
+    req_port = int(args.port)
+    if not (0 <= req_port <= 65535):
+        raise ValueError(f"Port must be between 0 and 65535, got {req_port}")
+
+    chosen_port = find_available_port(host, preferred=req_port)
+    session_token = secrets.token_urlsafe(32)
+    store = CredentialStore()
+    redactor = SecretRedactingFilter(
+        secret_getter=lambda: [session_token, *store.iter_active_secrets()]
+    )
+
+    root_logger = logging.getLogger()
+    root_logger.filters = [
+        f for f in root_logger.filters if not isinstance(f, SecretRedactingFilter)
+    ]
+    root_logger.addFilter(redactor)
+    for handler in root_logger.handlers:
+        handler.filters = [f for f in handler.filters if not isinstance(f, SecretRedactingFilter)]
+        handler.addFilter(redactor)
+
+    log_cfg = copy.deepcopy(uvicorn.config.LOGGING_CONFIG)
+    log_cfg.setdefault("filters", {})["secret_redactor"] = {"()": lambda: redactor}
+    for handler_cfg in log_cfg.get("handlers", {}).values():
+        filters = list(handler_cfg.get("filters", []))
+        filters.append("secret_redactor")
+        handler_cfg["filters"] = filters
+
+    app = create_app(
+        port=chosen_port,
+        session_token=session_token,
+        credential_store=store,
+        transport=transport,
+    )
+    url = f"http://{host}:{chosen_port}"
+    print(f"Starting local server on {url}")
+    if not args.no_browser:
+        webbrowser.open(url)
+    uvicorn.run(app, host=host, port=chosen_port, log_config=log_cfg)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Create the `mv-id` CLI parser with scan, translate, export, import, and delta."""
     parser = argparse.ArgumentParser(
@@ -623,6 +582,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_delta.add_argument("--font", default=None)
     p_delta.add_argument("--force-fallback-font", action="store_true")
 
+    p_web = sub.add_parser("web", help="Launch local localhost Web UI backend")
+    p_web.add_argument("--host", default=DEFAULT_WEB_HOST)
+    p_web.add_argument("--port", type=int, default=DEFAULT_WEB_PORT)
+    p_web.add_argument(
+        "--no-browser",
+        action="store_true",
+        help="Do not open browser automatically",
+    )
+
     return parser
 
 
@@ -648,6 +616,8 @@ def main(
             return _cmd_import_mtool(args)
         if args.command == "apply-delta":
             return _cmd_apply_delta(args)
+        if args.command == "web":
+            return _cmd_web(args, transport=transport)
     except (
         NotMVProjectError,
         EncryptedOrCorruptDataError,
