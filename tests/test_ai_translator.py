@@ -1680,3 +1680,141 @@ def test_groq_and_ollama_gemma4_wiring() -> None:
     assert gemma_bodies[0]["think"] is False
     assert gemma_bodies[0]["options"]["num_ctx"] == 8192
     assert gemma_res.results[0].translated_text == "Api suci menyala."
+
+
+def test_profiler_3tier_casualness_backwards_compat_and_ai_pragmatic_prompts(
+    tmp_path: Path,
+) -> None:
+    """Verify v0.2 3-tier character profiles, legacy YAML compat, and EN->ID AI prompt rules."""
+    from rpgmv_id.models import CharacterProfile
+
+    assert CharacterProfile is PronounRule
+
+    # Legacy YAML without casualness_tier / genre_guard must deserialize with clean defaults.
+    legacy_yaml = (
+        "version: 1\n"
+        "game_title: Old Save\n"
+        "genre_and_tone: Classic Fantasy RPG\n"
+        "pronoun_matrix:\n"
+        "  Aldric:\n"
+        "    self_pronoun: aku\n"
+        "    other_pronoun: kamu\n"
+        "    tone: brave\n"
+        "glossary: {}\n"
+    )
+    legacy_prof = GameStyleProfile.from_yaml(legacy_yaml)
+    assert legacy_prof.default_casualness_tier == "tier_2_santai_natural"
+    assert legacy_prof.genre_guard == ""
+    assert legacy_prof.pronoun_matrix["Aldric"].casualness_tier == "tier_2_santai_natural"
+    assert legacy_prof.pronoun_matrix["Aldric"].emotional_style_shifts == ""
+
+    # Profiler schema + parser accepts 3-tier casualness, emotional shifts, and genre_guard.
+    parsed = extract_project(inspect_project(FIXTURE_ROOT))
+    profiler_prompts: list[str] = []
+
+    def prof_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        profiler_prompts.append(body["systemInstruction"]["parts"][0]["text"])
+        payload = {
+            "genre_and_tone": "Serious Dark Fantasy RPG",
+            "default_casualness_tier": "tier_2_santai_natural",
+            "genre_guard": "Max 2 archaic words per line; no modern internet slang.",
+            "pronoun_entries": [
+                {
+                    "speaker_id": "Aldric",
+                    "self_pronoun": "saya",
+                    "other_pronoun": "Anda",
+                    "tone": "knightly",
+                    "casualness_tier": "tier_1_sopan_santai",
+                    "emotional_style_shifts": "blunt when urgent in battle",
+                    "addressee_overrides": [],
+                },
+                {
+                    "speaker_id": "Lyra",
+                    "self_pronoun": "gue",
+                    "other_pronoun": "lo",
+                    "tone": "streetwise",
+                    "casualness_tier": "tier_3_sangat_gaul",
+                    "emotional_style_shifts": "softer aku/kamu when worried",
+                    "addressee_overrides": [],
+                },
+            ],
+            "glossary_entries": [],
+        }
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": json.dumps(payload)}]}}]},
+        )
+
+    async def run_prof() -> GameStyleProfile:
+        cfg = AIProviderConfig(
+            provider="gemini",
+            model_id="gemini-2.5-flash-lite",
+            api_key=SecretStr("AIzaFakeProf3Tier99999"),
+        )
+        _, clock, sleep_fn = _instant_clock_and_sleep()
+        async with GameStyleProfiler(
+            cfg,
+            transport=httpx.MockTransport(prof_handler),
+            sleep_fn=sleep_fn,
+            clock=clock,
+        ) as profiler:
+            return await profiler.profile_project(parsed)
+
+    built_prof = asyncio.run(run_prof())
+    assert "tier_1_sopan_santai" in profiler_prompts[0]
+    assert "tier_3_sangat_gaul" in profiler_prompts[0]
+    assert built_prof.genre_guard.startswith("Max 2 archaic words")
+    assert built_prof.pronoun_matrix["Aldric"].casualness_tier == "tier_1_sopan_santai"
+    assert built_prof.pronoun_matrix["Lyra"].casualness_tier == "tier_3_sangat_gaul"
+    assert "worried" in built_prof.pronoun_matrix["Lyra"].emotional_style_shifts
+    reloaded = GameStyleProfile.from_yaml(built_prof.to_yaml())
+    assert reloaded == built_prof
+
+    # Translator system prompt enforces v0.2 EN->ID pragmatics and 0%-tolerance rules.
+    trans_sys_prompts: list[str] = []
+    trans_user_prompts: list[str] = []
+
+    def trans_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        trans_sys_prompts.append(body["systemInstruction"]["parts"][0]["text"])
+        trans_user_prompts.append(body["contents"][0]["parts"][0]["text"])
+        resp_json = {"translations": [{"id": 0, "text": "Tenang, kami siap kok."}]}
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": json.dumps(resp_json)}]}}]},
+        )
+
+    async def run_trans() -> BatchTranslationResult:
+        cfg = AIProviderConfig(
+            provider="gemini",
+            model_id="gemini-2.5-flash-lite",
+            api_key=SecretStr("AIzaFakeTransPragmatics99"),
+        )
+        _, clock, sleep_fn = _instant_clock_and_sleep()
+        async with AITranslator(
+            cfg,
+            style_profile=built_prof,
+            transport=httpx.MockTransport(trans_handler),
+            sleep_fn=sleep_fn,
+            clock=clock,
+        ) as tr:
+            return await tr.translate_batch(
+                [
+                    TranslationItem(
+                        unit_id="u_prag",
+                        source_text="You know, we will SO survive at 08:00.",
+                        bucket="DIALOGUE",
+                        speaker="Lyra",
+                    )
+                ]
+            )
+
+    asyncio.run(run_trans())
+    sys_txt = trans_sys_prompts[0]
+    assert "kami" in sys_txt and "kita" in sys_txt
+    assert "08.00" in sys_txt
+    assert "kayak" in sys_txt
+    assert "gawai" in sys_txt
+    assert "tier_3_sangat_gaul" in trans_user_prompts[0]
+    assert "Max 2 archaic words" in sys_txt

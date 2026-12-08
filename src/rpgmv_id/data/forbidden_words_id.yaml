@@ -1,0 +1,67 @@
+replacements:
+  - pattern: "telepon genggam"
+    replacement: "HP"
+    preserve_initial_case: false
+  - pattern: "papan ketik"
+    replacement: "keyboard"
+    preserve_initial_case: true
+  - pattern: "swafoto"
+    replacement: "selfie"
+    preserve_initial_case: true
+  - pattern: "gawai"
+    replacement: "HP"
+    preserve_initial_case: false
+  - pattern: "surel"
+    replacement: "email"
+    preserve_initial_case: true
+  - pattern: "daring"
+    replacement: "online"
+    preserve_initial_case: true
+  - pattern: "luring"
+    replacement: "offline"
+    preserve_initial_case: true
+  - pattern: "pranala"
+    replacement: "link"
+    preserve_initial_case: true
+  - pattern: "tetikus"
+    replacement: "mouse"
+    preserve_initial_case: true
+  - pattern: "ya tuhanku"
+    replacement: "ya Tuhan"
+    preserve_initial_case: true
+
+decade_fix: true
+
+qa_forbidden_words:
+  - '\bkelekatan\b'
+  - '\bbaal\b'
+  - '\bselerang\b'
+  - '\btetemu\b'
+  - '\b(?:seksi|kecil|lama|cepat)\s+sekali\b'
+  - '\bswafoto\b'
+  - '\bgawai\b'
+  - '\btelepon\s+genggam\b'
+  - '\bsurel\b'
+  - '\bdaring\b'
+  - '\bluring\b'
+  - '\bpranala\b'
+  - '\btetikus\b'
+  - '\bpapan\s+ketik\b'
+
+qa_forbidden_formats:
+  plain:
+    - name: digit_2_reduplication
+      regex: '\b[A-Za-z]{2,}2\b'
+    - name: hyphen_decade
+      regex: '\b\d{2}-an\b'
+    - name: hyphen_prefixed_loanword
+      regex: '\b(?:di|nge|me|ke)-[A-Za-z]{3,}\b'
+    - name: hyphen_suffixed_loanword
+      regex: '\b[A-Za-z]{3,}-(?:nya|ku|mu)\b'
+    - name: hyphen_make_up
+      regex: '\bmake-up\b'
+    - name: hyphen_non_stop
+      regex: '\bnon-stop\b'
+  raw:
+    - name: glued_escape_clitic
+      regex: '\](?:ku|mu|nya)\b'

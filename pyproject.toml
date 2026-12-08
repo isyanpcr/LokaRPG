@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rpgmv-id-translator"
-version = "0.1.1"
+version = "0.2.0"
 description = "Penerjemah otomatis dialog game RPG Maker MV (EN -> ID) dengan Pronoun Matrix, Layout Engine, dan Web UI Lokal"
 readme = "README.md"
 license = { text = "MIT" }

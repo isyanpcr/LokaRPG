@@ -498,6 +498,11 @@ AIProviderKind = Literal[
 ]
 GlossaryMode = Literal["keep", "translate"]
 GlossaryConfidence = Literal["high", "low"]
+CasualnessTier = Literal[
+    "tier_1_sopan_santai",
+    "tier_2_santai_natural",
+    "tier_3_sangat_gaul",
+]
 
 
 class CostEstimate(BaseModel):
@@ -534,7 +539,22 @@ class PronounRule(BaseModel):
     self_pronoun: str
     other_pronoun: str
     tone: str = ""
+    casualness_tier: CasualnessTier = "tier_2_santai_natural"
+    emotional_style_shifts: str = ""
     addressee_overrides: dict[str, DirectedPronounRule] = Field(default_factory=dict)
+
+    @field_validator("casualness_tier", mode="before")
+    @classmethod
+    def _coerce_null_tier(cls, value: Any) -> Any:
+        return "tier_2_santai_natural" if value is None else value
+
+    @field_validator("tone", "emotional_style_shifts", mode="before")
+    @classmethod
+    def _coerce_null_text(cls, value: Any) -> str:
+        return "" if value is None else str(value)
+
+
+CharacterProfile = PronounRule
 
 
 class GlossaryTerm(BaseModel):
@@ -556,8 +576,20 @@ class GameStyleProfile(BaseModel):
     version: int = 1
     game_title: str = ""
     genre_and_tone: str
+    default_casualness_tier: CasualnessTier = "tier_2_santai_natural"
+    genre_guard: str = ""
     pronoun_matrix: dict[str, PronounRule] = Field(default_factory=dict)
     glossary: dict[str, GlossaryTerm] = Field(default_factory=dict)
+
+    @field_validator("default_casualness_tier", mode="before")
+    @classmethod
+    def _coerce_null_default_tier(cls, value: Any) -> Any:
+        return "tier_2_santai_natural" if value is None else value
+
+    @field_validator("genre_guard", mode="before")
+    @classmethod
+    def _coerce_null_genre_guard(cls, value: Any) -> str:
+        return "" if value is None else str(value)
 
     @field_validator("pronoun_matrix", "glossary", mode="before")
     @classmethod
@@ -627,13 +659,16 @@ class GameStyleProfile(BaseModel):
 
     def style_guide_hash(self) -> str:
         """Deterministic SHA-256 digest of narrative tone/version settings."""
-        return canonical_json_sha256(
-            {
-                "version": self.version,
-                "game_title": self.game_title,
-                "genre_and_tone": self.genre_and_tone,
-            }
-        )
+        payload: dict[str, Any] = {
+            "version": self.version,
+            "game_title": self.game_title,
+            "genre_and_tone": self.genre_and_tone,
+        }
+        if self.default_casualness_tier != "tier_2_santai_natural":
+            payload["default_casualness_tier"] = self.default_casualness_tier
+        if self.genre_guard:
+            payload["genre_guard"] = self.genre_guard
+        return canonical_json_sha256(payload)
 
     def profile_hash(self) -> str:
         """Deterministic SHA-256 digest of the complete style profile."""
@@ -716,6 +751,11 @@ QAFlagCode = Literal[
     "qa_punctuation_drift",
     "qa_glossary_mismatch",
     "qa_repetition",
+    "qa_forbidden_word",
+    "qa_forbidden_format",
+    "qa_end_punctuation_mismatch",
+    "qa_emoji_parity",
+    "qa_hapax_consonant_anomaly",
 ]
 
 

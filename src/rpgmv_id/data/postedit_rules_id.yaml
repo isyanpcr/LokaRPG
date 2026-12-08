@@ -95,8 +95,8 @@ casual_dialogue_rules:
     preserve_initial_case: true
     buckets: ["DIALOGUE", "CHOICE"]
   - pattern: "Ya Tuhanku"
-    replacement: "Ya Tuhan"
-    preserve_initial_case: false
+    replacement: "ya Tuhan"
+    preserve_initial_case: true
     buckets: ["DIALOGUE", "CHOICE"]
   - pattern: "Oh Tuhanku"
     replacement: "Ya Tuhan"

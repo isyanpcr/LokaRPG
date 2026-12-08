@@ -1,9 +1,9 @@
-# RPGMV-ID Translator (`v0.1.1`)
+# RPGMV-ID Translator (`v0.2.0`)
 
 [![CI](https://github.com/isyanpcr/rpgmv-id-translator/actions/workflows/ci.yml/badge.svg)](https://github.com/isyanpcr/rpgmv-id-translator/actions/workflows/ci.yml)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)
 ![License: MIT](https://img.shields.io/badge/License-MIT-15803D)
-![Version v0.1.1](https://img.shields.io/badge/Version-v0.1.1-16A34A)
+![Version v0.2.0](https://img.shields.io/badge/Version-v0.2.0-16A34A)
 
 Alat penerjemah khusus game **RPG Maker MV dari Bahasa Inggris ke Bahasa Indonesia (EN &rarr; ID)** yang menjaga keutuhan kode kontrol MV, logika event, dan tata letak kotak dialog.
 
@@ -13,9 +13,9 @@ Alat penerjemah khusus game **RPG Maker MV dari Bahasa Inggris ke Bahasa Indones
 - **Token Escape Shield + Validator 3-Lapis**: Melindungi token `\N[n]`, `\V[n]`, `\C[n]`, `\I[n]`, `\n<Nama>`, `\.`, `\|`, `\^`, `\px`, `\fs`, `%1`, `%s` serta memverifikasi struktur event `102/402` sebelum dikemas.
 - **Layout Engine (`Pillow`)**: Normalisasi tipografi ASCII untuk font MV (mencegah kotak `□`) dan pembungkusan baris / *auto-pagination* 4 baris per kotak pesan berdasar lebar piksel `font.getlength()`.
 - **Dua Mode Terjemahan**:
-  1. **Mode Gratis Instan *(Kualitas Draf &mdash; Tanpa API Key)***: Google Translate publik (`clients5` + fallback `gtx`) + kamus frasa pendek RPG + aturan post-edit deterministik (`santai`, `netral`, `formal`).
-  2. **Mode AI Cerdas *(API Sendiri / Ollama Lokal)***: Stage 1 Auto-Profiler menyusun **Pronoun Matrix** (siapa berbicara dengan siapa) + Glosarium dalam YAML yang dapat disunting sebelum menerjemahkan batch per adegan.
-- **SQLite WAL Cache, QA Linguistik & Output Lengkap**: Cache anti-racun, *human edit protection*, QA EN&rarr;ID (`lingua-py`, rasio panjang, angka, tanda baca, afiks Indonesia), serta ekspor **`patch-id.zip`**, **`patch-delta.json`**, **`review.xlsx`** (anti formula-injection), dan **`ManualTransFile.json`**.
+  1. **Mode Gratis Instan *(Kualitas Draf &mdash; Tanpa API Key)***: Google Translate publik (`clients5` + fallback `gtx`) + kamus frasa pendek RPG + aturan post-edit deterministik (`santai`, `netral`, `formal`), penggantian kalke kaku (`gawai` &rarr; `HP`, `surel` &rarr; `email`, `90-an` &rarr; `tahun 90an`) lewat `forbidden_words_id.yaml`.
+  2. **Mode AI Cerdas *(API Sendiri / Ollama Lokal)***: Stage 1 Auto-Profiler menyusun **Pronoun Matrix** 3-tingkat kasualitas karakter (`tier_1_sopan_santai` s.d. `tier_3_sangat_gaul`), pergeseran emosi, `genre_guard`, dan Glosarium YAML serta aturan pragmatik EN&rarr;ID.
+- **SQLite WAL Cache, QA Linguistik & Output Lengkap**: Cache anti-racun, *human edit protection*, QA EN&rarr;ID (`lingua-py`, kata/format terlarang 0% toleransi, paritas tanda baca akhir & emoji ZWJ, audit *hapax legomena*, rasio panjang, angka), serta ekspor **`patch-id.zip`**, **`patch-delta.json`**, **`review.xlsx`**, dan **`ManualTransFile.json`**.
 
 ---
 
@@ -134,7 +134,7 @@ mv-id apply-delta "<folder-game-asli>" patch-delta.json --out patch-id.zip
 | **Klitik `-ku`/`-mu` & Diksi Alami** | `I must continue my studies, so I can impress Mentor when he returns!` | `Aku harus melanjutkan studi aku, sehingga aku dapat mengesankan Mentor ketika dia kembali!` | `Aku harus melanjutkan studiku, jadi aku bisa mengesankan Mentor ketika dia kembali!` |
 | **Anti-Kliping & Auto-Pagination** | Kalimat panjang >4 baris atau melebihi lebar kotak `816px` dengan portrait | Teks keluar batas kanan / menimpa jendela pilihan | Dibungkus berdasar piksel (`safety_margin` `0.85` / `0.82` fallback) dan dipecah aman ke halaman `101+401` berikutnya |
 
-### Ringkasan Automated Test Suite (`129 passed`, 100% Offline)
+### Ringkasan Automated Test Suite (`132 passed`, 100% Offline)
 
 | Modul | Berkas Uji | Jumlah Lolos | Fokus Verifikasi |
 |---|---|---|---|
@@ -142,12 +142,12 @@ mv-id apply-delta "<folder-game-asli>" patch-delta.json --out patch-id.zip
 | Parser & Logic Scanner | `tests/test_parser.py`, `tests/test_roundtrip.py` | 13 | Ekstraksi `101/401`, `102/402`, `105/405`, pelindung `355/111/note` |
 | Escape Shield & Validator | `tests/test_shield_validator.py` | 11 | Shielding HTML/AI, stutter/ALL-CAPS, 3-layer invariant guard |
 | SQLite Cache & TM | `tests/test_cache.py` | 9 | WAL concurrency, human-edit guard, secret guardrail |
-| Mode Gratis & Post-Edit ID | `tests/test_free_translator.py` | 21 | `clients5` query params, `gtx` fallback, klitik `-ku`/`-mu`, invalidasi hash |
-| Mode AI & Auto-Profiler | `tests/test_ai_translator.py` | 17 | Gemini/DeepSeek/Groq/OpenRouter/Ollama, refusal & binary split |
+| Mode Gratis & Post-Edit ID | `tests/test_free_translator.py` | 22 | `clients5` query params, `gtx` fallback, klitik `-ku`/`-mu`, kalke/dekade, invalidasi hash |
+| Mode AI & Auto-Profiler | `tests/test_ai_translator.py` | 18 | Gemini/DeepSeek/Groq/OpenRouter/Ollama, 3-tier kasualitas, pragmatik EN&rarr;ID |
 | Layout Engine (`Pillow`) | `tests/test_layout.py` | 13 | Normalisasi ASCII, `font.getlength()`, pagination & safety margin |
-| QA, Builder & CLI (`mv-id`) | `tests/test_qa_builder_cli.py` | 11 | QA EN&rarr;ID, ekspor `patch-id.zip`, `patch-delta.json`, `.xlsx`, MTool |
+| QA, Builder & CLI (`mv-id`) | `tests/test_qa_builder_cli.py` | 12 | QA EN&rarr;ID (kata terlarang, tanda baca, emoji, hapax), `patch-id.zip`, `patch-delta.json`, `.xlsx`, MTool |
 | Web API, Keamanan & Web UI | `tests/test_web_api.py`, `tests/test_web_ui.py` | 14 | 3-layer localhost auth, SSE cooldown retry, DPI Windows, nonce CSP |
-| **Total** | **11 berkas uji** | **129 passed** | Berjalan di Python `3.11`, `3.12`, dan `3.13` (GitHub Actions CI) |
+| **Total** | **11 berkas uji** | **132 passed** | Berjalan di Python `3.11`, `3.12`, dan `3.13` (GitHub Actions CI) |
 
 ### Menjalankan Pengujian Secara Lokal
 

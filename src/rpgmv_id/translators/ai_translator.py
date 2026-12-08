@@ -64,6 +64,47 @@ from rpgmv_id.validator import validate_translation
 
 _BR_TAG_RE = re.compile(r"<BR>", re.IGNORECASE)
 
+_INDONESIAN_PRAGMATIC_RULES = (
+    "Casualness tiers: tier_1_sopan_santai (polite/warm aku-kamu or saya-Anda), "
+    "tier_2_santai_natural (natural everyday aku-kamu with soft particles kok/sih/nih/deh), "
+    "tier_3_sangat_gaul (very casual gue/lu buddies when genre allows). "
+    "EN->ID pragmatics: distinguish kami (exclusive) vs kita (inclusive); convert trailing tag "
+    "questions/softeners ('right?', 'huh?', 'you know?') into natural kan/sih/dong/ya; trim "
+    "stiff opening fillers ('Well,', 'So,', 'I mean,'); keep mid-sentence particles lowercase "
+    "instead of ALL-CAPS unless shouting a whole phrase; write 'kayak' (like/as if), never "
+    "'kaya'; format clock times with a dot (08.00, 14.30); infer short 1-3 word lines from "
+    "neighboring context. Zero-tolerance bans: never use stiff KBBI tech calques (swafoto, "
+    "gawai, telepon genggam, surel, daring, luring, pranala, tetikus, papan ketik — use "
+    "selfie, HP, email, online, offline, link, mouse, keyboard), machine artifacts (kelekatan, "
+    "baal, selerang, tetemu), invented hyphens after tags (keep -nya directly on base words), "
+    "or altered ending punctuation/emojis."
+)
+
+
+def _resolve_pronoun_guidance(
+    style_profile: GameStyleProfile,
+    speaker: str,
+    addressee: str | None,
+) -> dict[str, str] | None:
+    pr = style_profile.resolve_pronouns(speaker, addressee)
+    if pr is None:
+        return None
+    sp_rule = style_profile.pronoun_matrix.get(speaker)
+    tier = (
+        sp_rule.casualness_tier
+        if sp_rule is not None
+        else style_profile.default_casualness_tier
+    )
+    guidance: dict[str, str] = {
+        "self": pr.self_pronoun,
+        "other": pr.other_pronoun,
+        "tone": pr.tone,
+        "casualness_tier": tier,
+    }
+    if sp_rule is not None and sp_rule.emotional_style_shifts:
+        guidance["emotional_style_shifts"] = sp_rule.emotional_style_shifts
+    return guidance
+
 _TRANSLATION_BATCH_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -475,6 +516,10 @@ class AITranslator:
             if self.style_profile
             else "Natural Indonesian RPG localization."
         )
+        if self.style_profile:
+            tone_hint += f" Default casualness tier: {self.style_profile.default_casualness_tier}."
+            if self.style_profile.genre_guard:
+                tone_hint += f" Genre guard: {self.style_profile.genre_guard}."
         if self.register == "santai":
             tone_hint += " Default register when no override applies: santai (aku/kamu)."
         elif self.register == "netral":
@@ -498,6 +543,7 @@ class AITranslator:
         if fmt == "plain_text":
             system_prompt = (
                 f"Translate the English RPG line to Indonesian ({tone_hint}). "
+                f"{_INDONESIAN_PRAGMATIC_RULES} "
                 "Preserve every tag such as <N1>, <V1>, <C1>, <T0> verbatim. "
                 "Output ONLY the translated Indonesian line."
             )
@@ -512,11 +558,21 @@ class AITranslator:
             if only_tags:
                 parts.append("Keep tags: " + ", ".join(f"{k}={v}" for k, v in only_tags.items()))
             if self.style_profile:
-                pr = self.style_profile.resolve_pronouns(only.item.speaker, only.item.addressee)
-                if pr is not None:
+                guidance = _resolve_pronoun_guidance(
+                    self.style_profile,
+                    only.item.speaker,
+                    only.item.addressee,
+                )
+                if guidance is not None:
+                    shift_info = (
+                        f"; shifts={guidance['emotional_style_shifts']}"
+                        if "emotional_style_shifts" in guidance
+                        else ""
+                    )
                     parts.append(
                         f"Speaker {only.item.speaker} pronouns: "
-                        f"{pr.self_pronoun}/{pr.other_pronoun} ({pr.tone})"
+                        f"{guidance['self']}/{guidance['other']} "
+                        f"({guidance['tone']}; tier={guidance['casualness_tier']}{shift_info})"
                     )
             return system_prompt, "\n".join(parts)
 
@@ -532,6 +588,7 @@ class AITranslator:
 
         system_prompt = (
             f"You are an expert EN->ID RPG localizer. Style: {tone_hint} "
+            f"{_INDONESIAN_PRAGMATIC_RULES} "
             f"{fmt_instr} Preserve all <N*>, <V*>, <C*>, <I*>, <F*>, <G*>, <P*>, <Y*>, <T*> tags "
             "exactly in natural Indonesian syntax. Never omit items or include context lines."
         )
@@ -553,13 +610,13 @@ class AITranslator:
             if item_tags:
                 row["tags"] = item_tags
             if self.style_profile:
-                pr = self.style_profile.resolve_pronouns(prep.item.speaker, prep.item.addressee)
-                if pr is not None:
-                    row["pronouns"] = {
-                        "self": pr.self_pronoun,
-                        "other": pr.other_pronoun,
-                        "tone": pr.tone,
-                    }
+                guidance = _resolve_pronoun_guidance(
+                    self.style_profile,
+                    prep.item.speaker,
+                    prep.item.addressee,
+                )
+                if guidance is not None:
+                    row["pronouns"] = guidance
             if "pronouns" not in row and prep.item.speaker_style:
                 row["style"] = prep.item.speaker_style
             target_rows.append(row)

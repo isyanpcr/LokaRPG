@@ -15,7 +15,10 @@ import rpgmv_id
 from rpgmv_id.models import GameStyleProfile
 from rpgmv_id.parser import DEFAULT_SYSTEM_DICT_PATH
 from rpgmv_id.translators.free_google import DEFAULT_SHORT_PHRASES_PATH
-from rpgmv_id.translators.postedit_id import DEFAULT_POSTEDIT_RULES_PATH
+from rpgmv_id.translators.postedit_id import (
+    DEFAULT_FORBIDDEN_WORDS_PATH,
+    DEFAULT_POSTEDIT_RULES_PATH,
+)
 from rpgmv_id.web.job_manager import JobManager
 from rpgmv_id.web.server import create_app
 
@@ -216,7 +219,7 @@ async def test_web_api_estimate_scan_breakdown_telemetry_and_summary(tmp_path: P
 
 
 def test_run_bat_packaging_version_and_indonesian_readme() -> None:
-    assert rpgmv_id.__version__ == "0.1.1"
+    assert rpgmv_id.__version__ == "0.2.0"
     with pytest.raises(TypeError):
         GameStyleProfile.from_yaml("- item\n")
 
@@ -224,12 +227,13 @@ def test_run_bat_packaging_version_and_indonesian_readme() -> None:
         DEFAULT_SYSTEM_DICT_PATH,
         DEFAULT_SHORT_PHRASES_PATH,
         DEFAULT_POSTEDIT_RULES_PATH,
+        DEFAULT_FORBIDDEN_WORDS_PATH,
     ):
         assert res_path.is_file()
         assert "rpgmv_id" in res_path.parts
 
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "0.1.1"
+    assert pyproject["project"]["version"] == "0.2.0"
     pkg_data = pyproject["tool"]["setuptools"]["package-data"]
     assert "rpgmv_id" in pkg_data
     assert "data/*" in pkg_data["rpgmv_id"]

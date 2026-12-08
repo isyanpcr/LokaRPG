@@ -1337,3 +1337,72 @@ def test_free_mode_cache_invalidates_when_postedit_or_short_phrases_change(
         assert res_v2.results[0].translated_text == "Aku bisa mencoba lagi."
         assert res_v2.results[1].translated_text == "Suntingan manual tetap aman."
         assert res_v2.results[1].from_cache is True
+
+
+def test_postedit_replaces_forbidden_tech_words_decades_and_busts_cache(
+    tmp_path: Path,
+) -> None:
+    """v0.2 forbidden words/decades replace deterministically and bust Free SQLite cache."""
+    from rpgmv_id.cache import compute_free_rules_fingerprint
+    from rpgmv_id.translators.postedit_id import DEFAULT_FORBIDDEN_WORDS_PATH
+
+    assert DEFAULT_FORBIDDEN_WORDS_PATH.is_file()
+    assert "rpgmv_id" in DEFAULT_FORBIDDEN_WORDS_PATH.parts
+
+    editor = PostEditor()
+    raw = (
+        "Cek gawai dan telepon genggam untuk surel daring atau luring lewat pranala, "
+        "pakai tetikus, papan ketik, lalu swafoto lagu tahun 90-an dan film 90-an, ya tuhanku!"
+    )
+    cleaned = editor.postedit(raw, bucket="DIALOGUE")
+    assert cleaned == (
+        "Cek HP dan HP untuk email online atau offline lewat link, "
+        "pakai mouse, keyboard, lalu selfie lagu tahun 90an dan film tahun 90an, ya Tuhan!"
+    )
+
+    custom_fw = tmp_path / "forbidden.yaml"
+    custom_fw.write_text(
+        'replacements:\n  - pattern: "gawai"\n    replacement: "HP"\n',
+        encoding="utf-8",
+    )
+    fp_a = compute_free_rules_fingerprint(forbidden_words_path=custom_fw)
+
+    db_path = tmp_path / "fw_cache.db"
+    calls = 0
+
+    def mt_handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(200, json=["Buka gawai sekarang!"])
+
+    item = TranslationItem(unit_id="fw_c1", source_text="Open your phone now!", bucket="DIALOGUE")
+    _, clock, sleep_fn = _instant_clock_and_sleep()
+
+    with TranslationCache(db_path) as cache:
+
+        async def run_once() -> BatchTranslationResult:
+            async with FreeGoogleTranslator(
+                cache=cache,
+                transport=httpx.MockTransport(mt_handler),
+                post_editor=PostEditor(forbidden_words_path=custom_fw),
+                sleep_fn=sleep_fn,
+                clock=clock,
+            ) as tr:
+                return await tr.translate_batch([item])
+
+        r1 = asyncio.run(run_once())
+        assert r1.results[0].translated_text == "Buka HP sekarang!"
+        assert r1.results[0].from_cache is False
+        assert calls == 1
+
+        custom_fw.write_text(
+            'replacements:\n  - pattern: "gawai"\n    replacement: "ponsel"\n',
+            encoding="utf-8",
+        )
+        fp_b = compute_free_rules_fingerprint(forbidden_words_path=custom_fw)
+        assert fp_b != fp_a
+
+        r2 = asyncio.run(run_once())
+        assert r2.results[0].translated_text == "Buka ponsel sekarang!"
+        assert r2.results[0].from_cache is False
+        assert calls == 2

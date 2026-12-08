@@ -17,6 +17,10 @@ from rpgmv_id.shield import STAT_ACRONYMS, split_text_with_terms, tokenize_mv_es
 DEFAULT_POSTEDIT_RULES_PATH = (
     Path(__file__).resolve().parents[1] / "data" / "postedit_rules_id.yaml"
 )
+DEFAULT_FORBIDDEN_WORDS_PATH = (
+    Path(__file__).resolve().parents[1] / "data" / "forbidden_words_id.yaml"
+)
+_DECADE_FIX_RE = re.compile(r"(?:tahun[ \t]+)?\b(\d{2})-an\b", re.IGNORECASE)
 
 RegisterKind = Literal["santai", "netral", "formal"]
 _LEADING_NAMEBOX_RE = re.compile(r"^\\(?:nd[cr]?|nt[cr]?|n[cr]?)<[^>]+>$", re.IGNORECASE)
@@ -193,14 +197,29 @@ class PostEditor:
         self,
         rules_path: Path | None = None,
         *,
+        forbidden_words_path: Path | None = None,
         default_register: RegisterKind | None = None,
     ) -> None:
         path = rules_path or DEFAULT_POSTEDIT_RULES_PATH
         raw_bytes = path.read_bytes()
-        self.rules_hash: str = hashlib.sha256(raw_bytes).hexdigest()
+        base_rules_hash = hashlib.sha256(raw_bytes).hexdigest()
         raw = yaml.safe_load(raw_bytes.decode("utf-8"))
         if not isinstance(raw, dict):
             raise TypeError(f"Expected mapping in post-edit rules: {path}")
+
+        fw_path = forbidden_words_path or DEFAULT_FORBIDDEN_WORDS_PATH
+        fw_bytes = fw_path.read_bytes()
+        self.forbidden_words_hash: str = hashlib.sha256(fw_bytes).hexdigest()
+        fw_raw = yaml.safe_load(fw_bytes.decode("utf-8")) or {}
+        if not isinstance(fw_raw, dict):
+            raise TypeError(f"Expected mapping in forbidden words rules: {fw_path}")
+        self.rules_hash: str = hashlib.sha256(
+            f"{base_rules_hash}:{self.forbidden_words_hash}".encode()
+        ).hexdigest()
+        self._forbidden_replacements: tuple[_CompiledRule, ...] = tuple(
+            _compile_rule(item) for item in fw_raw.get("replacements", []) or []
+        )
+        self._decade_fix_enabled: bool = bool(fw_raw.get("decade_fix", False))
 
         self.default_register: RegisterKind = (
             default_register or raw.get("default_register", "santai")
@@ -352,6 +371,14 @@ class PostEditor:
                 bucket=bucket,
                 span_starts_sentence=at_sentence_start,
             )
+            span = _apply_compiled_rules(
+                span,
+                self._forbidden_replacements,
+                bucket=bucket,
+                span_starts_sentence=at_sentence_start,
+            )
+            if self._decade_fix_enabled:
+                span = _DECADE_FIX_RE.sub(lambda m: f"tahun {m.group(1)}an", span)
             span = _cleanup_punctuation(span)
 
             if self.capitalize_after_color and cap_next_text and span.strip():

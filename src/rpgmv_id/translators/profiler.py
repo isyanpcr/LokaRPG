@@ -9,7 +9,7 @@ import re
 import time
 from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping
-from typing import Any
+from typing import Any, Self
 
 import httpx
 
@@ -40,6 +40,15 @@ _PROFILER_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
         "genre_and_tone": {"type": "string"},
+        "default_casualness_tier": {
+            "type": "string",
+            "enum": [
+                "tier_1_sopan_santai",
+                "tier_2_santai_natural",
+                "tier_3_sangat_gaul",
+            ],
+        },
+        "genre_guard": {"type": "string"},
         "pronoun_entries": {
             "type": "array",
             "items": {
@@ -49,6 +58,15 @@ _PROFILER_SCHEMA: dict[str, Any] = {
                     "self_pronoun": {"type": "string"},
                     "other_pronoun": {"type": "string"},
                     "tone": {"type": "string"},
+                    "casualness_tier": {
+                        "type": "string",
+                        "enum": [
+                            "tier_1_sopan_santai",
+                            "tier_2_santai_natural",
+                            "tier_3_sangat_gaul",
+                        ],
+                    },
+                    "emotional_style_shifts": {"type": "string"},
                     "addressee_overrides": {
                         "type": "array",
                         "items": {
@@ -220,7 +238,33 @@ def collect_speaker_roster(parsed: ParsedProject) -> dict[str, int]:
     return dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
 
 
-def _parse_pronoun_rule(raw: Mapping[str, Any]) -> PronounRule:
+_CASUALNESS_TIERS: frozenset[str] = frozenset(
+    {
+        "tier_1_sopan_santai",
+        "tier_2_santai_natural",
+        "tier_3_sangat_gaul",
+    }
+)
+
+
+def _normalize_casualness_tier(val: Any, default: str = "tier_2_santai_natural") -> str:
+    cleaned = str(val or "").strip().lower()
+    if cleaned in _CASUALNESS_TIERS:
+        return cleaned
+    if cleaned in {"1", "tier_1", "tier1", "sopan", "sopan_santai"}:
+        return "tier_1_sopan_santai"
+    if cleaned in {"3", "tier_3", "tier3", "gaul", "sangat_gaul"}:
+        return "tier_3_sangat_gaul"
+    if cleaned in {"2", "tier_2", "tier2", "santai", "santai_natural"}:
+        return "tier_2_santai_natural"
+    return default
+
+
+def _parse_pronoun_rule(
+    raw: Mapping[str, Any],
+    *,
+    default_tier: str = "tier_2_santai_natural",
+) -> PronounRule:
     overrides_raw = raw.get("addressee_overrides", {})
     overrides: dict[str, DirectedPronounRule] = {}
     if isinstance(overrides_raw, Mapping):
@@ -244,6 +288,11 @@ def _parse_pronoun_rule(raw: Mapping[str, Any]) -> PronounRule:
         self_pronoun=str(raw.get("self_pronoun") or "aku"),
         other_pronoun=str(raw.get("other_pronoun") or "kamu"),
         tone=str(raw.get("tone") or ""),
+        casualness_tier=_normalize_casualness_tier(
+            raw.get("casualness_tier"),
+            default=default_tier,
+        ),
+        emotional_style_shifts=str(raw.get("emotional_style_shifts") or "").strip(),
         addressee_overrides=overrides,
     )
 
@@ -269,17 +318,23 @@ def _parse_profiler_response(raw_text: str, parsed: ParsedProject) -> GameStyleP
     if not genre:
         raise AIProfilerError("Auto-Profiler omitted genre_and_tone")
 
+    default_tier = _normalize_casualness_tier(data.get("default_casualness_tier"))
+    genre_guard = str(data.get("genre_guard") or "").strip()
+
     pronoun_matrix: dict[str, PronounRule] = {}
     pm_dict = data.get("pronoun_matrix")
     pm_list = data.get("pronoun_entries")
     if isinstance(pm_dict, Mapping):
         for speaker, val in pm_dict.items():
             if isinstance(val, Mapping):
-                pronoun_matrix[str(speaker)] = _parse_pronoun_rule(val)
+                pronoun_matrix[str(speaker)] = _parse_pronoun_rule(val, default_tier=default_tier)
     if isinstance(pm_list, list):
         for entry in pm_list:
             if isinstance(entry, Mapping) and entry.get("speaker_id"):
-                pronoun_matrix[str(entry["speaker_id"])] = _parse_pronoun_rule(entry)
+                pronoun_matrix[str(entry["speaker_id"])] = _parse_pronoun_rule(
+                    entry,
+                    default_tier=default_tier,
+                )
 
     glossary: dict[str, GlossaryTerm] = {}
     gl_dict = data.get("glossary")
@@ -329,6 +384,8 @@ def _parse_profiler_response(raw_text: str, parsed: ParsedProject) -> GameStyleP
         version=1,
         game_title=parsed.profile.game_title,
         genre_and_tone=genre,
+        default_casualness_tier=default_tier,
+        genre_guard=genre_guard,
         pronoun_matrix=pronoun_matrix,
         glossary=glossary,
     )
@@ -354,11 +411,14 @@ def _build_profiler_prompts(
     system_prompt = (
         "You are an expert RPG localization director analyzing an English RPG Maker MV game "
         "before translating it into natural Indonesian. Return ONLY valid JSON matching the "
-        "schema. Determine genre_and_tone, per-speaker Indonesian pronoun rules (self_pronoun, "
-        "other_pronoun, tone, plus addressee_overrides when status/relationship differs), and "
-        "glossary entries. Keep canonical proper nouns, skills, items, and locations as 'keep' "
-        "unless clearly descriptive, and mark uncertain invented lore terms as "
-        f"confidence='low'.{shape_hint}"
+        "schema. Determine genre_and_tone, default_casualness_tier (tier_1_sopan_santai for "
+        "polite/elder/mentor speech, tier_2_santai_natural for everyday conversational peers, "
+        "or tier_3_sangat_gaul for street/buddy/modern slang), genre_guard (era/register limits, "
+        "e.g. avoid Jakarta internet slang in medieval fantasy), per-speaker Indonesian pronoun "
+        "rules (self_pronoun, other_pronoun, tone, casualness_tier, emotional_style_shifts, "
+        "plus addressee_overrides when status/relationship differs), and glossary entries. Keep "
+        "canonical proper nouns, skills, items, and locations as 'keep' unless clearly "
+        f"descriptive, and mark uncertain invented lore terms as confidence='low'.{shape_hint}"
     )
 
     db_summary = {
@@ -403,6 +463,12 @@ class GameStyleProfiler:
         self._sleep_fn = sleep_fn
         self._clock = clock
         self._rng = rng
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        return None
 
     async def profile_project(
         self,

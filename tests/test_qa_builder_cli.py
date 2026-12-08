@@ -32,7 +32,7 @@ from rpgmv_id.models import (
     TextUnit,
 )
 from rpgmv_id.parser import extract_project
-from rpgmv_id.qa import check_unit_qa, run_qa
+from rpgmv_id.qa import audit_hapax_legomena, check_unit_qa, run_qa
 from rpgmv_id.validator import verify_structure_invariant
 
 FIXTURE_ROOT = Path(__file__).resolve().parent / "fixtures" / "sample_mv_game"
@@ -163,7 +163,7 @@ def test_qa_five_checks_catch_defects_without_false_positives() -> None:
     # 5. Repetition check catches spam but exempts Indonesian 2x reduplication and laughter.
     u_redup = _make_unit(
         "u_redup",
-        "Walk quietly through the dark forest while watching the shadows carefully.",
+        "Walk quietly through the dark forest while watching the shadows carefully!",
     )
     assert (
         check_unit_qa(
@@ -923,3 +923,123 @@ def test_cli_free_short_phrases_register_ai_mode_and_error_guards(
         assert job is not None
         assert "AIzaFakeSecretKey99999" not in job.config_json
         assert json.loads(job.config_json)["register"] == "formal"
+
+
+def test_qa_v02_forbidden_words_formats_end_punct_emoji_and_hapax_audit() -> None:
+    profile = GameStyleProfile(
+        genre_and_tone="Modern Fantasy RPG",
+        glossary={
+            "Baal": GlossaryTerm(target="Baal", mode="keep", confidence="high"),
+            "Aldric": GlossaryTerm(target="Aldric", mode="keep", confidence="high"),
+            "MK2": GlossaryTerm(target="MK2", mode="keep", confidence="high"),
+        },
+    )
+
+    # 1. qa_forbidden_word catches KBBI calques and artifact words, skipping protected terms.
+    for bad_phrase in (
+        "Dia mengalami kelekatan aneh.",
+        "Tanganku terasa baal sekali.",
+        "Bau selerang itu menyengat.",
+        "Aku tidak bisa tetemu dengannya.",
+        "Dia berjalan cepat sekali.",
+        "Cek gawai baru aku sekarang.",
+        "Ayo ambil swafoto bersama.",
+    ):
+        u = _make_unit("fw_1", "Check this natural fantasy dialogue line right now.")
+        flags = {i.code for i in check_unit_qa(u, bad_phrase, style_profile=profile)}
+        assert "qa_forbidden_word" in flags, bad_phrase
+
+    # Protected boss name "Baal" must NOT false-trigger qa_forbidden_word.
+    u_boss = _make_unit("fw_boss", "Baal waits inside the dark altar!")
+    assert check_unit_qa(u_boss, "Baal menunggu di altar gelap!", style_profile=profile) == []
+
+    # 2. qa_forbidden_format catches digit-2, decades, hyphen loanwords, and ]clitic.
+    for bad_fmt in (
+        "Aku bener2 bingung hari ini.",
+        "Lagu tahun 90-an paling seru.",
+        "File itu sudah di-save tadi.",
+        "Coba tingkatkan skill-nya sekarang.",
+        "Kamu memakai make-up yang tebal.",
+        "Dia bekerja non-stop sampai pagi.",
+        r"Itu milik \N[1]ku yang hilang.",
+    ):
+        u_fmt = _make_unit("ff_1", r"\N[1] Please check the message line carefully.")
+        flags = {i.code for i in check_unit_qa(u_fmt, bad_fmt, style_profile=profile)}
+        assert "qa_forbidden_format" in flags, bad_fmt
+
+    assert (
+        check_unit_qa(
+            _make_unit("ff_ok", r"That belongs to \N[1] in MK2."),
+            r"Itu milik \N[1] ku di dalam MK2.",
+            style_profile=profile,
+        )
+        == []
+    )
+
+    # 3. qa_end_punctuation_mismatch ignores trailing MV control codes.
+    assert (
+        check_unit_qa(
+            _make_unit("ep_1", r"Wait...\.\^"),
+            r"Tunggu...\.\^\C[0]",
+        )
+        == []
+    )
+    assert check_unit_qa(_make_unit("ep_2", r"Why?!\|"), r"Kenapa?!\|") == []
+    assert check_unit_qa(_make_unit("ep_3", "Save Game", bucket="UI_MENU"), "Simpan") == []
+
+    for src, dst in (
+        ("Wait...", "Tunggu.."),
+        ("Wait...", "Tunggu."),
+        ("Are you sure?", "Kamu yakin!"),
+        ("Stop right there.", "Berhenti di situ"),
+        ("Really?!", "Benarkah?"),
+    ):
+        flags = {i.code for i in check_unit_qa(_make_unit("ep_bad", src), dst)}
+        assert "qa_end_punctuation_mismatch" in flags, (src, dst)
+
+    # 4. qa_emoji_parity preserves ZWJ emojis & ASCII emoticons; ignores 10:30 timestamps.
+    assert (
+        check_unit_qa(
+            _make_unit("em_ok", "Good luck 👨‍👩‍👧 :D xD :3 :)!"),
+            "Semoga berhasil 👨‍👩‍👧 :D xD :3 :)!",
+        )
+        == []
+    )
+    assert (
+        check_unit_qa(
+            _make_unit("em_time", "Meet at 10:30 sharp with 300 HP."),
+            "Temui pukul 10:30 tepat dengan 300 HP.",
+        )
+        == []
+    )
+    em_bad = {
+        i.code
+        for i in check_unit_qa(
+            _make_unit("em_bad", "See you soon 👨‍👩‍👧 :D!"),
+            "Sampai jumpa nanti!",
+        )
+    }
+    assert "qa_emoji_parity" in em_bad
+
+    # 5. Corpus-level audit_hapax_legomena flags hapax 3+ consonant typos, skips valid ID/repeats.
+    corpus_units = [
+        _make_unit("h_bad", "Find the secret shield in xtprw dungeon."),
+        _make_unit("h_rep1", "The zqwpk rune glows brightly here."),
+        _make_unit("h_rep2", "Another zqwpk rune shines nearby."),
+        _make_unit("h_good", "Aldricmu mengganggu struktur instruksi kompleks itu."),
+        _make_unit("h_affix", "Dia menyerangkannya dengan pedangnya yang tajam."),
+    ]
+    corpus_trans = {
+        "h_bad": "Temukan pelindung di ruang bawah tanah xtprw yang ghty.",
+        "h_rep1": "Rune zqwpk bersinar terang di sini.",
+        "h_rep2": "Rune zqwpk lain bersinar di dekatmu.",
+        "h_good": r"\N[1] Aldricmu mengganggu struktur instruksi kompleks itu.",
+        "h_affix": "Dia menyerangkannya dengan pedangnya yang tajam.",
+    }
+    hapax_issues = audit_hapax_legomena(corpus_units, corpus_trans, style_profile=profile)
+    hapax_ids = {iss.unit_id for iss in hapax_issues}
+    assert "h_bad" in hapax_ids
+    assert all(iss.code == "qa_hapax_consonant_anomaly" for iss in hapax_issues)
+    assert "h_rep1" not in hapax_ids
+    assert "h_good" not in hapax_ids
+    assert "h_affix" not in hapax_ids
