@@ -1,0 +1,346 @@
+{
+  "seed": 42,
+  "total_items": 30,
+  "tool_names": {
+    "huchukato": "huchukato/RPGM-Translator-Tool",
+    "lokarpg": "LokaRPG v0.2.1 (Mode Gratis)",
+    "raw_google": "Raw Google Translate (clients5)"
+  },
+  "items": [
+    {
+      "id": "bm_001",
+      "category": "escape_codes",
+      "bucket": "DIALOGUE",
+      "speaker": "Raka",
+      "source_en": "\\n<Raka>Halt, \\N[1]! Are you carrying the \\C[2]Red Potion\\C[0] that \\N[2] asked for?",
+      "mapping": {
+        "System A": "huchukato",
+        "System B": "raw_google",
+        "System C": "lokarpg"
+      }
+    },
+    {
+      "id": "bm_002",
+      "category": "escape_codes",
+      "bucket": "DIALOGUE",
+      "speaker": "NARRATOR",
+      "source_en": "You received \\I[64]\\C[3]Silver Key\\C[0]! Check your \\C[1]bag\\C[0] right now.",
+      "mapping": {
+        "System A": "huchukato",
+        "System B": "lokarpg",
+        "System C": "raw_google"
+      }
+    },
+    {
+      "id": "bm_004",
+      "category": "escape_codes",
+      "bucket": "DIALOGUE",
+      "speaker": "Lyra",
+      "source_en": "\\nc<Lyra>Wait\\|\\., don't tell me \\N[1] entered the tower alone!",
+      "mapping": {
+        "System A": "huchukato",
+        "System B": "raw_google",
+        "System C": "lokarpg"
+      }
+    },
+    {
+      "id": "bm_005",
+      "category": "escape_codes",
+      "bucket": "DIALOGUE",
+      "speaker": "Kael",
+      "source_en": "Your current reward is \\V[12] \\G, courtesy of Captain \\N[3].",
+      "mapping": {
+        "System A": "lokarpg",
+        "System B": "huchukato",
+        "System C": "raw_google"
+      }
+    },
+    {
+      "id": "bm_006",
+      "category": "escape_codes",
+      "bucket": "DIALOGUE",
+      "speaker": "Alden",
+      "source_en": "Step \\>quietly\\< past the \\C[4]sleeping dragon\\C[0] near the altar.",
+      "mapping": {
+        "System A": "raw_google",
+        "System B": "lokarpg",
+        "System C": "huchukato"
+      }
+    },
+    {
+      "id": "bm_015",
+      "category": "mpp_choice_ex",
+      "bucket": "CHOICE",
+      "speaker": "NARRATOR",
+      "source_en": "if(s[1]) Accept the secret mission",
+      "mapping": {
+        "System A": "raw_google",
+        "System B": "lokarpg"
+      }
+    },
+    {
+      "id": "bm_018",
+      "category": "mpp_choice_ex",
+      "bucket": "CHOICE",
+      "speaker": "NARRATOR",
+      "source_en": "en(s[5]) Unlock the hidden basement",
+      "mapping": {
+        "System A": "lokarpg",
+        "System B": "raw_google"
+      }
+    },
+    {
+      "id": "bm_022",
+      "category": "mpp_choice_ex",
+      "bucket": "CHOICE",
+      "speaker": "NARRATOR",
+      "source_en": "en(s[9]) Pretend you saw nothing",
+      "mapping": {
+        "System A": "raw_google",
+        "System B": "lokarpg"
+      }
+    },
+    {
+      "id": "bm_023",
+      "category": "layout_long_wrapping",
+      "bucket": "DIALOGUE",
+      "speaker": "Alden",
+      "source_en": "Listen closely, because the northern pass will freeze over before dawn if we stay in this valley much longer without lighting the signal fires along the ridge.",
+      "mapping": {
+        "System A": "raw_google",
+        "System B": "lokarpg"
+      }
+    },
+    {
+      "id": "bm_027",
+      "category": "layout_long_wrapping",
+      "bucket": "DIALOGUE",
+      "speaker": "Kael",
+      "source_en": "The council debated for seven straight hours in the marble hall, yet not a single elder dared to volunteer their own guard company for the expedition beyond the mist.",
+      "mapping": {
+        "System A": "lokarpg",
+        "System B": "raw_google"
+      }
+    },
+    {
+      "id": "bm_031",
+      "category": "layout_long_wrapping",
+      "bucket": "DIALOGUE",
+      "speaker": "Aldric",
+      "source_en": "We searched every dusty archive shelf from dawn until dusk, checked the cipher index three times over, and finally uncovered the hidden ledger tucked behind the royal portrait.",
+      "mapping": {
+        "System A": "lokarpg",
+        "System B": "raw_google"
+      }
+    },
+    {
+      "id": "bm_036",
+      "category": "layout_long_wrapping",
+      "bucket": "DIALOGUE",
+      "speaker": "NARRATOR",
+      "source_en": "Please forgive my rough handwriting in this travel journal, because the wagon kept bouncing over rocky mountain trails the whole way back from the border outpost.",
+      "mapping": {
+        "System A": "lokarpg",
+        "System B": "raw_google"
+      }
+    },
+    {
+      "id": "bm_037",
+      "category": "indonesian_possessives_casual",
+      "bucket": "DIALOGUE",
+      "speaker": "Lina",
+      "source_en": "I must finish my study first, so that I can guide Alden tomorrow!",
+      "mapping": {
+        "System A": "lokarpg",
+        "System B": "raw_google"
+      }
+    },
+    {
+      "id": "bm_039",
+      "category": "indonesian_possessives_casual",
+      "bucket": "DIALOGUE",
+      "speaker": "Rina",
+      "source_en": "Don't forget your promise before leaving my room.",
+      "mapping": {
+        "System A": "lokarpg",
+        "System B": "raw_google"
+      }
+    },
+    {
+      "id": "bm_042",
+      "category": "indonesian_possessives_casual",
+      "bucket": "DIALOGUE",
+      "speaker": "Raka",
+      "source_en": "Check your sword and wash your hands before dinner.",
+      "mapping": {
+        "System A": "raw_google",
+        "System B": "lokarpg"
+      }
+    },
+    {
+      "id": "bm_044",
+      "category": "indonesian_possessives_casual",
+      "bucket": "DIALOGUE",
+      "speaker": "Kael",
+      "source_en": "That mistake was my fault, not your mistake.",
+      "mapping": {
+        "System A": "raw_google",
+        "System B": "lokarpg"
+      }
+    },
+    {
+      "id": "bm_047",
+      "category": "indonesian_possessives_casual",
+      "bucket": "DIALOGUE",
+      "speaker": "Aldric",
+      "source_en": "I brought your letter back to my village safely.",
+      "mapping": {
+        "System A": "lokarpg",
+        "System B": "raw_google"
+      }
+    },
+    {
+      "id": "bm_050",
+      "category": "indonesian_possessives_casual",
+      "bucket": "DIALOGUE",
+      "speaker": "Raka",
+      "source_en": "Hey, stay out of my story and mind your own business!",
+      "mapping": {
+        "System A": "raw_google",
+        "System B": "lokarpg"
+      }
+    },
+    {
+      "id": "bm_051",
+      "category": "loanword_tech_traps",
+      "bucket": "DIALOGUE",
+      "speaker": "Lyra",
+      "source_en": "Take a quick selfie with your smartphone before sending that email!",
+      "mapping": {
+        "System A": "lokarpg",
+        "System B": "raw_google"
+      }
+    },
+    {
+      "id": "bm_053",
+      "category": "loanword_tech_traps",
+      "bucket": "DIALOGUE",
+      "speaker": "Rina",
+      "source_en": "Click the blue link with your mouse and type the passcode on the keyboard.",
+      "mapping": {
+        "System A": "raw_google",
+        "System B": "lokarpg"
+      }
+    },
+    {
+      "id": "bm_055",
+      "category": "loanword_tech_traps",
+      "bucket": "DIALOGUE",
+      "speaker": "Lyra",
+      "source_en": "Wait, oh my God, I forgot to mute my phone during briefing!",
+      "mapping": {
+        "System A": "lokarpg",
+        "System B": "raw_google"
+      }
+    },
+    {
+      "id": "bm_057",
+      "category": "loanword_tech_traps",
+      "bucket": "DIALOGUE",
+      "speaker": "Kael",
+      "source_en": "Every detective in town still hums that cheesy 80s synth track.",
+      "mapping": {
+        "System A": "lokarpg",
+        "System B": "raw_google"
+      }
+    },
+    {
+      "id": "bm_060",
+      "category": "loanword_tech_traps",
+      "bucket": "DIALOGUE",
+      "speaker": "Aldric",
+      "source_en": "That old 90s keyboard still clicks louder than any modern smartphone.",
+      "mapping": {
+        "System A": "raw_google",
+        "System B": "lokarpg"
+      }
+    },
+    {
+      "id": "bm_061",
+      "category": "punctuation_emoji_parity",
+      "bucket": "DIALOGUE",
+      "speaker": "Lyra",
+      "source_en": "Wait... did that statue just blink at me?",
+      "mapping": {
+        "System A": "lokarpg",
+        "System B": "raw_google"
+      }
+    },
+    {
+      "id": "bm_064",
+      "category": "punctuation_emoji_parity",
+      "bucket": "DIALOGUE",
+      "speaker": "Alden",
+      "source_en": "Meet at 10:30 sharp with 300 HP.",
+      "mapping": {
+        "System A": "lokarpg",
+        "System B": "raw_google"
+      }
+    },
+    {
+      "id": "bm_067",
+      "category": "punctuation_emoji_parity",
+      "bucket": "DIALOGUE",
+      "speaker": "Kael",
+      "source_en": "Victory feast tonight! 🔥",
+      "mapping": {
+        "System A": "lokarpg",
+        "System B": "raw_google"
+      }
+    },
+    {
+      "id": "bm_070",
+      "category": "punctuation_emoji_parity",
+      "bucket": "DIALOGUE",
+      "speaker": "Lyra",
+      "source_en": "Cute stray kitten found near the inn :3",
+      "mapping": {
+        "System A": "lokarpg",
+        "System B": "raw_google"
+      }
+    },
+    {
+      "id": "bm_071",
+      "category": "rpg_short_ui",
+      "bucket": "UI_MENU",
+      "speaker": "SYSTEM",
+      "source_en": "New Game",
+      "mapping": {
+        "System A": "raw_google",
+        "System B": "lokarpg"
+      }
+    },
+    {
+      "id": "bm_075",
+      "category": "rpg_short_ui",
+      "bucket": "UI_MENU",
+      "speaker": "SYSTEM",
+      "source_en": "Guard",
+      "mapping": {
+        "System A": "lokarpg",
+        "System B": "raw_google"
+      }
+    },
+    {
+      "id": "bm_080",
+      "category": "rpg_short_ui",
+      "bucket": "CHOICE",
+      "speaker": "SYSTEM",
+      "source_en": "Give up",
+      "mapping": {
+        "System A": "lokarpg",
+        "System B": "raw_google"
+      }
+    }
+  ]
+}

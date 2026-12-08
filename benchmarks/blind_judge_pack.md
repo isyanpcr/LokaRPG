@@ -48,7 +48,7 @@ Score each listed system per item from **1 to 10** (integers) on three criteria:
 
 **System A**:
 ```text
-\n<Raka>Halt, ! Are \N[1]you carrying the Red Potion tha\C[2]t  asked f\C[0]or?\N[2]
+\n<Raka>Berhenti, \N[1]! Apakah kamu membawa \C[2]Red Potion\C[0] itu \N[2] diminta?
 ```
 
 **System B**:
@@ -58,7 +58,17 @@ Score each listed system per item from **1 to 10** (integers) on three criteria:
 
 **System C**:
 ```text
-\n<Raka>Berhenti, \N[1]! Apakah kamu membawa \C[2]Red Potion\C[0] itu \N[2] diminta?
+\n<Raka>Berhenti,\N[1]! Apakah kamu membawa\C[2]Ramuan Merah\C[0]yang diminta oleh\N[2]?
+```
+
+**System D**:
+```text
+\n<Raka>Halt, \N[1]! Are you carrying the
+```
+
+**System E**:
+```text
+\n<Raka>Berhenti, \N[1]! Apakah Anda membawa \C[2]Ramuan Merah\C[0] yang diminta \N[2]?
 ```
 
 ### [02/30] `bm_002` | Category: `escape_codes` | Bucket: `DIALOGUE` | Speaker: `NARRATOR`
@@ -70,20 +80,62 @@ You received \I[64]\C[3]Silver Key\C[0]! Check your \C[1]bag\C[0] right now.
 
 **System A**:
 ```text
-You received Silver K\C\I[64][3]ey! Check your\C[0] bag right now.\C[1]\C[0]
+Kamu menerima\I[64]\C[3]Kunci Perak\C[0]! Periksa\C[1]tas\C[0]milikmu sekarang.
 ```
 
 **System B**:
 ```text
-Kamu menerima \I[64] \C[3]Kunci Perak\C[0]! Periksa \C[1]tas\C[0] kamu sekarang.
+Anda menerima \I[64]\C[3]Kunci Perak\C[0]! Periksa \C[1]tas\C[0] Anda sekarang.
 ```
 
 **System C**:
 ```text
+Kamu menerima \I[64] \C[3]Kunci Perak\C[0]! Periksa \C[1]tas\C[0] kamu sekarang.
+```
+
+**System D**:
+```text
+You received \I[64]\C[3]Silver Key\C[0]!
+```
+
+**System E**:
+```text
 Anda menerima \I[64]\C[3]Kunci Perak\C[0]! Periksa \C[1]tas\C[0] Anda sekarang.
 ```
 
-### [03/30] `bm_004` | Category: `escape_codes` | Bucket: `DIALOGUE` | Speaker: `Lyra`
+### [03/30] `bm_003` | Category: `escape_codes` | Bucket: `DIALOGUE` | Speaker: `Aldric`
+
+**Source (`EN`)**:
+```text
+Hold on\., I still need \V[5] more shards before the gate opens\^
+```
+
+**System A**:
+```text
+Tunggu sebentar\., aku masih membutuhkan\V[5]potongan lagi sebelum gerbang terbuka\^
+```
+
+**System B**:
+```text
+Hold on\., I still need \V[5] more shards
+```
+
+**System C**:
+```text
+Tunggu\., saya masih membutuhkan \V[5] pecahan lagi sebelum gerbang terbuka\^
+```
+
+**System D**:
+```text
+Tunggu\., saya masih memerlukan \V[5] pecahan lagi sebelum gerbang terbuka\^
+```
+
+**System E**:
+```text
+Tunggu\., aku masih membutuhkannya \V[5] lebih banyak pecahan sebelum gerbang terbuka\^
+```
+
+### [04/30] `bm_004` | Category: `escape_codes` | Bucket: `DIALOGUE` | Speaker: `Lyra`
 
 **Source (`EN`)**:
 ```text
@@ -92,20 +144,30 @@ Anda menerima \I[64]\C[3]Kunci Perak\C[0]! Periksa \C[1]tas\C[0] Anda sekarang.
 
 **System A**:
 ```text
-\nc<Lyra>Wait, don't tel\\|.l me  entered the tower alone!\N[1]
+\nc<Lyra>Tunggu\|\., jangan bilang \N[1] memasuki menara sendirian!
 ```
 
 **System B**:
 ```text
-\nc<Lyra>Tunggu\|\., jangan bilang \N[1] memasuki menara sendirian!
+\nc<Lyra>Tunggu\|\., jangan katakan padaku\N[1]mengambil jalan menara sendirian!
 ```
 
 **System C**:
 ```text
+\nc<Lyra>Wait\|\., don't tell me \N[1]
+```
+
+**System D**:
+```text
+\nc<Lyra>Tunggu\|\., jangan bilang \N[1] memasuki menara sendirian!
+```
+
+**System E**:
+```text
 \nc<Lyra>Tunggu\|\., jangan beri tahu aku \N[1] memasuki menara sendirian!
 ```
 
-### [04/30] `bm_005` | Category: `escape_codes` | Bucket: `DIALOGUE` | Speaker: `Kael`
+### [05/30] `bm_005` | Category: `escape_codes` | Bucket: `DIALOGUE` | Speaker: `Kael`
 
 **Source (`EN`)**:
 ```text
@@ -119,7 +181,7 @@ Hadiahmu saat ini adalah \V[12] \G, milik Kapten \N[3].
 
 **System B**:
 ```text
-Your current reward is  , c\V[12]\Gourtesy of Captain .\N[3]
+Hadiahmu saat ini adalah \V[12] \G, milik Kapten \N[3].
 ```
 
 **System C**:
@@ -127,26 +189,14 @@ Your current reward is  , c\V[12]\Gourtesy of Captain .\N[3]
 Hadiahmu saat ini adalah \V[12] \G, milik Kapten \N[3].
 ```
 
-### [05/30] `bm_006` | Category: `escape_codes` | Bucket: `DIALOGUE` | Speaker: `Alden`
-
-**Source (`EN`)**:
+**System D**:
 ```text
-Step \>quietly\< past the \C[4]sleeping dragon\C[0] near the altar.
+Hadiahmu saat ini adalah\V[12] \G, dari Kapten\N[3].
 ```
 
-**System A**:
+**System E**:
 ```text
-Melangkah \>dengan tenang\< melewati \C[4]naga tidur\C[0] di dekat altar.
-```
-
-**System B**:
-```text
-Melangkah \> dengan tenang\< melewati \C[4]naga yang tertidur\C[0] di dekat altar.
-```
-
-**System C**:
-```text
-Step qui\>etly past th\<e sleeping dra\C[4]gon near the altar.\C[0]
+Your current reward is \V[12] \G, courtesy
 ```
 
 ### [06/30] `bm_015` | Category: `mpp_choice_ex` | Bucket: `CHOICE` | Speaker: `NARRATOR`
@@ -166,38 +216,68 @@ if(s[1]) Terima misi rahasia
 if(s[1]) Terima misi rahasia
 ```
 
-### [07/30] `bm_018` | Category: `mpp_choice_ex` | Bucket: `CHOICE` | Speaker: `NARRATOR`
+**System C**:
+```text
+jika(s[1]) Terima misi rahasia
+```
+
+**System D**:
+```text
+if(s[1]) Terima misi rahasia
+```
+
+### [07/30] `bm_016` | Category: `mpp_choice_ex` | Bucket: `CHOICE` | Speaker: `NARRATOR`
 
 **Source (`EN`)**:
 ```text
-en(s[5]) Unlock the hidden basement
+if(s[2]) Ask about the missing knight
 ```
 
 **System A**:
 ```text
-en(s[5]) Buka kunci ruang bawah tanah yang tersembunyi
+if(s[2]) Tanyakan tentang ksatria yang hilang
 ```
 
 **System B**:
 ```text
-en(s[5]) Buka kunci ruang bawah tanah yang tersembunyi
+if(s[2]) Tanyakan tentang ksatria yang hilang
 ```
 
-### [08/30] `bm_022` | Category: `mpp_choice_ex` | Bucket: `CHOICE` | Speaker: `NARRATOR`
+**System C**:
+```text
+if(s[2]) Tanyakan tentang ksatria yang hilang
+```
+
+**System D**:
+```text
+jika(s[2]) Tanyakan tentang ksatria yang hilang
+```
+
+### [08/30] `bm_017` | Category: `mpp_choice_ex` | Bucket: `CHOICE` | Speaker: `NARRATOR`
 
 **Source (`EN`)**:
 ```text
-en(s[9]) Pretend you saw nothing
+if(v[4]>=10) Pay the toll with gold
 ```
 
 **System A**:
 ```text
-en(s[9]) Anggaplah Anda tidak melihat apa pun
+if(v[4]>=10) Bayar tol dengan emas
 ```
 
 **System B**:
 ```text
-en(s[9]) Berpura-puralah kamu tidak melihat apa pun
+if(v[4]>=10) Bayar tol dengan emas
+```
+
+**System C**:
+```text
+jika(v[4]>=10) Bayar tol dengan emas
+```
+
+**System D**:
+```text
+if(v[4]>=10) Bayar tol dengan emas
 ```
 
 ### [09/30] `bm_023` | Category: `layout_long_wrapping` | Bucket: `DIALOGUE` | Speaker: `Alden`
@@ -209,7 +289,7 @@ Listen closely, because the northern pass will freeze over before dawn if we sta
 
 **System A**:
 ```text
-Dengarkan baik-baik, karena jalur utara akan membeku sebelum fajar jika kita tinggal di lembah ini lebih lama tanpa menyalakan api sinyal di sepanjang punggung bukit.
+Listen closely, because the northern pass
 ```
 
 **System B**:
@@ -217,55 +297,115 @@ Dengarkan baik-baik, karena jalur utara akan membeku sebelum fajar jika kita tin
 Dengarkan baik-baik, karena jalur utara akan membeku sebelum fajar jika kita tinggal di lembah ini lebih lama tanpa menyalakan api sinyal di sepanjang punggung bukit.
 ```
 
-### [10/30] `bm_027` | Category: `layout_long_wrapping` | Bucket: `DIALOGUE` | Speaker: `Kael`
+**System C**:
+```text
+Dengarkan baik-baik, karena jalur utara akan membeku sebelum fajar jika kita tinggal di lembah ini lebih lama tanpa menyalakan api sinyal di sepanjang punggung bukit.
+```
+
+**System D**:
+```text
+Dengarkan baik-baik, karena jalur utara akan membeku sebelum fajar jika kita tinggal di lembah ini lebih lama tanpa menyalakan api sinyal di sepanjang punggung bukit.
+```
+
+**System E**:
+```text
+Dengarkan baik-baik, karena jalur utara akan membeku sebelum fajar jika kita tetap berada di lembah ini terlalu lama tanpa menyalakan api sinyal di sepanjang punggungan.
+```
+
+### [10/30] `bm_024` | Category: `layout_long_wrapping` | Bucket: `DIALOGUE` | Speaker: `Lyra`
 
 **Source (`EN`)**:
 ```text
-The council debated for seven straight hours in the marble hall, yet not a single elder dared to volunteer their own guard company for the expedition beyond the mist.
+Every merchant between Silverbrook and the harbor told the exact same rumor about strange lights rising out of the sunken bell tower whenever the tide pulls back.
 ```
 
 **System A**:
 ```text
-Dewan berdebat selama tujuh jam berturut-turut di aula marmer, namun tidak ada satupun tetua yang berani mengajukan pasukan penjaga mereka sendiri untuk ekspedisi melewati kabut.
+Every merchant between Silverbrook and the
 ```
 
 **System B**:
 ```text
-Dewan berdebat selama tujuh jam berturut-turut di aula marmer, namun tidak ada satupun tetua yang berani mengajukan pasukan penjaga mereka sendiri untuk ekspedisi melewati kabut.
+Setiap pedagang antara Silverbrook dan pelabuhan menceritakan rumor yang sama tentang cahaya aneh yang muncul dari menara lonceng yang tenggelam setiap kali air pasang surut.
 ```
 
-### [11/30] `bm_031` | Category: `layout_long_wrapping` | Bucket: `DIALOGUE` | Speaker: `Aldric`
+**System C**:
+```text
+Setiap pedagang antara Silverbrook dan pelabuhan menceritakan rumor yang sama tentang cahaya aneh yang muncul dari menara lonceng yang tenggelam setiap kali air surut.
+```
+
+**System D**:
+```text
+Setiap pedagang antara Silverbrook dan pelabuhan menceritakan rumor yang sama tentang cahaya aneh yang muncul dari menara lonceng yang tenggelam setiap kali air pasang surut.
+```
+
+**System E**:
+```text
+Setiap pedagang antara Silverbrook dan pelabuhan menceritakan rumor yang sama tentang cahaya aneh yang muncul dari menara lonceng yang tenggelam setiap kali air pasang surut.
+```
+
+### [11/30] `bm_025` | Category: `layout_long_wrapping` | Bucket: `DIALOGUE` | Speaker: `Aldric`
 
 **Source (`EN`)**:
 ```text
-We searched every dusty archive shelf from dawn until dusk, checked the cipher index three times over, and finally uncovered the hidden ledger tucked behind the royal portrait.
+Even after months of copying ancient star charts inside the damp library basement, nobody could explain why three constellations vanished from the eastern horizon last winter.
 ```
 
 **System A**:
 ```text
-Kami mencari di setiap rak arsip yang berdebu dari fajar hingga senja, memeriksa indeks sandi sebanyak tiga kali, dan akhirnya menemukan buku besar tersembunyi yang terselip di balik potret kerajaan.
+Bahkan setelah berbulan-bulan menyalin peta bintang kuno di dalam ruang bawah tanah perpustakaan yang lembap, tidak ada yang bisa menjelaskan mengapa tiga rasi bintang menghilang dari cakrawala timur musim dingin lalu.
 ```
 
 **System B**:
 ```text
-Kami mencari di setiap rak arsip yang berdebu dari fajar hingga senja, memeriksa indeks sandi sebanyak tiga kali, dan akhirnya menemukan buku besar tersembunyi yang terselip di balik potret kerajaan.
+Bahkan setelah berbulan-bulan menyalin peta bintang kuno di ruang bawah tanah perpustakaan yang lembap, tidak ada yang bisa menjelaskan mengapa tiga rasi bintang menghilang dari ufuk timur musim dingin lalu.
 ```
 
-### [12/30] `bm_036` | Category: `layout_long_wrapping` | Bucket: `DIALOGUE` | Speaker: `NARRATOR`
+**System C**:
+```text
+Bahkan setelah berbulan-bulan menyalin peta bintang kuno di ruang bawah tanah perpustakaan yang lembap, tidak ada yang bisa menjelaskan kenapa tiga rasi bintang menghilang dari ufuk timur musim dingin lalu.
+```
+
+**System D**:
+```text
+Even after months of copying ancient
+```
+
+**System E**:
+```text
+Bahkan setelah berbulan-bulan menyalin peta bintang kuno di ruang bawah tanah perpustakaan yang lembap, tidak ada yang bisa menjelaskan mengapa tiga rasi bintang menghilang dari ufuk timur musim dingin lalu.
+```
+
+### [12/30] `bm_026` | Category: `layout_long_wrapping` | Bucket: `DIALOGUE` | Speaker: `Rina`
 
 **Source (`EN`)**:
 ```text
-Please forgive my rough handwriting in this travel journal, because the wagon kept bouncing over rocky mountain trails the whole way back from the border outpost.
+Remember to pack warm cloaks, dry rations, spare lantern oil, and healing herbs before meeting the caravan leader beside the western watchtower early tomorrow morning.
 ```
 
 **System A**:
 ```text
-Mohon maafkan tulisan tanganku yang kasar di jurnal perjalanan ini, karena kereta terus memantul di jalur pegunungan berbatu sepanjang perjalanan pulang dari pos perbatasan.
+Ingatlah untuk mengemas jubah hangat, ransum kering, minyak lentera cadangan, dan tanaman obat sebelum bertemu dengan pemimpin karavan di samping menara pengawal barat besok pagi.
 ```
 
 **System B**:
 ```text
-Mohon maafkan tulisan tangan saya yang kasar di jurnal perjalanan ini, karena kereta terus memantul di jalur pegunungan berbatu sepanjang perjalanan pulang dari pos perbatasan.
+Remember to pack warm cloaks, dry rations,
+```
+
+**System C**:
+```text
+Ingatlah untuk mengemas jubah hangat, ransum kering, minyak lentera cadangan, dan tanaman obat sebelum bertemu dengan pemimpin karavan di samping menara pengawal barat besok pagi.
+```
+
+**System D**:
+```text
+Ingat untuk membawa jubah hangat, makanan kering, minyak lentera cadangan, dan ramuan penyembuh sebelum bertemu dengan pemimpin kafilah di samping menara pengawas barat pagi-pagi besok.
+```
+
+**System E**:
+```text
+Ingatlah untuk mengemas jubah hangat, ransum kering, minyak lentera cadangan, dan tanaman obat sebelum bertemu dengan pemimpin karavan di samping menara pengawal barat besok pagi.
 ```
 
 ### [13/30] `bm_037` | Category: `indonesian_possessives_casual` | Bucket: `DIALOGUE` | Speaker: `Lina`
@@ -277,7 +417,7 @@ I must finish my study first, so that I can guide Alden tomorrow!
 
 **System A**:
 ```text
-Aku harus menyelesaikan studiku dulu, agar aku bisa membimbing Alden besok!
+Aku harus menyelesaikan studiku terlebih dahulu, agar aku bisa membimbing Alden besok!
 ```
 
 **System B**:
@@ -285,7 +425,54 @@ Aku harus menyelesaikan studiku dulu, agar aku bisa membimbing Alden besok!
 Aku harus menyelesaikan studiku dulu, agar aku bisa membimbing Alden besok!
 ```
 
-### [14/30] `bm_039` | Category: `indonesian_possessives_casual` | Bucket: `DIALOGUE` | Speaker: `Rina`
+**System C**:
+```text
+Aku harus menyelesaikan studiku dulu, agar aku bisa membimbing Alden besok!
+```
+
+**System D**:
+```text
+Aku harus menyelesaikan studiku dulu, agar aku bisa membimbing Alden besok!
+```
+
+**System E**:
+```text
+I must finish my study first, so that I can
+```
+
+### [14/30] `bm_038` | Category: `indonesian_possessives_casual` | Bucket: `DIALOGUE` | Speaker: `Lyra`
+
+**Source (`EN`)**:
+```text
+Your question makes sense, wait inside my house first.
+```
+
+**System A**:
+```text
+Pertanyaanmu masuk akal, tunggu dulu di dalam rumahku.
+```
+
+**System B**:
+```text
+Pertanyaanmu masuk akal, tunggu di dalam rumahku dulu.
+```
+
+**System C**:
+```text
+Your question makes sense, wait inside my
+```
+
+**System D**:
+```text
+Pertanyaanmu masuk akal, tunggu di dalam rumahku dulu.
+```
+
+**System E**:
+```text
+Pertanyaanmu masuk akal, tunggu di dalam rumahku dulu.
+```
+
+### [15/30] `bm_039` | Category: `indonesian_possessives_casual` | Bucket: `DIALOGUE` | Speaker: `Rina`
 
 **Source (`EN`)**:
 ```text
@@ -294,15 +481,89 @@ Don't forget your promise before leaving my room.
 
 **System A**:
 ```text
-Jangan lupakan janjimu sebelum meninggalkan kamarku.
+Jangan lupa janjimu sebelum meninggalkan kamarku.
 ```
 
 **System B**:
 ```text
+Don't forget your promise before leaving my
+```
+
+**System C**:
+```text
 Jangan lupakan janjimu sebelum meninggalkan kamarku.
 ```
 
-### [15/30] `bm_042` | Category: `indonesian_possessives_casual` | Bucket: `DIALOGUE` | Speaker: `Raka`
+**System D**:
+```text
+Jangan lupakan janjimu sebelum meninggalkan kamarku.
+```
+
+**System E**:
+```text
+Jangan lupakan janjimu sebelum meninggalkan kamarku.
+```
+
+### [16/30] `bm_040` | Category: `indonesian_possessives_casual` | Bucket: `DIALOGUE` | Speaker: `Lyra`
+
+**Source (`EN`)**:
+```text
+I dropped my bag near your shop earlier!
+```
+
+**System A**:
+```text
+Aku menjatuhkan tasku di dekat tokomu tadi!
+```
+
+**System B**:
+```text
+Aku menjatuhkan tasku di dekat tokomu tadi!
+```
+
+**System C**:
+```text
+Aku menjatuhkan tasku di dekat tokomu tadi!
+```
+
+**System D**:
+```text
+Aku menjatuhkan tasku di dekat tokomu tadi!
+```
+
+### [17/30] `bm_041` | Category: `indonesian_possessives_casual` | Bucket: `DIALOGUE` | Speaker: `Kael`
+
+**Source (`EN`)**:
+```text
+My friend kept your secret safe inside this book.
+```
+
+**System A**:
+```text
+Temanku menyimpan rahasiamu dengan aman di dalam buku ini.
+```
+
+**System B**:
+```text
+Temanku menyimpan rahasiamu dengan aman di dalam buku ini.
+```
+
+**System C**:
+```text
+Temanku menjaga rahasiamu dengan aman di dalam buku ini.
+```
+
+**System D**:
+```text
+Temanku menyimpan rahasiamu dengan aman di dalam buku ini.
+```
+
+**System E**:
+```text
+My friend kept your secret safe inside this
+```
+
+### [18/30] `bm_042` | Category: `indonesian_possessives_casual` | Bucket: `DIALOGUE` | Speaker: `Raka`
 
 **Source (`EN`)**:
 ```text
@@ -316,58 +577,22 @@ Periksa pedangmu dan cuci tanganmu sebelum makan malam.
 
 **System B**:
 ```text
+Check your sword and wash your hands before
+```
+
+**System C**:
+```text
 Periksa pedangmu dan cuci tanganmu sebelum makan malam.
 ```
 
-### [16/30] `bm_044` | Category: `indonesian_possessives_casual` | Bucket: `DIALOGUE` | Speaker: `Kael`
-
-**Source (`EN`)**:
+**System D**:
 ```text
-That mistake was my fault, not your mistake.
+Periksa pedangmu dan cuci tanganmu sebelum makan malam.
 ```
 
-**System A**:
+**System E**:
 ```text
-Kesalahan itu salahku, bukan kesalahanmu.
-```
-
-**System B**:
-```text
-Kesalahan itu salahku, bukan kesalahanmu.
-```
-
-### [17/30] `bm_047` | Category: `indonesian_possessives_casual` | Bucket: `DIALOGUE` | Speaker: `Aldric`
-
-**Source (`EN`)**:
-```text
-I brought your letter back to my village safely.
-```
-
-**System A**:
-```text
-Aku membawa suratmu kembali ke desaku dengan selamat.
-```
-
-**System B**:
-```text
-Saya membawa surat Anda kembali ke desa saya dengan selamat.
-```
-
-### [18/30] `bm_050` | Category: `indonesian_possessives_casual` | Bucket: `DIALOGUE` | Speaker: `Raka`
-
-**Source (`EN`)**:
-```text
-Hey, stay out of my story and mind your own business!
-```
-
-**System A**:
-```text
-Hei, jangan ikut campur ceritaku dan urus urusanmu sendiri!
-```
-
-**System B**:
-```text
-Hei, jangan ikut campur ceritaku dan urus urusanmu sendiri!
+Periksa pedangmu dan cuci tanganmu sebelum makan malam.
 ```
 
 ### [19/30] `bm_051` | Category: `loanword_tech_traps` | Bucket: `DIALOGUE` | Speaker: `Lyra`
@@ -379,7 +604,7 @@ Take a quick selfie with your smartphone before sending that email!
 
 **System A**:
 ```text
-Ambil selfie cepat dengan HPmu sebelum mengirim email itu!
+Take a quick selfie with your smartphone
 ```
 
 **System B**:
@@ -387,7 +612,54 @@ Ambil selfie cepat dengan HPmu sebelum mengirim email itu!
 Ambil selfie cepat dengan ponsel cerdas Anda sebelum mengirim email itu!
 ```
 
-### [20/30] `bm_053` | Category: `loanword_tech_traps` | Bucket: `DIALOGUE` | Speaker: `Rina`
+**System C**:
+```text
+Ambil selfie cepat dengan HPmu sebelum mengirim email itu!
+```
+
+**System D**:
+```text
+Ambil selfie cepat dengan ponselmu sebelum mengirim email itu!
+```
+
+**System E**:
+```text
+Ambil selfie cepat dengan ponsel cerdas Anda sebelum mengirim email itu!
+```
+
+### [20/30] `bm_052` | Category: `loanword_tech_traps` | Bucket: `DIALOGUE` | Speaker: `Raka`
+
+**Source (`EN`)**:
+```text
+The guild forum stays online all night, even when your account is offline.
+```
+
+**System A**:
+```text
+Forum guild tetap online sepanjang malam, bahkan ketika akun Anda sedang offline.
+```
+
+**System B**:
+```text
+The guild forum stays online all night, even
+```
+
+**System C**:
+```text
+Forum guild tetap online sepanjang malam, bahkan ketika akun Anda sedang offline.
+```
+
+**System D**:
+```text
+Forum guild tetap online sepanjang malam, bahkan ketika akun kamu sedang offline.
+```
+
+**System E**:
+```text
+Forum guild tetap online sepanjang malam, bahkan saat akunmu offline.
+```
+
+### [21/30] `bm_053` | Category: `loanword_tech_traps` | Bucket: `DIALOGUE` | Speaker: `Rina`
 
 **Source (`EN`)**:
 ```text
@@ -396,15 +668,62 @@ Click the blue link with your mouse and type the passcode on the keyboard.
 
 **System A**:
 ```text
-Klik tautan biru dengan mouse Anda dan ketikkan kode sandi pada keyboard.
+Klik tautan biru dengan mouse kamu dan ketikkan kode sandi pada keyboard.
 ```
 
 **System B**:
 ```text
-Klik tautan biru dengan mouse kamu dan ketikkan kode sandi pada keyboard.
+Klik tautan biru dengan mouse Anda dan ketikkan kode sandi pada keyboard.
 ```
 
-### [21/30] `bm_055` | Category: `loanword_tech_traps` | Bucket: `DIALOGUE` | Speaker: `Lyra`
+**System C**:
+```text
+Click the blue link with your mouse and type
+```
+
+**System D**:
+```text
+Klik tautan biru dengan mouse Anda dan ketikkan kode sandi pada keyboard.
+```
+
+**System E**:
+```text
+Klik tautan biru dengan mouse dan ketik kode sandi di keyboard.
+```
+
+### [22/30] `bm_054` | Category: `loanword_tech_traps` | Bucket: `DIALOGUE` | Speaker: `Kael`
+
+**Source (`EN`)**:
+```text
+We found dusty 90s arcade flyers tucked inside the cardboard box.
+```
+
+**System A**:
+```text
+We found dusty 90s arcade flyers tucked
+```
+
+**System B**:
+```text
+Kami menemukan selebaran arcade tahun 90an yang berdebu terselip di dalam kotak kardus.
+```
+
+**System C**:
+```text
+Kami menemukan selebaran arcade tahun 90an yang berdebu terselip di dalam kotak kardus.
+```
+
+**System D**:
+```text
+Kami menemukan selebaran arcade tahun 90-an yang berdebu terselip di dalam kotak kardus.
+```
+
+**System E**:
+```text
+Kami menemukan selebaran arcade tahun 90an yang berdebu terselip di dalam kotak kardus.
+```
+
+### [23/30] `bm_055` | Category: `loanword_tech_traps` | Bucket: `DIALOGUE` | Speaker: `Lyra`
 
 **Source (`EN`)**:
 ```text
@@ -413,7 +732,7 @@ Wait, oh my God, I forgot to mute my phone during briefing!
 
 **System A**:
 ```text
-Tunggu, ya Tuhan, aku lupa mematikan suara ponselku saat pengarahan!
+Tunggu, ya Tuhan, saya lupa mematikan suara ponsel saya saat pengarahan!
 ```
 
 **System B**:
@@ -421,38 +740,19 @@ Tunggu, ya Tuhan, aku lupa mematikan suara ponselku saat pengarahan!
 Tunggu, ya Tuhan, saya lupa mematikan suara ponsel saya saat pengarahan!
 ```
 
-### [22/30] `bm_057` | Category: `loanword_tech_traps` | Bucket: `DIALOGUE` | Speaker: `Kael`
-
-**Source (`EN`)**:
+**System C**:
 ```text
-Every detective in town still hums that cheesy 80s synth track.
+Tunggu, ya ampun, aku lupa mematikan suara ponsel saat briefing!
 ```
 
-**System A**:
+**System D**:
 ```text
-Setiap detektif di kota masih menyenandungkan lagu synth tahun 80an yang murahan itu.
+Tunggu, ya Tuhan, aku lupa mematikan suara ponselku saat pengarahan!
 ```
 
-**System B**:
+**System E**:
 ```text
-Setiap detektif di kota masih menyenandungkan lagu synth tahun 80-an yang murahan itu.
-```
-
-### [23/30] `bm_060` | Category: `loanword_tech_traps` | Bucket: `DIALOGUE` | Speaker: `Aldric`
-
-**Source (`EN`)**:
-```text
-That old 90s keyboard still clicks louder than any modern smartphone.
-```
-
-**System A**:
-```text
-Keyboard lama tahun 90an itu masih berbunyi klik lebih keras dibandingkan smartphone modern mana pun.
-```
-
-**System B**:
-```text
-Keyboard lama tahun 90an itu masih berbunyi klik lebih keras dibandingkan smartphone modern mana pun.
+Wait, oh my God, I forgot to mute my phone
 ```
 
 ### [24/30] `bm_061` | Category: `punctuation_emoji_parity` | Bucket: `DIALOGUE` | Speaker: `Lyra`
@@ -464,15 +764,79 @@ Wait... did that statue just blink at me?
 
 **System A**:
 ```text
-Tunggu... apakah patung itu hanya berkedip ke arahku?
+Tunggu...apakah patung itu hanya berkedip ke arahku?
 ```
 
 **System B**:
 ```text
+Tunggu... apakah patung itu hanya berkedip ke arahku?
+```
+
+**System C**:
+```text
+Tunggu... apakah patung itu baru saja berkedip padaku?
+```
+
+**System D**:
+```text
 Tunggu...apakah patung itu hanya berkedip ke arahku?
 ```
 
-### [25/30] `bm_064` | Category: `punctuation_emoji_parity` | Bucket: `DIALOGUE` | Speaker: `Alden`
+### [25/30] `bm_062` | Category: `punctuation_emoji_parity` | Bucket: `DIALOGUE` | Speaker: `Aldric`
+
+**Source (`EN`)**:
+```text
+Wait, why did the vault open by itself?!
+```
+
+**System A**:
+```text
+Tunggu, kenapa brankasnya terbuka sendiri?!
+```
+
+**System B**:
+```text
+Tunggu, kenapa brankasnya terbuka dengan sendirinya?!
+```
+
+**System C**:
+```text
+Tunggu, kenapa brankasnya terbuka dengan sendirinya?!
+```
+
+**System D**:
+```text
+Tunggu, kenapa brankasnya terbuka dengan sendirinya?!
+```
+
+### [26/30] `bm_063` | Category: `punctuation_emoji_parity` | Bucket: `DIALOGUE` | Speaker: `Rina`
+
+**Source (`EN`)**:
+```text
+Great teamwork everyone :D!
+```
+
+**System A**:
+```text
+Kerja tim yang hebat semua :D!
+```
+
+**System B**:
+```text
+Kerja tim yang hebat semuanya :D!
+```
+
+**System C**:
+```text
+Kerja tim yang hebat semuanya :D!
+```
+
+**System D**:
+```text
+Kerja tim yang hebat semuanya :D!
+```
+
+### [27/30] `bm_064` | Category: `punctuation_emoji_parity` | Bucket: `DIALOGUE` | Speaker: `Alden`
 
 **Source (`EN`)**:
 ```text
@@ -489,38 +853,14 @@ Bertemu tepat pukul 10:30 dengan 300 HP.
 Bertemu tepat pukul 10:30 dengan 300 HP.
 ```
 
-### [26/30] `bm_067` | Category: `punctuation_emoji_parity` | Bucket: `DIALOGUE` | Speaker: `Kael`
-
-**Source (`EN`)**:
+**System C**:
 ```text
-Victory feast tonight! 🔥
+Temui pada pukul 10:30 tepat dengan 300 HP.
 ```
 
-**System A**:
+**System D**:
 ```text
-Pesta kemenangan malam ini! 🔥
-```
-
-**System B**:
-```text
-Pesta kemenangan malam ini! 🔥
-```
-
-### [27/30] `bm_070` | Category: `punctuation_emoji_parity` | Bucket: `DIALOGUE` | Speaker: `Lyra`
-
-**Source (`EN`)**:
-```text
-Cute stray kitten found near the inn :3
-```
-
-**System A**:
-```text
-Anak kucing liar yang lucu ditemukan di dekat penginapan :3
-```
-
-**System B**:
-```text
-Anak kucing liar yang lucu ditemukan di dekat penginapan :3
+Bertemu tepat pukul 10:30 dengan 300 HP.
 ```
 
 ### [28/30] `bm_071` | Category: `rpg_short_ui` | Bucket: `UI_MENU` | Speaker: `SYSTEM`
@@ -540,36 +880,66 @@ Permainan Baru
 Permainan Baru
 ```
 
-### [29/30] `bm_075` | Category: `rpg_short_ui` | Bucket: `UI_MENU` | Speaker: `SYSTEM`
+**System C**:
+```text
+Permainan Baru
+```
+
+**System D**:
+```text
+Permainan Baru
+```
+
+### [29/30] `bm_072` | Category: `rpg_short_ui` | Bucket: `UI_MENU` | Speaker: `SYSTEM`
 
 **Source (`EN`)**:
 ```text
-Guard
+Continue
 ```
 
 **System A**:
 ```text
-Bertahan
+Lanjutkan
 ```
 
 **System B**:
 ```text
-Penjaga
+Lanjutkan
 ```
 
-### [30/30] `bm_080` | Category: `rpg_short_ui` | Bucket: `CHOICE` | Speaker: `SYSTEM`
+**System C**:
+```text
+Lanjutkan
+```
+
+**System D**:
+```text
+Melanjutkan
+```
+
+### [30/30] `bm_073` | Category: `rpg_short_ui` | Bucket: `UI_MENU` | Speaker: `SYSTEM`
 
 **Source (`EN`)**:
 ```text
-Give up
+Options
 ```
 
 **System A**:
 ```text
-Menyerah
+Opsi
 ```
 
 **System B**:
 ```text
-Menyerah
+Pilihan
+```
+
+**System C**:
+```text
+Opsi
+```
+
+**System D**:
+```text
+Pilihan
 ```

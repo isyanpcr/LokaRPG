@@ -37,12 +37,14 @@ _CATEGORY_QUOTAS: tuple[tuple[str, int], ...] = (
     ("rpg_short_ui", 3),
 )
 
-_SYSTEM_LABELS: tuple[str, ...] = ("System A", "System B", "System C", "System D")
+_SYSTEM_LABELS: tuple[str, ...] = ("System A", "System B", "System C", "System D", "System E")
 
 _TOOL_DISPLAY_NAMES: dict[str, str] = {
     "lokarpg": "LokaRPG v0.2.1 (Mode Gratis)",
     "raw_google": "Raw Google Translate (clients5)",
+    "davide97l": "davide97l/rpgmaker-mv-translator",
     "huchukato": "huchukato/RPGM-Translator-Tool",
+    "lordofturk": "Lord0fTurk/RPGMLocalizer",
 }
 
 
@@ -368,10 +370,12 @@ def decode_judge_scores(
 def format_decoded_judge_markdown(
     summary: Mapping[str, Mapping[str, float | int]],
     key_payload: Mapping[str, Any],
+    *,
+    key_filename: str = "blind_judge_key.json",
 ) -> str:
     """Format decoded Blind LLM-as-a-Judge results into Markdown."""
     tool_names = key_payload.get("tool_names") or _TOOL_DISPLAY_NAMES
-    preferred = ("lokarpg", "raw_google", "huchukato")
+    preferred = ("lokarpg", "raw_google", "lordofturk", "davide97l", "huchukato")
     ordered_keys = [k for k in preferred if k in summary] + [
         k for k in sorted(summary) if k not in preferred
     ]
@@ -386,7 +390,7 @@ def format_decoded_judge_markdown(
             "All candidate outputs (`System A`/`B`/`C`) were anonymized and randomly shuffled "
             "per item (`seed=42`) in [`blind_judge_pack.md`](blind_judge_pack.md), scored "
             "independently by Gemini Web in [`blind_judge_scores.json`](blind_judge_scores.json), "
-            "and decoded via [`blind_judge_key.json`](blind_judge_key.json) using "
+            f"and decoded via [`{key_filename}`]({key_filename}) using "
             "`decode_judge_scores()`."
         ),
         "",

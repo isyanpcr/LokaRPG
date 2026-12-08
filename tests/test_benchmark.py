@@ -363,9 +363,12 @@ def test_blind_judge_pack_anonymizes_and_excludes_tool_leaks(tmp_path: Path) -> 
     assert summary["huchukato"]["naturalness_avg"] == 5.0
     assert summary["huchukato"]["losses"] == 12
 
-    # Verify checked-in live blind_judge_scores.json decodes cleanly vs blind_judge_key.json.
+    # Verify checked-in live blind_judge_scores.json decodes cleanly against Round 1 key.
     real_scores_file = REPO_ROOT / "benchmarks" / "blind_judge_scores.json"
-    real_key_file = REPO_ROOT / "benchmarks" / "blind_judge_key.json"
+    r1_key_file = REPO_ROOT / "benchmarks" / "blind_judge_key_round1.json"
+    real_key_file = r1_key_file if r1_key_file.is_file() else (
+        REPO_ROOT / "benchmarks" / "blind_judge_key.json"
+    )
     if real_scores_file.is_file() and real_key_file.is_file():
         real_summary = judge_mod.decode_judge_scores(
             json.loads(real_scores_file.read_text(encoding="utf-8")),

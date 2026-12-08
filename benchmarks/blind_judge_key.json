@@ -2,8 +2,10 @@
   "seed": 42,
   "total_items": 30,
   "tool_names": {
+    "davide97l": "davide97l/rpgmaker-mv-translator",
     "huchukato": "huchukato/RPGM-Translator-Tool",
     "lokarpg": "LokaRPG v0.2.1 (Mode Gratis)",
+    "lordofturk": "Lord0fTurk/RPGMLocalizer",
     "raw_google": "Raw Google Translate (clients5)"
   },
   "items": [
@@ -14,9 +16,11 @@
       "speaker": "Raka",
       "source_en": "\\n<Raka>Halt, \\N[1]! Are you carrying the \\C[2]Red Potion\\C[0] that \\N[2] asked for?",
       "mapping": {
-        "System A": "huchukato",
-        "System B": "raw_google",
-        "System C": "lokarpg"
+        "System A": "lokarpg",
+        "System B": "lordofturk",
+        "System C": "huchukato",
+        "System D": "davide97l",
+        "System E": "raw_google"
       }
     },
     {
@@ -27,8 +31,24 @@
       "source_en": "You received \\I[64]\\C[3]Silver Key\\C[0]! Check your \\C[1]bag\\C[0] right now.",
       "mapping": {
         "System A": "huchukato",
-        "System B": "lokarpg",
-        "System C": "raw_google"
+        "System B": "lordofturk",
+        "System C": "lokarpg",
+        "System D": "davide97l",
+        "System E": "raw_google"
+      }
+    },
+    {
+      "id": "bm_003",
+      "category": "escape_codes",
+      "bucket": "DIALOGUE",
+      "speaker": "Aldric",
+      "source_en": "Hold on\\., I still need \\V[5] more shards before the gate opens\\^",
+      "mapping": {
+        "System A": "huchukato",
+        "System B": "davide97l",
+        "System C": "lordofturk",
+        "System D": "raw_google",
+        "System E": "lokarpg"
       }
     },
     {
@@ -38,9 +58,11 @@
       "speaker": "Lyra",
       "source_en": "\\nc<Lyra>Wait\\|\\., don't tell me \\N[1] entered the tower alone!",
       "mapping": {
-        "System A": "huchukato",
-        "System B": "raw_google",
-        "System C": "lokarpg"
+        "System A": "lordofturk",
+        "System B": "huchukato",
+        "System C": "davide97l",
+        "System D": "raw_google",
+        "System E": "lokarpg"
       }
     },
     {
@@ -51,20 +73,10 @@
       "source_en": "Your current reward is \\V[12] \\G, courtesy of Captain \\N[3].",
       "mapping": {
         "System A": "lokarpg",
-        "System B": "huchukato",
-        "System C": "raw_google"
-      }
-    },
-    {
-      "id": "bm_006",
-      "category": "escape_codes",
-      "bucket": "DIALOGUE",
-      "speaker": "Alden",
-      "source_en": "Step \\>quietly\\< past the \\C[4]sleeping dragon\\C[0] near the altar.",
-      "mapping": {
-        "System A": "raw_google",
-        "System B": "lokarpg",
-        "System C": "huchukato"
+        "System B": "raw_google",
+        "System C": "lordofturk",
+        "System D": "huchukato",
+        "System E": "davide97l"
       }
     },
     {
@@ -74,30 +86,36 @@
       "speaker": "NARRATOR",
       "source_en": "if(s[1]) Accept the secret mission",
       "mapping": {
-        "System A": "raw_google",
-        "System B": "lokarpg"
+        "System A": "lokarpg",
+        "System B": "raw_google",
+        "System C": "huchukato",
+        "System D": "lordofturk"
       }
     },
     {
-      "id": "bm_018",
+      "id": "bm_016",
       "category": "mpp_choice_ex",
       "bucket": "CHOICE",
       "speaker": "NARRATOR",
-      "source_en": "en(s[5]) Unlock the hidden basement",
+      "source_en": "if(s[2]) Ask about the missing knight",
+      "mapping": {
+        "System A": "raw_google",
+        "System B": "lordofturk",
+        "System C": "lokarpg",
+        "System D": "huchukato"
+      }
+    },
+    {
+      "id": "bm_017",
+      "category": "mpp_choice_ex",
+      "bucket": "CHOICE",
+      "speaker": "NARRATOR",
+      "source_en": "if(v[4]>=10) Pay the toll with gold",
       "mapping": {
         "System A": "lokarpg",
-        "System B": "raw_google"
-      }
-    },
-    {
-      "id": "bm_022",
-      "category": "mpp_choice_ex",
-      "bucket": "CHOICE",
-      "speaker": "NARRATOR",
-      "source_en": "en(s[9]) Pretend you saw nothing",
-      "mapping": {
-        "System A": "raw_google",
-        "System B": "lokarpg"
+        "System B": "lordofturk",
+        "System C": "huchukato",
+        "System D": "raw_google"
       }
     },
     {
@@ -107,41 +125,53 @@
       "speaker": "Alden",
       "source_en": "Listen closely, because the northern pass will freeze over before dawn if we stay in this valley much longer without lighting the signal fires along the ridge.",
       "mapping": {
-        "System A": "raw_google",
-        "System B": "lokarpg"
+        "System A": "davide97l",
+        "System B": "lokarpg",
+        "System C": "raw_google",
+        "System D": "lordofturk",
+        "System E": "huchukato"
       }
     },
     {
-      "id": "bm_027",
+      "id": "bm_024",
       "category": "layout_long_wrapping",
       "bucket": "DIALOGUE",
-      "speaker": "Kael",
-      "source_en": "The council debated for seven straight hours in the marble hall, yet not a single elder dared to volunteer their own guard company for the expedition beyond the mist.",
+      "speaker": "Lyra",
+      "source_en": "Every merchant between Silverbrook and the harbor told the exact same rumor about strange lights rising out of the sunken bell tower whenever the tide pulls back.",
       "mapping": {
-        "System A": "lokarpg",
-        "System B": "raw_google"
+        "System A": "davide97l",
+        "System B": "raw_google",
+        "System C": "huchukato",
+        "System D": "lokarpg",
+        "System E": "lordofturk"
       }
     },
     {
-      "id": "bm_031",
+      "id": "bm_025",
       "category": "layout_long_wrapping",
       "bucket": "DIALOGUE",
       "speaker": "Aldric",
-      "source_en": "We searched every dusty archive shelf from dawn until dusk, checked the cipher index three times over, and finally uncovered the hidden ledger tucked behind the royal portrait.",
+      "source_en": "Even after months of copying ancient star charts inside the damp library basement, nobody could explain why three constellations vanished from the eastern horizon last winter.",
       "mapping": {
-        "System A": "lokarpg",
-        "System B": "raw_google"
+        "System A": "huchukato",
+        "System B": "lordofturk",
+        "System C": "lokarpg",
+        "System D": "davide97l",
+        "System E": "raw_google"
       }
     },
     {
-      "id": "bm_036",
+      "id": "bm_026",
       "category": "layout_long_wrapping",
       "bucket": "DIALOGUE",
-      "speaker": "NARRATOR",
-      "source_en": "Please forgive my rough handwriting in this travel journal, because the wagon kept bouncing over rocky mountain trails the whole way back from the border outpost.",
+      "speaker": "Rina",
+      "source_en": "Remember to pack warm cloaks, dry rations, spare lantern oil, and healing herbs before meeting the caravan leader beside the western watchtower early tomorrow morning.",
       "mapping": {
-        "System A": "lokarpg",
-        "System B": "raw_google"
+        "System A": "raw_google",
+        "System B": "davide97l",
+        "System C": "lokarpg",
+        "System D": "huchukato",
+        "System E": "lordofturk"
       }
     },
     {
@@ -151,8 +181,25 @@
       "speaker": "Lina",
       "source_en": "I must finish my study first, so that I can guide Alden tomorrow!",
       "mapping": {
-        "System A": "lokarpg",
-        "System B": "raw_google"
+        "System A": "huchukato",
+        "System B": "lokarpg",
+        "System C": "raw_google",
+        "System D": "lordofturk",
+        "System E": "davide97l"
+      }
+    },
+    {
+      "id": "bm_038",
+      "category": "indonesian_possessives_casual",
+      "bucket": "DIALOGUE",
+      "speaker": "Lyra",
+      "source_en": "Your question makes sense, wait inside my house first.",
+      "mapping": {
+        "System A": "huchukato",
+        "System B": "lordofturk",
+        "System C": "davide97l",
+        "System D": "lokarpg",
+        "System E": "raw_google"
       }
     },
     {
@@ -162,8 +209,38 @@
       "speaker": "Rina",
       "source_en": "Don't forget your promise before leaving my room.",
       "mapping": {
-        "System A": "lokarpg",
-        "System B": "raw_google"
+        "System A": "huchukato",
+        "System B": "davide97l",
+        "System C": "lordofturk",
+        "System D": "raw_google",
+        "System E": "lokarpg"
+      }
+    },
+    {
+      "id": "bm_040",
+      "category": "indonesian_possessives_casual",
+      "bucket": "DIALOGUE",
+      "speaker": "Lyra",
+      "source_en": "I dropped my bag near your shop earlier!",
+      "mapping": {
+        "System A": "lordofturk",
+        "System B": "huchukato",
+        "System C": "lokarpg",
+        "System D": "raw_google"
+      }
+    },
+    {
+      "id": "bm_041",
+      "category": "indonesian_possessives_casual",
+      "bucket": "DIALOGUE",
+      "speaker": "Kael",
+      "source_en": "My friend kept your secret safe inside this book.",
+      "mapping": {
+        "System A": "lordofturk",
+        "System B": "lokarpg",
+        "System C": "huchukato",
+        "System D": "raw_google",
+        "System E": "davide97l"
       }
     },
     {
@@ -173,41 +250,11 @@
       "speaker": "Raka",
       "source_en": "Check your sword and wash your hands before dinner.",
       "mapping": {
-        "System A": "raw_google",
-        "System B": "lokarpg"
-      }
-    },
-    {
-      "id": "bm_044",
-      "category": "indonesian_possessives_casual",
-      "bucket": "DIALOGUE",
-      "speaker": "Kael",
-      "source_en": "That mistake was my fault, not your mistake.",
-      "mapping": {
-        "System A": "raw_google",
-        "System B": "lokarpg"
-      }
-    },
-    {
-      "id": "bm_047",
-      "category": "indonesian_possessives_casual",
-      "bucket": "DIALOGUE",
-      "speaker": "Aldric",
-      "source_en": "I brought your letter back to my village safely.",
-      "mapping": {
         "System A": "lokarpg",
-        "System B": "raw_google"
-      }
-    },
-    {
-      "id": "bm_050",
-      "category": "indonesian_possessives_casual",
-      "bucket": "DIALOGUE",
-      "speaker": "Raka",
-      "source_en": "Hey, stay out of my story and mind your own business!",
-      "mapping": {
-        "System A": "raw_google",
-        "System B": "lokarpg"
+        "System B": "davide97l",
+        "System C": "huchukato",
+        "System D": "raw_google",
+        "System E": "lordofturk"
       }
     },
     {
@@ -217,8 +264,25 @@
       "speaker": "Lyra",
       "source_en": "Take a quick selfie with your smartphone before sending that email!",
       "mapping": {
-        "System A": "lokarpg",
-        "System B": "raw_google"
+        "System A": "davide97l",
+        "System B": "lordofturk",
+        "System C": "lokarpg",
+        "System D": "huchukato",
+        "System E": "raw_google"
+      }
+    },
+    {
+      "id": "bm_052",
+      "category": "loanword_tech_traps",
+      "bucket": "DIALOGUE",
+      "speaker": "Raka",
+      "source_en": "The guild forum stays online all night, even when your account is offline.",
+      "mapping": {
+        "System A": "raw_google",
+        "System B": "davide97l",
+        "System C": "lordofturk",
+        "System D": "lokarpg",
+        "System E": "huchukato"
       }
     },
     {
@@ -228,8 +292,25 @@
       "speaker": "Rina",
       "source_en": "Click the blue link with your mouse and type the passcode on the keyboard.",
       "mapping": {
-        "System A": "raw_google",
-        "System B": "lokarpg"
+        "System A": "lokarpg",
+        "System B": "lordofturk",
+        "System C": "davide97l",
+        "System D": "raw_google",
+        "System E": "huchukato"
+      }
+    },
+    {
+      "id": "bm_054",
+      "category": "loanword_tech_traps",
+      "bucket": "DIALOGUE",
+      "speaker": "Kael",
+      "source_en": "We found dusty 90s arcade flyers tucked inside the cardboard box.",
+      "mapping": {
+        "System A": "davide97l",
+        "System B": "lordofturk",
+        "System C": "lokarpg",
+        "System D": "huchukato",
+        "System E": "raw_google"
       }
     },
     {
@@ -239,30 +320,11 @@
       "speaker": "Lyra",
       "source_en": "Wait, oh my God, I forgot to mute my phone during briefing!",
       "mapping": {
-        "System A": "lokarpg",
-        "System B": "raw_google"
-      }
-    },
-    {
-      "id": "bm_057",
-      "category": "loanword_tech_traps",
-      "bucket": "DIALOGUE",
-      "speaker": "Kael",
-      "source_en": "Every detective in town still hums that cheesy 80s synth track.",
-      "mapping": {
-        "System A": "lokarpg",
-        "System B": "raw_google"
-      }
-    },
-    {
-      "id": "bm_060",
-      "category": "loanword_tech_traps",
-      "bucket": "DIALOGUE",
-      "speaker": "Aldric",
-      "source_en": "That old 90s keyboard still clicks louder than any modern smartphone.",
-      "mapping": {
-        "System A": "raw_google",
-        "System B": "lokarpg"
+        "System A": "lordofturk",
+        "System B": "raw_google",
+        "System C": "huchukato",
+        "System D": "lokarpg",
+        "System E": "davide97l"
       }
     },
     {
@@ -272,8 +334,36 @@
       "speaker": "Lyra",
       "source_en": "Wait... did that statue just blink at me?",
       "mapping": {
-        "System A": "lokarpg",
-        "System B": "raw_google"
+        "System A": "lordofturk",
+        "System B": "lokarpg",
+        "System C": "huchukato",
+        "System D": "raw_google"
+      }
+    },
+    {
+      "id": "bm_062",
+      "category": "punctuation_emoji_parity",
+      "bucket": "DIALOGUE",
+      "speaker": "Aldric",
+      "source_en": "Wait, why did the vault open by itself?!",
+      "mapping": {
+        "System A": "huchukato",
+        "System B": "raw_google",
+        "System C": "lordofturk",
+        "System D": "lokarpg"
+      }
+    },
+    {
+      "id": "bm_063",
+      "category": "punctuation_emoji_parity",
+      "bucket": "DIALOGUE",
+      "speaker": "Rina",
+      "source_en": "Great teamwork everyone :D!",
+      "mapping": {
+        "System A": "huchukato",
+        "System B": "lordofturk",
+        "System C": "raw_google",
+        "System D": "lokarpg"
       }
     },
     {
@@ -283,30 +373,10 @@
       "speaker": "Alden",
       "source_en": "Meet at 10:30 sharp with 300 HP.",
       "mapping": {
-        "System A": "lokarpg",
-        "System B": "raw_google"
-      }
-    },
-    {
-      "id": "bm_067",
-      "category": "punctuation_emoji_parity",
-      "bucket": "DIALOGUE",
-      "speaker": "Kael",
-      "source_en": "Victory feast tonight! 🔥",
-      "mapping": {
-        "System A": "lokarpg",
-        "System B": "raw_google"
-      }
-    },
-    {
-      "id": "bm_070",
-      "category": "punctuation_emoji_parity",
-      "bucket": "DIALOGUE",
-      "speaker": "Lyra",
-      "source_en": "Cute stray kitten found near the inn :3",
-      "mapping": {
-        "System A": "lokarpg",
-        "System B": "raw_google"
+        "System A": "lordofturk",
+        "System B": "lokarpg",
+        "System C": "huchukato",
+        "System D": "raw_google"
       }
     },
     {
@@ -316,30 +386,36 @@
       "speaker": "SYSTEM",
       "source_en": "New Game",
       "mapping": {
-        "System A": "raw_google",
-        "System B": "lokarpg"
+        "System A": "huchukato",
+        "System B": "raw_google",
+        "System C": "lordofturk",
+        "System D": "lokarpg"
       }
     },
     {
-      "id": "bm_075",
+      "id": "bm_072",
       "category": "rpg_short_ui",
       "bucket": "UI_MENU",
       "speaker": "SYSTEM",
-      "source_en": "Guard",
+      "source_en": "Continue",
       "mapping": {
-        "System A": "lokarpg",
-        "System B": "raw_google"
+        "System A": "huchukato",
+        "System B": "lordofturk",
+        "System C": "lokarpg",
+        "System D": "raw_google"
       }
     },
     {
-      "id": "bm_080",
+      "id": "bm_073",
       "category": "rpg_short_ui",
-      "bucket": "CHOICE",
+      "bucket": "UI_MENU",
       "speaker": "SYSTEM",
-      "source_en": "Give up",
+      "source_en": "Options",
       "mapping": {
-        "System A": "lokarpg",
-        "System B": "raw_google"
+        "System A": "huchukato",
+        "System B": "raw_google",
+        "System C": "lokarpg",
+        "System D": "lordofturk"
       }
     }
   ]

@@ -1,73 +1,102 @@
-# LokaRPG (`v0.2.1`)
+<div align="center">
+
+# LokaRPG
+
+Penerjemah otomatis game RPG Maker ke Bahasa Indonesia yang natural, aman dari *crash*, dan anti-terpotong. Saat ini mendukung **RPG Maker MV (`EN → ID`)**, menuju **seluruh keluarga RPG Maker (`EN / JP / ZH → ID`)** di `v1.0`.
 
 [![CI](https://github.com/isyanpcr/LokaRPG/actions/workflows/ci.yml/badge.svg)](https://github.com/isyanpcr/LokaRPG/actions/workflows/ci.yml)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)
 ![License: MIT](https://img.shields.io/badge/License-MIT-15803D)
 ![Version v0.2.1](https://img.shields.io/badge/Version-v0.2.1-16A34A)
 
-Penerjemah otomatis **EN -> ID** khusus game **RPG Maker MV** yang menjaga keutuhan logika event, kode escape, dan tata letak kotak dialog.
+[Cara Pakai](#cara-pakai) · [Fitur](#kenapa-lokarpg) · [Benchmark](#benchmark-nyata) · [Roadmap v1.0](#roadmap-menuju-v10) · [Developer](#developer)
 
-## Why LokaRPG?
+</div>
 
-- Mengisolasi logika JS (`355`/`655`), plugin command (`356`), komentar (`108`/`408`), cabang `111`, dan `MapInfos.json`, serta menolak bundle RPG Maker MZ atau Enigma terenkripsi pada tahap preflight.
-- Menjaga token `\N[n]`, `\V[n]`, `\C[n]`, `\I[n]`, namebox Yanfly `\n<...>`, prefix `MPP_ChoiceEX`, dan struktur `102`/`402` menggunakan Escape Shield serta validator 3-lapis.
-- Membungkus teks berdasarkan lebar piksel `Pillow` (`font.getlength()`, `safety_margin` `0.85` atau `0.82` saat fallback) dan memecah dialog panjang otomatis menjadi halaman 4 baris tanpa terpotong di tepi kanan.
-- Memperbaiki diksi mesin (`gawai` -> `HP`, klitik `-ku`/`-mu`, elipsis, dan kata terlarang di `forbidden_words_id.yaml`) lewat Mode Gratis (`$0`, tanpa API key) maupun Mode AI (Gemini, DeepSeek, Groq, OpenRouter, atau `Ollama` lokal offline) dengan audit QA `lingua-py`.
-- Berjalan lokal di `127.0.0.1` dengan SQLite WAL cache, proteksi suntingan manusia, serta ekspor `patch-id.zip`, `patch-delta.json` (tanpa aset developer game), `review.xlsx`, dan `ManualTransFile.json`.
+## Kenapa LokaRPG?
 
-## Quick Start
+- **Aman untuk event dan save game**, melindungi skrip, variabel, nama karakter, pilihan bercabang, serta struktur data game agar tidak rusak atau *crash*.
+- **Teks rapi dan anti-terpotong**, mengukur lebar font layar game secara nyata dan membagi dialog panjang otomatis menjadi maksimal 4 baris per kotak.
+- **Bahasa Indonesia yang mengalir**, mengubah terjemahan kaku seperti *Anda*, *gawai*, atau *studi saya* menjadi dialog natural lengkap dengan audit QA otomatis.
+- **Gratis `$0` atau Mode AI**, langsung berjalan tanpa API key lewat Mode Gratis, atau hubungkan Gemini, DeepSeek, Groq, OpenRouter, maupun `Ollama` lokal.
+- **Tinggal klik lewat Web UI lokal**, berjalan offline di browser komputer sendiri, dengan ekspor `patch-id.zip`, suntingan manual `review.xlsx`, dan `patch-delta.json` yang aman dibagikan ke komunitas.
+
+## Cara Pakai
+
+1. **Unduh repositori** dengan `git clone https://github.com/isyanpcr/LokaRPG.git` (membutuhkan Python `3.11+`).
+2. **Klik dua kali [`run.bat`](run.bat)** di Windows untuk membuat virtual environment dan membuka Web UI lokal secara otomatis.
+3. **Pilih folder game** RPG Maker MV Anda di browser, tentukan **Mode Gratis** (`$0`) atau **Mode AI**, lalu jalankan penerjemahan hingga selesai untuk mengunduh `patch-id.zip`.
+
+<details>
+<summary>Pakai lewat Terminal / CLI</summary>
 
 ```bash
-git clone https://github.com/isyanpcr/LokaRPG.git
-cd LokaRPG
-# Windows: jalankan run.bat (otomatis membuat .venv dan membuka Web UI)
 python -m venv .venv
 pip install -e ".[dev]"
 lokarpg web
 ```
 
-Perintah CLI alias `mv-id` didukung penuh sejajar dengan `lokarpg` (misalnya `mv-id web --no-browser`).
-
-## Real-Tool Benchmark
-
-Uji *head-to-head* langsung (*headless*, Python 3.13) terhadap [`benchmarks/mv_bench_game/`](benchmarks/mv_bench_game/) (`80` baris kurasi plus jebakan skrip `111`/`355`/`655`/`356`/`108`, `MapInfos.json`, `MPP_ChoiceEX`, namebox Yanfly, dan kotak >4 baris):
-
-| Tool / Pipeline | Coverage | Logic & `MapInfos` | Escape & Namebox | Layout 4-Line | Forbidden Free | `chrF` | Status (`live`) |
-|---|---:|---:|---:|---:|---:|---:|---|
-| [**`LokaRPG` `v0.2.1` (Mode Gratis)**](https://github.com/isyanpcr/LokaRPG) | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **76.25** | Lolos *headless* (`4.13s`) |
-| [huchukato/RPGM-Translator-Tool](https://github.com/huchukato/RPGM-Translator-Tool) | 16.2% | 100.0% | 95.0% | 32.5% | 100.0% | 18.71 | Lolos *headless* (`71.22s`) |
-| [davide97l/rpgmaker-mv-translator](https://github.com/davide97l/rpgmaker-mv-translator) | N/A | N/A | N/A | N/A | N/A | N/A | Gagal di Python 3.13 (`No module named 'cgi'`) |
-| [Lord0fTurk/RPGMLocalizer](https://github.com/Lord0fTurk/RPGMLocalizer) | N/A | N/A | N/A | N/A | N/A | N/A | Gagal *headless* (`No module named 'PyQt6'`) |
-
-**Blind LLM-as-a-Judge (Gemini Web, 30 item diacak per baris):**
-
-| System | Scored | Naturalness (`/10`) | Accuracy (`/10`) | RPG Tone (`/10`) | Overall (`/10`) | W / T / L |
-|---|---:|---:|---:|---:|---:|---:|
-| **`LokaRPG` `v0.2.1` (Mode Gratis)** | 30 | **7.93** | **9.03** | **9.07** | **8.68** | **9 / 18 / 3** |
-| Raw Google Translate (`clients5`) | 30 | 7.47 | 8.90 | 8.47 | 8.28 | 3 / 18 / 9 |
-| `huchukato/RPGM-Translator-Tool` | 5 | 1.00 | 1.00 | 1.00 | 1.00 | 0 / 0 / 5 |
-
-Lihat rincian metode, sampel `www/data/`, **Feature Comparison Matrix**, dan JSON skor buta di [benchmarks/REPORT.md](benchmarks/REPORT.md).
-
-## CLI & Testing
+Perintah alias `mv-id` didukung penuh sejajar dengan `lokarpg` (misalnya `mv-id web --no-browser`).
 
 ```bash
 lokarpg scan "<game_dir>" --provider gemini
 lokarpg translate "<game_dir>" --mode free --register santai
 lokarpg export "<game_dir>" --zip out/patch-id.zip --delta out/patch-delta.json --xlsx out/review.xlsx
 lokarpg apply-delta "<game_v1_1>" out/patch-delta.json --out out/patch-v1_1.zip
-python benchmarks/run_real_tools_benchmark.py --export-judge-pack
 ```
 
-Suite uji otomatis saat ini mencatat **`142 passed`** (100% offline, berjalan di Python `3.11`, `3.12`, dan `3.13`):
+</details>
+
+## Benchmark Nyata
+
+Uji *head-to-head* langsung pada lingkungan terisolasi (Python `3.13`) terhadap [`benchmarks/mv_bench_game/`](benchmarks/mv_bench_game/) (`80` baris dialog, menu, pilihan bercabang, dan jebakan skrip):
+
+| Tool / Pipeline | Coverage | Logic & `MapInfos` | Escape & Namebox | Layout 4-Line | Forbidden Free | `chrF` | Status (`live`) |
+|---|---:|---:|---:|---:|---:|---:|---|
+| [**`LokaRPG` `v0.2.1` (Mode Gratis)**](https://github.com/isyanpcr/LokaRPG) | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **76.25** | Lolos *headless* (`3.61s`) |
+| [huchukato/RPGM-Translator-Tool](https://github.com/huchukato/RPGM-Translator-Tool) | 100.0% | 98.6% | 92.5% | 30.0% | 96.2% | 72.24 | Venv terisolasi (`bing_turbo`, `53.30s`) |
+| [Lord0fTurk/RPGMLocalizer](https://github.com/Lord0fTurk/RPGMLocalizer) | 100.0% | 97.2% | 100.0% | 30.0% | 97.5% | 71.61 | Venv `PyQt6` *offscreen* (`136.69s`) |
+| Raw Google Translate (`clients5`) | 100.0% | N/A (`text-only`) | 100.0% | 30.0% | 97.5% | 68.47 | Baseline *string-only* (`1.99s`) |
+| [davide97l/rpgmaker-mv-translator](https://github.com/davide97l/rpgmaker-mv-translator) | 62.5% | 100.0% | 83.8% | 47.5% | 100.0% | 14.31 | Venv + `legacy-cgi` (`50.26s`) |
+
+Pada evaluasi **Blind LLM-as-a-Judge** (Gemini Web, 30 item diacak tanpa label), **`LokaRPG` `v0.2.1`** meraih skor **8.68/10** (**9 Menang / 18 Seri / 3 Kalah** melawan Raw Google Translate `8.28/10`).
+
+<details>
+<summary>Rincian hasil Blind LLM-as-a-Judge & tautan laporan lengkap</summary>
+
+| System | Items Scored | Naturalness (`/10`) | Accuracy (`/10`) | RPG Tone (`/10`) | Overall (`/10`) | Wins / Ties / Losses |
+|---|---:|---:|---:|---:|---:|---:|
+| **LokaRPG v0.2.1 (Mode Gratis)** | 30 | **7.93** | **9.03** | **9.07** | **8.68** | **9 / 18 / 3** |
+| Raw Google Translate (`clients5`) | 30 | 7.47 | 8.90 | 8.47 | 8.28 | 3 / 18 / 9 |
+| `huchukato/RPGM-Translator-Tool` | 5 | 1.00 | 1.00 | 1.00 | 1.00 | 0 / 0 / 5 |
+
+Lihat metodologi uji, contoh keluaran `www/data/`, **Feature Comparison Matrix**, dan arsip skor di [`benchmarks/REPORT.md`](benchmarks/REPORT.md).
+
+</details>
+
+## Roadmap Menuju v1.0
+
+- [x] **`v0.2` (Saat ini):** RPG Maker MV (`EN → ID`), Mode Gratis & AI, Web UI lokal, Layout Engine 4 baris, QA Bahasa Indonesia, dan benchmark 5 alat.
+- [ ] **`v0.3-v0.5`:** Dukungan bahasa sumber **Jepang (`JP → ID`)** dan **Mandarin (`ZH → ID`)**, serta dukungan penuh **RPG Maker MZ**.
+- [ ] **`v1.0`:** Lokalisasi otomatis lintas **keluarga RPG Maker** (MV, MZ, VX Ace, XP, dan varian lainnya) untuk bahasa **Inggris, Jepang, dan Mandarin → Indonesia**.
+
+## Developer
+
+<details>
+<summary>Untuk Developer & Testing (142 tests passed)</summary>
+
+Suite pengujian berjalan 100% offline di Python `3.11`, `3.12`, dan `3.13`:
 
 ```bash
 pytest -v
 ruff check src tests scripts/spike_roundtrip.py benchmarks/
 ruff check --select E501 src tests scripts/spike_roundtrip.py benchmarks/
 node --check src/rpgmv_id/web/static/app.js
+python benchmarks/run_real_tools_benchmark.py --export-judge-pack
 ```
 
-## License
+</details>
 
-[MIT License](LICENSE). Jangan mendistribusikan ulang `patch-id.zip` maupun berkas `data/*.json` asli milik developer game secara publik; bagikan terjemahan komunitas dalam format `patch-delta.json`.
+## Lisensi
+
+Dirilis di bawah [MIT License](LICENSE). Jangan mendistribusikan ulang `patch-id.zip` maupun berkas `data/*.json` asli milik developer game secara publik; bagikan terjemahan komunitas dalam format `patch-delta.json`.

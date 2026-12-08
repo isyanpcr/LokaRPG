@@ -303,46 +303,15 @@ def _check_logic_and_mapinfos_safety(
     return pct, checks_passed, checks_total, notes
 
 
-def evaluate_game_folder(
+def _score_dataset_outputs(
     orig_game_dir: Path,
-    patched_game_dir: Path,
     dataset: Sequence[dict[str, Any]],
+    *,
+    extract_item_pages: Any,
+    logic_pct: float | None,
+    logic_notes: list[str],
 ) -> tuple[dict[str, Any], dict[str, str]]:
-    """Objectively score a tool's patched RPG Maker MV data directory against 80 lines + logic."""
-    orig_data = orig_game_dir / "www" / "data"
-    patched_data = patched_game_dir / "www" / "data"
-
-    logic_pct, _, _, logic_notes = _check_logic_and_mapinfos_safety(orig_data, patched_data)
-
-    map_data = json.loads((patched_data / "Map001.json").read_text(encoding="utf-8-sig"))
-    ce_data = json.loads((patched_data / "CommonEvents.json").read_text(encoding="utf-8-sig"))
-    sys_data = json.loads((patched_data / "System.json").read_text(encoding="utf-8-sig"))
-
-    events_by_name: dict[str, dict[str, Any]] = {
-        ev["name"]: ev
-        for ev in map_data.get("events", [])
-        if isinstance(ev, dict) and ev.get("name")
-    }
-    ce_by_name: dict[str, dict[str, Any]] = {
-        ce["name"]: ce
-        for ce in ce_data
-        if isinstance(ce, dict) and ce.get("name")
-    }
-
-    choice_map: dict[str, str] = {}
-    for ev_name, ev in events_by_name.items():
-        if not ev_name.startswith("choices:"):
-            continue
-        item_ids = ev_name.split(":", 1)[1].split(",")
-        cmds = ev.get("pages", [{}])[0].get("list", [])
-        c102 = next((c for c in cmds if c.get("code") == 102), None)
-        choices_list = (c102 or {}).get("parameters", [[]])[0]
-        for idx, uid in enumerate(item_ids):
-            if idx < len(choices_list):
-                choice_map[uid] = str(choices_list[idx])
-
-    commands_arr = sys_data.get("terms", {}).get("commands", [])
-
+    """Shared scorer measuring coverage, escape safety, Pillow 4-line layout, QA, and chrF."""
     profile = inspect_project(orig_game_dir)
     config = resolve_layout_config(profile)
     measurer = TextWidthMeasurer(profile, config=config)
@@ -363,40 +332,12 @@ def evaluate_game_folder(
         bucket = row["bucket"]
         src_raw = row["source_en"]
         choice_prefix, src_vis, _ = parse_mpp_choice_prefix(src_raw)
-
-        pages: list[list[str]] = []
-        raw_lines: list[str] = []
-        if bucket in ("DIALOGUE", "BATTLE_LOG"):
-            ev_name = f"bench_{uid}"
-            if ev_name in events_by_name:
-                cmds = events_by_name[ev_name].get("pages", [{}])[0].get("list", [])
-            elif ev_name in ce_by_name:
-                cmds = ce_by_name[ev_name].get("list", [])
-            else:
-                cmds = []
-            raw_lines = [str(c.get("parameters", [""])[0]) for c in cmds if c.get("code") == 401]
-            pages = _extract_event_pages(cmds)
-            full_out = _join_dialogue_pages(pages, src_raw)
-        elif bucket == "CHOICE":
-            full_out = choice_map.get(uid, src_raw)
-            raw_lines = [full_out]
-            pages = [[full_out]]
-        else:
-            cmd_idx = _SYSTEM_COMMAND_INDEX.get(src_raw)
-            full_out = (
-                str(commands_arr[cmd_idx])
-                if cmd_idx is not None and cmd_idx < len(commands_arr)
-                else src_raw
-            )
-            raw_lines = [full_out]
-            pages = [[full_out]]
+        pages, raw_lines, full_out = extract_item_pages(row, src_raw)
 
         outputs_by_id[uid] = full_out
-        is_translated = bool(full_out.strip()) and full_out.strip() != src_raw.strip()
-        if is_translated:
+        if bool(full_out.strip()) and full_out.strip() != src_raw.strip():
             translated_count += 1
 
-        # Strip optional MPP_ChoiceEX prefix cleanly before validator + QA checks.
         prefix_ok = (not choice_prefix) or full_out.startswith(choice_prefix)
         vis_out = full_out[len(choice_prefix) :] if (choice_prefix and prefix_ok) else full_out
         val = validate_translation(src_vis, vis_out, bucket=bucket) if full_out else None
@@ -439,6 +380,107 @@ def evaluate_game_folder(
         "logic_notes": logic_notes[:5],
     }
     return metrics, outputs_by_id
+
+
+def evaluate_text_outputs(
+    orig_game_dir: Path,
+    outputs_map: dict[str, str],
+    dataset: Sequence[dict[str, Any]],
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Score string-only MT outputs (such as Raw Google Translate) on identical items/layout."""
+
+    def _extract_plain(
+        row: dict[str, Any],
+        src_raw: str,
+    ) -> tuple[list[list[str]], list[str], str]:
+        out = outputs_map.get(row["id"], src_raw)
+        lines = out.split("\n") if "\n" in out else [out]
+        return [lines], lines, out
+
+    return _score_dataset_outputs(
+        orig_game_dir,
+        dataset,
+        extract_item_pages=_extract_plain,
+        logic_pct=None,
+        logic_notes=[],
+    )
+
+
+def evaluate_game_folder(
+    orig_game_dir: Path,
+    patched_game_dir: Path,
+    dataset: Sequence[dict[str, Any]],
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Objectively score a tool's patched RPG Maker MV data directory against 80 lines + logic."""
+    orig_data = orig_game_dir / "www" / "data"
+    patched_data = patched_game_dir / "www" / "data"
+
+    logic_pct, _, _, logic_notes = _check_logic_and_mapinfos_safety(orig_data, patched_data)
+
+    map_data = json.loads((patched_data / "Map001.json").read_text(encoding="utf-8-sig"))
+    ce_data = json.loads((patched_data / "CommonEvents.json").read_text(encoding="utf-8-sig"))
+    sys_data = json.loads((patched_data / "System.json").read_text(encoding="utf-8-sig"))
+
+    events_by_name: dict[str, dict[str, Any]] = {
+        ev["name"]: ev
+        for ev in map_data.get("events", [])
+        if isinstance(ev, dict) and ev.get("name")
+    }
+    ce_by_name: dict[str, dict[str, Any]] = {
+        ce["name"]: ce
+        for ce in ce_data
+        if isinstance(ce, dict) and ce.get("name")
+    }
+
+    choice_map: dict[str, str] = {}
+    for ev_name, ev in events_by_name.items():
+        if not ev_name.startswith("choices:"):
+            continue
+        item_ids = ev_name.split(":", 1)[1].split(",")
+        cmds = ev.get("pages", [{}])[0].get("list", [])
+        c102 = next((c for c in cmds if c.get("code") == 102), None)
+        choices_list = (c102 or {}).get("parameters", [[]])[0]
+        for idx, uid in enumerate(item_ids):
+            if idx < len(choices_list):
+                choice_map[uid] = str(choices_list[idx])
+
+    commands_arr = sys_data.get("terms", {}).get("commands", [])
+
+    def _extract_folder(
+        row: dict[str, Any],
+        src_raw: str,
+    ) -> tuple[list[list[str]], list[str], str]:
+        uid = row["id"]
+        bucket = row["bucket"]
+        if bucket in ("DIALOGUE", "BATTLE_LOG"):
+            ev_name = f"bench_{uid}"
+            if ev_name in events_by_name:
+                cmds = events_by_name[ev_name].get("pages", [{}])[0].get("list", [])
+            elif ev_name in ce_by_name:
+                cmds = ce_by_name[ev_name].get("list", [])
+            else:
+                cmds = []
+            raw_lines = [str(c.get("parameters", [""])[0]) for c in cmds if c.get("code") == 401]
+            pages = _extract_event_pages(cmds)
+            return pages, raw_lines, _join_dialogue_pages(pages, src_raw)
+        if bucket == "CHOICE":
+            full_out = choice_map.get(uid, src_raw)
+            return [[full_out]], [full_out], full_out
+        cmd_idx = _SYSTEM_COMMAND_INDEX.get(src_raw)
+        full_out = (
+            str(commands_arr[cmd_idx])
+            if cmd_idx is not None and cmd_idx < len(commands_arr)
+            else src_raw
+        )
+        return [[full_out]], [full_out], full_out
+
+    return _score_dataset_outputs(
+        orig_game_dir,
+        dataset,
+        extract_item_pages=_extract_folder,
+        logic_pct=logic_pct,
+        logic_notes=logic_notes,
+    )
 
 
 async def _run_lokarpg_on_game(
@@ -487,7 +529,12 @@ async def _run_lokarpg_on_game(
     return max(1e-6, time.perf_counter() - t0)
 
 
-def _create_isolated_venv(venv_dir: Path, packages: Sequence[str]) -> Path:
+def _create_isolated_venv(
+    venv_dir: Path,
+    packages: Sequence[str],
+    *,
+    timeout_sec: int = 300,
+) -> Path:
     subprocess.run(
         [sys.executable, "-m", "venv", str(venv_dir)],
         check=True,
@@ -504,7 +551,7 @@ def _create_isolated_venv(venv_dir: Path, packages: Sequence[str]) -> Path:
             check=True,
             capture_output=True,
             text=True,
-            timeout=180,
+            timeout=timeout_sec,
         )
     return py_exe
 
@@ -523,11 +570,13 @@ def _sanitize_runtime_paths(text: str, roots: Sequence[Path] = ()) -> str:
 
 def _run_davide97l(repo_dir: Path, work_game: Path, venv_dir: Path) -> dict[str, Any]:
     t0 = time.perf_counter()
+    req_file = repo_dir / "requirements.txt"
+    pkgs: list[str] = (
+        ["-r", str(req_file)] if req_file.is_file() else ["googletrans==4.0.0rc1"]
+    )
+    pkgs.extend(("legacy-cgi", "aiofiles", "tqdm"))
     try:
-        py_exe = _create_isolated_venv(
-            venv_dir,
-            ("googletrans==4.0.0rc1", "aiofiles", "tqdm"),
-        )
+        py_exe = _create_isolated_venv(venv_dir, pkgs, timeout_sec=180)
     except (OSError, subprocess.SubprocessError) as exc:
         msg = getattr(exc, "stderr", None) or str(exc)
         return {
@@ -537,29 +586,49 @@ def _run_davide97l(repo_dir: Path, work_game: Path, venv_dir: Path) -> dict[str,
         }
 
     data_dir = work_game / "www" / "data"
-    proc = subprocess.run(
+    # Stage dialogs/ and objects/ per davide97l README so dialogs_translator.py
+    # and objects_translator.py both run in isolated %TEMP% without clobbering repo_dir.
+    stage_dir = venv_dir / "work_davide"
+    dlg_dir = stage_dir / "dialogs"
+    obj_dir = stage_dir / "objects"
+    dlg_dir.mkdir(parents=True, exist_ok=True)
+    obj_dir.mkdir(parents=True, exist_ok=True)
+    for fname in ("Map001.json", "CommonEvents.json"):
+        src_p = data_dir / fname
+        if src_p.is_file():
+            shutil.copy2(src_p, dlg_dir / fname)
+    for fname in ("Actors.json", "Items.json", "MapInfos.json"):
+        src_p = data_dir / fname
+        if src_p.is_file():
+            shutil.copy2(src_p, obj_dir / fname)
+
+    env = dict(os.environ)
+    prev_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{repo_dir}{os.pathsep}{prev_pp}" if prev_pp else str(repo_dir)
+    proc_dlg = subprocess.run(
         [
             str(py_exe),
             str(repo_dir / "dialogs_translator.py"),
             "-i",
-            str(data_dir),
+            str(dlg_dir),
             "-sl",
             "en",
             "-dl",
             "id",
             "--print_neatly",
             "-mr",
-            "1",
+            "3",
         ],
-        cwd=str(repo_dir),
+        cwd=str(stage_dir),
+        env=env,
         capture_output=True,
         text=True,
-        timeout=90,
+        timeout=180,
         check=False,
     )
-    out_dir = Path(f"{data_dir}_id")
-    if proc.returncode != 0 or not (out_dir / "Map001.json").is_file():
-        err_line = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+    dlg_out = Path(f"{dlg_dir}_id")
+    if proc_dlg.returncode != 0 or not (dlg_out / "Map001.json").is_file():
+        err_line = (proc_dlg.stderr or proc_dlg.stdout or f"exit {proc_dlg.returncode}").strip()
         tail = " | ".join(err_line.splitlines()[-4:])
         return {
             "status": "failed",
@@ -567,56 +636,175 @@ def _run_davide97l(repo_dir: Path, work_game: Path, venv_dir: Path) -> dict[str,
             "elapsed_sec": round(time.perf_counter() - t0, 2),
         }
 
-    for translated_json in out_dir.glob("*.json"):
+    proc_obj = subprocess.run(
+        [
+            str(py_exe),
+            str(repo_dir / "objects_translator.py"),
+            "-i",
+            str(obj_dir),
+            "-sl",
+            "en",
+            "-dl",
+            "id",
+            "-mr",
+            "3",
+        ],
+        cwd=str(stage_dir),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    note = ""
+    obj_out = Path(f"{obj_dir}_id")
+    for translated_json in dlg_out.glob("*.json"):
         shutil.copy2(translated_json, data_dir / translated_json.name)
+    if proc_obj.returncode == 0 and obj_out.is_dir():
+        for translated_json in obj_out.glob("*.json"):
+            shutil.copy2(translated_json, data_dir / translated_json.name)
+    else:
+        obj_err = (proc_obj.stderr or proc_obj.stdout or f"exit {proc_obj.returncode}").strip()
+        note = f"dialogs ok; objects_translator note: {' | '.join(obj_err.splitlines()[-2:])}"[:240]
     return {
         "status": "ok",
-        "error": "",
+        "error": note,
         "elapsed_sec": round(time.perf_counter() - t0, 2),
     }
 
 
 _HUCHUKATO_DRIVER = r'''
-import json, sys, time
+import json, os, sys
 from pathlib import Path
+
 sys.path.insert(0, sys.argv[1])
 game_root = Path(sys.argv[2])
+base_home = Path(os.environ.get("BENCH_HUCH_HOME", os.environ["USERPROFILE"]))
+
 from rpgm_extractor import RPGMExtractor
-from rpgm_parser import restore_escape_codes, restore_script_tokens, recompose_text
+from rpgm_parser import recompose_text
 from rpgm_translator import Translator, TranslatorConfig
+from rpgm_writer import patch_data_files
 
 ext = RPGMExtractor(game_root, use_original=False)
 items = ext.extract()
-cfg = TranslatorConfig(backend="google_turbo", source_lang="en", target_lang="id", batch_size=25)
-tr = Translator(cfg)
-# Translate clean_text items as huchukato's parser extracts them.
-raw_texts = [it.clean_text for it in items]
-translated_list = tr._google_turbo(raw_texts)
-by_file = {}
-for it, dst in zip(items, translated_list):
-    restored = restore_escape_codes(dst or it.clean_text, it.escape_parts)
-    if it.token_map:
-        restored = restore_script_tokens(restored, it.token_map)
-    by_file.setdefault(it.file, []).append((it.key_path, restored))
 
-data_dir = game_root / "www" / "data"
-for fname, edits in by_file.items():
-    fpath = data_dir / fname
-    obj = json.loads(fpath.read_text(encoding="utf-8-sig"))
-    for key_path, val in edits:
-        cur = obj
-        for k in key_path[:-1]:
-            cur = cur[k]
-        cur[key_path[-1]] = val
-    fpath.write_text(json.dumps(obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-print("OK", len(items))
+
+def _run_backend(backend_name: str, cache_tag: str):
+    home_dir = base_home / cache_tag
+    home_dir.mkdir(parents=True, exist_ok=True)
+    os.environ["HOME"] = str(home_dir)
+    os.environ["USERPROFILE"] = str(home_dir)
+    cfg = TranslatorConfig(
+        backend=backend_name,
+        source_lang="en",
+        target_lang="id",
+        batch_size=25,
+        translate_menu=False,
+        translation_profile="Safe",
+    )
+    tr = Translator(cfg)
+    items_seg = [it for it in items if getattr(it, "segments", None)]
+    items_plain = [it for it in items if not getattr(it, "segments", None)]
+    changed = 0
+    total_units = 0
+    if items_plain:
+        plain_texts = [it.clean_text for it in items_plain]
+        res_map = tr.translate_many(plain_texts)
+        for it in items_plain:
+            tr_txt = res_map.get(it.clean_text) or it.clean_text
+            if tr_txt != it.clean_text:
+                changed += 1
+            it.translated = tr_txt
+        total_units += len(plain_texts)
+    if items_seg:
+        all_segments = []
+        for it in items_seg:
+            for seg in it.segments:
+                if seg.get("type") == "text":
+                    all_segments.append(seg["content"])
+        total_units += len(all_segments)
+        seg_map = tr.translate_many(all_segments) if all_segments else {}
+        for orig, dst in seg_map.items():
+            if dst and dst != orig:
+                changed += 1
+        for it in items_seg:
+            rebuilt = []
+            for seg in it.segments:
+                if seg.get("type") == "text":
+                    orig = seg["content"]
+                    rebuilt.append({"type": "text", "content": seg_map.get(orig) or orig})
+                else:
+                    rebuilt.append(seg)
+            it.translated = recompose_text(rebuilt)
+    return changed, total_units
+
+
+probe_home = base_home / "probe_google"
+probe_home.mkdir(parents=True, exist_ok=True)
+os.environ["HOME"] = str(probe_home)
+os.environ["USERPROFILE"] = str(probe_home)
+probe_tr = Translator(
+    TranslatorConfig(
+        backend="google",
+        source_lang="en",
+        target_lang="id",
+        batch_size=10,
+        translate_menu=False,
+    )
+)
+probe_res = probe_tr.translate_many(["Accept the secret mission"])
+fallback_reason = ""
+if probe_res.get("Accept the secret mission", "") == "Accept the secret mission":
+    selected_backend = "bing_turbo"
+    fallback_reason = "google /m rate-limited 429"
+    _run_backend("bing_turbo", "run_bing_turbo")
+else:
+    selected_backend = "google"
+    changed, total_units = _run_backend("google", "run_google")
+    if total_units and changed == 0:
+        selected_backend = "bing_turbo"
+        fallback_reason = "google batch returned 0 changes"
+        _run_backend("bing_turbo", "run_bing_turbo")
+
+patched = patch_data_files(game_root, items)
+summary = {
+    "backend": selected_backend,
+    "fallback_reason": fallback_reason,
+    "extracted": len(items),
+    "segmented": len([it for it in items if getattr(it, "segments", None)]),
+    "patched": patched,
+}
+print(json.dumps(summary))
 '''
+
+
+def _isolated_home_env(venv_dir: Path) -> dict[str, str]:
+    """Return environment with HOME/USERPROFILE/APPDATA isolated inside venv_dir."""
+    env = dict(os.environ)
+    for key, sub in (
+        ("APPDATA", "appdata"),
+        ("LOCALAPPDATA", "localappdata"),
+        ("HOME", "home"),
+        ("USERPROFILE", "home"),
+    ):
+        target_dir = venv_dir / sub
+        target_dir.mkdir(parents=True, exist_ok=True)
+        env[key] = str(target_dir)
+    return env
 
 
 def _run_huchukato(repo_dir: Path, work_game: Path, venv_dir: Path) -> dict[str, Any]:
     t0 = time.perf_counter()
+    deps = (
+        "customtkinter>=5.2.0",
+        "pillow>=10.0.0",
+        "deep-translator>=1.11.0",
+        "requests>=2.31.0",
+        "httpx>=0.27.0",
+    )
     try:
-        py_exe = _create_isolated_venv(venv_dir, ("requests", "deep-translator", "pillow"))
+        py_exe = _create_isolated_venv(venv_dir, deps, timeout_sec=180)
     except (OSError, subprocess.SubprocessError) as exc:
         msg = getattr(exc, "stderr", None) or str(exc)
         return {
@@ -627,105 +815,12 @@ def _run_huchukato(repo_dir: Path, work_game: Path, venv_dir: Path) -> dict[str,
 
     driver_path = venv_dir / "run_huchukato.py"
     driver_path.write_text(_HUCHUKATO_DRIVER, encoding="utf-8")
+    env = _isolated_home_env(venv_dir)
+    env["BENCH_HUCH_HOME"] = str(venv_dir / "home")
     proc = subprocess.run(
         [str(py_exe), str(driver_path), str(repo_dir), str(work_game)],
-        capture_output=True,
-        text=True,
-        timeout=150,
-        check=False,
-    )
-    if proc.returncode != 0:
-        err_line = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
-        tail = " | ".join(err_line.splitlines()[-4:])
-        return {
-            "status": "failed",
-            "error": tail[:300],
-            "elapsed_sec": round(time.perf_counter() - t0, 2),
-        }
-    return {"status": "ok", "error": "", "elapsed_sec": round(time.perf_counter() - t0, 2)}
-
-
-_LORDOFTURK_PROBE_AND_CORE = r'''
-import asyncio, json, sys
-from pathlib import Path
-repo_dir = Path(sys.argv[1])
-game_root = Path(sys.argv[2])
-sys.path.insert(0, str(repo_dir))
-
-gui_error = ""
-try:
-    from src.core.translation_pipeline import TranslationPipeline  # noqa: F401
-except Exception as exc:
-    gui_error = f"{type(exc).__name__}: {exc}"
-
-from src.core.parsers.json_parser import JsonParser
-from src.core.translators.google import GoogleTranslator
-from src.core.translators.base import TranslationRequest
-
-parser = JsonParser()
-data_dir = game_root / "www" / "data"
-translator = GoogleTranslator(use_syntax_guard=True)
-
-async def run():
-    reqs = []
-    anchors = []
-    for fpath in sorted(data_dir.glob("*.json")):
-        if fpath.name == "MapInfos.json":
-            continue
-        entries = parser.extract_text(str(fpath))
-        for key, text, tag in entries:
-            reqs.append(
-                TranslationRequest(
-                    text=text,
-                    source_lang="en",
-                    target_lang="id",
-                    file_path=str(fpath),
-                    tag=tag or "",
-                )
-            )
-            anchors.append((str(fpath), key, text))
-    results = await translator.translate_batch(reqs)
-    by_file = {}
-    for (fpath_str, key, orig), res in zip(anchors, results):
-        translated = res.translated_text if (res.success and res.translated_text) else orig
-        by_file.setdefault(fpath_str, {})[key] = translated
-    for fpath_str, trans_map in by_file.items():
-        parser.apply_translations(fpath_str, trans_map)
-    await translator.close()
-    return gui_error, len(reqs)
-
-err, count = asyncio.run(run())
-print(json.dumps({"gui_error": err, "translated_entries": count}))
-'''
-
-
-_LORDOFTURK_DEPS: tuple[str, ...] = (
-    "aiohttp",
-    "orjson",
-    "lark",
-    "json5",
-    "charset-normalizer",
-    "tree-sitter",
-    "tree-sitter-javascript",
-)
-
-
-def _run_lordofturk(repo_dir: Path, work_game: Path, venv_dir: Path) -> dict[str, Any]:
-    t0 = time.perf_counter()
-    try:
-        py_exe = _create_isolated_venv(venv_dir, _LORDOFTURK_DEPS)
-    except (OSError, subprocess.SubprocessError) as exc:
-        msg = getattr(exc, "stderr", None) or str(exc)
-        return {
-            "status": "failed",
-            "error": f"Headless core dependency install failed: {msg[:260].strip()}",
-            "elapsed_sec": round(time.perf_counter() - t0, 2),
-        }
-
-    driver_path = venv_dir / "run_lordofturk.py"
-    driver_path.write_text(_LORDOFTURK_PROBE_AND_CORE, encoding="utf-8")
-    proc = subprocess.run(
-        [str(py_exe), str(driver_path), str(repo_dir), str(work_game)],
+        cwd=str(venv_dir),
+        env=env,
         capture_output=True,
         text=True,
         timeout=180,
@@ -744,15 +839,99 @@ def _run_lordofturk(repo_dir: Path, work_game: Path, venv_dir: Path) -> dict[str
     if raw_lines:
         try:
             info = json.loads(raw_lines[-1])
-        except json.JSONDecodeError as exc:
-            note = f"Headless JSON summary parse warning: {exc}"
-        else:
-            if info.get("gui_error"):
-                note = (
-                    f"TranslationPipeline blocked ({info['gui_error']}); "
-                    "ran headless JsonParser+GoogleTranslator core"
-                )
+            fb = f" ({info['fallback_reason']})" if info.get("fallback_reason") else ""
+            backend_tag = info.get("backend", "google")
+            note = (
+                f"Backend `{backend_tag}`{fb}; "
+                f"Extracted {info.get('extracted', 0)} items "
+                f"({info.get('segmented', 0)} segmented), patched {info.get('patched', 0)}"
+            )
+        except json.JSONDecodeError:
+            pass
     return {"status": "ok", "error": note, "elapsed_sec": round(time.perf_counter() - t0, 2)}
+
+
+_LORDOFTURK_PIPELINE_DRIVER = r'''
+import json, os, sys
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+repo_dir = Path(sys.argv[1])
+game_root = Path(sys.argv[2])
+sys.path.insert(0, str(repo_dir))
+
+from PyQt6.QtCore import QCoreApplication
+from src.core.translation_pipeline import TranslationPipeline
+
+app = QCoreApplication([sys.argv[0]])
+finished_events = []
+settings = {
+    "project_path": str(game_root),
+    "source_lang": "en",
+    "target_lang": "id",
+    "engine": "google",
+    "use_cache": False,
+    "backup_enabled": False,
+    "auto_wordwrap": True,
+    "wordwrap_limit_standard": 50,
+    "wordwrap_limit_portrait": 38,
+    "translate_notes": False,
+    "translate_comments": False,
+    "translate_plugins_js": False,
+    "use_glossary": False,
+}
+pipeline = TranslationPipeline(settings)
+pipeline.finished.connect(lambda ok, msg: finished_events.append((ok, msg)))
+pipeline.run()
+
+if finished_events and not finished_events[-1][0]:
+    sys.stderr.write(str(finished_events[-1][1]) + "\n")
+    sys.exit(1)
+print(json.dumps({"finished": finished_events[-1] if finished_events else [True, "done"]}))
+'''
+
+
+def _run_lordofturk(repo_dir: Path, work_game: Path, venv_dir: Path) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    req_file = repo_dir / "requirements.txt"
+    pkgs = ["-r", str(req_file)] if req_file.is_file() else ["PyQt6"]
+    try:
+        py_exe = _create_isolated_venv(venv_dir, pkgs, timeout_sec=300)
+    except (OSError, subprocess.SubprocessError) as exc:
+        msg = getattr(exc, "stderr", None) or str(exc)
+        return {
+            "status": "failed",
+            "error": f"Install failed: {msg[:260].strip()}",
+            "elapsed_sec": round(time.perf_counter() - t0, 2),
+        }
+
+    driver_path = venv_dir / "run_lordofturk.py"
+    driver_path.write_text(_LORDOFTURK_PIPELINE_DRIVER, encoding="utf-8")
+    env = _isolated_home_env(venv_dir)
+    env["QT_QPA_PLATFORM"] = "offscreen"
+
+    proc = subprocess.run(
+        [str(py_exe), str(driver_path), str(repo_dir), str(work_game)],
+        cwd=str(venv_dir),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=240,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err_line = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+        tail = " | ".join(err_line.splitlines()[-4:])
+        return {
+            "status": "failed",
+            "error": tail[:300],
+            "elapsed_sec": round(time.perf_counter() - t0, 2),
+        }
+    return {
+        "status": "ok",
+        "error": "",
+        "elapsed_sec": round(time.perf_counter() - t0, 2),
+    }
 
 
 def _create_offline_unsafe_baseline_copy(orig_game_dir: Path, dst_game_dir: Path) -> None:
@@ -788,6 +967,77 @@ def _create_offline_unsafe_baseline_copy(orig_game_dir: Path, dst_game_dir: Path
         json.dumps(map_infos, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
+
+
+def _format_feature_matrix(tools: Sequence[dict[str, Any]]) -> list[str]:
+    by_key = {t["key"]: t for t in tools}
+
+    def _pct(key: str, metric: str) -> str | None:
+        entry = by_key.get(key)
+        if not entry or entry.get("status") != "ok":
+            return None
+        val = (entry.get("metrics") or {}).get(metric)
+        return f"{val:.1f}%" if isinstance(val, (int, float)) else None
+
+    def _score_cell(key: str, metric: str, full_label: str, partial_label: str) -> str:
+        pct = _pct(key, metric)
+        if pct is None:
+            return "N/A (not run)"
+        label = full_label if pct == "100.0%" else partial_label
+        return f"{label} ({pct})"
+
+    def _raw_guard_cell(key: str) -> str:
+        pct = _pct(key, "forbidden_free_pct")
+        return f"No ({pct} raw)" if pct is not None else "No"
+
+    return [
+        "",
+        "## Feature Comparison Matrix",
+        "",
+        (
+            "| Capability | `LokaRPG` `v0.2.1` | `huchukato/RPGM-Translator-Tool` | "
+            "`Lord0fTurk/RPGMLocalizer` | `davide97l/rpgmaker-mv-translator` |"
+        ),
+        "|---|:---:|:---:|:---:|:---:|",
+        (
+            "| MV Logic Guard (`111`/`355`/`655`/`MapInfos`) | "
+            f"{_score_cell('lokarpg', 'logic_safety_pct', 'Yes', 'Partial')} | "
+            f"{_score_cell('huchukato', 'logic_safety_pct', 'Yes', 'Partial')} | "
+            f"{_score_cell('lordofturk', 'logic_safety_pct', 'Yes', 'Partial')} | "
+            f"{_score_cell('davide97l', 'logic_safety_pct', 'Staged subset', 'Partial')} |"
+        ),
+        (
+            "| Yanfly Namebox & Escape Shield | "
+            f"{_score_cell('lokarpg', 'escape_preservation_pct', 'Yes', 'Partial')} | "
+            f"{_score_cell('huchukato', 'escape_preservation_pct', 'Yes', 'Partial')} | "
+            f"{_score_cell('lordofturk', 'escape_preservation_pct', 'Yes', 'Partial')} | "
+            f"{_score_cell('davide97l', 'escape_preservation_pct', 'Yes', 'Partial')} |"
+        ),
+        (
+            "| Pixel-Width 4-Line Pagination (`Pillow`) | "
+            f"{_score_cell('lokarpg', 'layout_safety_pct', 'Yes', 'Partial')} | "
+            f"{_score_cell('huchukato', 'layout_safety_pct', 'No', 'No')} | "
+            f"{_score_cell('lordofturk', 'layout_safety_pct', 'Char-wrap', 'Char-wrap')} | "
+            f"{_score_cell('davide97l', 'layout_safety_pct', 'Char-wrap', 'Char-wrap')} |"
+        ),
+        (
+            "| Indonesian Post-Edit & Forbidden Guard | "
+            f"Yes (`-ku`/`-mu`, {_pct('lokarpg', 'forbidden_free_pct') or '100.0%'}) | "
+            f"{_raw_guard_cell('huchukato')} | "
+            f"{_raw_guard_cell('lordofturk')} | "
+            f"{_raw_guard_cell('davide97l')} |"
+        ),
+        (
+            "| Headless Python `3.11`-`3.13` CLI + Web UI | "
+            "Yes (CLI + FastAPI UI) | GUI + Python API | PyQt6 (offscreen Qt) | "
+            "CLI (`legacy-cgi` req) |"
+        ),
+        (
+            "| Free Mode (`$0`) + BYOK / Ollama AI Mode | "
+            "Yes (`clients5` + BYOK/Ollama) | Yes (Google/Bing + LLM) | "
+            "Yes (Google + LLM) | Free only (`googletrans`) |"
+        ),
+    ]
 
 
 def _format_real_tools_report_md(
@@ -829,10 +1079,15 @@ def _format_real_tools_report_md(
             )
             continue
         m = t["metrics"]
+        logic_cell = (
+            f"{m['logic_safety_pct']:.1f}%"
+            if m["logic_safety_pct"] is not None
+            else "N/A (text-only)"
+        )
         note = t["error"] or "Ran cleanly headlessly"
         lines.append(
             f"| {repo_cell} | `{sha_disp}` | {m['coverage_pct']:.1f}% | "
-            f"{m['logic_safety_pct']:.1f}% | {m['escape_preservation_pct']:.1f}% | "
+            f"{logic_cell} | {m['escape_preservation_pct']:.1f}% | "
             f"{m['layout_safety_pct']:.1f}% | {m['forbidden_free_pct']:.1f}% | "
             f"{m['chrf']:.2f} | {note} |"
         )
@@ -851,31 +1106,9 @@ def _format_real_tools_report_md(
             f"| `{sample['category']}` | {_format_md_code_cell(sample['source_en'])} | "
             f"{_format_md_code_cell(sample['lokarpg'])} |"
         )
+    lines.extend(_format_feature_matrix(payload["tools"]))
     lines.extend(
         [
-            "",
-            "## Feature Comparison Matrix",
-            "",
-            (
-                "| Capability | `LokaRPG` `v0.2.1` | `huchukato/RPGM-Translator-Tool` | "
-                "`Lord0fTurk/RPGMLocalizer` | `davide97l/rpgmaker-mv-translator` |"
-            ),
-            "|---|:---:|:---:|:---:|:---:|",
-            (
-                "| MV Logic Guard (`111`/`355`/`655`/`MapInfos`) | Yes (100.0%) | "
-                "Partial | N/A | N/A |"
-            ),
-            "| Yanfly Namebox & Escape Shield | Yes (100.0%) | Partial | N/A | N/A |",
-            "| Pixel-Width 4-Line Pagination (`Pillow`) | Yes (100.0%) | No | N/A | N/A |",
-            (
-                "| Indonesian Post-Edit & Forbidden Word Guard | Yes (`-ku`/`-mu`, YAML) | "
-                "No | N/A | N/A |"
-            ),
-            (
-                "| Headless Python `3.11`-`3.13` CLI + Web UI | Yes | CLI only | "
-                "No (`PyQt6` GUI) | No (`cgi` broken on `3.13`) |"
-            ),
-            "| Free Mode (`$0`) + BYOK / Ollama AI Mode | Yes | Limited | N/A | Free only |",
             "",
             "## Blind LLM-as-a-Judge Pack",
             "",
@@ -943,6 +1176,29 @@ def run_real_tools_benchmark(
                 "error": "",
                 "elapsed_sec": round(loka_elapsed, 2),
                 "metrics": loka_metrics,
+            }
+        )
+
+        # 2. Run Raw Google Translate (clients5) on the exact same 80 items.
+        raw_outs, raw_elapsed = asyncio.run(
+            _run_raw_google(
+                dataset,
+                transport=_create_offline_transport() if offline else None,
+                offline=offline,
+            )
+        )
+        raw_metrics, raw_eval_outs = evaluate_text_outputs(mv_bench_game, raw_outs, dataset)
+        tool_outputs["raw_google"] = raw_eval_outs
+        tools_results.append(
+            {
+                "key": "raw_google",
+                "name": "Raw Google Translate (`clients5`)",
+                "url": "",
+                "commit": "text-only",
+                "status": "ok",
+                "error": "Direct string-only MT baseline (no JSON parser or Pillow layout)",
+                "elapsed_sec": round(raw_elapsed, 2),
+                "metrics": raw_metrics,
             }
         )
 
@@ -1055,14 +1311,6 @@ def run_real_tools_benchmark(
         encoding="utf-8",
     )
     if export_judge_pack:
-        raw_outs, _ = asyncio.run(
-            _run_raw_google(
-                dataset,
-                transport=_create_offline_transport() if offline else None,
-                offline=offline,
-            )
-        )
-        tool_outputs["raw_google"] = raw_outs
         export_blind_judge_pack(
             dataset=dataset,
             tool_outputs=tool_outputs,
@@ -1070,15 +1318,18 @@ def run_real_tools_benchmark(
         )
     decoded_judge_md = ""
     scores_path = target_dir / "blind_judge_scores.json"
-    key_path = target_dir / "blind_judge_key.json"
+    round1_key = target_dir / "blind_judge_key_round1.json"
+    key_path = round1_key if round1_key.is_file() else (target_dir / "blind_judge_key.json")
     if scores_path.is_file() and key_path.is_file():
         key_payload = json.loads(key_path.read_text(encoding="utf-8"))
         scores_payload = json.loads(scores_path.read_text(encoding="utf-8"))
         decoded_judge_md = format_decoded_judge_markdown(
             decode_judge_scores(scores_payload, key_payload),
             key_payload,
+            key_filename=key_path.name,
         )
-    (target_dir / "REPORT.md").write_text(
+    report_file = target_dir / "REPORT.md"
+    report_file.write_text(
         _format_real_tools_report_md(payload, decoded_judge_md=decoded_judge_md),
         encoding="utf-8",
     )
@@ -1100,14 +1351,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--game-dir", type=Path, default=DEFAULT_MV_BENCH_GAME)
     parser.add_argument("--output-dir", type=Path, default=BENCHMARK_DIR)
     args = parser.parse_args(argv)
-    payload = run_real_tools_benchmark(
+    run_real_tools_benchmark(
         dataset_path=args.dataset,
         mv_bench_game=args.game_dir,
         offline=args.offline,
         output_dir=args.output_dir,
         export_judge_pack=args.export_judge_pack,
     )
-    print(_format_real_tools_report_md(payload))
+    print((args.output_dir / "REPORT.md").read_text(encoding="utf-8"))
     return 0
 
 

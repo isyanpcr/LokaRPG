@@ -1,6 +1,6 @@
 # EN->ID Head-to-Head Real-Tool Benchmark Report (`LokaRPG` v0.2.1)
 
-- **Generated (UTC)**: `2026-12-08T08:23:40+00:00`
+- **Generated (UTC)**: `2026-12-08T12:22:30+00:00`
 - **Execution Mode**: `live`
 - **Fixture Game**: `benchmarks/mv_bench_game/` (`80` curated lines + `111`/`355`/`655`/`356`/`108` logic traps, `MapInfos.json`, `MPP_ChoiceEX`, Yanfly nameboxes, >4-line boxes)
 - **Reproduce Locally**: `python benchmarks/run_real_tools_benchmark.py` (or `--offline` for CI smoke check)
@@ -10,9 +10,10 @@
 | Tool / Pipeline | GitHub / Commit | Coverage | Logic & `MapInfos` Safety | Escape & Namebox Preservation | Layout & 4-Line Safety | Forbidden Word/Format Free | Naturalness (`chrF`) | Notes |
 |---|---|---:|---:|---:|---:|---:|---:|---|
 | [**`LokaRPG` v0.2.1 (Mode Gratis)**](https://github.com/isyanpcr/LokaRPG) (`0.2.1`) | `0.2.1` | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 76.25 | Ran cleanly headlessly |
-| [davide97l/rpgmaker-mv-translator](https://github.com/davide97l/rpgmaker-mv-translator) (`9f262321`) | `9f262321` | N/A | N/A | N/A | N/A | N/A | N/A | Failed (``    from ._models import Request, Response \|   File "<BENCH_TMP>\Lib\site-packages\httpx\_models.py", line 1, in <module> \|     import cgi \| ModuleNotFoundError: No module named 'cgi'``) |
-| [huchukato/RPGM-Translator-Tool](https://github.com/huchukato/RPGM-Translator-Tool) (`66709f32`) | `66709f32` | 16.2% | 100.0% | 95.0% | 32.5% | 100.0% | 18.71 | Ran cleanly headlessly |
-| [Lord0fTurk/RPGMLocalizer](https://github.com/Lord0fTurk/RPGMLocalizer) (`25218088`) | `25218088` | N/A | N/A | N/A | N/A | N/A | N/A | Failed (``    from .base import BaseParser \|   File "<BENCH_TMP>\src\core\parsers\base.py", line 3, in <module> \|     from PyQt6.QtCore import QObject, pyqtSignal as Signal \| ModuleNotFoundError: No module named 'PyQt6'``) |
+| Raw Google Translate (`clients5`) | `text-onl` | 100.0% | N/A (text-only) | 100.0% | 30.0% | 97.5% | 68.47 | Direct string-only MT baseline (no JSON parser or Pillow layout) |
+| [davide97l/rpgmaker-mv-translator](https://github.com/davide97l/rpgmaker-mv-translator) (`9f262321`) | `9f262321` | 62.5% | 100.0% | 83.8% | 47.5% | 100.0% | 14.31 | Ran cleanly headlessly |
+| [huchukato/RPGM-Translator-Tool](https://github.com/huchukato/RPGM-Translator-Tool) (`66709f32`) | `66709f32` | 100.0% | 98.6% | 92.5% | 30.0% | 96.2% | 72.24 | Backend `bing_turbo` (google /m rate-limited 429); Extracted 133 items (133 segmented), patched 125 |
+| [Lord0fTurk/RPGMLocalizer](https://github.com/Lord0fTurk/RPGMLocalizer) (`25218088`) | `25218088` | 100.0% | 97.2% | 100.0% | 30.0% | 97.5% | 71.61 | Ran cleanly headlessly |
 
 ## Side-by-Side Output Samples (`www/data/`)
 
@@ -29,12 +30,12 @@
 
 | Capability | `LokaRPG` `v0.2.1` | `huchukato/RPGM-Translator-Tool` | `Lord0fTurk/RPGMLocalizer` | `davide97l/rpgmaker-mv-translator` |
 |---|:---:|:---:|:---:|:---:|
-| MV Logic Guard (`111`/`355`/`655`/`MapInfos`) | Yes (100.0%) | Partial | N/A | N/A |
-| Yanfly Namebox & Escape Shield | Yes (100.0%) | Partial | N/A | N/A |
-| Pixel-Width 4-Line Pagination (`Pillow`) | Yes (100.0%) | No | N/A | N/A |
-| Indonesian Post-Edit & Forbidden Word Guard | Yes (`-ku`/`-mu`, YAML) | No | N/A | N/A |
-| Headless Python `3.11`-`3.13` CLI + Web UI | Yes | CLI only | No (`PyQt6` GUI) | No (`cgi` broken on `3.13`) |
-| Free Mode (`$0`) + BYOK / Ollama AI Mode | Yes | Limited | N/A | Free only |
+| MV Logic Guard (`111`/`355`/`655`/`MapInfos`) | Yes (100.0%) | Partial (98.6%) | Partial (97.2%) | Staged subset (100.0%) |
+| Yanfly Namebox & Escape Shield | Yes (100.0%) | Partial (92.5%) | Yes (100.0%) | Partial (83.8%) |
+| Pixel-Width 4-Line Pagination (`Pillow`) | Yes (100.0%) | No (30.0%) | Char-wrap (30.0%) | Char-wrap (47.5%) |
+| Indonesian Post-Edit & Forbidden Guard | Yes (`-ku`/`-mu`, 100.0%) | No (96.2% raw) | No (97.5% raw) | No (100.0% raw) |
+| Headless Python `3.11`-`3.13` CLI + Web UI | Yes (CLI + FastAPI UI) | GUI + Python API | PyQt6 (offscreen Qt) | CLI (`legacy-cgi` req) |
+| Free Mode (`$0`) + BYOK / Ollama AI Mode | Yes (`clients5` + BYOK/Ollama) | Yes (Google/Bing + LLM) | Yes (Google + LLM) | Free only (`googletrans`) |
 
 ## Blind LLM-as-a-Judge Pack
 
@@ -42,7 +43,7 @@ To score Indonesian naturalness without brand bias, run `python benchmarks/run_r
 
 ## Blind LLM-as-a-Judge Naturalness Evaluation (Gemini Web, 30 Shuffled Items)
 
-All candidate outputs (`System A`/`B`/`C`) were anonymized and randomly shuffled per item (`seed=42`) in [`blind_judge_pack.md`](blind_judge_pack.md), scored independently by Gemini Web in [`blind_judge_scores.json`](blind_judge_scores.json), and decoded via [`blind_judge_key.json`](blind_judge_key.json) using `decode_judge_scores()`.
+All candidate outputs (`System A`/`B`/`C`) were anonymized and randomly shuffled per item (`seed=42`) in [`blind_judge_pack.md`](blind_judge_pack.md), scored independently by Gemini Web in [`blind_judge_scores.json`](blind_judge_scores.json), and decoded via [`blind_judge_key_round1.json`](blind_judge_key_round1.json) using `decode_judge_scores()`.
 
 | System | Items Scored | Naturalness (`/10`) | Accuracy (`/10`) | RPG Tone (`/10`) | Overall (`/10`) | Wins / Ties / Losses |
 |---|---:|---:|---:|---:|---:|---:|

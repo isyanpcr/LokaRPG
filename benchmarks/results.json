@@ -1,6 +1,6 @@
 {
   "version": "0.2.1",
-  "generated_utc": "2026-12-08T08:23:40+00:00",
+  "generated_utc": "2026-12-08T12:22:30+00:00",
   "mode": "live",
   "total_items": 80,
   "tools": [
@@ -11,7 +11,7 @@
       "commit": "0.2.1",
       "status": "ok",
       "error": "",
-      "elapsed_sec": 4.13,
+      "elapsed_sec": 3.61,
       "metrics": {
         "coverage_pct": 100.0,
         "logic_safety_pct": 100.0,
@@ -23,14 +23,40 @@
       }
     },
     {
+      "key": "raw_google",
+      "name": "Raw Google Translate (`clients5`)",
+      "url": "",
+      "commit": "text-only",
+      "status": "ok",
+      "error": "Direct string-only MT baseline (no JSON parser or Pillow layout)",
+      "elapsed_sec": 1.99,
+      "metrics": {
+        "coverage_pct": 100.0,
+        "logic_safety_pct": null,
+        "escape_preservation_pct": 100.0,
+        "layout_safety_pct": 30.0,
+        "forbidden_free_pct": 97.5,
+        "chrf": 68.47,
+        "logic_notes": []
+      }
+    },
+    {
       "key": "davide97l",
       "name": "davide97l/rpgmaker-mv-translator",
       "url": "https://github.com/davide97l/rpgmaker-mv-translator",
       "commit": "9f262321939dac9bc8e1ab0a9096eb1e16efe55b",
-      "status": "failed",
-      "error": "    from ._models import Request, Response |   File \"<BENCH_TMP>\\Lib\\site-packages\\httpx\\_models.py\", line 1, in <module> |     import cgi | ModuleNotFoundError: No module named 'cgi'",
-      "elapsed_sec": 16.58,
-      "metrics": null
+      "status": "ok",
+      "error": "",
+      "elapsed_sec": 50.26,
+      "metrics": {
+        "coverage_pct": 62.5,
+        "logic_safety_pct": 100.0,
+        "escape_preservation_pct": 83.8,
+        "layout_safety_pct": 47.5,
+        "forbidden_free_pct": 100.0,
+        "chrf": 14.31,
+        "logic_notes": []
+      }
     },
     {
       "key": "huchukato",
@@ -38,16 +64,19 @@
       "url": "https://github.com/huchukato/RPGM-Translator-Tool",
       "commit": "66709f328637ad0b114fe92a454ae761a6a80d06",
       "status": "ok",
-      "error": "",
-      "elapsed_sec": 71.22,
+      "error": "Backend `bing_turbo` (google /m rate-limited 429); Extracted 133 items (133 segmented), patched 125",
+      "elapsed_sec": 53.3,
       "metrics": {
-        "coverage_pct": 16.2,
-        "logic_safety_pct": 100.0,
-        "escape_preservation_pct": 95.0,
-        "layout_safety_pct": 32.5,
-        "forbidden_free_pct": 100.0,
-        "chrf": 18.71,
-        "logic_notes": []
+        "coverage_pct": 100.0,
+        "logic_safety_pct": 98.6,
+        "escape_preservation_pct": 92.5,
+        "layout_safety_pct": 30.0,
+        "forbidden_free_pct": 96.2,
+        "chrf": 72.24,
+        "logic_notes": [
+          "Map001.json structural drift: command_skeleton_mismatch",
+          "Map001.json altered protected script/plugin/comment commands"
+        ]
       }
     },
     {
@@ -55,10 +84,23 @@
       "name": "Lord0fTurk/RPGMLocalizer",
       "url": "https://github.com/Lord0fTurk/RPGMLocalizer",
       "commit": "25218088f07656fc0e7a92b2373cc15955d0ec21",
-      "status": "failed",
-      "error": "    from .base import BaseParser |   File \"<BENCH_TMP>\\src\\core\\parsers\\base.py\", line 3, in <module> |     from PyQt6.QtCore import QObject, pyqtSignal as Signal | ModuleNotFoundError: No module named 'PyQt6'",
-      "elapsed_sec": 17.69,
-      "metrics": null
+      "status": "ok",
+      "error": "",
+      "elapsed_sec": 136.69,
+      "metrics": {
+        "coverage_pct": 100.0,
+        "logic_safety_pct": 97.2,
+        "escape_preservation_pct": 100.0,
+        "layout_safety_pct": 30.0,
+        "forbidden_free_pct": 97.5,
+        "chrf": 71.61,
+        "logic_notes": [
+          "Map001.json structural drift: command_skeleton_mismatch",
+          "Map001.json altered protected script/plugin/comment commands",
+          "CommonEvents.json structural drift: command_skeleton_mismatch",
+          "CommonEvents.json altered protected script/plugin/comment commands"
+        ]
+      }
     }
   ],
   "samples": [
