@@ -135,6 +135,7 @@ class LogicScanReport(BaseModel):
     occurrences: tuple[LogicLiteralHit, ...] = ()
     untouched_english_like_counts: dict[str, int] = Field(default_factory=dict)
     untouched_english_like_total: int = 0
+    index_sensitive_locations: frozenset[str] = Field(default_factory=frozenset)
 
 
 class CommandLocation(BaseModel):
@@ -629,3 +630,69 @@ class GameStyleProfile(BaseModel):
     def profile_hash(self) -> str:
         """Deterministic SHA-256 digest of the complete style profile."""
         return canonical_json_sha256(self.model_dump(mode="json"))
+
+
+LayoutWarningCode = Literal[
+    "choice_overflow",
+    "line_overflow",
+    "pagination_disabled",
+    "font_fallback",
+]
+
+
+class LayoutConfig(BaseModel):
+    """Effective MV dialogue box geometry and plugin layout flags."""
+
+    model_config = ConfigDict(frozen=True)
+
+    box_width: int = 816
+    padding: int = 36
+    safety_margin: float = 0.93
+    default_rows: int = 4
+    font_size: int = 28
+    face_indent: int = 168
+    choice_max_width: float = 744.0
+    yep_word_wrap: bool = False
+    mog_active: bool = False
+
+    def effective_width(self, *, has_face: bool = False) -> float:
+        """Return safe pixel text width accounting for padding, margin, and optional face."""
+        indent = self.face_indent if has_face else 0
+        return max(120.0, (self.box_width - self.padding - indent) * self.safety_margin)
+
+
+class LayoutWarning(BaseModel):
+    """Non-fatal width overflow or disabled-pagination diagnostic emitted by layout."""
+
+    model_config = ConfigDict(frozen=True)
+
+    code: LayoutWarningCode
+    unit_id: str = ""
+    file_name: str = ""
+    location: str = ""
+    detail: str
+    measured_px: float | None = None
+    max_px: float | None = None
+
+
+class LayoutReport(BaseModel):
+    """Summary counts and warnings produced across a project layout pass."""
+
+    model_config = ConfigDict(frozen=True)
+
+    total_units: int = 0
+    paginated_blocks_count: int = 0
+    extra_pages_added: int = 0
+    used_fallback_font: bool = False
+    warnings: tuple[LayoutWarning, ...] = ()
+
+
+class LayoutPlan(BaseModel):
+    """Normalized/wrapped translation output plus multi-page 101+401 page splits."""
+
+    model_config = ConfigDict(frozen=True)
+
+    config: LayoutConfig
+    translations: dict[str, str] = Field(default_factory=dict)
+    paginated_blocks: dict[str, tuple[tuple[str, ...], ...]] = Field(default_factory=dict)
+    report: LayoutReport

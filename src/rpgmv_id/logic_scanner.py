@@ -27,6 +27,7 @@ _ASSET_EXT_RE = re.compile(
     re.IGNORECASE,
 )
 _WORD_RE = re.compile(r"[A-Za-z]{2,}")
+_THIS_INDEX_RE = re.compile(r"\bthis\._index\b")
 
 
 def _is_english_like(text: str) -> bool:
@@ -175,13 +176,40 @@ def _record_literal(
         counts[source_kind] = counts.get(source_kind, 0) + 1
 
 
+def _strip_js_comments(code: str) -> str:
+    """Strip // and /* */ comments outside string literals for logic scanning."""
+    out: list[str] = []
+    pos = 0
+    length = len(code)
+    while pos < length:
+        if code.startswith("//", pos):
+            nl = code.find("\n", pos + 2)
+            pos = length if nl == -1 else nl
+            continue
+        if code.startswith("/*", pos):
+            end = code.find("*/", pos + 2)
+            pos = length if end == -1 else end + 2
+            continue
+        ch = code[pos]
+        if ch in ("'", '"', "`"):
+            end_pos = _find_quote_end(code, pos)
+            out.append(code[pos:end_pos])
+            pos = end_pos
+            continue
+        out.append(ch)
+        pos += 1
+    return "".join(out)
+
+
 def _scan_command_list(
     cmd_list: list[Any],
     file_name: str,
     prefix_loc: str,
+    scene_key: str,
     protected: set[str],
     hits: list[LogicLiteralHit],
     counts: dict[str, int],
+    index_sensitive: set[str],
 ) -> None:
     idx = 0
     length = len(cmd_list)
@@ -200,6 +228,8 @@ def _scan_command_list(
         if code == 111 and params:
             cond_type = params[0]
             if cond_type == 12 and len(params) >= 2 and isinstance(params[1], str):
+                if _THIS_INDEX_RE.search(_strip_js_comments(params[1])):
+                    index_sensitive.add(scene_key)
                 for lit in extract_js_string_literals(params[1]):
                     _record_literal(
                         lit,
@@ -242,6 +272,8 @@ def _scan_command_list(
                 end += 1
 
             script_text = "\n".join(lines)
+            if _THIS_INDEX_RE.search(_strip_js_comments(script_text)):
+                index_sensitive.add(scene_key)
             for lit in extract_js_string_literals(script_text):
                 _record_literal(
                     lit,
@@ -319,6 +351,7 @@ def _scan_map_file(
     protected: set[str],
     hits: list[LogicLiteralHit],
     counts: dict[str, int],
+    index_sensitive: set[str],
 ) -> None:
     map_data = read_mv_json(map_path)
     if not isinstance(map_data, dict):
@@ -329,6 +362,7 @@ def _scan_map_file(
     if not isinstance(events, list):
         return
 
+    map_stem = map_path.stem
     for ev_idx, event in enumerate(events):
         if not isinstance(event, dict):
             continue
@@ -345,9 +379,11 @@ def _scan_map_file(
                     page["list"],
                     map_path.name,
                     f"events[{ev_id}].pages[{page_idx}]",
+                    f"{map_stem}:ev{ev_id}:p{page_idx}",
                     protected,
                     hits,
                     counts,
+                    index_sensitive,
                 )
 
 
@@ -356,13 +392,14 @@ def scan_project_logic(profile: ProjectProfile) -> LogicScanReport:
     protected: set[str] = set()
     hits: list[LogicLiteralHit] = []
     counts: dict[str, int] = {}
+    index_sensitive: set[str] = set()
     data_dir = profile.data_dir
 
     for path in sorted(data_dir.glob("*.json")):
         if not path.is_file():
             continue
         if _MAP_FILE_RE.fullmatch(path.name):
-            _scan_map_file(path, protected, hits, counts)
+            _scan_map_file(path, protected, hits, counts, index_sensitive)
 
     common_path = data_dir / "CommonEvents.json"
     if common_path.is_file():
@@ -375,9 +412,11 @@ def scan_project_logic(profile: ProjectProfile) -> LogicScanReport:
                         entry["list"],
                         "CommonEvents.json",
                         f"commonEvents[{ce_id}]",
+                        f"CommonEvents:ce{ce_id}",
                         protected,
                         hits,
                         counts,
+                        index_sensitive,
                     )
 
     troops_path = data_dir / "Troops.json"
@@ -394,9 +433,11 @@ def scan_project_logic(profile: ProjectProfile) -> LogicScanReport:
                             page["list"],
                             "Troops.json",
                             f"troops[{troop_id}].pages[{page_idx}]",
+                            f"Troops:tr{troop_id}:p{page_idx}",
                             protected,
                             hits,
                             counts,
+                            index_sensitive,
                         )
 
     for table in _NOTE_TABLES:
@@ -434,4 +475,5 @@ def scan_project_logic(profile: ProjectProfile) -> LogicScanReport:
         occurrences=tuple(hits),
         untouched_english_like_counts=counts,
         untouched_english_like_total=sum(counts.values()),
+        index_sensitive_locations=frozenset(index_sensitive),
     )

@@ -774,6 +774,7 @@ def inject_project(
     *,
     translate_system: bool = True,
     system_dict_path: Path | None = None,
+    paginated_blocks: Mapping[str, Sequence[Sequence[str]]] | None = None,
 ) -> SystemTranslationReport | None:
     """Inject eligible translations into Maps, CommonEvents, Troops, and optionally System.json."""
     src_dir = parsed.profile.data_dir
@@ -842,25 +843,53 @@ def inject_project(
 
     for block, line_code in slice_blocks:
         seg_unit_ids = [seg.unit_id for seg in block.segments if seg.unit_id is not None]
-        if not any(uid in eligible_ids for uid in seg_unit_ids):
+        has_eligible = any(uid in eligible_ids for uid in seg_unit_ids)
+        raw_pages = (
+            [list(page) for page in paginated_blocks[block.block_id] if page]
+            if has_eligible
+            and paginated_blocks is not None
+            and isinstance(block, DialogueBlock)
+            and block.block_id in paginated_blocks
+            else None
+        )
+        pages = raw_pages if raw_pages else None
+        if pages is None and not has_eligible:
             continue
 
         data = ensure_loaded(block.location.file_name)
         cmd_list = _get_command_list(data, block.location)
         new_commands: list[dict[str, Any]] = []
-        for seg in block.segments:
-            if seg.is_spacer:
-                new_commands.append({"code": line_code, "indent": block.indent, "parameters": [""]})
-            elif seg.unit_id is not None and seg.unit_id in eligible_ids:
-                for text_line in _resolve_line_replacement(translations[seg.unit_id]):
+        if pages is not None and isinstance(block, DialogueBlock):
+            header_params = copy.deepcopy(list(block.header_parameters))
+            for page_idx, page_lines in enumerate(pages):
+                if page_idx > 0:
                     new_commands.append(
-                        {"code": line_code, "indent": block.indent, "parameters": [text_line]}
+                        {
+                            "code": 101,
+                            "indent": block.indent,
+                            "parameters": copy.deepcopy(header_params),
+                        }
                     )
-            else:
-                for orig_line in seg.original_lines:
+                for text_line in page_lines:
                     new_commands.append(
-                        {"code": line_code, "indent": block.indent, "parameters": [orig_line]}
+                        {"code": 401, "indent": block.indent, "parameters": [text_line]}
                     )
+        else:
+            for seg in block.segments:
+                if seg.is_spacer:
+                    new_commands.append(
+                        {"code": line_code, "indent": block.indent, "parameters": [""]}
+                    )
+                elif seg.unit_id is not None and seg.unit_id in eligible_ids:
+                    for text_line in _resolve_line_replacement(translations[seg.unit_id]):
+                        new_commands.append(
+                            {"code": line_code, "indent": block.indent, "parameters": [text_line]}
+                        )
+                else:
+                    for orig_line in seg.original_lines:
+                        new_commands.append(
+                            {"code": line_code, "indent": block.indent, "parameters": [orig_line]}
+                        )
 
         cmd_list[block.line_start_index : block.line_end_index] = new_commands
         dirty_files.add(block.location.file_name)
