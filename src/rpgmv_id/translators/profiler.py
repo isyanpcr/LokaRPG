@@ -92,6 +92,8 @@ _PROFILER_SCHEMA: dict[str, Any] = {
                     "self_pronoun",
                     "other_pronoun",
                     "tone",
+                    "casualness_tier",
+                    "emotional_style_shifts",
                     "addressee_overrides",
                 ],
                 "additionalProperties": False,
@@ -113,7 +115,13 @@ _PROFILER_SCHEMA: dict[str, Any] = {
             },
         },
     },
-    "required": ["genre_and_tone", "pronoun_entries", "glossary_entries"],
+    "required": [
+        "genre_and_tone",
+        "default_casualness_tier",
+        "genre_guard",
+        "pronoun_entries",
+        "glossary_entries",
+    ],
     "additionalProperties": False,
 }
 
@@ -399,8 +407,12 @@ def _build_profiler_prompts(
     include_schema_shape: bool = False,
 ) -> tuple[str, str]:
     shape_hint = (
-        ' Output keys: "genre_and_tone" (str), "pronoun_entries" '
+        ' Output keys: "genre_and_tone" (str), "default_casualness_tier" '
+        '("tier_1_sopan_santai"|"tier_2_santai_natural"|"tier_3_sangat_gaul"), '
+        '"genre_guard" (str), "pronoun_entries" '
         '([{"speaker_id": str, "self_pronoun": str, "other_pronoun": str, "tone": str, '
+        '"casualness_tier": "tier_1_sopan_santai"|"tier_2_santai_natural"|"tier_3_sangat_gaul", '
+        '"emotional_style_shifts": str, '
         '"addressee_overrides": [{"addressee_id": str, "self_pronoun": str, '
         '"other_pronoun": str, "tone": str}]}]), and "glossary_entries" '
         '([{"term": str, "target": str, "mode": "keep"|"translate", '

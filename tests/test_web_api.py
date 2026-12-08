@@ -184,7 +184,7 @@ def test_safe_extract_zip_blocks_zip_slip_symlinks_and_zip_bombs(tmp_path: Path)
     assert profile.data_dir == flat_dest.resolve() / "data"
 
 
-def test_credential_store_precedence_headless_fallback_and_log_redaction() -> None:
+def test_credential_store_precedence_headless_fallback_and_log_redaction(tmp_path: Path) -> None:
     fake_kr = _FakeKeyring()
     env = {"GEMINI_API_KEY": "AIzaEnvKey000000000000"}
     store = CredentialStore(keyring_backend=fake_kr, environ=env)
@@ -266,7 +266,7 @@ def test_credential_store_precedence_headless_fallback_and_log_redaction() -> No
     with zipfile.ZipFile(dot_buf, "w") as zf:
         zf.writestr(".", b"x")
     with pytest.raises(UnsafeArchiveError):
-        safe_extract_zip(dot_buf.getvalue(), Path("unused-dest"))
+        safe_extract_zip(dot_buf.getvalue(), tmp_path / "unused-dest")
 
 
 @pytest.mark.anyio

@@ -1,10 +1,10 @@
 [
   {
     "id": "bm_001",
-    "source_en": "\\n<Velo>Halt, \\N[1]! Are you carrying the \\C[2]Red Potion\\C[0] that \\N[2] asked for?",
-    "reference_id": "\\n<Velo>Berhenti, \\N[1]! Apakah kamu membawa \\C[2]Red Potion\\C[0] yang diminta \\N[2]?",
+    "source_en": "\\n<Raka>Halt, \\N[1]! Are you carrying the \\C[2]Red Potion\\C[0] that \\N[2] asked for?",
+    "reference_id": "\\n<Raka>Berhenti, \\N[1]! Apakah kamu membawa \\C[2]Red Potion\\C[0] yang diminta \\N[2]?",
     "bucket": "DIALOGUE",
-    "speaker": "Velo",
+    "speaker": "Raka",
     "has_face": true,
     "category": "escape_codes"
   },
@@ -49,7 +49,7 @@
     "source_en": "Step \\>quietly\\< past the \\C[4]sleeping dragon\\C[0] near the altar.",
     "reference_id": "Melangkah \\>pelan-pelan\\< melewati \\C[4]naga tidur\\C[0] di dekat altar.",
     "bucket": "DIALOGUE",
-    "speaker": "Mentor",
+    "speaker": "Alden",
     "has_face": true,
     "category": "escape_codes"
   },
@@ -67,7 +67,7 @@
     "source_en": "Equip the \\I[102]Moonlit Blade in the \\C[6]Weapons\\C[0] tab first.",
     "reference_id": "Pasang \\I[102]Moonlit Blade di tab \\C[6]Senjata\\C[0] dulu.",
     "bucket": "DIALOGUE",
-    "speaker": "Velo",
+    "speaker": "Raka",
     "has_face": false,
     "category": "escape_codes"
   },
@@ -112,7 +112,7 @@
     "source_en": "Bring \\V[7] Moonstones to \\N[1] at the \\C[2]Observatory\\C[0]!",
     "reference_id": "Bawa \\V[7] Moonstone ke \\N[1] di \\C[2]Observatory\\C[0]!",
     "bucket": "DIALOGUE",
-    "speaker": "Mentor",
+    "speaker": "Alden",
     "has_face": true,
     "category": "escape_codes"
   },
@@ -202,7 +202,7 @@
     "source_en": "Listen closely, because the northern pass will freeze over before dawn if we stay in this valley much longer without lighting the signal fires along the ridge.",
     "reference_id": "Dengarkan baik-baik, jalur utara akan membeku sebelum fajar kalau kita berlama-lama di lembah ini tanpa menyalakan api sinyal di sepanjang punggung bukit.",
     "bucket": "DIALOGUE",
-    "speaker": "Mentor",
+    "speaker": "Alden",
     "has_face": true,
     "category": "layout_long_wrapping"
   },
@@ -247,7 +247,7 @@
     "source_en": "When the clock chimes midnight across the courtyard, slip past the fountain, unlock the greenhouse door with the brass key, and wait beside the moonflower beds until I arrive.",
     "reference_id": "Saat jam berdentang tengah malam di halaman, menyelinaplah melewati air mancur, buka pintu rumah kaca dengan kunci kuningan, dan tunggu di dekat petak bunga bulan sampai aku tiba.",
     "bucket": "DIALOGUE",
-    "speaker": "Velo",
+    "speaker": "Raka",
     "has_face": true,
     "category": "layout_long_wrapping"
   },
@@ -301,7 +301,7 @@
     "source_en": "Place the crystal prism directly beneath the skylight beam, rotate the silver ring twice to the left, and watch how the reflected rays reveal the hidden mural.",
     "reference_id": "Taruh prisma kristal tepat di bawah sorot jendela langit, putar cincin perak dua kali ke kiri, dan lihat bagaimana pantulan sinarnya menampakkan mural tersembunyi itu.",
     "bucket": "DIALOGUE",
-    "speaker": "Mentor",
+    "speaker": "Alden",
     "has_face": true,
     "category": "layout_long_wrapping"
   },
@@ -310,7 +310,7 @@
     "source_en": "Once the festival fireworks illuminate the bay tonight, every shopkeeper on the pier will close their shutters and gather near the lighthouse steps for the midnight toast.",
     "reference_id": "Begitu kembang api festival menerangi teluk malam ini, semua pemilik toko di dermaga bakal menutup kios mereka dan berkumpul di dekat tangga mercusuar untuk bersulang tengah malam.",
     "bucket": "DIALOGUE",
-    "speaker": "Velo",
+    "speaker": "Raka",
     "has_face": true,
     "category": "layout_long_wrapping"
   },
@@ -325,10 +325,10 @@
   },
   {
     "id": "bm_037",
-    "source_en": "I must continue my study, so that I can impress Mentor when he returns!",
-    "reference_id": "Aku harus melanjutkan studiku, jadi aku bisa mengesankan Mentor saat dia kembali!",
+    "source_en": "I must finish my study first, so that I can guide Alden tomorrow!",
+    "reference_id": "Aku harus menyelesaikan studiku dulu, jadi aku bisa memandu Alden besok!",
     "bucket": "DIALOGUE",
-    "speaker": "Aldric",
+    "speaker": "Lina",
     "has_face": true,
     "category": "indonesian_possessives_casual"
   },
@@ -373,7 +373,7 @@
     "source_en": "Check your sword and wash your hands before dinner.",
     "reference_id": "Periksa pedangmu dan cuci tanganmu sebelum makan malam.",
     "bucket": "DIALOGUE",
-    "speaker": "Velo",
+    "speaker": "Raka",
     "has_face": true,
     "category": "indonesian_possessives_casual"
   },
@@ -436,7 +436,7 @@
     "source_en": "Rest your head for a minute so that you can recover your strength.",
     "reference_id": "Istirahatkan kepalamu sebentar supaya kamu bisa memulihkan kekuatanmu.",
     "bucket": "DIALOGUE",
-    "speaker": "Mentor",
+    "speaker": "Alden",
     "has_face": true,
     "category": "indonesian_possessives_casual"
   },
@@ -445,7 +445,7 @@
     "source_en": "Hey, stay out of my story and mind your own business!",
     "reference_id": "Hei, jangan ikut campur ceritaku dan urus urusanmu sendiri!",
     "bucket": "DIALOGUE",
-    "speaker": "Velo",
+    "speaker": "Raka",
     "has_face": true,
     "category": "indonesian_possessives_casual"
   },
@@ -463,7 +463,7 @@
     "source_en": "The guild forum stays online all night, even when your account is offline.",
     "reference_id": "Forum guild tetap online semalaman, bahkan saat akun kamu lagi offline.",
     "bucket": "DIALOGUE",
-    "speaker": "Velo",
+    "speaker": "Raka",
     "has_face": true,
     "category": "loanword_tech_traps"
   },
@@ -526,7 +526,7 @@
     "source_en": "My wireless mouse died right when I tried to post our group selfie!",
     "reference_id": "Mouse nirkabelku mati pas aku mau mengunggah selfie bareng kita!",
     "bucket": "DIALOGUE",
-    "speaker": "Velo",
+    "speaker": "Raka",
     "has_face": true,
     "category": "loanword_tech_traps"
   },
@@ -571,7 +571,7 @@
     "source_en": "Meet at 10:30 sharp with 300 HP.",
     "reference_id": "Temui pukul 10:30 tepat dengan 300 HP.",
     "bucket": "DIALOGUE",
-    "speaker": "Mentor",
+    "speaker": "Alden",
     "has_face": true,
     "category": "punctuation_emoji_parity"
   },
@@ -589,7 +589,7 @@
     "source_en": "Safe travels, old friend :)",
     "reference_id": "Hati-hati di jalan, kawan lama :)",
     "bucket": "DIALOGUE",
-    "speaker": "Velo",
+    "speaker": "Raka",
     "has_face": true,
     "category": "punctuation_emoji_parity"
   },

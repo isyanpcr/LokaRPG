@@ -1155,7 +1155,7 @@ def test_gtx_rate_limit_does_not_trip_clients5_breaker() -> None:
     assert res2.results[0].translated_text == "Terjemahan: The village lantern shines."
 
 
-def test_possessive_clitics_netral_formal_verb_guards_and_stardust_line() -> None:
+def test_possessive_clitics_netral_formal_verb_guards_and_casual_line() -> None:
     """Verify aku/-ku and kamu/-mu collapse safely without touching verbs or formal speakers."""
 
     def mt_handler(_request: httpx.Request) -> httpx.Response:
@@ -1163,15 +1163,15 @@ def test_possessive_clitics_netral_formal_verb_guards_and_stardust_line() -> Non
             200,
             json=[
                 (
-                    "Aku harus melanjutkan studi aku, sehingga aku dapat "
-                    "mengesankan Mentor ketika dia kembali!"
+                    "Aku harus menyelesaikan studi aku dulu, sehingga aku dapat "
+                    "memandu Alden besok!"
                 )
             ],
         )
 
     item = TranslationItem(
-        unit_id="stardust_1",
-        source_text="I must continue my studies, so I can impress Mentor when he returns!",
+        unit_id="casual_dialogue_1",
+        source_text="I must finish my studies first, so I can guide Alden tomorrow!",
         bucket="DIALOGUE",
     )
     _, clock, sleep_fn = _instant_clock_and_sleep()
@@ -1186,24 +1186,24 @@ def test_possessive_clitics_netral_formal_verb_guards_and_stardust_line() -> Non
 
     mt_res = asyncio.run(run())
     assert mt_res.results[0].translated_text == (
-        "Aku harus melanjutkan studiku, jadi aku bisa mengesankan Mentor ketika dia kembali!"
+        "Aku harus menyelesaikan studiku dulu, jadi aku bisa memandu Alden besok!"
     )
 
     editor = PostEditor()
-    stardust_mt = (
-        "Aku harus melanjutkan studi aku, sehingga aku dapat mengesankan Mentor ketika dia kembali!"
+    casual_mt = (
+        "Aku harus menyelesaikan studi aku dulu, sehingga aku dapat memandu Alden besok!"
     )
-    expected_stardust = (
-        "Aku harus melanjutkan studiku, jadi aku bisa mengesankan Mentor ketika dia kembali!"
+    expected_casual = (
+        "Aku harus menyelesaikan studiku dulu, jadi aku bisa memandu Alden besok!"
     )
-    assert editor.postedit(stardust_mt, bucket="DIALOGUE") == expected_stardust
+    assert editor.postedit(casual_mt, bucket="DIALOGUE") == expected_casual
     assert (
-        editor.postedit(stardust_mt, bucket="DIALOGUE", speaker_style="netral")
-        == expected_stardust
+        editor.postedit(casual_mt, bucket="DIALOGUE", speaker_style="netral")
+        == expected_casual
     )
     assert (
-        editor.postedit(stardust_mt, bucket="DIALOGUE", speaker="King")
-        == stardust_mt
+        editor.postedit(casual_mt, bucket="DIALOGUE", speaker="King")
+        == casual_mt
     )
 
     # Both kamu and Anda collapse for curated RPG nouns; case-insensitive bucket match works too.

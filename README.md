@@ -1,11 +1,11 @@
-# RPGMV-ID Translator (`v0.2.0`)
+# LokaRPG (`v0.2.0`)
 
-[![CI](https://github.com/isyanpcr/rpgmv-id-translator/actions/workflows/ci.yml/badge.svg)](https://github.com/isyanpcr/rpgmv-id-translator/actions/workflows/ci.yml)
+[![CI](https://github.com/isyanpcr/LokaRPG/actions/workflows/ci.yml/badge.svg)](https://github.com/isyanpcr/LokaRPG/actions/workflows/ci.yml)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)
 ![License: MIT](https://img.shields.io/badge/License-MIT-15803D)
 ![Version v0.2.0](https://img.shields.io/badge/Version-v0.2.0-16A34A)
 
-Alat penerjemah khusus game **RPG Maker MV dari Bahasa Inggris ke Bahasa Indonesia (EN &rarr; ID)** yang menjaga keutuhan kode kontrol MV, logika event, dan tata letak kotak dialog.
+**LokaRPG** adalah alat penerjemah otomatis khusus game **RPG Maker MV dari Bahasa Inggris ke Bahasa Indonesia (EN &rarr; ID)** yang menjaga keutuhan kode kontrol MV, logika event, dan tata letak kotak dialog.
 
 ## Fitur Utama
 
@@ -38,40 +38,42 @@ run.bat
 ### 2. Instalasi Manual (Windows / Linux / macOS)
 
 ```bash
+git clone https://github.com/isyanpcr/LokaRPG.git
+cd LokaRPG
 python -m venv .venv
 # Windows: .venv\Scripts\activate
 # Linux/macOS: source .venv/bin/activate
 pip install -e ".[dev]"
-mv-id web
+lokarpg web
 ```
 
-Opsi `mv-id web`:
+Opsi `lokarpg web` (perintah alias `mv-id` juga tetap didukung):
 
 ```bash
-mv-id web --host 127.0.0.1 --port 18470 --no-browser
+lokarpg web --host 127.0.0.1 --port 18470 --no-browser
 ```
 
 ---
 
-## Penggunaan CLI (`mv-id`)
+## Penggunaan CLI (`lokarpg` / `mv-id`)
 
 ```bash
 # 1. Scan proyek & estimasi biaya AI
-mv-id scan "D:\Games\SilverbrookMV" --provider gemini
+lokarpg scan "D:\Games\SilverbrookMV" --provider gemini
 
 # 2. Terjemahkan (Mode Gratis atau AI)
-mv-id translate "D:\Games\SilverbrookMV" --mode free --register santai
-mv-id translate "D:\Games\SilverbrookMV" --mode ai --provider gemini --register netral
+lokarpg translate "D:\Games\SilverbrookMV" --mode free --register santai
+lokarpg translate "D:\Games\SilverbrookMV" --mode ai --provider gemini --register netral
 
 # 3. Ekspor patch-id.zip, Delta Patch, review.xlsx, & coverage_report.json
-mv-id export "D:\Games\SilverbrookMV" --zip out/patch-id.zip --delta out/patch-delta.json --xlsx out/review.xlsx --report out/coverage.json
+lokarpg export "D:\Games\SilverbrookMV" --zip out/patch-id.zip --delta out/patch-delta.json --xlsx out/review.xlsx --report out/coverage.json
 
 # 4. Impor ulang hasil suntingan Excel lalu ekspor ulang
-mv-id import-xlsx "D:\Games\SilverbrookMV" out/review.xlsx
-mv-id export "D:\Games\SilverbrookMV" --zip out/patch-id-revisi.zip
+lokarpg import-xlsx "D:\Games\SilverbrookMV" out/review.xlsx
+lokarpg export "D:\Games\SilverbrookMV" --zip out/patch-id-revisi.zip
 
 # 5. Terapkan patch-delta.json komunitas ke versi game baru
-mv-id apply-delta "D:\Games\SilverbrookMV_v1_1" out/patch-delta.json --out out/patch-v1_1.zip
+lokarpg apply-delta "D:\Games\SilverbrookMV_v1_1" out/patch-delta.json --out out/patch-v1_1.zip
 ```
 
 Untuk menyetel API key lewat environment variable:
@@ -107,7 +109,7 @@ Untuk menyetel API key lewat environment variable:
 File `patch-delta.json` **tidak menyertakan** file JSON asli game; berkas ini hanya berisi `source_hash` dan string terjemahan bahasa Indonesia sehingga aman dibagikan ke komunitas dan tetap bertahan jika indeks event bergeser pada pembaruan minor game. Penerima patch cukup menjalankan:
 
 ```bash
-mv-id apply-delta "<folder-game-asli>" patch-delta.json --out patch-id.zip
+lokarpg apply-delta "<folder-game-asli>" patch-delta.json --out patch-id.zip
 ```
 
 ---
@@ -123,15 +125,15 @@ mv-id apply-delta "<folder-game-asli>" patch-delta.json --out patch-id.zip
 
 ### Uji Nyata Pada Game (*Playtest Verification*)
 
-- **Target Uji**: *A Kin of Stardust* (Mode Gratis + Post-Edit + Layout Engine)
+- **Target Uji**: Sebuah game indie RPG Maker MV (*1.994 unit dialog*, Mode Gratis + Post-Edit + Layout Engine)
 - **Hasil**: **1.994 / 1.994 unit** berhasil diterjemahkan (**0 dikarantina**), **4.202 string logika/skrip** tidak tersentuh, tanpa crash struktur event maupun teks terpotong di tepi kanan kotak dialog.
 
 ### Perbandingan Sebelum vs. Sesudah (`EN` &rarr; `ID`)
 
-| Kasus Uji | Teks Sumber (`EN`) | Output Mesin Mentah | Hasil Akhir `RPGMV-ID` (`ID`) |
+| Kasus Uji | Teks Sumber (`EN`) | Output Mesin Mentah | Hasil Akhir `LokaRPG` (`ID`) |
 |---|---|---|---|
 | **Pelindung Token Escape MV** | `\n<Aldric>Halt! Are you carrying the \C[2]Red Potion\C[0] that \N[2] asked for?` | Terjemahan memutus atau mengubah tag `<c>` / `\N[2]` | `\n<Aldric>Berhenti! Apakah kamu membawa \C[2]Red Potion\C[0] yang diminta \N[2]?` |
-| **Klitik `-ku`/`-mu` & Diksi Alami** | `I must continue my studies, so I can impress Mentor when he returns!` | `Aku harus melanjutkan studi aku, sehingga aku dapat mengesankan Mentor ketika dia kembali!` | `Aku harus melanjutkan studiku, jadi aku bisa mengesankan Mentor ketika dia kembali!` |
+| **Klitik `-ku`/`-mu` & Diksi Alami** | `I must finish my study first, so that I can guide Alden tomorrow!` | `Aku harus menyelesaikan studi aku dulu, sehingga aku dapat memandu Alden besok!` | `Aku harus menyelesaikan studiku dulu, jadi aku bisa memandu Alden besok!` |
 | **Anti-Kliping & Auto-Pagination** | Kalimat panjang >4 baris atau melebihi lebar kotak `816px` dengan portrait | Teks keluar batas kanan / menimpa jendela pilihan | Dibungkus berdasar piksel (`safety_margin` `0.85` / `0.82` fallback) dan dipecah aman ke halaman `101+401` berikutnya |
 
 ### Comparative Benchmark (EN &rarr; ID)
@@ -140,9 +142,9 @@ Pengukuran objektif pada `80` baris kurasi RPG Maker MV ([dataset_en_id_mv.json]
 
 | Pipeline | Escape Code Preservation | Layout & 4-Line Safety | Forbidden Word/Format Free | Punctuation & Emoji Parity | Naturalness (`chrF`) | Throughput | API Cost |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Raw Google Translate (`clients5`) | 100.0% | 31.2% | 98.8% | 100.0% | 68.32 | 17.7 lines/s | $0.00 |
-| Standard Regex-Shield MT Baseline | 100.0% | 31.2% | 98.8% | 100.0% | 67.77 | 36.3 lines/s | $0.00 |
-| **`LokaRPG` / `rpgmv-id-translator` v0.2.0 (Mode Gratis)** | 100.0% | 100.0% | 100.0% | 100.0% | 77.14 | 17.3 lines/s | $0.00 |
+| Raw Google Translate (`clients5`) | 100.0% | 31.2% | 98.8% | 100.0% | 68.47 | 20.7 lines/s | $0.00 |
+| Standard Regex-Shield MT Baseline | 100.0% | 31.2% | 98.8% | 100.0% | 67.93 | 58.9 lines/s | $0.00 |
+| **`LokaRPG` / `rpgmv-id-translator` v0.2.0 (Mode Gratis)** | 100.0% | 100.0% | 100.0% | 100.0% | 77.09 | 20.0 lines/s | $0.00 |
 
 Lihat laporan lengkap beserta sampel berdampingan di [benchmarks/REPORT.md](benchmarks/REPORT.md). Untuk mereproduksi benchmark secara lokal:
 
@@ -162,7 +164,7 @@ python benchmarks/run_benchmark.py --offline # Smoke test deterministik tanpa in
 | Mode Gratis & Post-Edit ID | `tests/test_free_translator.py` | 22 | `clients5` query params, `gtx` fallback, klitik `-ku`/`-mu`, kalke/dekade, invalidasi hash |
 | Mode AI & Auto-Profiler | `tests/test_ai_translator.py` | 18 | Gemini/DeepSeek/Groq/OpenRouter/Ollama, 3-tier kasualitas, pragmatik EN&rarr;ID |
 | Layout Engine (`Pillow`) | `tests/test_layout.py` | 13 | Normalisasi ASCII, `font.getlength()`, pagination & safety margin |
-| QA, Builder & CLI (`mv-id`) | `tests/test_qa_builder_cli.py` | 12 | QA EN&rarr;ID (kata terlarang, tanda baca, emoji, hapax), `patch-id.zip`, `patch-delta.json`, `.xlsx`, MTool |
+| QA, Builder & CLI (`lokarpg`/`mv-id`) | `tests/test_qa_builder_cli.py` | 12 | QA EN&rarr;ID (kata terlarang, tanda baca, emoji, hapax), `patch-id.zip`, `patch-delta.json`, `.xlsx`, MTool |
 | Web API, Keamanan & Web UI | `tests/test_web_api.py`, `tests/test_web_ui.py` | 14 | 3-layer localhost auth, SSE cooldown retry, DPI Windows, nonce CSP |
 | Benchmark Suite (`EN->ID`) | `tests/test_benchmark.py` | 3 | Skema dataset 80 baris, `chrF`, runner offline & ekspor `REPORT.md`/`results.json` |
 | **Total** | **12 berkas uji** | **135 passed** | Berjalan di Python `3.11`, `3.12`, dan `3.13` (GitHub Actions CI) |

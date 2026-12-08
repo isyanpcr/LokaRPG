@@ -1034,12 +1034,27 @@ def test_qa_v02_forbidden_words_formats_end_punct_emoji_and_hapax_audit() -> Non
         "h_rep1": "Rune zqwpk bersinar terang di sini.",
         "h_rep2": "Rune zqwpk lain bersinar di dekatmu.",
         "h_good": r"\N[1] Aldricmu mengganggu struktur instruksi kompleks itu.",
+        "h_id_real": "Ternyata makhluk itu menghilang saat jaringan sedang offline.",
         "h_affix": "Dia menyerangkannya dengan pedangnya yang tajam.",
     }
+    corpus_units.append(
+        _make_unit("h_id_real", "Apparently that creature vanished while online was offline.")
+    )
     hapax_issues = audit_hapax_legomena(corpus_units, corpus_trans, style_profile=profile)
     hapax_ids = {iss.unit_id for iss in hapax_issues}
     assert "h_bad" in hapax_ids
     assert all(iss.code == "qa_hapax_consonant_anomaly" for iss in hapax_issues)
     assert "h_rep1" not in hapax_ids
     assert "h_good" not in hapax_ids
+    assert "h_id_real" not in hapax_ids
     assert "h_affix" not in hapax_ids
+
+    # Trailing emoji after exclamation mark must still compare punctuation before the emoji.
+    emoji_punct_flags = {
+        iss.code
+        for iss in check_unit_qa(
+            _make_unit("ep_emo", "Victory feast tonight! 🔥"),
+            "Pesta kemenangan malam ini 🔥",
+        )
+    }
+    assert "qa_end_punctuation_mismatch" in emoji_punct_flags

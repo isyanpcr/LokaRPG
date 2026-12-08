@@ -76,6 +76,13 @@ _HAPAX_CONSONANT_CLUSTER_WHITELIST: frozenset[str] = frozenset(
         "ndl",
         "ngl",
         "nkl",
+        "ngh",
+        "rny",
+        "khl",
+        "kht",
+        "rkh",
+        "gkr",
+        "ffl",
     }
 )
 _CONSONANT_RUN_RE = re.compile(r"[bcdfghjklmnpqrstvwxz]{3,}")
@@ -143,6 +150,16 @@ def _extract_end_punctuation(text: str) -> str:
     if not tokens or tokens[-1].kind != "TEXT":
         return "bare"
     cleaned = tokens[-1].raw.rstrip().replace("\u2026", "...")
+    while cleaned:
+        unicode_matches = list(_UNICODE_EMOJI_RE.finditer(cleaned))
+        if unicode_matches and unicode_matches[-1].end() == len(cleaned):
+            cleaned = cleaned[: unicode_matches[-1].start()].rstrip()
+            continue
+        ascii_matches = list(_ASCII_EMOTICON_RE.finditer(cleaned))
+        if ascii_matches and ascii_matches[-1].end() == len(cleaned):
+            cleaned = cleaned[: ascii_matches[-1].start()].rstrip()
+            continue
+        break
     match = _END_PUNCT_RE.search(cleaned)
     return match.group(0) if match is not None else "bare"
 

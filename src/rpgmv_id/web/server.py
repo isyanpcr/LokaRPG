@@ -205,7 +205,7 @@ def create_app(
             await manager.shutdown()
 
     app = FastAPI(
-        title="RPGMV ID Translator",
+        title="LokaRPG",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,

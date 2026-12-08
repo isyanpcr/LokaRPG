@@ -192,9 +192,10 @@ _OFFLINE_LEXICAL_SUBS: tuple[tuple[str, str], ...] = (
     (r"\bkeyboard\b", "papan ketik"),
     (r"\b90s\b", "90-an"),
     (r"\b80s\b", "80-an"),
-    (r"\bmust continue\b", "harus melanjutkan"),
-    (r"\bimpress\b", "mengesankan"),
-    (r"\bwhen he returns\b", "ketika dia kembali"),
+    (r"\bmust finish\b", "harus menyelesaikan"),
+    (r"\bfirst\b", "dulu"),
+    (r"\bguide\b", "memandu"),
+    (r"\btomorrow\b", "besok"),
     (r"\bmakes sense\b", "masuk akal"),
     (r"\bwait inside\b", "tunggu di dalam"),
     (r"\bTake a quick\b", "Ambil"),
@@ -269,7 +270,7 @@ def _build_benchmark_project(dataset: Sequence[dict[str, Any]]) -> ParsedProject
                 2: "Lyra",
                 3: "Kael",
                 4: "Rina",
-                5: "Velo",
+                5: "Raka",
             }
         ),
     )

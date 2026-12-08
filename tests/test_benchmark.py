@@ -101,10 +101,10 @@ def test_compute_chrf_scores_meaningfully() -> None:
         "Aku sedang belajar sekarang.",
     )
     assert wrapped_score == 100.0
-    good = mod.compute_chrf("Aku mau melanjutkan studiku!", "Aku harus melanjutkan studiku!")
+    good = mod.compute_chrf("Aku mau menyelesaikan tugasku!", "Aku harus menyelesaikan tugasku!")
     weak = mod.compute_chrf(
-        "Studi saya perlu dilanjutkan oleh Anda.",
-        "Aku harus melanjutkan studiku!",
+        "Tugas saya perlu diselesaikan oleh Anda.",
+        "Aku harus menyelesaikan tugasku!",
     )
     assert good > weak
 

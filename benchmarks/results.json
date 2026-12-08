@@ -1,6 +1,6 @@
 {
   "version": "0.2.0",
-  "generated_utc": "2026-12-08T07:11:22+00:00",
+  "generated_utc": "2026-12-08T07:24:56+00:00",
   "mode": "live",
   "total_items": 80,
   "layout_backend": "pillow_truetype",
@@ -14,9 +14,9 @@
       "layout_safety_pct": 31.2,
       "forbidden_free_pct": 98.8,
       "parity_pct": 100.0,
-      "chrf": 68.32,
-      "throughput_lps": 17.7,
-      "elapsed_sec": 4.51,
+      "chrf": 68.47,
+      "throughput_lps": 20.7,
+      "elapsed_sec": 3.87,
       "api_cost_usd": 0.0
     },
     {
@@ -27,9 +27,9 @@
       "layout_safety_pct": 31.2,
       "forbidden_free_pct": 98.8,
       "parity_pct": 100.0,
-      "chrf": 67.77,
-      "throughput_lps": 36.3,
-      "elapsed_sec": 2.2,
+      "chrf": 67.93,
+      "throughput_lps": 58.9,
+      "elapsed_sec": 1.36,
       "api_cost_usd": 0.0
     },
     {
@@ -40,9 +40,9 @@
       "layout_safety_pct": 100.0,
       "forbidden_free_pct": 100.0,
       "parity_pct": 100.0,
-      "chrf": 77.14,
-      "throughput_lps": 17.3,
-      "elapsed_sec": 4.62,
+      "chrf": 77.09,
+      "throughput_lps": 20.0,
+      "elapsed_sec": 4.0,
       "api_cost_usd": 0.0
     }
   ],
@@ -50,11 +50,11 @@
     {
       "id": "bm_001",
       "category": "escape_codes",
-      "source_en": "\\n<Velo>Halt, \\N[1]! Are you carrying the \\C[2]Red Potion\\C[0] that \\N[2] asked for?",
-      "raw_google": "\\n<Velo>Berhenti, \\N[1]! Apakah Anda membawa \\C[2]Ramuan Merah\\C[0] yang diminta \\N[2]?",
-      "regex_shield": "\\n<Velo>Berhenti, \\N[1]! Apakah Anda membawa Ramuan \\C[2]Red\\C[0] yang diminta \\N[2]?",
-      "lokarpg": "\\n<Velo>Berhenti,\\N[1]! Apakah kamu membawa\n\\C[2]Ramuan Merah\\C[0] itu\\N[2] diminta?",
-      "reference_id": "\\n<Velo>Berhenti, \\N[1]! Apakah kamu membawa \\C[2]Red Potion\\C[0] yang diminta \\N[2]?"
+      "source_en": "\\n<Raka>Halt, \\N[1]! Are you carrying the \\C[2]Red Potion\\C[0] that \\N[2] asked for?",
+      "raw_google": "\\n<Raka>Berhenti, \\N[1]! Apakah Anda membawa \\C[2]Ramuan Merah\\C[0] yang diminta \\N[2]?",
+      "regex_shield": "\\n<Raka>Berhenti, \\N[1]! Apakah Anda membawa Ramuan \\C[2]Red\\C[0] yang diminta \\N[2]?",
+      "lokarpg": "\\n<Raka>Berhenti,\\N[1]! Apakah kamu membawa\n\\C[2]Ramuan Merah\\C[0] itu\\N[2] diminta?",
+      "reference_id": "\\n<Raka>Berhenti, \\N[1]! Apakah kamu membawa \\C[2]Red Potion\\C[0] yang diminta \\N[2]?"
     },
     {
       "id": "bm_015",
@@ -68,11 +68,11 @@
     {
       "id": "bm_037",
       "category": "indonesian_possessives_casual",
-      "source_en": "I must continue my study, so that I can impress Mentor when he returns!",
-      "raw_google": "Saya harus melanjutkan studi saya, agar saya dapat mengesankan Mentor ketika dia kembali!",
-      "regex_shield": "Saya harus melanjutkan studi saya, agar saya dapat mengesankan Mentor ketika dia kembali!",
-      "lokarpg": "Aku harus melanjutkan studiku, agar aku\nbisa mengesankan Mentor ketika dia\nkembali!",
-      "reference_id": "Aku harus melanjutkan studiku, jadi aku bisa mengesankan Mentor saat dia kembali!"
+      "source_en": "I must finish my study first, so that I can guide Alden tomorrow!",
+      "raw_google": "Aku harus menyelesaikan studiku dulu, agar aku bisa membimbing Alden besok!",
+      "regex_shield": "Aku harus menyelesaikan studiku dulu, agar aku bisa membimbing Alden besok!",
+      "lokarpg": "Aku harus menyelesaikan studiku dulu,\nagar aku bisa membimbing Alden besok!",
+      "reference_id": "Aku harus menyelesaikan studiku dulu, jadi aku bisa memandu Alden besok!"
     },
     {
       "id": "bm_051",

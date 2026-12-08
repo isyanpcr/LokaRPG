@@ -68,6 +68,10 @@ async def test_web_ui_html_csp_static_assets_and_zero_external_cdns() -> None:
         nonce = nonce_match.group(1)
 
         html = root.text
+        assert "<title>LokaRPG</title>" in html
+        assert "<h1>LokaRPG</h1>" in html
+        assert "Lokalisasi RPG Maker MV (EN &rarr; ID)" in html
+        assert '<span class="version-label">v0.2.0</span>' in html
         assert f'<script nonce="{nonce}">window.__LOCAL_TOKEN__ = "ui-tok-123";</script>' in html
         assert "/static/styles.css" in html
         assert "/static/app.js" in html
@@ -234,11 +238,22 @@ def test_run_bat_packaging_version_and_indonesian_readme() -> None:
 
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert pyproject["project"]["version"] == "0.2.0"
+    scripts = pyproject["project"]["scripts"]
+    assert scripts["lokarpg"] == "rpgmv_id.cli:main"
+    assert scripts["mv-id"] == "rpgmv_id.cli:main"
+    urls = pyproject["project"]["urls"]
+    assert urls["Homepage"] == "https://github.com/isyanpcr/LokaRPG"
+    assert urls["Repository"] == "https://github.com/isyanpcr/LokaRPG"
+    assert urls["Issues"] == "https://github.com/isyanpcr/LokaRPG/issues"
     pkg_data = pyproject["tool"]["setuptools"]["package-data"]
     assert "rpgmv_id" in pkg_data
     assert "data/*" in pkg_data["rpgmv_id"]
     assert any("web/static" in pat for pat in pkg_data["rpgmv_id"])
     assert "web/templates/*" in pkg_data["rpgmv_id"]
+
+    license_txt = (REPO_ROOT / "LICENSE").read_text(encoding="utf-8")
+    assert "MIT License" in license_txt
+    assert "Copyright (c) 2026 isyanpcr" in license_txt
 
     run_bat = (REPO_ROOT / "run.bat").read_text(encoding="utf-8")
     assert 'cd /d "%~dp0"' in run_bat
@@ -250,5 +265,15 @@ def test_run_bat_packaging_version_and_indonesian_readme() -> None:
     assert "-m rpgmv_id.cli web" in run_bat
 
     readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
-    for required_topic in ("run.bat", "mv-id", "Ollama", "patch-id.zip", "patch-delta.json"):
+    for required_topic in (
+        "LokaRPG",
+        "https://github.com/isyanpcr/LokaRPG",
+        "benchmarks/REPORT.md",
+        "run.bat",
+        "mv-id",
+        "lokarpg",
+        "Ollama",
+        "patch-id.zip",
+        "patch-delta.json",
+    ):
         assert required_topic in readme

@@ -1,20 +1,23 @@
-# Python
+# Python & Caches
 __pycache__/
 *.py[cod]
 *.egg-info/
+.pytest_cache/
+.ruff_cache/
 .venv/
 venv/
 dist/
 build/
 
+# Tooling & workspace state
+.serena/
+.rpgmv_id/
+
 # Secrets & local state
 .env
 .env.*
 *.db
-*.sqlite
-*.sqlite3
-*.sqlite3-wal
-*.sqlite3-shm
+*.sqlite*
 
 # Outputs & local game dumps
 patch-*.zip

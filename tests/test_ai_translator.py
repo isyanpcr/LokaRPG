@@ -1818,3 +1818,20 @@ def test_profiler_3tier_casualness_backwards_compat_and_ai_pragmatic_prompts(
     assert "gawai" in sys_txt
     assert "tier_3_sangat_gaul" in trans_user_prompts[0]
     assert "Max 2 archaic words" in sys_txt
+
+    # OpenAI/OpenRouter strict JSON schema requires all object properties in required.
+    from rpgmv_id.translators.profiler import _PROFILER_SCHEMA
+
+    def _assert_strict_object_schema(node: Any) -> None:
+        if isinstance(node, dict):
+            if node.get("additionalProperties") is False:
+                props = set(node.get("properties", {}).keys())
+                reqs = set(node.get("required", []))
+                assert reqs == props, f"Missing strict required fields: {props - reqs}"
+            for val in node.values():
+                _assert_strict_object_schema(val)
+        elif isinstance(node, list):
+            for item in node:
+                _assert_strict_object_schema(item)
+
+    _assert_strict_object_schema(_PROFILER_SCHEMA)
