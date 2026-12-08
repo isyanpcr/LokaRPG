@@ -1,0 +1,279 @@
+{
+  "items": [
+    {
+      "id": "bm_001",
+      "scores": {
+        "System A": {"naturalness": 1, "accuracy": 1, "tone_register": 1},
+        "System B": {"naturalness": 7, "accuracy": 9, "tone_register": 8},
+        "System C": {"naturalness": 4, "accuracy": 6, "tone_register": 8}
+      },
+      "winner": "System B",
+      "note": "System B preserves all MV codes and translates accurately despite formal 'Anda', while System C breaks Indonesian syntax ('itu \\N[2] diminta') and System A fails to translate while corrupting tags."
+    },
+    {
+      "id": "bm_002",
+      "scores": {
+        "System A": {"naturalness": 1, "accuracy": 1, "tone_register": 1},
+        "System B": {"naturalness": 8, "accuracy": 9, "tone_register": 8},
+        "System C": {"naturalness": 6, "accuracy": 9, "tone_register": 8}
+      },
+      "winner": "System B",
+      "note": "System B uses natural RPG register ('Kamu') despite an extra space after \\I[64], outperforming System C's stiff 'Anda' and System A's untranslated, mangled output."
+    },
+    {
+      "id": "bm_004",
+      "scores": {
+        "System A": {"naturalness": 1, "accuracy": 1, "tone_register": 1},
+        "System B": {"naturalness": 8, "accuracy": 10, "tone_register": 10},
+        "System C": {"naturalness": 5, "accuracy": 8, "tone_register": 9}
+      },
+      "winner": "System B",
+      "note": "System B keeps all timing/namebox codes intact and uses idiomatic 'jangan bilang', whereas System C uses literal 'jangan beri tahu aku' and System A fails completely."
+    },
+    {
+      "id": "bm_005",
+      "scores": {
+        "System A": {"naturalness": 7, "accuracy": 7, "tone_register": 9},
+        "System B": {"naturalness": 1, "accuracy": 1, "tone_register": 1},
+        "System C": {"naturalness": 7, "accuracy": 7, "tone_register": 9}
+      },
+      "winner": "Tie (System A, System C)",
+      "note": "Systems A and C produce identical, tag-safe outputs with a slight nuance miss ('milik' instead of 'pemberian/atas kebaikan'), while System B leaves the text in English and breaks escape codes."
+    },
+    {
+      "id": "bm_006",
+      "scores": {
+        "System A": {"naturalness": 6, "accuracy": 7, "tone_register": 9},
+        "System B": {"naturalness": 7, "accuracy": 7, "tone_register": 8},
+        "System C": {"naturalness": 1, "accuracy": 1, "tone_register": 1}
+      },
+      "winner": "Tie (System A, System B)",
+      "note": "Both A and B mistranslate 'quietly' as 'dengan tenang'; A has cleaner tag spacing while B has smoother phrasing ('naga yang tertidur'), and C is untranslated and corrupted."
+    },
+    {
+      "id": "bm_015",
+      "scores": {
+        "System A": {"naturalness": 9, "accuracy": 10, "tone_register": 10},
+        "System B": {"naturalness": 9, "accuracy": 10, "tone_register": 10}
+      },
+      "winner": "Tie",
+      "note": "Identical, concise, and accurate choice translations with the if(s[1]) condition preserved cleanly."
+    },
+    {
+      "id": "bm_018",
+      "scores": {
+        "System A": {"naturalness": 8, "accuracy": 10, "tone_register": 9},
+        "System B": {"naturalness": 8, "accuracy": 10, "tone_register": 9}
+      },
+      "winner": "Tie",
+      "note": "Identical accurate translations with en(s[5]) intact, though slightly wordy for a short choice prompt."
+    },
+    {
+      "id": "bm_022",
+      "scores": {
+        "System A": {"naturalness": 6, "accuracy": 7, "tone_register": 7},
+        "System B": {"naturalness": 7, "accuracy": 9, "tone_register": 9}
+      },
+      "winner": "System B",
+      "note": "System B accurately renders 'Pretend' ('Berpura-puralah') with casual 'kamu', whereas System A uses formal 'Anda' and shifts the meaning to 'assume' ('Anggaplah')."
+    },
+    {
+      "id": "bm_023",
+      "scores": {
+        "System A": {"naturalness": 7, "accuracy": 9, "tone_register": 8},
+        "System B": {"naturalness": 7, "accuracy": 9, "tone_register": 8}
+      },
+      "winner": "Tie",
+      "note": "Identical accurate translations with minor literalism ('tinggal', 'api sinyal') that remains clear and playable."
+    },
+    {
+      "id": "bm_027",
+      "scores": {
+        "System A": {"naturalness": 8, "accuracy": 9, "tone_register": 9},
+        "System B": {"naturalness": 8, "accuracy": 9, "tone_register": 9}
+      },
+      "winner": "Tie",
+      "note": "Identical, fluent narrative translations with only a minor spelling nit ('satupun' instead of 'satu pun')."
+    },
+    {
+      "id": "bm_031",
+      "scores": {
+        "System A": {"naturalness": 8, "accuracy": 9, "tone_register": 9},
+        "System B": {"naturalness": 8, "accuracy": 9, "tone_register": 9}
+      },
+      "winner": "Tie",
+      "note": "Identical, accurate RPG prose that reads smoothly despite slightly literal 'mencari di'."
+    },
+    {
+      "id": "bm_036",
+      "scores": {
+        "System A": {"naturalness": 7, "accuracy": 9, "tone_register": 8},
+        "System B": {"naturalness": 6, "accuracy": 9, "tone_register": 7}
+      },
+      "winner": "System A",
+      "note": "System A uses the natural '-ku' clitic ('tulisan tanganku') fitting a personal journal, whereas System B's 'tulisan tangan saya' feels stiff."
+    },
+    {
+      "id": "bm_037",
+      "scores": {
+        "System A": {"naturalness": 8, "accuracy": 9, "tone_register": 9},
+        "System B": {"naturalness": 8, "accuracy": 9, "tone_register": 9}
+      },
+      "winner": "Tie",
+      "note": "Identical natural casual dialogue using 'Aku' and '-ku', with only minor textbook stiffness in 'studiku'."
+    },
+    {
+      "id": "bm_039",
+      "scores": {
+        "System A": {"naturalness": 9, "accuracy": 10, "tone_register": 10},
+        "System B": {"naturalness": 9, "accuracy": 10, "tone_register": 10}
+      },
+      "winner": "Tie",
+      "note": "Identical, idiomatic dialogue using both '-mu' and '-ku' clitics naturally."
+    },
+    {
+      "id": "bm_042",
+      "scores": {
+        "System A": {"naturalness": 9, "accuracy": 10, "tone_register": 10},
+        "System B": {"naturalness": 9, "accuracy": 10, "tone_register": 10}
+      },
+      "winner": "Tie",
+      "note": "Identical, crisp, and natural spoken Indonesian with proper '-mu' clitics."
+    },
+    {
+      "id": "bm_044",
+      "scores": {
+        "System A": {"naturalness": 9, "accuracy": 10, "tone_register": 10},
+        "System B": {"naturalness": 9, "accuracy": 10, "tone_register": 10}
+      },
+      "winner": "Tie",
+      "note": "Identical, natural phrasing with accurate contrast and clitic usage."
+    },
+    {
+      "id": "bm_047",
+      "scores": {
+        "System A": {"naturalness": 9, "accuracy": 10, "tone_register": 9},
+        "System B": {"naturalness": 6, "accuracy": 10, "tone_register": 7}
+      },
+      "winner": "System A",
+      "note": "System A uses natural RPG dialogue register ('Aku', 'suratmu', 'desaku'), while System B is overly formal ('Saya', 'Anda', 'desa saya')."
+    },
+    {
+      "id": "bm_050",
+      "scores": {
+        "System A": {"naturalness": 9, "accuracy": 10, "tone_register": 10},
+        "System B": {"naturalness": 9, "accuracy": 10, "tone_register": 10}
+      },
+      "winner": "Tie",
+      "note": "Identical, punchy, and natural colloquial dialogue preserving exclamation tone."
+    },
+    {
+      "id": "bm_051",
+      "scores": {
+        "System A": {"naturalness": 8, "accuracy": 9, "tone_register": 9},
+        "System B": {"naturalness": 5, "accuracy": 9, "tone_register": 6}
+      },
+      "winner": "System A",
+      "note": "System A uses everyday Indonesian tech terms ('HPmu', 'selfie', 'email'), while System B falls into textbook 'ponsel cerdas' and stiff 'Anda'."
+    },
+    {
+      "id": "bm_053",
+      "scores": {
+        "System A": {"naturalness": 6, "accuracy": 9, "tone_register": 7},
+        "System B": {"naturalness": 7, "accuracy": 9, "tone_register": 8}
+      },
+      "winner": "System B",
+      "note": "Both preserve 'mouse' and 'keyboard' cleanly, but System B's 'kamu' fits spoken dialogue better than System A's formal 'Anda'."
+    },
+    {
+      "id": "bm_055",
+      "scores": {
+        "System A": {"naturalness": 8, "accuracy": 9, "tone_register": 9},
+        "System B": {"naturalness": 5, "accuracy": 9, "tone_register": 6}
+      },
+      "winner": "System A",
+      "note": "System A's 'aku' and 'ponselku' match the panicked tone, whereas System B's 'saya' and 'ponsel saya' clash with 'ya Tuhan'."
+    },
+    {
+      "id": "bm_057",
+      "scores": {
+        "System A": {"naturalness": 8, "accuracy": 9, "tone_register": 8},
+        "System B": {"naturalness": 8, "accuracy": 9, "tone_register": 9}
+      },
+      "winner": "System B",
+      "note": "Nearly identical natural translations, with System B edging ahead for proper Indonesian decade hyphenation ('80-an' vs '80an')."
+    },
+    {
+      "id": "bm_060",
+      "scores": {
+        "System A": {"naturalness": 8, "accuracy": 9, "tone_register": 8},
+        "System B": {"naturalness": 8, "accuracy": 9, "tone_register": 8}
+      },
+      "winner": "Tie",
+      "note": "Identical translations that keep 'Keyboard' and 'smartphone' naturally, with a minor missing hyphen in '90an'."
+    },
+    {
+      "id": "bm_061",
+      "scores": {
+        "System A": {"naturalness": 6, "accuracy": 6, "tone_register": 9},
+        "System B": {"naturalness": 6, "accuracy": 6, "tone_register": 7}
+      },
+      "winner": "System A",
+      "note": "Both mistranslate 'just' (baru saja) as 'hanya' (only), but System A preserves the space after the ellipsis."
+    },
+    {
+      "id": "bm_064",
+      "scores": {
+        "System A": {"naturalness": 7, "accuracy": 9, "tone_register": 9},
+        "System B": {"naturalness": 7, "accuracy": 9, "tone_register": 9}
+      },
+      "winner": "Tie",
+      "note": "Identical outputs with exact time/stat parity ('10:30', '300 HP'), though 'Bertemu' is slightly stiff for an imperative."
+    },
+    {
+      "id": "bm_067",
+      "scores": {
+        "System A": {"naturalness": 10, "accuracy": 10, "tone_register": 10},
+        "System B": {"naturalness": 10, "accuracy": 10, "tone_register": 10}
+      },
+      "winner": "Tie",
+      "note": "Identical, natural, and energetic translations with exact punctuation and emoji parity."
+    },
+    {
+      "id": "bm_070",
+      "scores": {
+        "System A": {"naturalness": 8, "accuracy": 10, "tone_register": 10},
+        "System B": {"naturalness": 8, "accuracy": 10, "tone_register": 10}
+      },
+      "winner": "Tie",
+      "note": "Identical accurate translations preserving the ':3' emoticon cleanly without extra punctuation."
+    },
+    {
+      "id": "bm_071",
+      "scores": {
+        "System A": {"naturalness": 10, "accuracy": 10, "tone_register": 10},
+        "System B": {"naturalness": 10, "accuracy": 10, "tone_register": 10}
+      },
+      "winner": "Tie",
+      "note": "Identical standard Indonesian RPG menu label."
+    },
+    {
+      "id": "bm_075",
+      "scores": {
+        "System A": {"naturalness": 10, "accuracy": 10, "tone_register": 10},
+        "System B": {"naturalness": 5, "accuracy": 3, "tone_register": 3}
+      },
+      "winner": "System A",
+      "note": "System A correctly localizes the UI combat command as 'Bertahan', while System B mistranslates it as the noun 'Penjaga'."
+    },
+    {
+      "id": "bm_080",
+      "scores": {
+        "System A": {"naturalness": 10, "accuracy": 10, "tone_register": 10},
+        "System B": {"naturalness": 10, "accuracy": 10, "tone_register": 10}
+      },
+      "winner": "Tie",
+      "note": "Identical, accurate, and natural RPG choice label."
+    }
+  ]
+}

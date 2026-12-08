@@ -1058,3 +1058,59 @@ def test_qa_v02_forbidden_words_formats_end_punct_emoji_and_hapax_audit() -> Non
         )
     }
     assert "qa_end_punctuation_mismatch" in emoji_punct_flags
+
+
+def test_qa_rulebook_expanded_forbidden_words_and_hyphen_formats() -> None:
+    """Verify SFW expanded forbidden words/calques and 2-char hyphen loanword QA checks."""
+    profile = GameStyleProfile(
+        genre_and_tone="Modern RPG",
+        glossary={"Baal": GlossaryTerm(target="Baal", mode="keep", confidence="high")},
+    )
+    for bad_phrase in (
+        "Periksa telepon seluler milikmu.",
+        "Buka pos-el sekarang juga.",
+        "Cek posel masuk hari ini.",
+        "Tutup aplikasi percakapan itu.",
+        "Tekan tombol di papan tombol.",
+        "Buka laman resmi guild sekarang.",
+        "Oh tuhanku, itu mengerikan!",
+        "Buka browsertku dulu sebentar.",
+        "Ayo berangkat selarang juga.",
+        "Aku nggak bakal sudi ikut campur.",
+        "Ide itu bodoh sekali tau.",
+        "Jangan jadi orang dungu begitu.",
+    ):
+        u = _make_unit("fw_rb", "Check this natural RPG dialogue line right now.")
+        flags = {i.code for i in check_unit_qa(u, bad_phrase, style_profile=profile)}
+        assert "qa_forbidden_word" in flags, bad_phrase
+
+    # Normal words ("halaman") and protected proper noun ("Baal") stay clean.
+    assert (
+        check_unit_qa(
+            _make_unit("fw_ok_page", "Turn the page for Baal."),
+            "Balik halaman buku ini untuk Baal.",
+            style_profile=profile,
+        )
+        == []
+    )
+
+    for bad_fmt in (
+        "Buka HP-mu dulu sekarang.",
+        "Lihat HP-ku di meja.",
+        "Cek HP-nya cepat!",
+        "Sudah ku-chat dia barusan.",
+        "Ayo chat-an sama dia.",
+        "Kita DM-an malam ini.",
+    ):
+        u_fmt = _make_unit("ff_rb", "Check your phone message right now.")
+        flags = {i.code for i in check_unit_qa(u_fmt, bad_fmt, style_profile=profile)}
+        assert "qa_forbidden_format" in flags, bad_fmt
+
+    assert (
+        check_unit_qa(
+            _make_unit("ff_ok_dup", "Walk slowly together with friends."),
+            "Jalan pelan-pelan bersama teman-teman kita.",
+            style_profile=profile,
+        )
+        == []
+    )

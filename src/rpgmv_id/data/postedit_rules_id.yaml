@@ -82,6 +82,34 @@ possessive_clitics:
     - desa
     - HP
     - ponsel
+    - maksud
+    - kabar
+    - salah
+    - urusan
+    - masalah
+    - giliran
+    - pesan
+    - chat
+    - anime
+    - browser
+    - outfit
+    - vibes
+    - kunci
+    - nyawa
+    - darah
+    - pedang
+    - perisai
+    - sihir
+    - toko
+    - kartu
+    - koin
+    - barang
+    - harta
+    - baju
+    - sepatu
+    - rambut
+    - kakak
+    - adik
 
 casual_dialogue_rules:
   - pattern: "sehingga"
@@ -90,6 +118,26 @@ casual_dialogue_rules:
     buckets: ["DIALOGUE", "CHOICE"]
   - pattern: "dapat"
     replacement: "bisa"
+    preserve_initial_case: true
+    buckets: ["DIALOGUE", "CHOICE"]
+  - pattern: "tetapi"
+    replacement: "tapi"
+    preserve_initial_case: true
+    buckets: ["DIALOGUE", "CHOICE"]
+  - pattern: "mengapa"
+    replacement: "kenapa"
+    preserve_initial_case: true
+    buckets: ["DIALOGUE", "CHOICE"]
+  - pattern: "memiliki"
+    replacement: "punya"
+    preserve_initial_case: true
+    buckets: ["DIALOGUE", "CHOICE"]
+  - pattern: "apabila"
+    replacement: "kalau"
+    preserve_initial_case: true
+    buckets: ["DIALOGUE", "CHOICE"]
+  - pattern: "loh"
+    replacement: "lho"
     preserve_initial_case: true
     buckets: ["DIALOGUE", "CHOICE"]
   - pattern: "sayangku"

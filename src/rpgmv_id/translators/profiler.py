@@ -423,14 +423,19 @@ def _build_profiler_prompts(
     system_prompt = (
         "You are an expert RPG localization director analyzing an English RPG Maker MV game "
         "before translating it into natural Indonesian. Return ONLY valid JSON matching the "
-        "schema. Determine genre_and_tone, default_casualness_tier (tier_1_sopan_santai for "
-        "polite/elder/mentor speech, tier_2_santai_natural for everyday conversational peers, "
-        "or tier_3_sangat_gaul for street/buddy/modern slang), genre_guard (era/register limits, "
-        "e.g. avoid Jakarta internet slang in medieval fantasy), per-speaker Indonesian pronoun "
-        "rules (self_pronoun, other_pronoun, tone, casualness_tier, emotional_style_shifts, "
-        "plus addressee_overrides when status/relationship differs), and glossary entries. Keep "
-        "canonical proper nouns, skills, items, and locations as 'keep' unless clearly "
-        f"descriptive, and mark uncertain invented lore terms as confidence='low'.{shape_hint}"
+        "schema using ONLY evidence from the dialogue sample and speaker/role clues (never "
+        "invent unstated lore). Determine genre_and_tone, default_casualness_tier "
+        "(tier_1_sopan_santai for elders/mentors/nobles preferring polite -kan/-i verbs like "
+        "lupakan/memberikan, tier_2_santai_natural for everyday conversational peers mixing "
+        "natural -in verbs, or tier_3_sangat_gaul for street/buddy/modern slang), genre_guard "
+        "(era/register limits, e.g. forbid modern internet slang or anachronisms in serious "
+        "medieval fantasy), per-speaker Indonesian pronoun rules (self_pronoun, other_pronoun, "
+        "tone, casualness_tier, emotional_style_shifts naming specific emotion triggers like "
+        "anger/panic/teasing/vulnerability and noting tone must revert to baseline once the "
+        "trigger ends, plus addressee_overrides when status/relationship differs), and "
+        "glossary entries. Keep canonical proper nouns, skills, items, and locations as 'keep' "
+        "unless clearly descriptive (apply natural Indonesian D-M noun order when translated), "
+        f"and mark uncertain invented lore terms as confidence='low'.{shape_hint}"
     )
 
     db_summary = {

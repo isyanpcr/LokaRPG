@@ -1,6 +1,6 @@
 {
   "version": "0.2.1",
-  "generated_utc": "2026-12-08T07:48:28+00:00",
+  "generated_utc": "2026-12-08T08:23:40+00:00",
   "mode": "live",
   "total_items": 80,
   "tools": [
@@ -11,14 +11,14 @@
       "commit": "0.2.1",
       "status": "ok",
       "error": "",
-      "elapsed_sec": 3.43,
+      "elapsed_sec": 4.13,
       "metrics": {
         "coverage_pct": 100.0,
         "logic_safety_pct": 100.0,
         "escape_preservation_pct": 100.0,
         "layout_safety_pct": 100.0,
         "forbidden_free_pct": 100.0,
-        "chrf": 76.21,
+        "chrf": 76.25,
         "logic_notes": []
       }
     },
@@ -29,7 +29,7 @@
       "commit": "9f262321939dac9bc8e1ab0a9096eb1e16efe55b",
       "status": "failed",
       "error": "    from ._models import Request, Response |   File \"<BENCH_TMP>\\Lib\\site-packages\\httpx\\_models.py\", line 1, in <module> |     import cgi | ModuleNotFoundError: No module named 'cgi'",
-      "elapsed_sec": 17.78,
+      "elapsed_sec": 16.58,
       "metrics": null
     },
     {
@@ -39,7 +39,7 @@
       "commit": "66709f328637ad0b114fe92a454ae761a6a80d06",
       "status": "ok",
       "error": "",
-      "elapsed_sec": 70.65,
+      "elapsed_sec": 71.22,
       "metrics": {
         "coverage_pct": 16.2,
         "logic_safety_pct": 100.0,
@@ -57,7 +57,7 @@
       "commit": "25218088f07656fc0e7a92b2373cc15955d0ec21",
       "status": "failed",
       "error": "    from .base import BaseParser |   File \"<BENCH_TMP>\\src\\core\\parsers\\base.py\", line 3, in <module> |     from PyQt6.QtCore import QObject, pyqtSignal as Signal | ModuleNotFoundError: No module named 'PyQt6'",
-      "elapsed_sec": 17.72,
+      "elapsed_sec": 17.69,
       "metrics": null
     }
   ],

@@ -8,7 +8,13 @@ replacements:
   - pattern: "telepon genggam"
     replacement: "HP"
     preserve_initial_case: false
+  - pattern: "telepon seluler"
+    replacement: "HP"
+    preserve_initial_case: false
   - pattern: "papan ketik"
+    replacement: "keyboard"
+    preserve_initial_case: true
+  - pattern: "papan tombol"
     replacement: "keyboard"
     preserve_initial_case: true
   - pattern: "swafoto"
@@ -20,11 +26,23 @@ replacements:
   - pattern: "surel"
     replacement: "email"
     preserve_initial_case: true
+  - pattern: "pos-el"
+    replacement: "email"
+    preserve_initial_case: true
+  - pattern: "posel"
+    replacement: "email"
+    preserve_initial_case: true
+  - pattern: "aplikasi percakapan"
+    replacement: "aplikasi chat"
+    preserve_initial_case: true
   - pattern: "daring"
     replacement: "online"
     preserve_initial_case: true
   - pattern: "luring"
     replacement: "offline"
+    preserve_initial_case: true
+  - pattern: "laman"
+    replacement: "situs"
     preserve_initial_case: true
   - pattern: "pranala"
     replacement: "link"
@@ -35,6 +53,112 @@ replacements:
   - pattern: "ya tuhanku"
     replacement: "ya Tuhan"
     preserve_initial_case: true
+  - pattern: "oh tuhanku"
+    replacement: "ya Tuhan"
+    preserve_initial_case: true
+  - pattern: "browsertku"
+    replacement: "browserku"
+    preserve_initial_case: true
+  - pattern: "selerang"
+    replacement: "sekarang"
+    preserve_initial_case: true
+  - pattern: "selarang"
+    replacement: "sekarang"
+    preserve_initial_case: true
+  - pattern: "tetemu"
+    replacement: "ketemu"
+    preserve_initial_case: true
+  - pattern: "baal"
+    replacement: "kebas"
+    case_sensitive: true
+    preserve_initial_case: false
+  - pattern: "nggak bakal sudi"
+    replacement: "ogah banget"
+    preserve_initial_case: true
+  - pattern: "kecil sekali"
+    replacement: "kecil banget"
+    preserve_initial_case: true
+  - pattern: "lama sekali"
+    replacement: "lama banget"
+    preserve_initial_case: true
+  - pattern: "cepat sekali"
+    replacement: "cepat banget"
+    preserve_initial_case: true
+  - pattern: "bodoh sekali"
+    replacement: "bodoh banget"
+    preserve_initial_case: true
+  - pattern: "make-up"
+    replacement: "makeup"
+    preserve_initial_case: true
+  - pattern: "non-stop"
+    replacement: "nonstop"
+    preserve_initial_case: true
+  - pattern: "di-ghosting"
+    replacement: "dighosting"
+    preserve_initial_case: true
+  - pattern: "nge-ghosting"
+    replacement: "ngeghosting"
+    preserve_initial_case: true
+  - pattern: "vibes-nya"
+    replacement: "vibesnya"
+    preserve_initial_case: true
+  - pattern: "outfit-nya"
+    replacement: "outfitnya"
+    preserve_initial_case: true
+  - pattern: "HP-ku"
+    replacement: "HPku"
+    preserve_initial_case: false
+  - pattern: "HP-mu"
+    replacement: "HPmu"
+    preserve_initial_case: false
+  - pattern: "HP-nya"
+    replacement: "HPnya"
+    preserve_initial_case: false
+  - pattern: "nge-chat"
+    replacement: "ngechat"
+    preserve_initial_case: true
+  - pattern: "di-chat"
+    replacement: "dichat"
+    preserve_initial_case: true
+  - pattern: "ku-chat"
+    replacement: "kuchat"
+    preserve_initial_case: true
+  - pattern: "chat-an"
+    replacement: "chatan"
+    preserve_initial_case: true
+  - pattern: "di-banned"
+    replacement: "dibanned"
+    preserve_initial_case: true
+  - pattern: "di-ban"
+    replacement: "diban"
+    preserve_initial_case: true
+  - pattern: "di-block"
+    replacement: "diblokir"
+    preserve_initial_case: true
+  - pattern: "nge-post"
+    replacement: "ngepost"
+    preserve_initial_case: true
+  - pattern: "di-post"
+    replacement: "dipost"
+    preserve_initial_case: true
+  - pattern: "nge-share"
+    replacement: "ngeshare"
+    preserve_initial_case: true
+  - pattern: "di-share"
+    replacement: "dishare"
+    preserve_initial_case: true
+  - pattern: "nge-game"
+    replacement: "ngegame"
+    preserve_initial_case: true
+  - pattern: "nge-stream"
+    replacement: "ngestream"
+    preserve_initial_case: true
+  - pattern: "nge-prank"
+    replacement: "ngeprank"
+    preserve_initial_case: true
+  - pattern: "di-prank"
+    replacement: "diprank"
+    preserve_initial_case: true
 
 decade_fix: true
 
@@ -42,19 +166,28 @@ qa_forbidden_words:
   - '\bkelekatan\b'
   - '\bbaal\b'
   - '\bselerang\b'
+  - '\bselarang\b'
   - '\btetemu\b'
-  - '\b(?:seksi|kecil|lama|cepat)\s+sekali\b'
+  - '\bbrowsertku\b'
+  - '\b(?:seksi|kecil|lama|cepat|bodoh)\s+sekali\b'
+  - '\bdungu\b'
+  - '\bnggak\s+bakal\s+sudi\b'
+  - '\b(?:ya|oh)\s+tuhanku\b'
   - '\bswafoto\b'
   - '\bgawai\b'
   - '\bponsel\s+cerdas\b'
   - '\btelepon\s+pintar\b'
   - '\btelepon\s+genggam\b'
+  - '\btelepon\s+seluler\b'
   - '\bsurel\b'
+  - '\bpos-?el\b'
+  - '\baplikasi\s+percakapan\b'
   - '\bdaring\b'
   - '\bluring\b'
+  - '\blaman\b'
   - '\bpranala\b'
   - '\btetikus\b'
-  - '\bpapan\s+ketik\b'
+  - '\bpapan\s+(?:ketik|tombol)\b'
 
 qa_forbidden_formats:
   plain:
@@ -63,9 +196,11 @@ qa_forbidden_formats:
     - name: hyphen_decade
       regex: '\b\d{2}-an\b'
     - name: hyphen_prefixed_loanword
-      regex: '\b(?:di|nge|me|ke)-[A-Za-z]{3,}\b'
+      regex: '\b(?:di|nge|ku|me|ke)-[A-Za-z]{2,}\b'
     - name: hyphen_suffixed_loanword
-      regex: '\b[A-Za-z]{3,}-(?:nya|ku|mu)\b'
+      regex: '\b[A-Za-z]{2,}-(?:nya|ku|mu)\b'
+    - name: hyphen_an_loanword
+      regex: '\b(?:chat|dm|sms)-an\b'
     - name: hyphen_make_up
       regex: '\bmake-up\b'
     - name: hyphen_non_stop

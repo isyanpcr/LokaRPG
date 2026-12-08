@@ -234,3 +234,165 @@ def test_mv_bench_game_fixture_and_real_tool_evaluator_offline(tmp_path: Path) -
     ro_file.chmod(0o444)
     real_mod._rmtree_force(ro_root)
     assert not ro_root.exists()
+
+
+def test_blind_judge_pack_anonymizes_and_excludes_tool_leaks(tmp_path: Path) -> None:
+    """Offline blind judge exporter builds 30 shuffled anonymous items without tool leaks."""
+    judge_script = REPO_ROOT / "benchmarks" / "export_judge_pack.py"
+    assert judge_script.is_file()
+
+    spec = importlib.util.spec_from_file_location("rpgmv_export_judge_pack", judge_script)
+    assert spec is not None and spec.loader is not None
+    judge_mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = judge_mod
+    spec.loader.exec_module(judge_mod)
+
+    dataset = json.loads(DATASET_PATH.read_text(encoding="utf-8"))
+    raw_outs = {r["id"]: f"[raw] {r['reference_id']}" for r in dataset}
+    loka_outs = {r["id"]: r["reference_id"] for r in dataset}
+    # Simulate partial coverage tool translating 12 lines across multiple categories.
+    huch_subset = {
+        "bm_001",
+        "bm_015",
+        "bm_021",
+        "bm_037",
+        "bm_044",
+        "bm_051",
+        "bm_054",
+        "bm_061",
+        "bm_067",
+        "bm_071",
+        "bm_074",
+        "bm_079",
+    }
+    huch_outs = {
+        r["id"]: (f"[part] {r['reference_id']}" if r["id"] in huch_subset else r["source_en"])
+        for r in dataset
+    }
+
+    out_dir = tmp_path / "judge_unit"
+    pack_md, key_data = judge_mod.export_blind_judge_pack(
+        dataset=dataset,
+        tool_outputs={
+            "raw_google": raw_outs,
+            "huchukato": huch_outs,
+            "lokarpg": loka_outs,
+        },
+        output_dir=out_dir,
+        seed=42,
+    )
+
+    pack_path = out_dir / "blind_judge_pack.md"
+    key_path = out_dir / "blind_judge_key.json"
+    assert pack_path.is_file()
+    assert key_path.is_file()
+    assert key_data["total_items"] == 30
+    assert len(key_data["items"]) == 30
+
+    # All 7 dataset categories & all partial-coverage lines appear in the 30 selected items.
+    selected_ids = {item["id"] for item in key_data["items"]}
+    assert len(selected_ids) == 30
+    assert {item["category"] for item in key_data["items"]} == EXPECTED_CATEGORIES
+    assert huch_subset.issubset(selected_ids)
+
+    # Shuffling produces distinct System A/B/C assignments across items.
+    first_slot_tools = {item["mapping"]["System A"] for item in key_data["items"]}
+    assert len(first_slot_tools) >= 2
+
+    # 3-way items get System A/B/C; 2-way items get System A/B only.
+    for item in key_data["items"]:
+        if item["id"] in huch_subset:
+            assert set(item["mapping"].keys()) == {"System A", "System B", "System C"}
+        else:
+            assert set(item["mapping"].keys()) == {"System A", "System B"}
+
+    # Zero leakage of real tool names into blind_judge_pack.md.
+    low_md = pack_md.lower()
+    for forbidden_name in (
+        "lokarpg",
+        "rpgmv-id",
+        "mode gratis",
+        "raw google",
+        "raw_google",
+        "clients5",
+        "huchukato",
+        "rpgm-translator",
+        "davide97l",
+        "lordofturk",
+    ):
+        assert forbidden_name not in low_md, forbidden_name
+    assert "naturalness" in low_md and "accuracy" in low_md
+    assert "System C" in pack_md
+
+    # Verify decoder reverses blind scores accurately (wins, ties, losses, overall).
+    first_two_way_id = next(item["id"] for item in key_data["items"] if len(item["mapping"]) == 2)
+    mock_scores = []
+    for item in key_data["items"]:
+        present = list(item["mapping"].keys())
+        entry: dict[str, object] = {"id": item["id"], "scores": {}}
+        scores_map: dict[str, dict[str, int]] = {}
+        for label, real_tool in item["mapping"].items():
+            base = 9 if real_tool == "lokarpg" else (6 if real_tool == "raw_google" else 5)
+            scores_map[label] = {
+                "naturalness": base,
+                "accuracy": base,
+                "tone_register": base,
+            }
+        entry["scores"] = scores_map
+        if len(present) == 3:
+            # Two tied top labels (lokarpg & raw_google), one loser (huchukato).
+            pair = [lbl for lbl, tk in item["mapping"].items() if tk in ("lokarpg", "raw_google")]
+            entry["winner"] = f"Tie ({', '.join(pair)})"
+        elif item["id"] == first_two_way_id:
+            entry["winner"] = "Tie"
+        else:
+            win_lbl = next(lbl for lbl, tk in item["mapping"].items() if tk == "lokarpg")
+            entry["winner"] = win_lbl
+        mock_scores.append(entry)
+    summary = judge_mod.decode_judge_scores({"items": mock_scores}, key_data)
+    assert summary["lokarpg"]["count"] == 30
+    assert summary["lokarpg"]["naturalness_avg"] == 9.0
+    assert summary["lokarpg"]["overall_avg"] == 9.0
+    assert summary["lokarpg"]["wins"] == 17
+    assert summary["lokarpg"]["ties"] == 13
+    assert summary["lokarpg"]["losses"] == 0
+    assert summary["raw_google"]["naturalness_avg"] == 6.0
+    assert summary["raw_google"]["overall_avg"] == 6.0
+    assert summary["raw_google"]["losses"] == 17
+    assert summary["huchukato"]["count"] == 12
+    assert summary["huchukato"]["naturalness_avg"] == 5.0
+    assert summary["huchukato"]["losses"] == 12
+
+    # Verify checked-in live blind_judge_scores.json decodes cleanly vs blind_judge_key.json.
+    real_scores_file = REPO_ROOT / "benchmarks" / "blind_judge_scores.json"
+    real_key_file = REPO_ROOT / "benchmarks" / "blind_judge_key.json"
+    if real_scores_file.is_file() and real_key_file.is_file():
+        real_summary = judge_mod.decode_judge_scores(
+            json.loads(real_scores_file.read_text(encoding="utf-8")),
+            json.loads(real_key_file.read_text(encoding="utf-8")),
+        )
+        assert real_summary["lokarpg"]["count"] == 30
+        assert real_summary["raw_google"]["count"] == 30
+        assert real_summary["huchukato"]["count"] == 5
+        for st in real_summary.values():
+            assert st["wins"] + st["ties"] + st["losses"] == st["count"]
+
+    # CLI integration with --offline --export-judge-pack produces all 4 artifacts safely.
+    real_runner = REPO_ROOT / "benchmarks" / "run_real_tools_benchmark.py"
+    cli_dir = tmp_path / "cli_run"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(real_runner),
+            "--offline",
+            "--export-judge-pack",
+            "--output-dir",
+            str(cli_dir),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+    assert (cli_dir / "blind_judge_pack.md").is_file()
+    assert (cli_dir / "blind_judge_key.json").is_file()

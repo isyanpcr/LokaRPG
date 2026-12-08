@@ -23,9 +23,15 @@ REPO_ROOT = BENCHMARK_DIR.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from benchmarks.export_judge_pack import (
+    decode_judge_scores,
+    export_blind_judge_pack,
+    format_decoded_judge_markdown,
+)
 from benchmarks.run_benchmark import (
     _create_offline_transport,
     _format_md_code_cell,
+    _run_raw_google,
     compute_chrf,
 )
 from rpgmv_id.inspector import inspect_project
@@ -385,7 +391,7 @@ def evaluate_game_folder(
             raw_lines = [full_out]
             pages = [[full_out]]
 
-        outputs_by_id[uid] = " / ".join(" ".join(p) for p in pages) if len(pages) > 1 else full_out
+        outputs_by_id[uid] = full_out
         is_translated = bool(full_out.strip()) and full_out.strip() != src_raw.strip()
         if is_translated:
             translated_count += 1
@@ -784,7 +790,11 @@ def _create_offline_unsafe_baseline_copy(orig_game_dir: Path, dst_game_dir: Path
     )
 
 
-def _format_real_tools_report_md(payload: dict[str, Any]) -> str:
+def _format_real_tools_report_md(
+    payload: dict[str, Any],
+    *,
+    decoded_judge_md: str = "",
+) -> str:
     lines = [
         "# EN->ID Head-to-Head Real-Tool Benchmark Report (`LokaRPG` v0.2.1)",
         "",
@@ -841,7 +851,46 @@ def _format_real_tools_report_md(payload: dict[str, Any]) -> str:
             f"| `{sample['category']}` | {_format_md_code_cell(sample['source_en'])} | "
             f"{_format_md_code_cell(sample['lokarpg'])} |"
         )
-    lines.append("")
+    lines.extend(
+        [
+            "",
+            "## Feature Comparison Matrix",
+            "",
+            (
+                "| Capability | `LokaRPG` `v0.2.1` | `huchukato/RPGM-Translator-Tool` | "
+                "`Lord0fTurk/RPGMLocalizer` | `davide97l/rpgmaker-mv-translator` |"
+            ),
+            "|---|:---:|:---:|:---:|:---:|",
+            (
+                "| MV Logic Guard (`111`/`355`/`655`/`MapInfos`) | Yes (100.0%) | "
+                "Partial | N/A | N/A |"
+            ),
+            "| Yanfly Namebox & Escape Shield | Yes (100.0%) | Partial | N/A | N/A |",
+            "| Pixel-Width 4-Line Pagination (`Pillow`) | Yes (100.0%) | No | N/A | N/A |",
+            (
+                "| Indonesian Post-Edit & Forbidden Word Guard | Yes (`-ku`/`-mu`, YAML) | "
+                "No | N/A | N/A |"
+            ),
+            (
+                "| Headless Python `3.11`-`3.13` CLI + Web UI | Yes | CLI only | "
+                "No (`PyQt6` GUI) | No (`cgi` broken on `3.13`) |"
+            ),
+            "| Free Mode (`$0`) + BYOK / Ollama AI Mode | Yes | Limited | N/A | Free only |",
+            "",
+            "## Blind LLM-as-a-Judge Pack",
+            "",
+            (
+                "To score Indonesian naturalness without brand bias, run "
+                "`python benchmarks/run_real_tools_benchmark.py --export-judge-pack` "
+                "(or `python benchmarks/export_judge_pack.py`) to export "
+                "[`blind_judge_pack.md`](blind_judge_pack.md) (30 shuffled `System A/B/C` items "
+                "ready for Gemini Web) and [`blind_judge_key.json`](blind_judge_key.json)."
+            ),
+            "",
+        ]
+    )
+    if decoded_judge_md:
+        lines.extend([decoded_judge_md.rstrip(), ""])
     return "\n".join(lines)
 
 
@@ -869,6 +918,7 @@ def run_real_tools_benchmark(
     mv_bench_game: Path = DEFAULT_MV_BENCH_GAME,
     offline: bool = False,
     output_dir: Path | None = None,
+    export_judge_pack: bool = False,
 ) -> dict[str, Any]:
     """Run LokaRPG v0.2.1 vs cloned GitHub RPG Maker MV translators on mv_bench_game."""
     dataset = json.loads(dataset_path.read_text(encoding="utf-8"))
@@ -1004,8 +1054,32 @@ def run_real_tools_benchmark(
         json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
+    if export_judge_pack:
+        raw_outs, _ = asyncio.run(
+            _run_raw_google(
+                dataset,
+                transport=_create_offline_transport() if offline else None,
+                offline=offline,
+            )
+        )
+        tool_outputs["raw_google"] = raw_outs
+        export_blind_judge_pack(
+            dataset=dataset,
+            tool_outputs=tool_outputs,
+            output_dir=target_dir,
+        )
+    decoded_judge_md = ""
+    scores_path = target_dir / "blind_judge_scores.json"
+    key_path = target_dir / "blind_judge_key.json"
+    if scores_path.is_file() and key_path.is_file():
+        key_payload = json.loads(key_path.read_text(encoding="utf-8"))
+        scores_payload = json.loads(scores_path.read_text(encoding="utf-8"))
+        decoded_judge_md = format_decoded_judge_markdown(
+            decode_judge_scores(scores_payload, key_payload),
+            key_payload,
+        )
     (target_dir / "REPORT.md").write_text(
-        _format_real_tools_report_md(payload),
+        _format_real_tools_report_md(payload, decoded_judge_md=decoded_judge_md),
         encoding="utf-8",
     )
     return payload
@@ -1017,6 +1091,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         description="Run LokaRPG v0.2.1 head-to-head real-tool benchmark.",
     )
     parser.add_argument("--offline", action="store_true", help="Run deterministic CI mode.")
+    parser.add_argument(
+        "--export-judge-pack",
+        action="store_true",
+        help="Also export blind_judge_pack.md and blind_judge_key.json.",
+    )
     parser.add_argument("--dataset", type=Path, default=DEFAULT_DATASET_PATH)
     parser.add_argument("--game-dir", type=Path, default=DEFAULT_MV_BENCH_GAME)
     parser.add_argument("--output-dir", type=Path, default=BENCHMARK_DIR)
@@ -1026,6 +1105,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         mv_bench_game=args.game_dir,
         offline=args.offline,
         output_dir=args.output_dir,
+        export_judge_pack=args.export_judge_pack,
     )
     print(_format_real_tools_report_md(payload))
     return 0

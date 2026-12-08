@@ -1835,3 +1835,54 @@ def test_profiler_3tier_casualness_backwards_compat_and_ai_pragmatic_prompts(
                 _assert_strict_object_schema(item)
 
     _assert_strict_object_schema(_PROFILER_SCHEMA)
+
+
+def test_ai_and_profiler_prompts_cover_universal_rulebook_pragmatics() -> None:
+    """AI & Profiler prompts encode universal EN->ID pragmatics with zero NSFW/game leakage."""
+    from rpgmv_id.translators.ai_translator import _INDONESIAN_PRAGMATIC_RULES
+    from rpgmv_id.translators.postedit_id import (
+        DEFAULT_FORBIDDEN_WORDS_PATH,
+        DEFAULT_POSTEDIT_RULES_PATH,
+    )
+    from rpgmv_id.translators.profiler import _build_profiler_prompts
+
+    parsed = extract_project(inspect_project(FIXTURE_ROOT))
+    prof_sys, _ = _build_profiler_prompts(parsed, [], {}, include_schema_shape=False)
+
+    # AI pragmatic prompt rules derived from Prompt Translate Utama & Analisa Karakter.
+    low_rules = _INDONESIAN_PRAGMATIC_RULES.lower()
+    assert "actually" in low_rules
+    assert "are you okay?" in low_rules or "kamu gak apa-apa" in low_rules
+    assert "tail" in low_rules
+    assert "ngechat" in low_rules or "dighosting" in low_rules
+    assert "d-m" in low_rules or "pedang besi" in low_rules
+    assert "max 2 archaic" in low_rules or "2 archaic" in low_rules
+
+    # Profiler evidence-based & 3-tier suffix guidance.
+    low_prof = prof_sys.lower()
+    assert "evidence" in low_prof
+    assert "-kan" in low_prof and "-in" in low_prof
+    assert "revert" in low_prof or "trigger" in low_prof
+
+    # Strict SFW + IP-cleanliness guard across bundled prompts & YAML rulebooks.
+    corpus = "\n".join(
+        [
+            _INDONESIAN_PRAGMATIC_RULES,
+            prof_sys,
+            DEFAULT_FORBIDDEN_WORDS_PATH.read_text(encoding="utf-8"),
+            DEFAULT_POSTEDIT_RULES_PATH.read_text(encoding="utf-8"),
+        ]
+    ).lower()
+    for banned in (
+        "stardust",
+        "velo",
+        "celeste",
+        "ntr phone",
+        "usuimo",
+        "destopian",
+        "ngentot",
+        "memek",
+        "kontol",
+        "syahwat",
+    ):
+        assert banned not in corpus, banned

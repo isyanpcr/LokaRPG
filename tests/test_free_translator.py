@@ -1428,6 +1428,104 @@ def test_postedit_v021_spacing_ellipsis_and_smartphone_clitics() -> None:
         bucket="DIALOGUE",
     ) == "Cek HPmu dan HPku sekarang!"
 
+
+def test_postedit_deep_indonesian_naturalization_from_rulebooks() -> None:
+    """Verify expanded SFW rulebook replacements, clitics, connectors, and short phrases."""
+    editor = PostEditor()
+
+    # Stiff tech calques, machine artifacts, and hyphenated loanwords -> natural ID.
+    assert editor.postedit(
+        "Cek telepon seluler kamu di laman itu, buka pos-el atau posel lewat "
+        "aplikasi percakapan pakai papan tombol, ya tuhanku!",
+        bucket="DIALOGUE",
+    ) == (
+        "Cek HPmu di situs itu, buka email atau email lewat "
+        "aplikasi chat pakai keyboard, ya Tuhan!"
+    )
+    assert editor.postedit("Buka halaman buku harianmu.", bucket="DIALOGUE") == (
+        "Buka halaman buku harianmu."
+    )
+    assert editor.postedit(
+        "Oh Tuhanku! Aku tetemu dia selarang dengan browsertku dan tanganku baal.",
+        bucket="DIALOGUE",
+    ) == "Ya Tuhan! Aku ketemu dia sekarang dengan browserku dan tanganku kebas."
+    # Capitalized proper noun Baal must stay intact.
+    assert editor.postedit("Baal menunggu di altar.", bucket="DIALOGUE") == (
+        "Baal menunggu di altar."
+    )
+    assert editor.postedit(
+        "Aku nggak bakal sudi menunggu lama sekali di ruangan kecil sekali ini, cepat sekali! "
+        "Mereka bilang itu bodoh sekali.",
+        bucket="DIALOGUE",
+    ) == (
+        "Aku ogah banget menunggu lama banget di ruangan kecil banget ini, cepat banget! "
+        "Mereka bilang itu bodoh banget."
+    )
+    assert editor.postedit(
+        "Jangan di-ghosting atau nge-chat HP-mu dengan vibes-nya dan outfit-nya saat non-stop "
+        "pakai make-up, nanti di-ban loh!",
+        bucket="DIALOGUE",
+    ) == (
+        "Jangan dighosting atau ngechat HPmu dengan vibesnya dan outfitnya saat nonstop "
+        "pakai makeup, nanti diban lho!"
+    )
+
+    # Stiff formal connectors & extended clitics apply in DIALOGUE/CHOICE (santai/netral),
+    # leaving UI_MENU and formal speakers untouched.
+    assert editor.postedit(
+        "Mengapa dia memiliki pedang kamu apabila maksud kamu jelas, tetapi aku salah aku "
+        "di toko kamu dan nyawa kamu dalam bahaya?",
+        bucket="DIALOGUE",
+    ) == (
+        "Kenapa dia punya pedangmu kalau maksudmu jelas, tapi aku salahku "
+        "di tokomu dan nyawamu dalam bahaya?"
+    )
+    assert editor.postedit("Apa kabar kamu dan urusan kamu?", bucket="CHOICE") == (
+        "Apa kabarmu dan urusanmu?"
+    )
+    assert editor.postedit(
+        "Mengapa dia memiliki kunci apabila tidak dapat keluar, tetapi aman?",
+        bucket="UI_MENU",
+    ) == "Mengapa dia memiliki kunci apabila tidak dapat keluar, tetapi aman?"
+    assert editor.postedit(
+        "Mengapa Raja memiliki pedang itu apabila musuh dapat masuk, tetapi bertahan?",
+        bucket="DIALOGUE",
+        speaker="King",
+    ) == "Mengapa Raja memiliki pedang itu apabila musuh dapat masuk, tetapi bertahan?"
+
+    # Naturalized short RPG phrases avoid textbook calques ("Jangan khawatir.", "[adj] sekali").
+    calls = 0
+
+    def fail_if_called(_req: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(500)
+
+    async def run_short() -> BatchTranslationResult:
+        _, clock, sleep_fn = _instant_clock_and_sleep()
+        async with FreeGoogleTranslator(
+            transport=httpx.MockTransport(fail_if_called),
+            sleep_fn=sleep_fn,
+            clock=clock,
+        ) as tr:
+            return await tr.translate_batch(
+                [
+                    TranslationItem(unit_id="sp1", source_text="Don't worry.", bucket="DIALOGUE"),
+                    TranslationItem(unit_id="sp2", source_text="Amazing!", bucket="DIALOGUE"),
+                    TranslationItem(unit_id="sp3", source_text="How awful", bucket="DIALOGUE"),
+                    TranslationItem(unit_id="sp4", source_text="I see.", bucket="DIALOGUE"),
+                ]
+            )
+
+    res = asyncio.run(run_short())
+    assert calls == 0
+    assert [r.translated_text for r in res.results] == [
+        "Tenang saja.",
+        "Keren banget!",
+        "Mengerikan banget",
+        "Oh begitu.",
+    ]
+
     assert editor.postedit("Simpan di ponsel kamu dulu.", bucket="DIALOGUE") == (
         "Simpan di ponselmu dulu."
     )
