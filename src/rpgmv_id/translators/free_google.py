@@ -46,7 +46,7 @@ from rpgmv_id.translators.postedit_id import PostEditor
 from rpgmv_id.validator import validate_translation
 
 DEFAULT_SHORT_PHRASES_PATH = (
-    Path(__file__).resolve().parents[3] / "data" / "short_phrases_id.json"
+    Path(__file__).resolve().parents[1] / "data" / "short_phrases_id.json"
 )
 CLIENTS5_URL = "https://clients5.google.com/translate_a/t"
 GTX_URL = "https://translate.googleapis.com/translate_a/single"

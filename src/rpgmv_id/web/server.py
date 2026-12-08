@@ -8,6 +8,7 @@ import json
 import secrets
 import sqlite3
 import threading
+import xml.etree.ElementTree as ET
 import zipfile
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -15,7 +16,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from fastapi import FastAPI, Request, UploadFile
+from fastapi import FastAPI, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from openpyxl.utils.exceptions import InvalidFileException
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
@@ -24,9 +25,11 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from rpgmv_id.builder import OutputBuildError
 from rpgmv_id.models import (
     AIProviderKind,
+    CostEstimate,
     CredentialStatus,
     JobSnapshot,
     ProjectInspectionError,
+    WebJobSummary,
     WebScanSummary,
 )
 from rpgmv_id.translators.ai_client import (
@@ -57,6 +60,19 @@ from rpgmv_id.web.security import (
 FolderPickerFn = Callable[[], Awaitable[str | None] | str | None]
 _PROVIDER_ADAPTER: TypeAdapter[AIProviderKind] = TypeAdapter(AIProviderKind)
 _TK_PICKER_LOCK = threading.Lock()
+_STATIC_DIR = Path(__file__).resolve().parent / "static"
+_TEMPLATE_PATH = Path(__file__).resolve().parent / "templates" / "index.html"
+_STATIC_MEDIA_TYPES: dict[str, str] = {
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".svg": "image/svg+xml",
+}
+
+
+class _EstimateBody(BaseModel):
+    scan_id: str
+    provider: AIProviderKind = "gemini"
+    model: str | None = None
 
 
 def _safe_json_for_html_script(value: str) -> str:
@@ -177,8 +193,11 @@ def create_app(
     @app.exception_handler(yaml.YAMLError)
     @app.exception_handler(zipfile.BadZipFile)
     @app.exception_handler(InvalidFileException)
+    @app.exception_handler(ET.ParseError)
     @app.exception_handler(sqlite3.Error)
     @app.exception_handler(OSError)
+    @app.exception_handler(KeyError)
+    @app.exception_handler(TypeError)
     @app.exception_handler(ValueError)
     async def _handle_bad_request(_req: Request, exc: Exception) -> JSONResponse:
         return JSONResponse({"detail": sanitize_error_text(str(exc))}, status_code=400)
@@ -194,19 +213,37 @@ def create_app(
     async def index() -> HTMLResponse:
         nonce = secrets.token_urlsafe(16)
         token_literal = _safe_json_for_html_script(token)
+        template = _TEMPLATE_PATH.read_text(encoding="utf-8")
         html = (
-            "<!doctype html>"
-            '<html lang="id"><head><meta charset="utf-8">'
-            "<title>RPG Maker MV ID Translator</title>"
-            f'<script nonce="{nonce}">window.__LOCAL_TOKEN__ = {token_literal};</script>'
-            "</head><body><h1>RPG Maker MV EN-&gt;ID Backend Ready</h1></body></html>"
+            template.replace("__CSP_NONCE__", nonce).replace("__LOCAL_TOKEN_JSON__", token_literal)
         )
         csp = (
             f"default-src 'self'; script-src 'self' 'nonce-{nonce}'; "
-            "style-src 'self'; connect-src 'self'; object-src 'none'; "
-            "base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+            "style-src 'self'; img-src 'self' data:; connect-src 'self'; "
+            "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
         )
         return HTMLResponse(content=html, headers={"Content-Security-Policy": csp})
+
+    @app.get("/static/{asset_path:path}")
+    async def serve_static_asset(asset_path: str) -> FileResponse:
+        static_root = _STATIC_DIR.resolve()
+        candidate = (static_root / asset_path).resolve()
+        if not candidate.is_relative_to(static_root) or not candidate.is_file():
+            raise HTTPException(status_code=404, detail="Static asset not found")
+        media_type = _STATIC_MEDIA_TYPES.get(candidate.suffix.lower(), "application/octet-stream")
+        return FileResponse(path=candidate, media_type=media_type)
+
+    @app.get("/api/scans/{scan_id}", response_model=WebScanSummary)
+    async def get_scan_details(scan_id: str) -> WebScanSummary:
+        return await manager.get_scan_summary(scan_id)
+
+    @app.post("/api/estimate", response_model=CostEstimate)
+    async def estimate_project_cost(body: _EstimateBody) -> CostEstimate:
+        return await manager.estimate_cost(
+            scan_id=body.scan_id,
+            provider=body.provider,
+            model_id=body.model,
+        )
 
     async def _pick_folder_async() -> str | None:
         if folder_picker is None:
@@ -313,6 +350,10 @@ def create_app(
     async def cancel_translation_job(job_id: str) -> JobSnapshot:
         return manager.cancel_job(job_id)
 
+    @app.get("/api/jobs", response_model=list[JobSnapshot])
+    async def list_translation_jobs() -> list[JobSnapshot]:
+        return manager.list_jobs()
+
     @app.get("/api/jobs/{job_id}", response_model=JobSnapshot)
     async def get_job_status(job_id: str) -> JobSnapshot:
         return manager.get_snapshot(job_id)
@@ -336,6 +377,10 @@ def create_app(
                 "X-Accel-Buffering": "no",
             },
         )
+
+    @app.get("/api/jobs/{job_id}/summary", response_model=WebJobSummary)
+    async def get_job_summary_route(job_id: str) -> WebJobSummary:
+        return await manager.get_job_summary(job_id)
 
     @app.get("/api/jobs/{job_id}/download/{artifact}")
     async def download_job_artifact(job_id: str, artifact: ArtifactKind) -> FileResponse:

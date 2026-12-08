@@ -27,7 +27,7 @@ from rpgmv_id.models import (
 )
 
 DEFAULT_SYSTEM_DICT_PATH = (
-    Path(__file__).resolve().parents[2] / "data" / "system_messages_id.json"
+    Path(__file__).resolve().parent / "data" / "system_messages_id.json"
 )
 
 _MAP_FILE_RE = re.compile(r"^Map\d{3}\.json$")

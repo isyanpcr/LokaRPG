@@ -1,0 +1,968 @@
+(() => {
+  "use strict";
+
+  const TOKEN = typeof window.__LOCAL_TOKEN__ === "string" ? window.__LOCAL_TOKEN__ : "";
+  const DEFAULT_MODELS = {
+    gemini: "gemini-2.5-flash-lite",
+    deepseek: "deepseek-flash",
+    groq: "openai/gpt-oss-20b",
+    openrouter: "google/gemini-2.5-flash-lite",
+    ollama: "qwen3:8b",
+    openai_compat: "gpt-4o-mini",
+  };
+  const MODEL_HINTS = {
+    gemini: "Rekomendasi EN->ID cepat, murah, mendukung JSON schema & prefix cache.",
+    deepseek: "Kualitas naratif EN->ID tinggi untuk dialog RPG panjang.",
+    groq: "Inferensi super cepat dengan throughput tinggi.",
+    openrouter: "Akses fleksibel ke beragam model cloud dari satu kunci.",
+    ollama: "100% offline. Model 7B-8B bagus untuk netral/formal; slang kasual kadang kaku.",
+    openai_compat: "Endpoint kompatibel /v1/chat/completions kustom Anda.",
+  };
+
+  const state = {
+    currentStep: 1,
+    maxStep: 1,
+    scanId: null,
+    jobId: null,
+    jobStatus: null,
+    freeRegister: "santai",
+    mode: "free",
+    persistMode: "session",
+    sseController: null,
+  };
+
+  function persistSessionState() {
+    try {
+      window.sessionStorage.setItem(
+        "rpgmv_id_session",
+        JSON.stringify({ scanId: state.scanId, jobId: state.jobId })
+      );
+    } catch (_err) {
+      // Ignore storage access failures.
+    }
+  }
+
+  function loadSessionState() {
+    try {
+      const raw = window.sessionStorage.getItem("rpgmv_id_session");
+      return raw ? JSON.parse(raw) : null;
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  function clearSessionState() {
+    try {
+      window.sessionStorage.removeItem("rpgmv_id_session");
+    } catch (_err) {
+      // Ignore storage access failures.
+    }
+  }
+
+  function getAiBaseUrl(provider) {
+    if (provider !== "ollama" && provider !== "openai_compat") {
+      return null;
+    }
+    const raw = byId("ai-base-url").value.trim();
+    return raw || null;
+  }
+
+  function resetJobProgressUi() {
+    byId("job-progress").value = 0;
+    byId("live-progress-pct").textContent = "0%";
+    byId("live-status-label").textContent = "Menunggu...";
+    byId("live-current-file").textContent = "-";
+    byId("live-completed").textContent = "0 / 0";
+    byId("live-translated").textContent = "0";
+    byId("live-cache-hits").textContent = "0";
+    byId("live-retries").textContent = "0";
+    byId("live-quarantined").textContent = "0";
+    byId("live-skipped").textContent = "0";
+    byId("status-connection").textContent = "Siap";
+    byId("btn-job-pause").classList.remove("hidden");
+    byId("btn-job-resume").classList.add("hidden");
+    byId("btn-job-cancel").disabled = false;
+  }
+
+  const bc =
+    typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("rpgmv-id-sync") : null;
+
+  const byId = (id) => document.getElementById(id);
+
+  function localizeErrorMessage(message) {
+    const msg = String(message || "");
+    const keyMatch = msg.match(/^Missing API key credentials for provider '([^']+)'/);
+    if (keyMatch) {
+      return `API key untuk provider '${keyMatch[1]}' belum diisi. Simpan API key terlebih dahulu di panel Kredensial.`;
+    }
+    if (msg.includes("does not contain an RPG Maker MV data directory")) {
+      return "Folder game tidak memiliki data RPG Maker MV yang valid (www/data atau data).";
+    }
+    if (msg.includes("Stage 1") && msg.toLowerCase().includes("translategemma")) {
+      return "Model translategemma tidak didukung untuk Stage 1 Auto-Profiler. Gunakan Gemini, DeepSeek, Groq, qwen3, atau gemma4.";
+    }
+    return msg;
+  }
+
+  function showAlert(message, kind = "error") {
+    const box = byId("global-alert");
+    const txt = byId("global-alert-text");
+    txt.textContent = kind === "error" ? localizeErrorMessage(message) : String(message || "");
+    box.classList.remove("hidden", "alert-info");
+    if (kind === "info") {
+      box.classList.add("alert-info");
+    }
+    if (box.getBoundingClientRect().top < 0 && typeof box.scrollIntoView === "function") {
+      const reduced =
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      box.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "nearest" });
+    }
+  }
+
+  function hideAlert() {
+    byId("global-alert").classList.add("hidden");
+  }
+
+  function apiHeaders(extra = {}) {
+    return Object.assign({ "X-Local-Token": TOKEN }, extra);
+  }
+
+  async function apiFetch(url, options = {}) {
+    const opts = Object.assign({}, options);
+    opts.headers = apiHeaders(options.headers || {});
+    const resp = await fetch(url, opts);
+    if (!resp.ok) {
+      let detail = `HTTP ${resp.status}`;
+      try {
+        const body = await resp.json();
+        if (body && typeof body.detail === "string") {
+          detail = body.detail;
+        }
+      } catch (_err) {
+        // Keep status message if response is non-JSON.
+      }
+      throw new Error(detail);
+    }
+    return resp;
+  }
+
+  function goToStep(stepNum) {
+    state.currentStep = stepNum;
+    if (stepNum > state.maxStep) {
+      state.maxStep = stepNum;
+    }
+    for (let i = 1; i <= 5; i += 1) {
+      const sec = byId(`step-${i}`);
+      if (sec) {
+        sec.classList.toggle("hidden", i !== stepNum);
+      }
+    }
+    document.querySelectorAll(".step-pill").forEach((btn) => {
+      const num = Number(btn.dataset.step);
+      btn.setAttribute("aria-pressed", num === stepNum ? "true" : "false");
+      btn.disabled = num > state.maxStep;
+    });
+    if (stepNum === 3 && state.mode === "ai") {
+      refreshEstimate();
+    }
+  }
+
+  function setBusy(btn, busy) {
+    if (btn) {
+      btn.disabled = busy;
+    }
+  }
+
+  function renderScanSummary(summary, options = {}) {
+    const opts = options || {};
+    if (!opts.preserveJob) {
+      if (state.sseController) {
+        state.sseController.abort();
+        state.sseController = null;
+      }
+      state.jobId = null;
+      state.jobStatus = null;
+      state.maxStep = 3;
+      resetJobProgressUi();
+    }
+    state.scanId = summary.scan_id;
+    byId("scan-game-title").textContent = summary.game_title || "Proyek RPG Maker MV";
+    byId("scan-layout-kind").textContent = summary.layout_kind || "data";
+    byId("scan-data-dir").textContent = summary.data_dir || "-";
+    byId("stat-total-units").textContent = String(summary.translatable_units);
+    byId("stat-dialogues").textContent = String(summary.dialogue_blocks);
+    byId("stat-choices").textContent = String(summary.choice_groups);
+    byId("stat-scrolls").textContent = String(summary.scroll_blocks);
+    byId("stat-displaynames").textContent = String(summary.display_names_count);
+    byId("stat-protected").textContent = String(summary.protected_logic_count);
+
+    const plugWrap = byId("scan-plugins-list");
+    plugWrap.replaceChildren();
+    const plugins = Array.isArray(summary.active_plugins) ? summary.active_plugins : [];
+    if (plugins.length === 0) {
+      const empty = document.createElement("span");
+      empty.className = "hint";
+      empty.textContent = "Tidak ada plugin aktif terdeteksi.";
+      plugWrap.appendChild(empty);
+    } else {
+      plugins.forEach((name) => {
+        const chip = document.createElement("span");
+        chip.className = "chip";
+        chip.textContent = name;
+        plugWrap.appendChild(chip);
+      });
+    }
+
+    byId("profile-yaml").value = summary.style_profile_yaml || "";
+    renderCost(summary.estimated_cost);
+    persistSessionState();
+    if (!opts.skipStepChange) {
+      goToStep(2);
+    }
+    if (!opts.silent && bc) {
+      bc.postMessage({ type: "scan", scanId: state.scanId });
+    }
+  }
+
+  function renderCost(est) {
+    if (!est) {
+      return;
+    }
+    const minStr = Number(est.min_usd || 0).toFixed(4);
+    const maxStr = Number(est.max_usd || 0).toFixed(4);
+    byId("ai-cost-range").textContent = `$${minStr} - $${maxStr}`;
+    byId("ai-cost-tokens").textContent = `${est.input_tokens || 0} token input`;
+    byId("ai-cost-note").textContent =
+      est.provider === "ollama"
+        ? "Lokal 100% gratis (tanpa biaya API)"
+        : `Estimasi (${est.tokenizer_backend || "heuristic"})`;
+  }
+
+  async function refreshEstimate() {
+    if (!state.scanId) {
+      return;
+    }
+    const provider = byId("ai-provider").value;
+    const model = byId("ai-model").value.trim() || null;
+    try {
+      const resp = await apiFetch("/api/estimate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scan_id: state.scanId, provider, model }),
+      });
+      renderCost(await resp.json());
+    } catch (err) {
+      showAlert(err.message);
+    }
+  }
+
+  async function refreshCredentials() {
+    const provider = byId("ai-provider").value;
+    const isOllama = provider === "ollama";
+    byId("credential-panel").classList.toggle("hidden", isOllama);
+    byId("base-url-group").classList.toggle(
+      "hidden",
+      provider !== "ollama" && provider !== "openai_compat"
+    );
+    if (isOllama) {
+      return;
+    }
+    try {
+      const resp = await apiFetch("/api/credentials");
+      const all = await resp.json();
+      const st = all[provider];
+      const badge = byId("cred-status-badge");
+      if (st && st.configured) {
+        badge.textContent = `Tersimpan (${st.source})`;
+        badge.classList.remove("badge-muted");
+      } else {
+        badge.textContent = "Belum dikonfigurasi";
+        badge.classList.add("badge-muted");
+      }
+    } catch (_err) {
+      // Ignore transient startup checks before interaction.
+    }
+  }
+
+  function setMode(mode) {
+    state.mode = mode;
+    const isFree = mode === "free";
+    byId("tab-mode-free").setAttribute("aria-pressed", isFree ? "true" : "false");
+    byId("tab-mode-free").setAttribute("aria-selected", isFree ? "true" : "false");
+    byId("tab-mode-ai").setAttribute("aria-pressed", isFree ? "false" : "true");
+    byId("tab-mode-ai").setAttribute("aria-selected", isFree ? "false" : "true");
+    byId("panel-mode-free").classList.toggle("hidden", !isFree);
+    byId("panel-mode-ai").classList.toggle("hidden", isFree);
+  }
+
+  function applyJobSnapshot(snap) {
+    state.jobStatus = snap.status;
+    const total = snap.total_units || 0;
+    const done = snap.completed_units || 0;
+    const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+
+    byId("job-progress").value = pct;
+    byId("live-progress-pct").textContent = `${pct}%`;
+    byId("live-status-label").textContent = `Status: ${snap.status.toUpperCase()}`;
+    byId("live-current-file").textContent = snap.current_file || "-";
+    byId("live-completed").textContent = `${done} / ${total}`;
+    byId("live-translated").textContent = String(snap.translated_units || 0);
+    byId("live-cache-hits").textContent = String(snap.cache_hits || 0);
+    byId("live-retries").textContent = String(snap.retries || 0);
+    byId("live-quarantined").textContent = String(snap.quarantined_units || 0);
+    byId("live-skipped").textContent = String(snap.skipped_units || 0);
+
+    const isPaused = snap.status === "paused";
+    const isTerminal = ["completed", "cancelled", "failed"].includes(snap.status);
+    byId("btn-job-pause").classList.toggle("hidden", isPaused || isTerminal);
+    byId("btn-job-resume").classList.toggle("hidden", !isPaused);
+    byId("btn-job-cancel").disabled = isTerminal;
+
+    if (snap.status === "failed" && snap.error) {
+      showAlert(`Penerjemahan gagal: ${snap.error}`);
+    }
+    if (snap.status === "completed") {
+      state.maxStep = 5;
+      loadJobSummary(snap.job_id);
+    }
+  }
+
+  async function loadJobSummary(jobId) {
+    try {
+      const resp = await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}/summary`);
+      const data = await resp.json();
+      const cov = data.coverage;
+      byId("cov-percent").textContent = `${cov.translated_percent}%`;
+      byId("cov-units").textContent = `${cov.translated_units} / ${cov.total_units}`;
+      byId("cov-qa-flags").textContent = String(cov.qa_flagged_count);
+      byId("cov-quarantined").textContent = String(cov.quarantined_count);
+      byId("cov-mapinfos").textContent = cov.mapinfos_untouched ? "Ya (Utuh)" : "Dimodifikasi";
+      byId("cov-logic").textContent = String(cov.untouched_logic_total);
+
+      const qaBody = byId("tbody-qa-flagged");
+      qaBody.replaceChildren();
+      const flaggedRows = [
+        ...(cov.quarantined_items || []).map((q) => ({
+          file: q.file_name,
+          location: q.location,
+          reason: `Karantina: ${q.reason}`,
+          text: "-",
+        })),
+        ...(data.qa_flagged_items || []).map((f) => ({
+          file: f.file_name,
+          location: f.location,
+          reason: (f.flags || []).join(", "),
+          text: f.translation_id,
+        })),
+      ];
+      if (flaggedRows.length === 0) {
+        const tr = document.createElement("tr");
+        const td = document.createElement("td");
+        td.colSpan = 4;
+        td.textContent = "Tidak ada baris karantina atau peringatan QA.";
+        tr.appendChild(td);
+        qaBody.appendChild(tr);
+      } else {
+        flaggedRows.forEach((row) => {
+          const tr = document.createElement("tr");
+          [row.file, row.location, row.reason, row.text].forEach((val) => {
+            const td = document.createElement("td");
+            td.textContent = val || "-";
+            tr.appendChild(td);
+          });
+          qaBody.appendChild(tr);
+        });
+      }
+
+      const prevBody = byId("tbody-preview");
+      prevBody.replaceChildren();
+      (data.preview_samples || []).forEach((item) => {
+        const tr = document.createElement("tr");
+        const c1 = document.createElement("td");
+        c1.textContent = `${item.speaker} (${item.bucket})`;
+        const c2 = document.createElement("td");
+        c2.textContent = item.source_en;
+        const c3 = document.createElement("td");
+        c3.textContent = item.translation_id;
+        tr.append(c1, c2, c3);
+        prevBody.appendChild(tr);
+      });
+
+      goToStep(5);
+    } catch (err) {
+      showAlert(err.message);
+    }
+  }
+
+  async function connectJobStream(jobId) {
+    if (state.sseController) {
+      state.sseController.abort();
+    }
+    const ctrl = new AbortController();
+    state.sseController = ctrl;
+    byId("status-connection").textContent = "Terhubung SSE";
+
+    const scheduleReconnect = () => {
+      byId("status-connection").textContent = "Menyambung ulang...";
+      setTimeout(() => {
+        const isTerminal = ["completed", "cancelled", "failed"].includes(state.jobStatus);
+        if (!ctrl.signal.aborted && state.jobId === jobId && !isTerminal) {
+          connectJobStream(jobId);
+        }
+      }, 1500);
+    };
+
+    try {
+      const resp = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/events`, {
+        headers: apiHeaders(),
+        signal: ctrl.signal,
+      });
+      if (!resp.ok || !resp.body) {
+        const err = new Error(`Koneksi SSE gagal (HTTP ${resp.status})`);
+        if (resp.status >= 400 && resp.status < 500) {
+          err.fatal = true;
+          err.status = resp.status;
+        }
+        throw err;
+      }
+
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buffer = "";
+      let pendingCR = false;
+
+      const normalizeChunk = (chunkText) => {
+        const combined = (pendingCR ? "\r" : "") + chunkText;
+        pendingCR = combined.endsWith("\r");
+        const clean = pendingCR ? combined.slice(0, -1) : combined;
+        return clean.replace(/\r\n?/g, "\n");
+      };
+
+      const consumeFrames = async (flushEof) => {
+        let sepIdx = buffer.indexOf("\n\n");
+        while (sepIdx !== -1 || (flushEof && buffer.length > 0)) {
+          let frame;
+          if (sepIdx !== -1) {
+            frame = buffer.slice(0, sepIdx);
+            buffer = buffer.slice(sepIdx + 2);
+          } else {
+            frame = buffer;
+            buffer = "";
+          }
+          const dataLines = [];
+          frame.split("\n").forEach((line) => {
+            if (line.startsWith("data:")) {
+              let val = line.slice(5);
+              if (val.startsWith(" ")) {
+                val = val.slice(1);
+              }
+              dataLines.push(val);
+            }
+          });
+          if (dataLines.length > 0) {
+            const snap = JSON.parse(dataLines.join("\n"));
+            applyJobSnapshot(snap);
+            if (["completed", "cancelled", "failed"].includes(snap.status)) {
+              await reader.cancel().catch(() => {});
+              if (state.sseController === ctrl) {
+                state.sseController = null;
+              }
+              byId("status-connection").textContent = "Selesai";
+              return true;
+            }
+          }
+          if (sepIdx === -1) {
+            break;
+          }
+          sepIdx = buffer.indexOf("\n\n");
+        }
+        return false;
+      };
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) {
+          buffer += normalizeChunk(decoder.decode());
+          if (pendingCR) {
+            buffer += "\n";
+            pendingCR = false;
+          }
+          const finished = await consumeFrames(true);
+          const isTerminal = ["completed", "cancelled", "failed"].includes(state.jobStatus);
+          if (!finished && !ctrl.signal.aborted && state.jobId === jobId && !isTerminal) {
+            scheduleReconnect();
+          } else if (state.sseController === ctrl) {
+            state.sseController = null;
+          }
+          return;
+        }
+        buffer += normalizeChunk(decoder.decode(value, { stream: true }));
+        if (await consumeFrames(false)) {
+          return;
+        }
+      }
+    } catch (err) {
+      if (err && err.name === "AbortError") {
+        return;
+      }
+      if (err && err.fatal) {
+        if (state.sseController === ctrl) {
+          state.sseController = null;
+        }
+        if (err.status === 404) {
+          clearSessionState();
+        }
+        byId("status-connection").textContent = "Terputus";
+        showAlert(err.message);
+        return;
+      }
+      scheduleReconnect();
+    }
+  }
+
+  async function startJob(mode) {
+    if (!state.scanId) {
+      showAlert("Lakukan Scan Folder atau ZIP terlebih dahulu.");
+      return;
+    }
+    hideAlert();
+    const body = { scan_id: state.scanId, mode };
+    if (mode === "free") {
+      body.register = state.freeRegister;
+    } else {
+      body.provider = byId("ai-provider").value;
+      body.model = byId("ai-model").value.trim() || null;
+      body.base_url = getAiBaseUrl(body.provider);
+      const yamlText = byId("profile-yaml").value.trim();
+      if (yamlText) {
+        body.profile_yaml = yamlText;
+      }
+    }
+
+    const resp = await apiFetch("/api/jobs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const snap = await resp.json();
+    state.jobId = snap.job_id;
+    state.jobStatus = snap.status;
+    state.maxStep = Math.max(state.maxStep, 4);
+    persistSessionState();
+    applyJobSnapshot(snap);
+    goToStep(4);
+    if (bc) {
+      bc.postMessage({ type: "job", jobId: snap.job_id });
+    }
+    connectJobStream(snap.job_id);
+  }
+
+  async function downloadArtifact(kind) {
+    if (!state.jobId) {
+      return;
+    }
+    try {
+      const resp = await apiFetch(
+        `/api/jobs/${encodeURIComponent(state.jobId)}/download/${encodeURIComponent(kind)}`
+      );
+      const blob = await resp.blob();
+      const fallbackNames = {
+        zip: "patch-id.zip",
+        delta: "patch-delta.json",
+        xlsx: "review.xlsx",
+        report: "coverage_report.json",
+        mtool: "ManualTransFile.json",
+      };
+      const link = document.createElement("a");
+      const url = URL.createObjectURL(blob);
+      link.href = url;
+      link.download = fallbackNames[kind] || "download.bin";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      showAlert(err.message);
+    }
+  }
+
+  document.addEventListener("DOMContentLoaded", () => {
+    refreshCredentials();
+
+    byId("btn-close-alert").addEventListener("click", hideAlert);
+
+    document.querySelectorAll(".step-pill").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const target = Number(btn.dataset.step);
+        if (target <= state.maxStep) {
+          goToStep(target);
+        }
+      });
+    });
+
+    byId("btn-pick-folder").addEventListener("click", async () => {
+      hideAlert();
+      const btn = byId("btn-pick-folder");
+      setBusy(btn, true);
+      try {
+        const pick = await apiFetch("/api/pick-folder", { method: "POST" });
+        const { path } = await pick.json();
+        if (path) {
+          byId("input-project-path").value = path;
+          const scan = await apiFetch("/api/scan", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ project_path: path }),
+          });
+          renderScanSummary(await scan.json());
+        }
+      } catch (err) {
+        showAlert(err.message);
+      } finally {
+        setBusy(btn, false);
+      }
+    });
+
+    byId("btn-scan-path").addEventListener("click", async () => {
+      hideAlert();
+      const pathVal = byId("input-project-path").value.trim();
+      if (!pathVal) {
+        showAlert("Masukkan path folder game terlebih dahulu.");
+        return;
+      }
+      const btn = byId("btn-scan-path");
+      setBusy(btn, true);
+      try {
+        const resp = await apiFetch("/api/scan", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ project_path: pathVal }),
+        });
+        renderScanSummary(await resp.json());
+      } catch (err) {
+        showAlert(err.message);
+      } finally {
+        setBusy(btn, false);
+      }
+    });
+
+    byId("btn-scan-zip").addEventListener("click", async () => {
+      hideAlert();
+      const fileInput = byId("input-zip-file");
+      const file = fileInput.files && fileInput.files[0];
+      if (!file) {
+        showAlert("Pilih file data.zip terlebih dahulu.");
+        return;
+      }
+      const btn = byId("btn-scan-zip");
+      setBusy(btn, true);
+      try {
+        const form = new FormData();
+        form.append("file", file);
+        const resp = await apiFetch("/api/scan", { method: "POST", body: form });
+        renderScanSummary(await resp.json());
+      } catch (err) {
+        showAlert(err.message);
+      } finally {
+        setBusy(btn, false);
+      }
+    });
+
+    byId("btn-to-step-3").addEventListener("click", () => goToStep(3));
+    byId("tab-mode-free").addEventListener("click", () => setMode("free"));
+    byId("tab-mode-ai").addEventListener("click", () => {
+      setMode("ai");
+      refreshCredentials();
+      refreshEstimate();
+    });
+
+    document.querySelectorAll(".free-register-pill").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.freeRegister = btn.dataset.register || "santai";
+        document.querySelectorAll(".free-register-pill").forEach((p) => {
+          p.setAttribute("aria-pressed", p === btn ? "true" : "false");
+        });
+      });
+    });
+
+    document.querySelectorAll(".persist-pill").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.persistMode = btn.dataset.persist || "session";
+        document.querySelectorAll(".persist-pill").forEach((p) => {
+          p.setAttribute("aria-pressed", p === btn ? "true" : "false");
+        });
+      });
+    });
+
+    byId("ai-provider").addEventListener("change", () => {
+      const prov = byId("ai-provider").value;
+      byId("ai-model").value = DEFAULT_MODELS[prov] || "";
+      byId("ai-model-hint").textContent = MODEL_HINTS[prov] || "";
+      refreshCredentials();
+      refreshEstimate();
+    });
+
+    byId("ai-model").addEventListener("change", refreshEstimate);
+
+    byId("btn-save-cred").addEventListener("click", async () => {
+      hideAlert();
+      const provider = byId("ai-provider").value;
+      const key = byId("ai-api-key").value.trim();
+      if (!key) {
+        showAlert("API key tidak boleh kosong.");
+        return;
+      }
+      try {
+        await apiFetch("/api/credentials", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ provider, api_key: key, persist: state.persistMode }),
+        });
+        byId("ai-api-key").value = "";
+        await refreshCredentials();
+        showAlert("API key tersimpan aman.", "info");
+      } catch (err) {
+        showAlert(err.message);
+      }
+    });
+
+    byId("btn-delete-cred").addEventListener("click", async () => {
+      hideAlert();
+      const provider = byId("ai-provider").value;
+      try {
+        await apiFetch(`/api/credentials/${encodeURIComponent(provider)}`, {
+          method: "DELETE",
+        });
+        await refreshCredentials();
+        showAlert("Kredensial dihapus.", "info");
+      } catch (err) {
+        showAlert(err.message);
+      }
+    });
+
+    byId("btn-run-profiler").addEventListener("click", async () => {
+      if (!state.scanId) {
+        return;
+      }
+      hideAlert();
+      const btn = byId("btn-run-profiler");
+      setBusy(btn, true);
+      try {
+        const prov = byId("ai-provider").value;
+        const resp = await apiFetch("/api/profile", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            scan_id: state.scanId,
+            provider: prov,
+            model: byId("ai-model").value.trim() || null,
+            base_url: getAiBaseUrl(prov),
+          }),
+        });
+        const data = await resp.json();
+        byId("profile-yaml").value = data.profile_yaml || "";
+        showAlert("Auto-Profiler selesai. Silakan periksa Pronoun Matrix di bawah.", "info");
+      } catch (err) {
+        showAlert(err.message);
+      } finally {
+        setBusy(btn, false);
+      }
+    });
+
+    byId("btn-start-free").addEventListener("click", async () => {
+      const btn = byId("btn-start-free");
+      setBusy(btn, true);
+      try {
+        await startJob("free");
+      } catch (err) {
+        showAlert(err.message);
+      } finally {
+        setBusy(btn, false);
+      }
+    });
+
+    byId("btn-start-ai").addEventListener("click", async () => {
+      const btn = byId("btn-start-ai");
+      setBusy(btn, true);
+      try {
+        await startJob("ai");
+      } catch (err) {
+        showAlert(err.message);
+      } finally {
+        setBusy(btn, false);
+      }
+    });
+
+    byId("btn-job-pause").addEventListener("click", async () => {
+      if (!state.jobId) {
+        return;
+      }
+      try {
+        await apiFetch(`/api/jobs/${encodeURIComponent(state.jobId)}/pause`, { method: "POST" });
+      } catch (err) {
+        showAlert(err.message);
+      }
+    });
+
+    byId("btn-job-resume").addEventListener("click", async () => {
+      if (!state.jobId) {
+        return;
+      }
+      try {
+        await apiFetch(`/api/jobs/${encodeURIComponent(state.jobId)}/resume`, { method: "POST" });
+      } catch (err) {
+        showAlert(err.message);
+      }
+    });
+
+    byId("btn-job-cancel").addEventListener("click", async () => {
+      if (!state.jobId) {
+        return;
+      }
+      try {
+        await apiFetch(`/api/jobs/${encodeURIComponent(state.jobId)}/cancel`, { method: "POST" });
+      } catch (err) {
+        showAlert(err.message);
+      }
+    });
+
+    document.querySelectorAll(".btn-download").forEach((btn) => {
+      btn.addEventListener("click", () => downloadArtifact(btn.dataset.artifact));
+    });
+
+    byId("btn-import-xlsx").addEventListener("click", async () => {
+      if (!state.jobId) {
+        return;
+      }
+      hideAlert();
+      const input = byId("input-import-xlsx");
+      const file = input.files && input.files[0];
+      if (!file) {
+        showAlert("Pilih file review.xlsx yang sudah disunting terlebih dahulu.");
+        return;
+      }
+      const btn = byId("btn-import-xlsx");
+      setBusy(btn, true);
+      try {
+        const form = new FormData();
+        form.append("file", file);
+        const resp = await apiFetch(
+          `/api/jobs/${encodeURIComponent(state.jobId)}/import-xlsx`,
+          { method: "POST", body: form }
+        );
+        const data = await resp.json();
+        await loadJobSummary(state.jobId);
+        if (data.imported_rows > 0) {
+          showAlert(
+            `Berhasil memperbarui ${data.imported_rows} baris suntingan manusia. Silakan unduh ulang patch.`,
+            "info"
+          );
+        } else {
+          showAlert(
+            "Tidak ada baris valid yang diimpor. Periksa isi kolom translation_id dan keutuhan kode escape MV."
+          );
+        }
+      } catch (err) {
+        showAlert(err.message);
+      } finally {
+        setBusy(btn, false);
+      }
+    });
+
+    async function attachJob(jobId) {
+      const resp = await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}`);
+      const snap = await resp.json();
+      state.jobId = snap.job_id;
+      state.scanId = snap.scan_id;
+      state.jobStatus = snap.status;
+      state.maxStep = snap.status === "completed" ? 5 : Math.max(state.maxStep, 4);
+      persistSessionState();
+      try {
+        const scanResp = await apiFetch(`/api/scans/${encodeURIComponent(snap.scan_id)}`);
+        renderScanSummary(await scanResp.json(), {
+          preserveJob: true,
+          skipStepChange: true,
+          silent: true,
+        });
+      } catch (_err) {
+        // Scan summary may not exist across process boundaries; job UI still renders cleanly.
+      }
+      applyJobSnapshot(snap);
+      goToStep(snap.status === "completed" ? 5 : 4);
+      if (["completed", "cancelled", "failed"].includes(snap.status)) {
+        byId("status-connection").textContent = "Selesai";
+      } else {
+        connectJobStream(snap.job_id);
+      }
+    }
+
+    async function restoreSession() {
+      const saved = loadSessionState();
+      if (saved && saved.jobId) {
+        try {
+          await attachJob(saved.jobId);
+          return;
+        } catch (_err) {
+          clearSessionState();
+        }
+      } else if (saved && saved.scanId) {
+        try {
+          const scanResp = await apiFetch(`/api/scans/${encodeURIComponent(saved.scanId)}`);
+          renderScanSummary(await scanResp.json(), { silent: true });
+          return;
+        } catch (_err) {
+          clearSessionState();
+        }
+      }
+      try {
+        const jobsResp = await apiFetch("/api/jobs");
+        const jobs = await jobsResp.json();
+        const active = jobs.find((j) => ["queued", "running", "paused"].includes(j.status));
+        if (active) {
+          await attachJob(active.job_id);
+        }
+      } catch (_err) {
+        // Fresh server session with no active jobs.
+      }
+    }
+
+    if (bc) {
+      bc.addEventListener("message", async (evt) => {
+        const msg = evt.data;
+        if (!msg) {
+          return;
+        }
+        if (msg.type === "ping") {
+          if (state.scanId || state.jobId) {
+            bc.postMessage({ type: "sync", scanId: state.scanId, jobId: state.jobId });
+          }
+          return;
+        }
+        if ((msg.type === "job" || msg.type === "sync") && msg.jobId && msg.jobId !== state.jobId) {
+          try {
+            await attachJob(msg.jobId);
+          } catch (_err) {
+            // Ignore stale cross-tab job references.
+          }
+          return;
+        }
+        if (
+          (msg.type === "scan" || msg.type === "sync") &&
+          msg.scanId &&
+          msg.scanId !== state.scanId &&
+          !state.jobId
+        ) {
+          try {
+            const scanResp = await apiFetch(`/api/scans/${encodeURIComponent(msg.scanId)}`);
+            renderScanSummary(await scanResp.json(), { silent: true });
+          } catch (_err) {
+            // Ignore stale scan references.
+          }
+        }
+      });
+      bc.postMessage({ type: "ping" });
+    }
+    restoreSession();
+  });
+})();

@@ -806,6 +806,7 @@ class AITranslator:
         )
 
         if len(sub_prepared) > 1:
+            stats["retries"] = stats.get("retries", 0) + 1
             # Reset sliding-window context cleanly and binary-split remaining failed subset.
             failed_preps = [entry[0] for entry in failed_entries]
             if len(failed_preps) == 1:
@@ -852,6 +853,7 @@ class AITranslator:
             singleton_attempt < self.max_singleton_retries
             and self._client.circuit_breaker.state != "open"
         ):
+            stats["retries"] = stats.get("retries", 0) + 1
             await self._execute_subbatch(
                 [prep],
                 fmt=retry_fmt,
@@ -882,6 +884,7 @@ class AITranslator:
         stats: dict[str, int] = {
             "cache_hits": 0,
             "api_calls": 0,
+            "retries": 0,
             "quarantined": 0,
             "refused": 0,
         }

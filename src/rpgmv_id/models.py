@@ -820,10 +820,13 @@ class WebScanSummary(BaseModel):
     game_title: str
     project_root: str
     data_dir: str
+    layout_kind: str = ""
     translatable_units: int
     dialogue_blocks: int
     choice_groups: int
     scroll_blocks: int
+    display_names_count: int = 0
+    protected_logic_count: int = 0
     untouched_logic_total: int
     active_plugins: tuple[str, ...] = ()
     provider: AIProviderKind
@@ -854,7 +857,47 @@ class JobSnapshot(BaseModel):
     quarantined_units: int = 0
     skipped_units: int = 0
     qa_flagged_units: int = 0
+    cache_hits: int = 0
+    retries: int = 0
     current_file: str = ""
     artifacts_ready: bool = False
     artifacts_dirty: bool = False
     error: str | None = None
+
+
+class WebQAFlaggedItem(BaseModel):
+    """Single QA-flagged translation row returned for UI inspection."""
+
+    model_config = ConfigDict(frozen=True)
+
+    unit_id: str
+    file_name: str = ""
+    location: str = ""
+    flags: tuple[str, ...] = ()
+    source_en: str = ""
+    translation_id: str = ""
+
+
+class WebPreviewSample(BaseModel):
+    """Sample EN -> ID row returned for quick review inside the Web UI."""
+
+    model_config = ConfigDict(frozen=True)
+
+    unit_id: str
+    file_name: str = ""
+    speaker: str = "NARRATOR"
+    bucket: str = "DIALOGUE"
+    source_en: str = ""
+    translation_id: str = ""
+    flags: tuple[str, ...] = ()
+
+
+class WebJobSummary(BaseModel):
+    """Coverage report, QA/quarantine rows, and EN->ID sample preview for UI display."""
+
+    model_config = ConfigDict(frozen=True)
+
+    job_id: str
+    coverage: CoverageReport
+    qa_flagged_items: tuple[WebQAFlaggedItem, ...] = ()
+    preview_samples: tuple[WebPreviewSample, ...] = ()

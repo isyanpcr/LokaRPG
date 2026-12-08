@@ -446,8 +446,9 @@ def test_free_google_integrates_with_translation_cache_and_human_edit(tmp_path: 
 
 
 def test_short_phrases_json_has_no_unreachable_trailing_ellipsis() -> None:
-    dict_path = Path(__file__).resolve().parents[1] / "data" / "short_phrases_id.json"
-    data = json.loads(dict_path.read_text(encoding="utf-8"))
+    from rpgmv_id.translators.free_google import DEFAULT_SHORT_PHRASES_PATH
+
+    data = json.loads(DEFAULT_SHORT_PHRASES_PATH.read_text(encoding="utf-8"))
     assert not any(key.endswith("...") for key in data["shared"])
 
     calls = 0

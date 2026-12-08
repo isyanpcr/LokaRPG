@@ -8,6 +8,7 @@ import os
 import tempfile
 import uuid
 from collections.abc import AsyncIterator
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -37,6 +38,9 @@ from rpgmv_id.models import (
     TranslationItem,
     UnitProgressRecord,
     WebJobStatus,
+    WebJobSummary,
+    WebPreviewSample,
+    WebQAFlaggedItem,
     WebScanSummary,
 )
 from rpgmv_id.parser import extract_project
@@ -89,10 +93,12 @@ class _WorkspaceEntry:
     project_root: Path
     profile: ProjectProfile
     parsed: ParsedProject
+    items: tuple[TranslationItem, ...]
     work_dir: Path
     db_path: Path
     style_profile_path: Path
     temp_dir: tempfile.TemporaryDirectory[str] | None = None
+    summary: WebScanSummary | None = None
 
 
 @dataclass
@@ -111,6 +117,7 @@ class _ManagedJob:
     subscribers: set[asyncio.Queue[tuple[str, str]]] = field(default_factory=set)
     artifact_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     artifact_paths: dict[str, Path] = field(default_factory=dict)
+    summary: WebJobSummary | None = None
     task: asyncio.Task[None] | None = None
 
 
@@ -258,31 +265,74 @@ class JobManager:
             existing_yaml = await asyncio.to_thread(style_path.read_text, encoding="utf-8")
 
         scan_id = f"scan-{uuid.uuid4().hex[:12]}"
+        layout_kind = profile.data_dir.relative_to(profile.project_root).as_posix()
+        protected_count = sum(1 for u in parsed.units if u.protected_logic) + len(
+            parsed.logic_scan.occurrences
+        )
         self._workspaces[scan_id] = _WorkspaceEntry(
             scan_id=scan_id,
             project_root=profile.project_root,
             profile=profile,
             parsed=parsed,
+            items=tuple(items),
             work_dir=work_dir,
             db_path=work_dir / "cache.db",
             style_profile_path=style_path,
             temp_dir=temp_dir,
         )
-        return WebScanSummary(
+        summary = WebScanSummary(
             scan_id=scan_id,
             game_title=profile.game_title,
             project_root=str(profile.project_root),
             data_dir=str(profile.data_dir),
+            layout_kind=layout_kind,
             translatable_units=len(items),
             dialogue_blocks=len(parsed.dialogue_blocks),
             choice_groups=len(parsed.choice_groups),
             scroll_blocks=len(parsed.scroll_blocks),
+            display_names_count=len(parsed.display_names),
+            protected_logic_count=protected_count,
             untouched_logic_total=parsed.logic_scan.untouched_english_like_total,
             active_plugins=profile.plugins.active_plugins,
             provider=provider,
             model_id=resolved_model,
             estimated_cost=cost,
             style_profile_yaml=existing_yaml,
+        )
+        self._workspaces[scan_id].summary = summary
+        return summary
+
+    async def get_scan_summary(self, scan_id: str) -> WebScanSummary:
+        """Return a registered WebScanSummary, refreshing any saved style profile YAML."""
+        ws = self._get_workspace(scan_id)
+        assert ws.summary is not None
+        latest_yaml = ws.summary.style_profile_yaml
+        if ws.style_profile_path.is_file():
+            latest_yaml = await asyncio.to_thread(
+                ws.style_profile_path.read_text,
+                encoding="utf-8",
+            )
+        return ws.summary.model_copy(update={"style_profile_yaml": latest_yaml})
+
+    def list_jobs(self) -> list[JobSnapshot]:
+        """Return snapshots ordered from most recently created to oldest."""
+        return [job.snapshot for job in reversed(list(self._jobs.values()))]
+
+    async def estimate_cost(
+        self,
+        *,
+        scan_id: str,
+        provider: AIProviderKind = "gemini",
+        model_id: str | None = None,
+    ) -> CostEstimate:
+        """Re-compute AI cost estimate cleanly for any selected provider/model preset."""
+        ws = self._get_workspace(scan_id)
+        resolved_model = model_id or DEFAULT_MODEL_BY_PROVIDER[provider]
+        return await asyncio.to_thread(
+            estimate_translation_cost,
+            ws.items,
+            provider=provider,
+            model_id=resolved_model,
         )
 
     def _build_ai_config(
@@ -292,9 +342,13 @@ class JobManager:
         base_url: str | None,
     ) -> AIProviderConfig:
         resolved_model = model_id or DEFAULT_MODEL_BY_PROVIDER[provider]
-        clean_base_url = base_url.strip() or None if base_url is not None else None
+        clean_base_url = (
+            (base_url.strip() or None)
+            if base_url is not None and provider in ("ollama", "openai_compat")
+            else None
+        )
         api_key = self.credential_store.get_key(provider)
-        if provider != "ollama" and clean_base_url is None and api_key is None:
+        if provider not in ("ollama", "openai_compat") and api_key is None:
             raise ValueError(f"Missing API key credentials for provider '{provider}'")
         return AIProviderConfig(
             provider=provider,
@@ -468,6 +522,49 @@ class JobManager:
             "mtool": mtool_path,
             "report": report_path,
         }
+        units_by_id = {u.unit_id: u for u in ws.parsed.units}
+        qa_items: list[WebQAFlaggedItem] = []
+        for uid, flags in qa_report.unit_flags.items():
+            unit = units_by_id.get(uid)
+            if unit is None:
+                continue
+            qa_items.append(
+                WebQAFlaggedItem(
+                    unit_id=uid,
+                    file_name=unit.file_name,
+                    location=unit.location,
+                    flags=flags,
+                    source_en=unit.source_text,
+                    translation_id=raw_translations.get(uid, ""),
+                )
+            )
+            if len(qa_items) >= 100:
+                break
+
+        previews: list[WebPreviewSample] = []
+        for unit in ws.parsed.units:
+            if unit.protected_logic or unit.unsupported or unit.unit_id not in raw_translations:
+                continue
+            previews.append(
+                WebPreviewSample(
+                    unit_id=unit.unit_id,
+                    file_name=unit.file_name,
+                    speaker=unit.speaker,
+                    bucket=unit.bucket,
+                    source_en=unit.source_text,
+                    translation_id=raw_translations[unit.unit_id],
+                    flags=qa_report.unit_flags.get(unit.unit_id, ()),
+                )
+            )
+            if len(previews) >= 25:
+                break
+
+        job.summary = WebJobSummary(
+            job_id=job.snapshot.job_id,
+            coverage=cov,
+            qa_flagged_items=tuple(qa_items),
+            preview_samples=tuple(previews),
+        )
         job.snapshot = job.snapshot.model_copy(
             update={
                 "qa_flagged_units": qa_report.total_flagged,
@@ -588,6 +685,8 @@ class JobManager:
             translated = 0
             quarantined = 0
             skipped = 0
+            cache_hits = 0
+            retries = 0
 
             async with translator_ctx as backend:
                 for chunk in chunks:
@@ -597,6 +696,12 @@ class JobManager:
                         return
 
                     chunk_res = await backend.translate_batch(chunk)
+                    cache_hits += chunk_res.stats.get("cache_hits", 0)
+                    retries += (
+                        chunk_res.stats.get("fallback_tier2", 0)
+                        + chunk_res.stats.get("fallback_tier3", 0)
+                        + chunk_res.stats.get("retries", 0)
+                    )
                     updates: list[UnitProgressRecord] = []
                     item_map = {it.unit_id: it for it in chunk}
 
@@ -637,6 +742,8 @@ class JobManager:
                         translated_units=translated,
                         quarantined_units=quarantined,
                         skipped_units=skipped,
+                        cache_hits=cache_hits,
+                        retries=retries,
                         current_file=chunk[-1].file_name,
                     )
 
@@ -660,10 +767,10 @@ class JobManager:
                 self._update_snapshot(job, status="cancelled")
                 return
 
-            await asyncio.to_thread(cache.update_job_status, job_id, "completed")
             async with job.artifact_lock:
                 await asyncio.to_thread(self._build_artifacts_sync, job)
             final_status: WebJobStatus = "cancelled" if job.cancel_event.is_set() else "completed"
+            await asyncio.to_thread(cache.update_job_status, job_id, final_status)
             self._update_snapshot(job, status=final_status)
         except asyncio.CancelledError:
             if cache is not None and created_in_db:
@@ -757,16 +864,20 @@ class JobManager:
             finally:
                 tmp_path.unlink(missing_ok=True)
 
-        async with job.artifact_lock:
+        affected_jobs = [
+            target
+            for target in self._jobs.values()
+            if target is job
+            or (target.workspace.db_path == ws.db_path and target.snapshot.artifacts_ready)
+        ]
+        affected_jobs.sort(key=lambda item: item.snapshot.job_id)
+
+        async with AsyncExitStack() as stack:
+            for target_job in affected_jobs:
+                await stack.enter_async_context(target_job.artifact_lock)
             imported = await asyncio.to_thread(_import_sync)
-            self._update_snapshot(job, artifacts_dirty=True)
-            for other in self._jobs.values():
-                if (
-                    other.snapshot.job_id != job_id
-                    and other.workspace.db_path == ws.db_path
-                    and other.snapshot.artifacts_ready
-                ):
-                    self._update_snapshot(other, artifacts_dirty=True)
+            for target_job in affected_jobs:
+                self._update_snapshot(target_job, artifacts_dirty=True)
             return imported
 
     async def get_artifact_path(
@@ -793,6 +904,24 @@ class JobManager:
 
         filename, media_type = _ARTIFACT_META[artifact]
         return job.artifact_paths[artifact], filename, media_type
+
+    async def get_job_summary(self, job_id: str) -> WebJobSummary:
+        """Return structured coverage report, QA flags, and EN->ID sample preview rows."""
+        job = self._get_job(job_id)
+        if job.snapshot.status in _ACTIVE_STATUSES or job.snapshot.status == "failed":
+            raise JobConflictError(
+                f"Summary unavailable while job is in status {job.snapshot.status!r}"
+            )
+        async with job.artifact_lock:
+            if (
+                job.summary is None
+                or not job.snapshot.artifacts_ready
+                or job.snapshot.artifacts_dirty
+            ):
+                await asyncio.to_thread(self._build_artifacts_sync, job)
+                self._broadcast(job, "snapshot", job.snapshot)
+            assert job.summary is not None
+            return job.summary
 
     async def shutdown(self) -> None:
         """Cooperatively cancel background tasks and remove temporary zip workspaces."""

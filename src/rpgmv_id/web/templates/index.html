@@ -1,0 +1,371 @@
+<!doctype html>
+<html lang="id">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>RPGMV-ID Translator</title>
+    <link rel="stylesheet" href="/static/styles.css" />
+    <script nonce="__CSP_NONCE__">window.__LOCAL_TOKEN__ = __LOCAL_TOKEN_JSON__;</script>
+    <script defer src="/static/app.js"></script>
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="container topbar-inner">
+        <div class="brand">
+          <svg class="icon-brand" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path d="M5 8l6 6" />
+            <path d="M4 14l6-6 2-3" />
+            <path d="M2 5h12" />
+            <path d="M7 2h1" />
+            <path d="M22 22l-5-10-5 10" />
+            <path d="M14 18h6" />
+          </svg>
+          <div>
+            <h1>RPGMV-ID Translator</h1>
+            <p class="subtitle">Lokalisasi RPG Maker MV (EN &rarr; ID)</p>
+          </div>
+        </div>
+        <div class="topbar-meta">
+          <span class="badge" id="status-connection">Localhost 127.0.0.1</span>
+          <span class="badge badge-muted">v0.1.0</span>
+        </div>
+      </div>
+    </header>
+
+    <nav class="container stepper" aria-label="Tahapan kerja">
+      <button type="button" class="step-pill" data-step="1" aria-pressed="true">1. Folder Game</button>
+      <button type="button" class="step-pill" data-step="2" aria-pressed="false" disabled>2. Ringkasan Scan</button>
+      <button type="button" class="step-pill" data-step="3" aria-pressed="false" disabled>3. Pilih Mode</button>
+      <button type="button" class="step-pill" data-step="4" aria-pressed="false" disabled>4. Proses Live</button>
+      <button type="button" class="step-pill" data-step="5" aria-pressed="false" disabled>5. Hasil &amp; QA</button>
+    </nav>
+
+    <main class="container main-stack">
+      <div id="global-alert" class="alert hidden" role="alert">
+        <span id="global-alert-text"></span>
+        <button id="btn-close-alert" type="button" class="btn-icon" aria-label="Tutup pesan">&times;</button>
+      </div>
+
+      <section id="step-1" class="card">
+        <div class="card-header">
+          <span class="step-tag">Langkah 1 dari 5</span>
+          <h2>Pilih Folder Game RPG Maker MV</h2>
+          <p class="card-desc">Arahkan ke folder instalasi game (berisi <code>www/data/</code> atau <code>data/</code>), atau unggah arsip <code>data.zip</code>.</p>
+        </div>
+
+        <div class="source-grid">
+          <div class="panel">
+            <h3>Folder Game Lokal</h3>
+            <p class="hint">Aman: folder game asli tidak akan ditimpa. Hasil ekspor dikemas ke <code>patch-id.zip</code>.</p>
+            <div class="action-row">
+              <button id="btn-pick-folder" type="button" class="btn btn-primary">
+                <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+                </svg>
+                Pilih Folder Game
+              </button>
+            </div>
+            <label class="field-label" for="input-project-path">Atau tempel path folder manual</label>
+            <div class="input-group">
+              <input id="input-project-path" type="text" placeholder="Contoh: D:\Games\SilverbrookMV" autocomplete="off" />
+              <button id="btn-scan-path" type="button" class="btn btn-secondary">Scan Folder</button>
+            </div>
+          </div>
+
+          <div class="panel">
+            <h3>Unggah Arsip <code>data.zip</code></h3>
+            <p class="hint">Alternatif jika folder browser tidak tersedia. Mendukung struktur <code>www/data/</code>, <code>data/</code>, maupun file JSON datar (maks 100 MB).</p>
+            <div class="input-group">
+              <input id="input-zip-file" type="file" accept=".zip" aria-label="Pilih file data.zip" />
+              <button id="btn-scan-zip" type="button" class="btn btn-secondary">Scan ZIP</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="step-2" class="card hidden">
+        <div class="card-header">
+          <span class="step-tag">Langkah 2 dari 5</span>
+          <h2 id="scan-game-title">Ringkasan Scan Proyek</h2>
+          <p class="card-desc">Struktur terdeteksi: <code id="scan-layout-kind">-</code> &middot; Direktori: <code id="scan-data-dir">-</code></p>
+        </div>
+
+        <div class="stats-grid">
+          <div class="stat-box">
+            <span class="stat-label">Total Unit Terjemah</span>
+            <strong class="stat-value" id="stat-total-units">0</strong>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Dialog (101/401)</span>
+            <strong class="stat-value" id="stat-dialogues">0</strong>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Pilihan (102/402)</span>
+            <strong class="stat-value" id="stat-choices">0</strong>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Teks Gulir (105/405)</span>
+            <strong class="stat-value" id="stat-scrolls">0</strong>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Nama Map (displayName)</span>
+            <strong class="stat-value" id="stat-displaynames">0</strong>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Logika Dilindungi</span>
+            <strong class="stat-value" id="stat-protected">0</strong>
+          </div>
+        </div>
+
+        <div class="plugin-row">
+          <span class="field-label">Plugin Aktif Terdeteksi:</span>
+          <div id="scan-plugins-list" class="chip-list"></div>
+        </div>
+
+        <div class="notice-box">
+          <strong>Catatan Privasi &amp; Keamanan:</strong>
+          <p>
+            String skrip/kondisi berisiko (<code>355/655</code>, cabang bersyarat <code>111</code>, dan catatan note) dilindungi otomatis agar event game tidak rusak. Teks dialog hanya dikirim ke layanan terjemahan yang Anda pilih, atau diproses 100% lokal bila menggunakan <strong>Ollama Lokal</strong>.
+          </p>
+        </div>
+
+        <div class="footer-actions">
+          <button id="btn-to-step-3" type="button" class="btn btn-primary">Lanjut Pilih Mode Terjemahan</button>
+        </div>
+      </section>
+
+      <section id="step-3" class="card hidden">
+        <div class="card-header">
+          <span class="step-tag">Langkah 3 dari 5</span>
+          <h2>Pilih Mode Terjemahan</h2>
+          <p class="card-desc">Gunakan terjemahan draf gratis untuk uji cepat, atau Mode AI Cerdas untuk gaya bahasa natural, glosarium, dan Pronoun Matrix.</p>
+        </div>
+
+        <div class="mode-switcher" role="tablist" aria-label="Pilihan Mode Terjemahan">
+          <button id="tab-mode-free" type="button" class="mode-tab" role="tab" aria-pressed="true" aria-selected="true">
+            <span class="mode-title">Mode Gratis Instan</span>
+            <span class="mode-sub">Kualitas Draf &mdash; Tanpa API Key</span>
+          </button>
+          <button id="tab-mode-ai" type="button" class="mode-tab" role="tab" aria-pressed="false" aria-selected="false">
+            <span class="mode-title">Mode AI Cerdas</span>
+            <span class="mode-sub">API Sendiri / Ollama Lokal &mdash; Kualitas Terbaik</span>
+          </button>
+        </div>
+
+        <div id="panel-mode-free" class="mode-panel">
+          <p class="hint">Memakai Google Translate publik + kamus frasa pendek RPG + aturan post-edit deterministik EN &rarr; ID.</p>
+          <span class="field-label">Gaya Bahasa Bawaan (Register):</span>
+          <div class="pill-group" role="group" aria-label="Pilih Register Mode Gratis">
+            <button type="button" class="choice-pill free-register-pill" data-register="santai" aria-pressed="true">Santai (Aku/Kamu)</button>
+            <button type="button" class="choice-pill free-register-pill" data-register="netral" aria-pressed="false">Netral</button>
+            <button type="button" class="choice-pill free-register-pill" data-register="formal" aria-pressed="false">Formal (Saya/Anda)</button>
+          </div>
+          <div class="footer-actions">
+            <button id="btn-start-free" type="button" class="btn btn-primary">Mulai Terjemahkan (Mode Gratis)</button>
+          </div>
+        </div>
+
+        <div id="panel-mode-ai" class="mode-panel hidden">
+          <div class="form-grid">
+            <div class="form-field">
+              <label class="field-label" for="ai-provider">Penyedia AI</label>
+              <select id="ai-provider">
+                <option value="gemini">Google Gemini (gemini-2.5-flash-lite)</option>
+                <option value="deepseek">DeepSeek (deepseek-flash)</option>
+                <option value="groq">Groq (openai/gpt-oss-20b)</option>
+                <option value="openrouter">OpenRouter (google/gemini-2.5-flash-lite)</option>
+                <option value="ollama">Ollama Lokal (qwen3:8b &mdash; 100% Offline)</option>
+                <option value="openai_compat">OpenAI-Compatible Endpoint</option>
+              </select>
+            </div>
+            <div class="form-field">
+              <label class="field-label" for="ai-model">Model ID</label>
+              <input id="ai-model" type="text" value="gemini-2.5-flash-lite" autocomplete="off" />
+              <small id="ai-model-hint" class="field-hint">Rekomendasi EN&rarr;ID cepat &amp; hemat token.</small>
+            </div>
+          </div>
+
+          <div id="base-url-group" class="form-field hidden">
+            <label class="field-label" for="ai-base-url">Base URL (opsional)</label>
+            <input id="ai-base-url" type="text" placeholder="Contoh: http://localhost:11434" autocomplete="off" />
+          </div>
+
+          <div id="credential-panel" class="subpanel">
+            <div class="subpanel-head">
+              <strong>Kredensial API Key</strong>
+              <span id="cred-status-badge" class="badge badge-muted">Belum dikonfigurasi</span>
+            </div>
+            <div class="input-group">
+              <input id="ai-api-key" type="password" placeholder="Tempel API Key di sini (tidak pernah disimpan di SQLite)" autocomplete="off" />
+              <button id="btn-save-cred" type="button" class="btn btn-secondary">Simpan Key</button>
+              <button id="btn-delete-cred" type="button" class="btn btn-danger">Hapus Key</button>
+            </div>
+            <div class="pill-group compact" role="group" aria-label="Mode penyimpanan kredensial">
+              <button type="button" class="choice-pill persist-pill" data-persist="session" aria-pressed="true">Hanya sesi ini</button>
+              <button type="button" class="choice-pill persist-pill" data-persist="keyring" aria-pressed="false">Simpan di Credential Manager OS</button>
+            </div>
+          </div>
+
+          <div class="cost-box">
+            <div>
+              <span class="stat-label">Estimasi Biaya (Min &ndash; Max USD)</span>
+              <strong id="ai-cost-range" class="cost-value">$0.0000 &ndash; $0.0000</strong>
+            </div>
+            <div class="cost-meta">
+              <span id="ai-cost-tokens">0 token input</span>
+              <small id="ai-cost-note"></small>
+            </div>
+          </div>
+
+          <div class="subpanel">
+            <div class="subpanel-head">
+              <strong>Stage 1: Auto-Profiler &amp; Pronoun Matrix</strong>
+              <button id="btn-run-profiler" type="button" class="btn btn-secondary">Jalankan Auto-Profiler</button>
+            </div>
+            <label class="field-label" for="profile-yaml">Pratinjau &amp; Sunting <code>style_profile.yaml</code> (Pronoun Matrix &amp; Glosarium)</label>
+            <textarea id="profile-yaml" rows="8" placeholder="Jalankan Auto-Profiler atau tempel YAML style_profile jika ingin menyesuaikan panggilan tokoh (aku/kamu/Anda) dan glosarium..."></textarea>
+          </div>
+
+          <div class="footer-actions">
+            <button id="btn-start-ai" type="button" class="btn btn-primary">Setujui &amp; Mulai Terjemahkan (Mode AI)</button>
+          </div>
+        </div>
+      </section>
+
+      <section id="step-4" class="card hidden">
+        <div class="card-header">
+          <span class="step-tag">Langkah 4 dari 5</span>
+          <h2>Proses Penerjemahan Live</h2>
+          <p class="card-desc">Job berjalan di latar belakang &mdash; aman menyegarkan halaman atau membuka tab baru.</p>
+        </div>
+
+        <div class="progress-wrap">
+          <div class="progress-meta">
+            <strong id="live-status-label">Menunggu...</strong>
+            <span id="live-progress-pct">0%</span>
+          </div>
+          <progress id="job-progress" max="100" value="0" aria-label="Kemajuan terjemahan"></progress>
+          <p class="hint">File aktif: <code id="live-current-file">-</code></p>
+        </div>
+
+        <div class="stats-grid">
+          <div class="stat-box">
+            <span class="stat-label">Unit Selesai</span>
+            <strong class="stat-value" id="live-completed">0 / 0</strong>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Berhasil</span>
+            <strong class="stat-value" id="live-translated">0</strong>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Cache Hit</span>
+            <strong class="stat-value" id="live-cache-hits">0</strong>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Retry / Fallback</span>
+            <strong class="stat-value" id="live-retries">0</strong>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Karantina</span>
+            <strong class="stat-value" id="live-quarantined">0</strong>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Dilewati</span>
+            <strong class="stat-value" id="live-skipped">0</strong>
+          </div>
+        </div>
+
+        <div class="footer-actions">
+          <button id="btn-job-pause" type="button" class="btn btn-secondary">Jeda</button>
+          <button id="btn-job-resume" type="button" class="btn btn-secondary hidden">Lanjutkan</button>
+          <button id="btn-job-cancel" type="button" class="btn btn-danger">Batalkan</button>
+        </div>
+      </section>
+
+      <section id="step-5" class="card hidden">
+        <div class="card-header">
+          <span class="step-tag">Langkah 5 dari 5</span>
+          <h2>Coverage Report &amp; Unduh Patch</h2>
+          <p class="card-desc">Periksa hasil QA linguistik, sunting lewat Excel bila perlu, dan unduh patch siap pakai.</p>
+        </div>
+
+        <div class="stats-grid">
+          <div class="stat-box">
+            <span class="stat-label">Cakupan Terjemahan</span>
+            <strong class="stat-value" id="cov-percent">0%</strong>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Unit Terjemah</span>
+            <strong class="stat-value" id="cov-units">0 / 0</strong>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Flag QA</span>
+            <strong class="stat-value" id="cov-qa-flags">0</strong>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Karantina</span>
+            <strong class="stat-value" id="cov-quarantined">0</strong>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">MapInfos.json Aman</span>
+            <strong class="stat-value" id="cov-mapinfos">-</strong>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Logic Tidak Disentuh</span>
+            <strong class="stat-value" id="cov-logic">0</strong>
+          </div>
+        </div>
+
+        <div class="download-bar">
+          <button type="button" class="btn btn-primary btn-download" data-artifact="zip">Unduh patch-id.zip</button>
+          <button type="button" class="btn btn-secondary btn-download" data-artifact="delta">Unduh Delta Patch (.json)</button>
+          <button type="button" class="btn btn-secondary btn-download" data-artifact="xlsx">Unduh review.xlsx</button>
+          <button type="button" class="btn btn-secondary btn-download" data-artifact="mtool">Unduh ManualTransFile.json</button>
+          <button type="button" class="btn btn-secondary btn-download" data-artifact="report">Unduh Coverage JSON</button>
+        </div>
+
+        <div class="subpanel">
+          <h3>Sunting Manual &amp; Rebuild Patch</h3>
+          <p class="hint">Edit kolom <code>translation_id</code> di <code>review.xlsx</code>, lalu unggah kembali untuk memperbarui <code>patch-id.zip</code> tanpa menghapus hasil suntingan manusia.</p>
+          <div class="input-group">
+            <input id="input-import-xlsx" type="file" accept=".xlsx" aria-label="Pilih file review.xlsx yang telah disunting" />
+            <button id="btn-import-xlsx" type="button" class="btn btn-secondary">Unggah &amp; Rebuild Patch</button>
+          </div>
+        </div>
+
+        <div class="table-section">
+          <h3>Baris Karantina &amp; Peringatan QA</h3>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>File</th>
+                  <th>Lokasi</th>
+                  <th>Flag / Alasan</th>
+                  <th>Terjemahan ID</th>
+                </tr>
+              </thead>
+              <tbody id="tbody-qa-flagged"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="table-section">
+          <h3>Sampel Pratinjau (EN vs ID)</h3>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Tokoh / Kategori</th>
+                  <th>Asli (EN)</th>
+                  <th>Terjemahan (ID)</th>
+                </tr>
+              </thead>
+              <tbody id="tbody-preview"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+  </body>
+</html>

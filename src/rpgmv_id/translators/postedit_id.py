@@ -14,7 +14,7 @@ from rpgmv_id.models import EscapeToken, UnitBucket
 from rpgmv_id.shield import STAT_ACRONYMS, split_text_with_terms, tokenize_mv_escapes
 
 DEFAULT_POSTEDIT_RULES_PATH = (
-    Path(__file__).resolve().parents[3] / "data" / "postedit_rules_id.yaml"
+    Path(__file__).resolve().parents[1] / "data" / "postedit_rules_id.yaml"
 )
 
 RegisterKind = Literal["santai", "netral", "formal"]
