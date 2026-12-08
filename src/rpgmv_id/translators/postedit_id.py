@@ -24,7 +24,7 @@ _DECADE_FIX_RE = re.compile(r"(?:tahun[ \t]+)?\b(\d{2})-an\b", re.IGNORECASE)
 
 RegisterKind = Literal["santai", "netral", "formal"]
 _LEADING_NAMEBOX_RE = re.compile(r"^\\(?:nd[cr]?|nt[cr]?|n[cr]?)<[^>]+>$", re.IGNORECASE)
-_SPACE_BEFORE_PUNCT_RE = re.compile(r"[ \t]+([?!,;:])")
+_SPACE_BEFORE_PUNCT_RE = re.compile(r"[ \t]+([?!,;]|:(?![)D(\[/PpOo*]|3(?![0-9])))")
 _SPACE_BEFORE_ELLIPSIS_RE = re.compile(r"[ \t]+(\.{3}|…)")
 _SPACE_BEFORE_PERIOD_RE = re.compile(r"[ \t]+(\.)(?!\.)")
 _MULTI_SPACE_RE = re.compile(r" {2,}")

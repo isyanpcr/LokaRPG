@@ -134,7 +134,24 @@ mv-id apply-delta "<folder-game-asli>" patch-delta.json --out patch-id.zip
 | **Klitik `-ku`/`-mu` & Diksi Alami** | `I must continue my studies, so I can impress Mentor when he returns!` | `Aku harus melanjutkan studi aku, sehingga aku dapat mengesankan Mentor ketika dia kembali!` | `Aku harus melanjutkan studiku, jadi aku bisa mengesankan Mentor ketika dia kembali!` |
 | **Anti-Kliping & Auto-Pagination** | Kalimat panjang >4 baris atau melebihi lebar kotak `816px` dengan portrait | Teks keluar batas kanan / menimpa jendela pilihan | Dibungkus berdasar piksel (`safety_margin` `0.85` / `0.82` fallback) dan dipecah aman ke halaman `101+401` berikutnya |
 
-### Ringkasan Automated Test Suite (`132 passed`, 100% Offline)
+### Comparative Benchmark (EN &rarr; ID)
+
+Pengukuran objektif pada `80` baris kurasi RPG Maker MV ([dataset_en_id_mv.json](benchmarks/dataset_en_id_mv.json)) melawan Google `clients5` langsung serta baseline regex-shield generik menggunakan `Pillow font.getlength()` (`safety_margin=0.85`), validator 3-lapis, QA `v0.2.0`, dan `chrF` (6-gram karakter vs referensi manusia):
+
+| Pipeline | Escape Code Preservation | Layout & 4-Line Safety | Forbidden Word/Format Free | Punctuation & Emoji Parity | Naturalness (`chrF`) | Throughput | API Cost |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Raw Google Translate (`clients5`) | 100.0% | 31.2% | 98.8% | 100.0% | 68.32 | 17.7 lines/s | $0.00 |
+| Standard Regex-Shield MT Baseline | 100.0% | 31.2% | 98.8% | 100.0% | 67.77 | 36.3 lines/s | $0.00 |
+| **`LokaRPG` / `rpgmv-id-translator` v0.2.0 (Mode Gratis)** | 100.0% | 100.0% | 100.0% | 100.0% | 77.14 | 17.3 lines/s | $0.00 |
+
+Lihat laporan lengkap beserta sampel berdampingan di [benchmarks/REPORT.md](benchmarks/REPORT.md). Untuk mereproduksi benchmark secara lokal:
+
+```bash
+python benchmarks/run_benchmark.py          # Jalankan live terhadap Google clients5
+python benchmarks/run_benchmark.py --offline # Smoke test deterministik tanpa internet
+```
+
+### Ringkasan Automated Test Suite (`135 passed`, 100% Offline)
 
 | Modul | Berkas Uji | Jumlah Lolos | Fokus Verifikasi |
 |---|---|---|---|
@@ -147,13 +164,14 @@ mv-id apply-delta "<folder-game-asli>" patch-delta.json --out patch-id.zip
 | Layout Engine (`Pillow`) | `tests/test_layout.py` | 13 | Normalisasi ASCII, `font.getlength()`, pagination & safety margin |
 | QA, Builder & CLI (`mv-id`) | `tests/test_qa_builder_cli.py` | 12 | QA EN&rarr;ID (kata terlarang, tanda baca, emoji, hapax), `patch-id.zip`, `patch-delta.json`, `.xlsx`, MTool |
 | Web API, Keamanan & Web UI | `tests/test_web_api.py`, `tests/test_web_ui.py` | 14 | 3-layer localhost auth, SSE cooldown retry, DPI Windows, nonce CSP |
-| **Total** | **11 berkas uji** | **132 passed** | Berjalan di Python `3.11`, `3.12`, dan `3.13` (GitHub Actions CI) |
+| Benchmark Suite (`EN->ID`) | `tests/test_benchmark.py` | 3 | Skema dataset 80 baris, `chrF`, runner offline & ekspor `REPORT.md`/`results.json` |
+| **Total** | **12 berkas uji** | **135 passed** | Berjalan di Python `3.11`, `3.12`, dan `3.13` (GitHub Actions CI) |
 
 ### Menjalankan Pengujian Secara Lokal
 
 ```bash
 pytest -v
-ruff check src tests scripts/spike_roundtrip.py
-ruff check --select E501 src tests scripts/spike_roundtrip.py
+ruff check src tests scripts/spike_roundtrip.py benchmarks/run_benchmark.py
+ruff check --select E501 src tests scripts/spike_roundtrip.py benchmarks/run_benchmark.py
 node --check src/rpgmv_id/web/static/app.js
 ```

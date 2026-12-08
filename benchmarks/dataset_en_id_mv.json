@@ -1,0 +1,722 @@
+[
+  {
+    "id": "bm_001",
+    "source_en": "\\n<Velo>Halt, \\N[1]! Are you carrying the \\C[2]Red Potion\\C[0] that \\N[2] asked for?",
+    "reference_id": "\\n<Velo>Berhenti, \\N[1]! Apakah kamu membawa \\C[2]Red Potion\\C[0] yang diminta \\N[2]?",
+    "bucket": "DIALOGUE",
+    "speaker": "Velo",
+    "has_face": true,
+    "category": "escape_codes"
+  },
+  {
+    "id": "bm_002",
+    "source_en": "You received \\I[64]\\C[3]Silver Key\\C[0]! Check your \\C[1]bag\\C[0] right now.",
+    "reference_id": "Kamu menerima \\I[64]\\C[3]Silver Key\\C[0]! Periksa \\C[1]tas\\C[0] kamu sekarang.",
+    "bucket": "DIALOGUE",
+    "speaker": "NARRATOR",
+    "has_face": false,
+    "category": "escape_codes"
+  },
+  {
+    "id": "bm_003",
+    "source_en": "Hold on\\., I still need \\V[5] more shards before the gate opens\\^",
+    "reference_id": "Tunggu\\., aku masih butuh \\V[5] pecahan lagi sebelum gerbangnya terbuka\\^",
+    "bucket": "DIALOGUE",
+    "speaker": "Aldric",
+    "has_face": true,
+    "category": "escape_codes"
+  },
+  {
+    "id": "bm_004",
+    "source_en": "\\nc<Lyra>Wait\\|\\., don't tell me \\N[1] entered the tower alone!",
+    "reference_id": "\\nc<Lyra>Tunggu\\|\\., jangan bilang \\N[1] masuk ke menara itu sendirian!",
+    "bucket": "DIALOGUE",
+    "speaker": "Lyra",
+    "has_face": true,
+    "category": "escape_codes"
+  },
+  {
+    "id": "bm_005",
+    "source_en": "Your current reward is \\V[12] \\G, courtesy of Captain \\N[3].",
+    "reference_id": "Hadiahmu saat ini adalah \\V[12] \\G, pemberian Kapten \\N[3].",
+    "bucket": "DIALOGUE",
+    "speaker": "Kael",
+    "has_face": true,
+    "category": "escape_codes"
+  },
+  {
+    "id": "bm_006",
+    "source_en": "Step \\>quietly\\< past the \\C[4]sleeping dragon\\C[0] near the altar.",
+    "reference_id": "Melangkah \\>pelan-pelan\\< melewati \\C[4]naga tidur\\C[0] di dekat altar.",
+    "bucket": "DIALOGUE",
+    "speaker": "Mentor",
+    "has_face": true,
+    "category": "escape_codes"
+  },
+  {
+    "id": "bm_007",
+    "source_en": "\\{WATCH OUT!\\} The floor is collapsing beneath \\P[1]!",
+    "reference_id": "\\{AWAS!\\} Lantainya runtuh di bawah \\P[1]!",
+    "bucket": "DIALOGUE",
+    "speaker": "Rina",
+    "has_face": true,
+    "category": "escape_codes"
+  },
+  {
+    "id": "bm_008",
+    "source_en": "Equip the \\I[102]Moonlit Blade in the \\C[6]Weapons\\C[0] tab first.",
+    "reference_id": "Pasang \\I[102]Moonlit Blade di tab \\C[6]Senjata\\C[0] dulu.",
+    "bucket": "DIALOGUE",
+    "speaker": "Velo",
+    "has_face": false,
+    "category": "escape_codes"
+  },
+  {
+    "id": "bm_009",
+    "source_en": "\\C[2]\\N[1]\\C[0] dealt \\V[8] damage to the \\C[10]Shadow Knight\\C[0]!",
+    "reference_id": "\\C[2]\\N[1]\\C[0] memberi \\V[8] kerusakan pada \\C[10]Shadow Knight\\C[0]!",
+    "bucket": "BATTLE_LOG",
+    "speaker": "SYSTEM",
+    "has_face": false,
+    "category": "escape_codes"
+  },
+  {
+    "id": "bm_010",
+    "source_en": "Only \\V[2] days remain until the \\C[14]Starlight Festival\\C[0] begins.",
+    "reference_id": "Tersisa \\V[2] hari lagi sampai \\C[14]Starlight Festival\\C[0] dimulai.",
+    "bucket": "DIALOGUE",
+    "speaker": "Rina",
+    "has_face": true,
+    "category": "escape_codes"
+  },
+  {
+    "id": "bm_011",
+    "source_en": "\\n<Aldric>Did \\N[4] really bring \\I[18]Herbal Tea for both of us?",
+    "reference_id": "\\n<Aldric>Apa \\N[4] benar-benar membawa \\I[18]Herbal Tea untuk kita berdua?",
+    "bucket": "DIALOGUE",
+    "speaker": "Aldric",
+    "has_face": true,
+    "category": "escape_codes"
+  },
+  {
+    "id": "bm_012",
+    "source_en": "Speak to \\C[3]\\N[5]\\C[0] twice if the bridge stays locked\\.",
+    "reference_id": "Bicara dengan \\C[3]\\N[5]\\C[0] dua kali kalau jembatannya tetap terkunci\\.",
+    "bucket": "DIALOGUE",
+    "speaker": "NARRATOR",
+    "has_face": false,
+    "category": "escape_codes"
+  },
+  {
+    "id": "bm_013",
+    "source_en": "Bring \\V[7] Moonstones to \\N[1] at the \\C[2]Observatory\\C[0]!",
+    "reference_id": "Bawa \\V[7] Moonstone ke \\N[1] di \\C[2]Observatory\\C[0]!",
+    "bucket": "DIALOGUE",
+    "speaker": "Mentor",
+    "has_face": true,
+    "category": "escape_codes"
+  },
+  {
+    "id": "bm_014",
+    "source_en": "\\n<Kael>Careful now, \\N[1]\\.\\. Look at the \\C[1]crimson seal\\C[0]!",
+    "reference_id": "\\n<Kael>Hati-hati, \\N[1]\\.\\. Lihat \\C[1]segel merah tua\\C[0] itu!",
+    "bucket": "DIALOGUE",
+    "speaker": "Kael",
+    "has_face": true,
+    "category": "escape_codes"
+  },
+  {
+    "id": "bm_015",
+    "source_en": "if(s[1]) Accept the secret mission",
+    "reference_id": "if(s[1]) Terima misi rahasia",
+    "bucket": "CHOICE",
+    "speaker": "NARRATOR",
+    "has_face": false,
+    "category": "mpp_choice_ex"
+  },
+  {
+    "id": "bm_016",
+    "source_en": "if(s[2]) Ask about the missing knight",
+    "reference_id": "if(s[2]) Tanya tentang ksatria yang hilang",
+    "bucket": "CHOICE",
+    "speaker": "NARRATOR",
+    "has_face": false,
+    "category": "mpp_choice_ex"
+  },
+  {
+    "id": "bm_017",
+    "source_en": "if(v[4]>=10) Pay the toll with gold",
+    "reference_id": "if(v[4]>=10) Bayar biaya lewat pakai emas",
+    "bucket": "CHOICE",
+    "speaker": "NARRATOR",
+    "has_face": false,
+    "category": "mpp_choice_ex"
+  },
+  {
+    "id": "bm_018",
+    "source_en": "en(s[5]) Unlock the hidden basement",
+    "reference_id": "en(s[5]) Buka ruang bawah tanah tersembunyi",
+    "bucket": "CHOICE",
+    "speaker": "NARRATOR",
+    "has_face": false,
+    "category": "mpp_choice_ex"
+  },
+  {
+    "id": "bm_019",
+    "source_en": "if(s[8]) Trust Lyra and enter the portal",
+    "reference_id": "if(s[8]) Percaya Lyra dan masuk ke portal",
+    "bucket": "CHOICE",
+    "speaker": "NARRATOR",
+    "has_face": false,
+    "category": "mpp_choice_ex"
+  },
+  {
+    "id": "bm_020",
+    "source_en": "if(s[1])en(v[3]>0) Show the royal emblem",
+    "reference_id": "if(s[1])en(v[3]>0) Tunjukkan lambang kerajaan",
+    "bucket": "CHOICE",
+    "speaker": "NARRATOR",
+    "has_face": false,
+    "category": "mpp_choice_ex"
+  },
+  {
+    "id": "bm_021",
+    "source_en": "if(s[12]) Spare the surrendered captain",
+    "reference_id": "if(s[12]) Ampuni kapten yang menyerah",
+    "bucket": "CHOICE",
+    "speaker": "NARRATOR",
+    "has_face": false,
+    "category": "mpp_choice_ex"
+  },
+  {
+    "id": "bm_022",
+    "source_en": "en(s[9]) Pretend you saw nothing",
+    "reference_id": "en(s[9]) Pura-pura tidak melihat apa-apa",
+    "bucket": "CHOICE",
+    "speaker": "NARRATOR",
+    "has_face": false,
+    "category": "mpp_choice_ex"
+  },
+  {
+    "id": "bm_023",
+    "source_en": "Listen closely, because the northern pass will freeze over before dawn if we stay in this valley much longer without lighting the signal fires along the ridge.",
+    "reference_id": "Dengarkan baik-baik, jalur utara akan membeku sebelum fajar kalau kita berlama-lama di lembah ini tanpa menyalakan api sinyal di sepanjang punggung bukit.",
+    "bucket": "DIALOGUE",
+    "speaker": "Mentor",
+    "has_face": true,
+    "category": "layout_long_wrapping"
+  },
+  {
+    "id": "bm_024",
+    "source_en": "Every merchant between Silverbrook and the harbor told the exact same rumor about strange lights rising out of the sunken bell tower whenever the tide pulls back.",
+    "reference_id": "Semua pedagang antara Silverbrook dan pelabuhan menceritakan rumor yang sama persis tentang cahaya aneh yang muncul dari menara lonceng tenggelam setiap kali air laut surut.",
+    "bucket": "DIALOGUE",
+    "speaker": "Lyra",
+    "has_face": true,
+    "category": "layout_long_wrapping"
+  },
+  {
+    "id": "bm_025",
+    "source_en": "Even after months of copying ancient star charts inside the damp library basement, nobody could explain why three constellations vanished from the eastern horizon last winter.",
+    "reference_id": "Bahkan setelah berbulan-bulan menyalin peta bintang kuno di ruang bawah tanah perpustakaan yang lembap, tidak ada yang bisa menjelaskan kenapa tiga rasi bintang menghilang dari ufuk timur musim dingin lalu.",
+    "bucket": "DIALOGUE",
+    "speaker": "Aldric",
+    "has_face": true,
+    "category": "layout_long_wrapping"
+  },
+  {
+    "id": "bm_026",
+    "source_en": "Remember to pack warm cloaks, dry rations, spare lantern oil, and healing herbs before meeting the caravan leader beside the western watchtower early tomorrow morning.",
+    "reference_id": "Ingat untuk membawa jubah hangat, ransum kering, minyak lentera cadangan, dan herbal penyembuh sebelum menemui pemimpin karavan di samping menara pengawas barat besok pagi sekali.",
+    "bucket": "DIALOGUE",
+    "speaker": "Rina",
+    "has_face": true,
+    "category": "layout_long_wrapping"
+  },
+  {
+    "id": "bm_027",
+    "source_en": "The council debated for seven straight hours in the marble hall, yet not a single elder dared to volunteer their own guard company for the expedition beyond the mist.",
+    "reference_id": "Dewan berdebat selama tujuh jam berturut-turut di aula marmer, tapi tidak satu pun tetua berani mengajukan pasukan pengawal mereka sendiri untuk ekspedisi ke balik kabut.",
+    "bucket": "DIALOGUE",
+    "speaker": "Kael",
+    "has_face": true,
+    "category": "layout_long_wrapping"
+  },
+  {
+    "id": "bm_028",
+    "source_en": "When the clock chimes midnight across the courtyard, slip past the fountain, unlock the greenhouse door with the brass key, and wait beside the moonflower beds until I arrive.",
+    "reference_id": "Saat jam berdentang tengah malam di halaman, menyelinaplah melewati air mancur, buka pintu rumah kaca dengan kunci kuningan, dan tunggu di dekat petak bunga bulan sampai aku tiba.",
+    "bucket": "DIALOGUE",
+    "speaker": "Velo",
+    "has_face": true,
+    "category": "layout_long_wrapping"
+  },
+  {
+    "id": "bm_029",
+    "source_en": "Long before the first airship crossed the cloud sea, wandering cartographers mapped every cliffside village by hand using only bronze compasses and weathered parchment notebooks.",
+    "reference_id": "Jauh sebelum kapal udara pertama melintasi lautan awan, para pemeta keliling menggambar setiap desa tebing dengan tangan hanya bermodalkan kompas perunggu dan buku catatan perkamen usang.",
+    "bucket": "DIALOGUE",
+    "speaker": "NARRATOR",
+    "has_face": false,
+    "category": "layout_long_wrapping"
+  },
+  {
+    "id": "bm_030",
+    "source_en": "If the generator core overheats during the elevator descent, pull the crimson lever near the cargo hatch immediately instead of waiting for the automated alarm to clear.",
+    "reference_id": "Kalau inti generator kepanasan saat lift turun, tarik tuas merah tua di dekat palka kargo secepatnya daripada menunggu alarm otomatis mati sendiri.",
+    "bucket": "DIALOGUE",
+    "speaker": "Rina",
+    "has_face": true,
+    "category": "layout_long_wrapping"
+  },
+  {
+    "id": "bm_031",
+    "source_en": "We searched every dusty archive shelf from dawn until dusk, checked the cipher index three times over, and finally uncovered the hidden ledger tucked behind the royal portrait.",
+    "reference_id": "Kami mencari di setiap rak arsip berdebu dari subuh sampai senja, memeriksa indeks sandi tiga kali ulang, dan akhirnya menemukan buku besar tersembunyi di balik lukisan kerajaan.",
+    "bucket": "DIALOGUE",
+    "speaker": "Aldric",
+    "has_face": true,
+    "category": "layout_long_wrapping"
+  },
+  {
+    "id": "bm_032",
+    "source_en": "Should any patrolling sentry spot your lantern beams along the outer wall, extinguish the flame right away and crouch behind the wooden supply crates until the footsteps fade.",
+    "reference_id": "Kalau ada penjaga patroli yang melihat sorot lenteramu di sepanjang tembok luar, segera padamkan apinya dan berjongkoklah di balik peti kayu persediaan sampai langkah kakinya menghilang.",
+    "bucket": "DIALOGUE",
+    "speaker": "Kael",
+    "has_face": true,
+    "category": "layout_long_wrapping"
+  },
+  {
+    "id": "bm_033",
+    "source_en": "Nobody in our quiet academy expected that an ordinary apprenticeship exam would turn into a frantic race across shattered bridges and flooded underground ruins.",
+    "reference_id": "Tidak ada satu orang pun di akademi tenang kami yang mengira ujian magang biasa akan berubah menjadi kejar-kejaran panik melintasi jembatan hancur dan reruntuhan bawah tanah yang terendam.",
+    "bucket": "DIALOGUE",
+    "speaker": "Lyra",
+    "has_face": true,
+    "category": "layout_long_wrapping"
+  },
+  {
+    "id": "bm_034",
+    "source_en": "Place the crystal prism directly beneath the skylight beam, rotate the silver ring twice to the left, and watch how the reflected rays reveal the hidden mural.",
+    "reference_id": "Taruh prisma kristal tepat di bawah sorot jendela langit, putar cincin perak dua kali ke kiri, dan lihat bagaimana pantulan sinarnya menampakkan mural tersembunyi itu.",
+    "bucket": "DIALOGUE",
+    "speaker": "Mentor",
+    "has_face": true,
+    "category": "layout_long_wrapping"
+  },
+  {
+    "id": "bm_035",
+    "source_en": "Once the festival fireworks illuminate the bay tonight, every shopkeeper on the pier will close their shutters and gather near the lighthouse steps for the midnight toast.",
+    "reference_id": "Begitu kembang api festival menerangi teluk malam ini, semua pemilik toko di dermaga bakal menutup kios mereka dan berkumpul di dekat tangga mercusuar untuk bersulang tengah malam.",
+    "bucket": "DIALOGUE",
+    "speaker": "Velo",
+    "has_face": true,
+    "category": "layout_long_wrapping"
+  },
+  {
+    "id": "bm_036",
+    "source_en": "Please forgive my rough handwriting in this travel journal, because the wagon kept bouncing over rocky mountain trails the whole way back from the border outpost.",
+    "reference_id": "Maafkan tulisanku yang berantakan di jurnal perjalanan ini, soalnya gerobaknya terus terguncang di jalur pegunungan berbatu sepanjang jalan pulang dari pos perbatasan.",
+    "bucket": "DIALOGUE",
+    "speaker": "NARRATOR",
+    "has_face": false,
+    "category": "layout_long_wrapping"
+  },
+  {
+    "id": "bm_037",
+    "source_en": "I must continue my study, so that I can impress Mentor when he returns!",
+    "reference_id": "Aku harus melanjutkan studiku, jadi aku bisa mengesankan Mentor saat dia kembali!",
+    "bucket": "DIALOGUE",
+    "speaker": "Aldric",
+    "has_face": true,
+    "category": "indonesian_possessives_casual"
+  },
+  {
+    "id": "bm_038",
+    "source_en": "Your question makes sense, wait inside my house first.",
+    "reference_id": "Pertanyaanmu masuk akal, tunggu di rumahku dulu.",
+    "bucket": "DIALOGUE",
+    "speaker": "Lyra",
+    "has_face": true,
+    "category": "indonesian_possessives_casual"
+  },
+  {
+    "id": "bm_039",
+    "source_en": "Don't forget your promise before leaving my room.",
+    "reference_id": "Jangan lupa janjimu sebelum meninggalkan kamarku.",
+    "bucket": "DIALOGUE",
+    "speaker": "Rina",
+    "has_face": true,
+    "category": "indonesian_possessives_casual"
+  },
+  {
+    "id": "bm_040",
+    "source_en": "I dropped my bag near your shop earlier!",
+    "reference_id": "Tasku jatuh di dekat tokomu tadi!",
+    "bucket": "DIALOGUE",
+    "speaker": "Lyra",
+    "has_face": true,
+    "category": "indonesian_possessives_casual"
+  },
+  {
+    "id": "bm_041",
+    "source_en": "My friend kept your secret safe inside this book.",
+    "reference_id": "Temanku menjaga rahasiamu tetap aman di dalam buku ini.",
+    "bucket": "DIALOGUE",
+    "speaker": "Kael",
+    "has_face": true,
+    "category": "indonesian_possessives_casual"
+  },
+  {
+    "id": "bm_042",
+    "source_en": "Check your sword and wash your hands before dinner.",
+    "reference_id": "Periksa pedangmu dan cuci tanganmu sebelum makan malam.",
+    "bucket": "DIALOGUE",
+    "speaker": "Velo",
+    "has_face": true,
+    "category": "indonesian_possessives_casual"
+  },
+  {
+    "id": "bm_043",
+    "source_en": "My plan failed because I did not hear your voice.",
+    "reference_id": "Rencanaku gagal gara-gara aku tidak mendengar suaramu.",
+    "bucket": "DIALOGUE",
+    "speaker": "Aldric",
+    "has_face": true,
+    "category": "indonesian_possessives_casual"
+  },
+  {
+    "id": "bm_044",
+    "source_en": "That mistake was my fault, not your mistake.",
+    "reference_id": "Kesalahan itu salahku, bukan kesalahanmu.",
+    "bucket": "DIALOGUE",
+    "speaker": "Kael",
+    "has_face": true,
+    "category": "indonesian_possessives_casual"
+  },
+  {
+    "id": "bm_045",
+    "source_en": "I do!",
+    "reference_id": "Iya, aku mau!",
+    "bucket": "DIALOGUE",
+    "speaker": "Rina",
+    "has_face": false,
+    "category": "indonesian_possessives_casual"
+  },
+  {
+    "id": "bm_046",
+    "source_en": "Trust my heart and follow my footsteps across this town.",
+    "reference_id": "Percaya hatiku dan ikuti langkahku melintasi kota ini.",
+    "bucket": "DIALOGUE",
+    "speaker": "Lyra",
+    "has_face": true,
+    "category": "indonesian_possessives_casual"
+  },
+  {
+    "id": "bm_047",
+    "source_en": "I brought your letter back to my village safely.",
+    "reference_id": "Aku membawa suratmu kembali ke desaku dengan selamat.",
+    "bucket": "DIALOGUE",
+    "speaker": "Aldric",
+    "has_face": true,
+    "category": "indonesian_possessives_casual"
+  },
+  {
+    "id": "bm_048",
+    "source_en": "Is my name written next to your name on that list?",
+    "reference_id": "Apa namaku tertulis di sebelah namamu di daftar itu?",
+    "bucket": "DIALOGUE",
+    "speaker": "Rina",
+    "has_face": true,
+    "category": "indonesian_possessives_casual"
+  },
+  {
+    "id": "bm_049",
+    "source_en": "Rest your head for a minute so that you can recover your strength.",
+    "reference_id": "Istirahatkan kepalamu sebentar supaya kamu bisa memulihkan kekuatanmu.",
+    "bucket": "DIALOGUE",
+    "speaker": "Mentor",
+    "has_face": true,
+    "category": "indonesian_possessives_casual"
+  },
+  {
+    "id": "bm_050",
+    "source_en": "Hey, stay out of my story and mind your own business!",
+    "reference_id": "Hei, jangan ikut campur ceritaku dan urus urusanmu sendiri!",
+    "bucket": "DIALOGUE",
+    "speaker": "Velo",
+    "has_face": true,
+    "category": "indonesian_possessives_casual"
+  },
+  {
+    "id": "bm_051",
+    "source_en": "Take a quick selfie with your smartphone before sending that email!",
+    "reference_id": "Ambil selfie cepat pakai HP kamu sebelum mengirim email itu!",
+    "bucket": "DIALOGUE",
+    "speaker": "Lyra",
+    "has_face": true,
+    "category": "loanword_tech_traps"
+  },
+  {
+    "id": "bm_052",
+    "source_en": "The guild forum stays online all night, even when your account is offline.",
+    "reference_id": "Forum guild tetap online semalaman, bahkan saat akun kamu lagi offline.",
+    "bucket": "DIALOGUE",
+    "speaker": "Velo",
+    "has_face": true,
+    "category": "loanword_tech_traps"
+  },
+  {
+    "id": "bm_053",
+    "source_en": "Click the blue link with your mouse and type the passcode on the keyboard.",
+    "reference_id": "Klik link biru itu pakai mouse lalu ketik sandinya di keyboard.",
+    "bucket": "DIALOGUE",
+    "speaker": "Rina",
+    "has_face": true,
+    "category": "loanword_tech_traps"
+  },
+  {
+    "id": "bm_054",
+    "source_en": "We found dusty 90s arcade flyers tucked inside the cardboard box.",
+    "reference_id": "Kami menemukan selebaran arkade tahun 90an yang berdebu di dalam kotak kardus.",
+    "bucket": "DIALOGUE",
+    "speaker": "Kael",
+    "has_face": true,
+    "category": "loanword_tech_traps"
+  },
+  {
+    "id": "bm_055",
+    "source_en": "Wait, oh my God, I forgot to mute my phone during briefing!",
+    "reference_id": "Tunggu, ya Tuhan, aku lupa membisukan HP waktu pengarahan!",
+    "bucket": "DIALOGUE",
+    "speaker": "Lyra",
+    "has_face": true,
+    "category": "loanword_tech_traps"
+  },
+  {
+    "id": "bm_056",
+    "source_en": "Save that photo link to your phone before our wireless signal goes offline.",
+    "reference_id": "Simpan link foto itu ke HP kamu sebelum sinyal nirkabel kita offline.",
+    "bucket": "DIALOGUE",
+    "speaker": "Rina",
+    "has_face": true,
+    "category": "loanword_tech_traps"
+  },
+  {
+    "id": "bm_057",
+    "source_en": "Every detective in town still hums that cheesy 80s synth track.",
+    "reference_id": "Semua detektif di kota masih bersenandung lagu synth tahun 80an yang norak itu.",
+    "bucket": "DIALOGUE",
+    "speaker": "Kael",
+    "has_face": true,
+    "category": "loanword_tech_traps"
+  },
+  {
+    "id": "bm_058",
+    "source_en": "Check your email inbox first, the cafe Wi-Fi is finally back online.",
+    "reference_id": "Cek kotak masuk email kamu dulu, Wi-Fi kafe akhirnya balik online lagi.",
+    "bucket": "DIALOGUE",
+    "speaker": "Lyra",
+    "has_face": true,
+    "category": "loanword_tech_traps"
+  },
+  {
+    "id": "bm_059",
+    "source_en": "My wireless mouse died right when I tried to post our group selfie!",
+    "reference_id": "Mouse nirkabelku mati pas aku mau mengunggah selfie bareng kita!",
+    "bucket": "DIALOGUE",
+    "speaker": "Velo",
+    "has_face": true,
+    "category": "loanword_tech_traps"
+  },
+  {
+    "id": "bm_060",
+    "source_en": "That old 90s keyboard still clicks louder than any modern smartphone.",
+    "reference_id": "Keyboard tahun 90an itu masih bunyi klik lebih keras daripada HP modern mana pun.",
+    "bucket": "DIALOGUE",
+    "speaker": "Aldric",
+    "has_face": true,
+    "category": "loanword_tech_traps"
+  },
+  {
+    "id": "bm_061",
+    "source_en": "Wait... did that statue just blink at me?",
+    "reference_id": "Tunggu... apa patung itu barusan mengedip ke arahku?",
+    "bucket": "DIALOGUE",
+    "speaker": "Lyra",
+    "has_face": true,
+    "category": "punctuation_emoji_parity"
+  },
+  {
+    "id": "bm_062",
+    "source_en": "Wait, why did the vault open by itself?!",
+    "reference_id": "Tunggu, kenapa brankasnya terbuka sendiri?!",
+    "bucket": "DIALOGUE",
+    "speaker": "Aldric",
+    "has_face": true,
+    "category": "punctuation_emoji_parity"
+  },
+  {
+    "id": "bm_063",
+    "source_en": "Great teamwork everyone :D!",
+    "reference_id": "Kerja sama yang bagus semuanya :D!",
+    "bucket": "DIALOGUE",
+    "speaker": "Rina",
+    "has_face": true,
+    "category": "punctuation_emoji_parity"
+  },
+  {
+    "id": "bm_064",
+    "source_en": "Meet at 10:30 sharp with 300 HP.",
+    "reference_id": "Temui pukul 10:30 tepat dengan 300 HP.",
+    "bucket": "DIALOGUE",
+    "speaker": "Mentor",
+    "has_face": true,
+    "category": "punctuation_emoji_parity"
+  },
+  {
+    "id": "bm_065",
+    "source_en": "Don't look behind that curtain...",
+    "reference_id": "Jangan melihat ke balik tirai itu...",
+    "bucket": "DIALOGUE",
+    "speaker": "NARRATOR",
+    "has_face": false,
+    "category": "punctuation_emoji_parity"
+  },
+  {
+    "id": "bm_066",
+    "source_en": "Safe travels, old friend :)",
+    "reference_id": "Hati-hati di jalan, kawan lama :)",
+    "bucket": "DIALOGUE",
+    "speaker": "Velo",
+    "has_face": true,
+    "category": "punctuation_emoji_parity"
+  },
+  {
+    "id": "bm_067",
+    "source_en": "Victory feast tonight! 🔥",
+    "reference_id": "Pesta kemenangan malam ini! 🔥",
+    "bucket": "DIALOGUE",
+    "speaker": "Kael",
+    "has_face": true,
+    "category": "punctuation_emoji_parity"
+  },
+  {
+    "id": "bm_068",
+    "source_en": "No way you beat that boss on your first try xD!",
+    "reference_id": "Mana mungkin kamu kalahkan bos itu di percobaan pertama xD!",
+    "bucket": "DIALOGUE",
+    "speaker": "Lyra",
+    "has_face": true,
+    "category": "punctuation_emoji_parity"
+  },
+  {
+    "id": "bm_069",
+    "source_en": "What was that sound upstairs...?!",
+    "reference_id": "Suara apa barusan di lantai atas...?!",
+    "bucket": "DIALOGUE",
+    "speaker": "Rina",
+    "has_face": true,
+    "category": "punctuation_emoji_parity"
+  },
+  {
+    "id": "bm_070",
+    "source_en": "Cute stray kitten found near the inn :3",
+    "reference_id": "Anak kucing liar lucu ketemu di dekat penginapan :3",
+    "bucket": "DIALOGUE",
+    "speaker": "Lyra",
+    "has_face": true,
+    "category": "punctuation_emoji_parity"
+  },
+  {
+    "id": "bm_071",
+    "source_en": "New Game",
+    "reference_id": "Permainan Baru",
+    "bucket": "UI_MENU",
+    "speaker": "SYSTEM",
+    "has_face": false,
+    "category": "rpg_short_ui"
+  },
+  {
+    "id": "bm_072",
+    "source_en": "Continue",
+    "reference_id": "Lanjutkan",
+    "bucket": "UI_MENU",
+    "speaker": "SYSTEM",
+    "has_face": false,
+    "category": "rpg_short_ui"
+  },
+  {
+    "id": "bm_073",
+    "source_en": "Options",
+    "reference_id": "Opsi",
+    "bucket": "UI_MENU",
+    "speaker": "SYSTEM",
+    "has_face": false,
+    "category": "rpg_short_ui"
+  },
+  {
+    "id": "bm_074",
+    "source_en": "Equip",
+    "reference_id": "Pasang",
+    "bucket": "UI_MENU",
+    "speaker": "SYSTEM",
+    "has_face": false,
+    "category": "rpg_short_ui"
+  },
+  {
+    "id": "bm_075",
+    "source_en": "Guard",
+    "reference_id": "Bertahan",
+    "bucket": "UI_MENU",
+    "speaker": "SYSTEM",
+    "has_face": false,
+    "category": "rpg_short_ui"
+  },
+  {
+    "id": "bm_076",
+    "source_en": "Escape",
+    "reference_id": "Kabur",
+    "bucket": "UI_MENU",
+    "speaker": "SYSTEM",
+    "has_face": false,
+    "category": "rpg_short_ui"
+  },
+  {
+    "id": "bm_077",
+    "source_en": "Save",
+    "reference_id": "Simpan",
+    "bucket": "UI_MENU",
+    "speaker": "SYSTEM",
+    "has_face": false,
+    "category": "rpg_short_ui"
+  },
+  {
+    "id": "bm_078",
+    "source_en": "Cancel",
+    "reference_id": "Batal",
+    "bucket": "UI_MENU",
+    "speaker": "SYSTEM",
+    "has_face": false,
+    "category": "rpg_short_ui"
+  },
+  {
+    "id": "bm_079",
+    "source_en": "Attack",
+    "reference_id": "Serang",
+    "bucket": "CHOICE",
+    "speaker": "SYSTEM",
+    "has_face": false,
+    "category": "rpg_short_ui"
+  },
+  {
+    "id": "bm_080",
+    "source_en": "Give up",
+    "reference_id": "Menyerah",
+    "bucket": "CHOICE",
+    "speaker": "SYSTEM",
+    "has_face": false,
+    "category": "rpg_short_ui"
+  }
+]

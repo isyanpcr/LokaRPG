@@ -1406,3 +1406,10 @@ def test_postedit_replaces_forbidden_tech_words_decades_and_busts_cache(
         assert r2.results[0].translated_text == "Buka ponsel sekarang!"
         assert r2.results[0].from_cache is False
         assert calls == 2
+
+    # Ensure _cleanup_punctuation cleans colons/punctuation without gluing ASCII emoticons.
+    emoticon_line = PostEditor().postedit(
+        "Bagus :D! Lucu :3 dan aman :) , bukan ? Pukul 10 : 30 ya !",
+        bucket="DIALOGUE",
+    )
+    assert emoticon_line == "Bagus :D! Lucu :3 dan aman :), bukan? Pukul 10: 30 ya!"

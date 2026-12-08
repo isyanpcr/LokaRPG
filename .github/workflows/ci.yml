@@ -40,8 +40,8 @@ jobs:
 
       - name: Run Ruff lint checks
         run: |
-          ruff check src tests scripts/spike_roundtrip.py
-          ruff check --select E501 src tests scripts/spike_roundtrip.py
+          ruff check src tests scripts/spike_roundtrip.py benchmarks/run_benchmark.py
+          ruff check --select E501 src tests scripts/spike_roundtrip.py benchmarks/run_benchmark.py
 
       - name: Verify Web UI script syntax
         run: node --check src/rpgmv_id/web/static/app.js

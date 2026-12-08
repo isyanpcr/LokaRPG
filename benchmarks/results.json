@@ -1,0 +1,105 @@
+{
+  "version": "0.2.0",
+  "generated_utc": "2026-12-08T07:11:22+00:00",
+  "mode": "live",
+  "total_items": 80,
+  "layout_backend": "pillow_truetype",
+  "safety_margin": 0.85,
+  "pipelines": [
+    {
+      "key": "raw_google",
+      "label": "Raw Google Translate (`clients5`)",
+      "total_items": 80,
+      "escape_preservation_pct": 100.0,
+      "layout_safety_pct": 31.2,
+      "forbidden_free_pct": 98.8,
+      "parity_pct": 100.0,
+      "chrf": 68.32,
+      "throughput_lps": 17.7,
+      "elapsed_sec": 4.51,
+      "api_cost_usd": 0.0
+    },
+    {
+      "key": "regex_shield",
+      "label": "Standard Regex-Shield MT Baseline",
+      "total_items": 80,
+      "escape_preservation_pct": 100.0,
+      "layout_safety_pct": 31.2,
+      "forbidden_free_pct": 98.8,
+      "parity_pct": 100.0,
+      "chrf": 67.77,
+      "throughput_lps": 36.3,
+      "elapsed_sec": 2.2,
+      "api_cost_usd": 0.0
+    },
+    {
+      "key": "lokarpg",
+      "label": "**`LokaRPG` / `rpgmv-id-translator` v0.2.0 (Mode Gratis)**",
+      "total_items": 80,
+      "escape_preservation_pct": 100.0,
+      "layout_safety_pct": 100.0,
+      "forbidden_free_pct": 100.0,
+      "parity_pct": 100.0,
+      "chrf": 77.14,
+      "throughput_lps": 17.3,
+      "elapsed_sec": 4.62,
+      "api_cost_usd": 0.0
+    }
+  ],
+  "samples": [
+    {
+      "id": "bm_001",
+      "category": "escape_codes",
+      "source_en": "\\n<Velo>Halt, \\N[1]! Are you carrying the \\C[2]Red Potion\\C[0] that \\N[2] asked for?",
+      "raw_google": "\\n<Velo>Berhenti, \\N[1]! Apakah Anda membawa \\C[2]Ramuan Merah\\C[0] yang diminta \\N[2]?",
+      "regex_shield": "\\n<Velo>Berhenti, \\N[1]! Apakah Anda membawa Ramuan \\C[2]Red\\C[0] yang diminta \\N[2]?",
+      "lokarpg": "\\n<Velo>Berhenti,\\N[1]! Apakah kamu membawa\n\\C[2]Ramuan Merah\\C[0] itu\\N[2] diminta?",
+      "reference_id": "\\n<Velo>Berhenti, \\N[1]! Apakah kamu membawa \\C[2]Red Potion\\C[0] yang diminta \\N[2]?"
+    },
+    {
+      "id": "bm_015",
+      "category": "mpp_choice_ex",
+      "source_en": "if(s[1]) Accept the secret mission",
+      "raw_google": "if(s[1]) Terima misi rahasia",
+      "regex_shield": "if(s[1]) Terima misi rahasia",
+      "lokarpg": "if(s[1]) Terima misi rahasia",
+      "reference_id": "if(s[1]) Terima misi rahasia"
+    },
+    {
+      "id": "bm_037",
+      "category": "indonesian_possessives_casual",
+      "source_en": "I must continue my study, so that I can impress Mentor when he returns!",
+      "raw_google": "Saya harus melanjutkan studi saya, agar saya dapat mengesankan Mentor ketika dia kembali!",
+      "regex_shield": "Saya harus melanjutkan studi saya, agar saya dapat mengesankan Mentor ketika dia kembali!",
+      "lokarpg": "Aku harus melanjutkan studiku, agar aku\nbisa mengesankan Mentor ketika dia\nkembali!",
+      "reference_id": "Aku harus melanjutkan studiku, jadi aku bisa mengesankan Mentor saat dia kembali!"
+    },
+    {
+      "id": "bm_051",
+      "category": "loanword_tech_traps",
+      "source_en": "Take a quick selfie with your smartphone before sending that email!",
+      "raw_google": "Ambil selfie cepat dengan ponsel cerdas Anda sebelum mengirim email itu!",
+      "regex_shield": "Ambil selfie cepat dengan ponsel cerdas Anda sebelum mengirim email itu!",
+      "lokarpg": "Ambil selfie cepat dengan ponsel cerdas\nkamu sebelum mengirim email itu!",
+      "reference_id": "Ambil selfie cepat pakai HP kamu sebelum mengirim email itu!"
+    },
+    {
+      "id": "bm_061",
+      "category": "punctuation_emoji_parity",
+      "source_en": "Wait... did that statue just blink at me?",
+      "raw_google": "Tunggu...apakah patung itu hanya berkedip ke arahku?",
+      "regex_shield": "Tunggu...apakah patung itu hanya berkedip ke arahku?",
+      "lokarpg": "Tunggu...apakah patung itu hanya\nberkedip ke arahku?",
+      "reference_id": "Tunggu... apa patung itu barusan mengedip ke arahku?"
+    },
+    {
+      "id": "bm_074",
+      "category": "rpg_short_ui",
+      "source_en": "Equip",
+      "raw_google": "Melengkapi",
+      "regex_shield": "Melengkapi",
+      "lokarpg": "Pasang",
+      "reference_id": "Pasang"
+    }
+  ]
+}
