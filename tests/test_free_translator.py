@@ -82,10 +82,11 @@ def test_clients5_post_multi_q_mapping_html_unescape_and_char_budget_split() -> 
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.method == "POST"
         assert "clients5.google.com" in str(request.url)
+        assert request.url.params["client"] == "dict-chrome-ex"
+        assert request.url.params["sl"] == "en"
+        assert request.url.params["tl"] == "id"
+        assert request.url.params["format"] == "html"
         form = parse_qs(request.content.decode("utf-8"))
-        assert form["sl"] == ["en"]
-        assert form["tl"] == ["id"]
-        assert form["format"] == ["html"]
         queries = form["q"]
         assert sum(len(q) for q in queries) <= 2000
         seen_batches.append(queries)
@@ -255,7 +256,7 @@ def test_three_tier_token_fallback_and_quarantine() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         form = parse_qs(request.content.decode("utf-8"))
         queries = form["q"]
-        fmt = form.get("format", ["html"])[0]
+        fmt = request.url.params.get("format", "html")
         outs: list[str] = []
         for q in queries:
             if "Clean sentence" in q:
@@ -972,3 +973,119 @@ def test_circuit_breaker_open_half_open_and_recovery_lifecycle() -> None:
     breaker.record_success()
     assert breaker.state == "closed"
     breaker.ensure_closed()
+
+
+def test_clients5_puts_metadata_in_url_params_not_only_form_body() -> None:
+    """Verify Google 302 `/sorry/index` contract passes when metadata uses URL query params."""
+    seen: list[tuple[str, dict[str, str], list[str]]] = []
+
+    def live_contract_handler(request: httpx.Request) -> httpx.Response:
+        if "clients5.google.com" in str(request.url):
+            params = dict(request.url.params)
+            body_form = parse_qs(request.content.decode("utf-8"))
+            seen.append(("clients5", params, body_form.get("q", [])))
+            has_query_meta = (
+                params.get("client") == "dict-chrome-ex"
+                and params.get("sl") == "en"
+                and params.get("tl") == "id"
+                and params.get("format") in ("html", "text")
+            )
+            if not has_query_meta:
+                return httpx.Response(
+                    302,
+                    headers={"Location": "https://www.google.com/sorry/index"},
+                    text="302 Moved",
+                )
+            return httpx.Response(200, json=[f"Halo: {q}" for q in body_form["q"]])
+
+        seen.append(("gtx", dict(request.url.params), []))
+        return httpx.Response(429, text="gtx rate limited")
+
+    items = [
+        TranslationItem(unit_id="u1", source_text="Hello world!", bucket="DIALOGUE"),
+        TranslationItem(unit_id="u2", source_text="The stars shimmer tonight.", bucket="DIALOGUE"),
+    ]
+
+    async def run() -> BatchTranslationResult:
+        _, clock, sleep_fn = _instant_clock_and_sleep()
+        async with FreeGoogleTranslator(
+            transport=httpx.MockTransport(live_contract_handler),
+            sleep_fn=sleep_fn,
+            clock=clock,
+        ) as translator:
+            return await translator.translate_batch(items)
+
+    res = asyncio.run(run())
+    assert all(not r.quarantined for r in res.results)
+    assert res.results[0].translated_text == "Halo: Hello world!"
+    assert res.results[1].translated_text == "Halo: The stars shimmer tonight."
+    assert [host for host, _, _ in seen] == ["clients5"]
+
+
+def test_gtx_rate_limit_does_not_trip_clients5_breaker() -> None:
+    """HTTP 429 on gtx fallback must never trip clients5's circuit breaker."""
+    batch_num = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "clients5.google.com" in str(request.url):
+            queries = parse_qs(request.content.decode("utf-8"))["q"]
+            if batch_num == 1:
+                return httpx.Response(502, text="transient clients5 error")
+            return httpx.Response(200, json=[f"Terjemahan: {q}" for q in queries])
+        return httpx.Response(429, text="gtx IP rate-limited")
+
+    _, clock, sleep_fn = _instant_clock_and_sleep()
+    breaker = CircuitBreaker(
+        failure_threshold=2,
+        cooldown_seconds=30.0,
+        jitter_ratio=0.0,
+        clock=clock,
+        rng=lambda: 0.0,
+    )
+
+    async def run() -> tuple[BatchTranslationResult, BatchTranslationResult, str]:
+        nonlocal batch_num
+        async with FreeGoogleTranslator(
+            transport=httpx.MockTransport(handler),
+            circuit_breaker=breaker,
+            sleep_fn=sleep_fn,
+            clock=clock,
+            max_rate_limit_retries=0,
+        ) as translator:
+            batch_num = 1
+            res1 = await translator.translate_batch(
+                [
+                    TranslationItem(
+                        unit_id="a1",
+                        source_text="First gate closes.",
+                        bucket="DIALOGUE",
+                    ),
+                    TranslationItem(
+                        unit_id="a2",
+                        source_text="Second gate locks.",
+                        bucket="DIALOGUE",
+                    ),
+                    TranslationItem(
+                        unit_id="a3",
+                        source_text="Third gate opens.",
+                        bucket="DIALOGUE",
+                    ),
+                ]
+            )
+            batch_num = 2
+            res2 = await translator.translate_batch(
+                [
+                    TranslationItem(
+                        unit_id="b1",
+                        source_text="The village lantern shines.",
+                        bucket="DIALOGUE",
+                    )
+                ]
+            )
+            return res1, res2, translator.circuit_breaker.state
+
+    res1, res2, final_state = asyncio.run(run())
+    assert all(r.quarantined for r in res1.results)
+    assert final_state == "closed"
+    assert res2.results[0].quarantined is False
+    assert res2.results[0].translated_text == "Terjemahan: The village lantern shines."

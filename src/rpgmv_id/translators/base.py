@@ -72,6 +72,12 @@ class CircuitBreaker:
             remaining = self._opened_until - self._clock()
             raise CircuitBreakerOpenError(remaining)
 
+    def remaining_cooldown_seconds(self) -> float:
+        """Return seconds remaining in open cooldown, or 0.0 when not open."""
+        if self.state != "open":
+            return 0.0
+        return max(0.0, self._opened_until - self._clock())
+
     def record_success(self) -> None:
         """Reset failure count and close the circuit when closed or probing."""
         current = self.state

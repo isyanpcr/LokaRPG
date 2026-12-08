@@ -51,7 +51,7 @@ DEFAULT_SHORT_PHRASES_PATH = (
 CLIENTS5_URL = "https://clients5.google.com/translate_a/t"
 GTX_URL = "https://translate.googleapis.com/translate_a/single"
 
-_RATE_LIMIT_STATUSES = frozenset({403, 429, 503})
+_RATE_LIMIT_STATUSES = frozenset({302, 403, 429, 503})
 _BISECT_STATUSES = frozenset({400, 414})
 _WORD_RE = re.compile(r"[A-Za-z]")
 
@@ -178,6 +178,13 @@ class FreeGoogleTranslator:
         self.post_editor = post_editor or PostEditor()
         self.short_phrases = ShortPhraseDict(short_phrases_path)
         self.circuit_breaker = circuit_breaker or CircuitBreaker(clock=clock, rng=rng)
+        self._gtx_circuit_breaker = CircuitBreaker(
+            failure_threshold=self.circuit_breaker.failure_threshold,
+            cooldown_seconds=self.circuit_breaker.cooldown_seconds,
+            jitter_ratio=self.circuit_breaker.jitter_ratio,
+            clock=clock,
+            rng=rng,
+        )
         self.rate_limiter = rate_limiter or AsyncRateLimiter(
             sleep_fn=sleep_fn,
             clock=clock,
@@ -224,15 +231,13 @@ class FreeGoogleTranslator:
         fmt: Literal["html", "text"],
         stats: dict[str, int],
     ) -> list[str]:
-        form_data: list[tuple[str, str]] = [
-            ("client", "dict-chrome-ex"),
-            ("sl", "en"),
-            ("tl", "id"),
-            ("format", fmt),
-            *(("q", q) for q in texts),
-        ]
-
-        encoded_body = urlencode(form_data).encode("utf-8")
+        query_params = {
+            "client": "dict-chrome-ex",
+            "sl": "en",
+            "tl": "id",
+            "format": fmt,
+        }
+        encoded_body = urlencode([("q", q) for q in texts]).encode("utf-8")
         form_headers = {"Content-Type": "application/x-www-form-urlencoded"}
 
         for attempt in range(self.max_rate_limit_retries + 1):
@@ -242,6 +247,7 @@ class FreeGoogleTranslator:
                 try:
                     resp = await self._client.post(
                         CLIENTS5_URL,
+                        params=query_params,
                         content=encoded_body,
                         headers=form_headers,
                     )
@@ -259,6 +265,7 @@ class FreeGoogleTranslator:
                         status_code=resp.status_code,
                         retryable=True,
                     )
+                stats["rate_limit_retries"] = stats.get("rate_limit_retries", 0) + 1
                 backoff = min(8.0, 1.0 * (2**attempt)) + 0.25 * self._rng()
                 await self._sleep_fn(backoff)
                 continue
@@ -304,6 +311,7 @@ class FreeGoogleTranslator:
         }
         for attempt in range(self.max_rate_limit_retries + 1):
             self.circuit_breaker.ensure_closed()
+            self._gtx_circuit_breaker.ensure_closed()
             async with self.rate_limiter:
                 stats["api_calls"] = stats.get("api_calls", 0) + 1
                 try:
@@ -312,9 +320,9 @@ class FreeGoogleTranslator:
                     raise TranslationBackendError(f"gtx network error: {exc}") from exc
 
             if resp.status_code in _RATE_LIMIT_STATUSES:
-                self.circuit_breaker.record_failure()
+                self._gtx_circuit_breaker.record_failure()
                 if (
-                    self.circuit_breaker.state == "open"
+                    self._gtx_circuit_breaker.state == "open"
                     or attempt >= self.max_rate_limit_retries
                 ):
                     raise TranslationBackendError(
@@ -322,6 +330,7 @@ class FreeGoogleTranslator:
                         status_code=resp.status_code,
                         retryable=True,
                     )
+                stats["rate_limit_retries"] = stats.get("rate_limit_retries", 0) + 1
                 backoff = min(8.0, 1.0 * (2**attempt)) + 0.25 * self._rng()
                 await self._sleep_fn(backoff)
                 continue
@@ -339,7 +348,7 @@ class FreeGoogleTranslator:
             if decoded is None:
                 raise TranslationBackendError("Malformed gtx response payload")
 
-            self.circuit_breaker.record_success()
+            self._gtx_circuit_breaker.record_success()
             return decoded
 
         raise TranslationBackendError("Exhausted gtx retries", retryable=True)
@@ -352,15 +361,18 @@ class FreeGoogleTranslator:
         stats: dict[str, int],
     ) -> list[str | None]:
         outs: list[str | None] = []
-        for text in chunk:
+        for idx, text in enumerate(chunk):
             try:
                 outs.append(await self._get_gtx_singleton(text, fmt=fmt, stats=stats))
             except (CircuitBreakerOpenError, TranslationBackendError) as exc:
-                if isinstance(exc, CircuitBreakerOpenError) or (
-                    isinstance(exc, TranslationBackendError)
-                    and exc.status_code in _RATE_LIMIT_STATUSES
-                ):
+                if self.circuit_breaker.state == "open":
                     raise
+                if (
+                    isinstance(exc, CircuitBreakerOpenError)
+                    or self._gtx_circuit_breaker.state == "open"
+                ):
+                    outs.extend([None] * (len(chunk) - idx))
+                    break
                 outs.append(None)
         return outs
 
@@ -517,6 +529,7 @@ class FreeGoogleTranslator:
             "api_calls": 0,
             "fallback_tier2": 0,
             "fallback_tier3": 0,
+            "rate_limit_retries": 0,
             "quarantined": 0,
         }
         results_by_unit: dict[str, TranslatedItemResult] = {}

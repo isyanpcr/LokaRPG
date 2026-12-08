@@ -738,3 +738,109 @@ async def test_web_ai_mode_validation_edges_and_sse_token_guards(tmp_path: Path)
             assert (
                 await client.get(f"/api/jobs/{job_id}/events?token=ai-tok")
             ).status_code == 403
+
+
+@pytest.mark.anyio
+async def test_web_free_job_waits_cooldown_and_retries_after_rate_limit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify multi-chunk Free jobs wait out breaker cooldown and retry instead of aborting."""
+    import rpgmv_id.translators.free_google as free_google_mod
+    from rpgmv_id.translators.base import AsyncRateLimiter as RealLimiter
+    from rpgmv_id.translators.base import CircuitBreaker as RealBreaker
+
+    game_root = _copy_fixture_game(tmp_path / "multi_chunk_game")
+    map2_commands = [
+        cmd
+        for i in range(25)
+        for cmd in (
+            {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2]},
+            {"code": 401, "indent": 0, "parameters": [f"Unique dungeon hint line {i}."]},
+        )
+    ]
+    map2_data = {
+        "displayName": "Cavern",
+        "events": [
+            None,
+            {"id": 1, "name": "EV001", "pages": [{"list": map2_commands}]},
+        ],
+    }
+    (game_root / "www" / "data" / "Map002.json").write_text(
+        json.dumps(map2_data),
+        encoding="utf-8",
+    )
+    mapinfos_path = game_root / "www" / "data" / "MapInfos.json"
+    mapinfos = json.loads(mapinfos_path.read_text(encoding="utf-8"))
+    mapinfos.append({"id": 2, "name": "Map002", "parentId": 0, "order": 2})
+    mapinfos_path.write_text(
+        json.dumps(mapinfos),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(
+        free_google_mod,
+        "CircuitBreaker",
+        lambda **kw: RealBreaker(
+            failure_threshold=2,
+            cooldown_seconds=0.05,
+            jitter_ratio=0.0,
+            clock=kw.get("clock", RealBreaker()._clock),
+            rng=lambda: 0.0,
+        ),
+    )
+    monkeypatch.setattr(
+        free_google_mod,
+        "AsyncRateLimiter",
+        lambda **kw: RealLimiter(max_concurrency=2, min_delay=0.0, max_delay=0.0),
+    )
+
+    clients5_calls = 0
+
+    def transient_429_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal clients5_calls
+        if "clients5.google.com" in str(request.url):
+            clients5_calls += 1
+            if clients5_calls <= 2:
+                return httpx.Response(429, text="Transient rate limit")
+            queries = parse_qs(request.content.decode("utf-8"))["q"]
+            return httpx.Response(200, json=[f"Terjemahan: {q}" for q in queries])
+        return httpx.Response(429, text="gtx blocked")
+
+    jm = JobManager(transport=httpx.MockTransport(transient_429_handler), keepalive_interval=0.05)
+    app = create_app(port=18470, session_token="cool-tok", job_manager=jm)
+    headers = _auth_headers("cool-tok")
+
+    async with app.router.lifespan_context(app):
+        client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:18470",
+        )
+        async with client:
+            scan_id = (
+                await client.post(
+                    "/api/scan",
+                    headers=headers,
+                    json={"project_path": str(game_root), "provider": "gemini"},
+                )
+            ).json()["scan_id"]
+
+            job_id = (
+                await client.post(
+                    "/api/jobs",
+                    headers=headers,
+                    json={"scan_id": scan_id, "mode": "free", "register": "santai"},
+                )
+            ).json()["job_id"]
+
+            snap: dict[str, Any] = {}
+            for _ in range(150):
+                snap = (await client.get(f"/api/jobs/{job_id}", headers=headers)).json()
+                if snap["status"] in ("completed", "failed", "cancelled"):
+                    break
+                await asyncio.sleep(0.02)
+
+            assert snap["status"] == "completed"
+            assert snap["quarantined_units"] == 0
+            assert snap["translated_units"] == snap["total_units"]
+            assert snap["retries"] >= 1

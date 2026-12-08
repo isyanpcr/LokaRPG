@@ -121,6 +121,15 @@ class _ManagedJob:
     task: asyncio.Task[None] | None = None
 
 
+def _extract_retry_count(stats: dict[str, int]) -> int:
+    return (
+        stats.get("fallback_tier2", 0)
+        + stats.get("fallback_tier3", 0)
+        + stats.get("rate_limit_retries", 0)
+        + stats.get("retries", 0)
+    )
+
+
 def _chunk_translation_items(
     items: list[TranslationItem],
     *,
@@ -461,6 +470,25 @@ class JobManager:
             self._update_snapshot(job, status="running")
         return job.cancel_event.is_set()
 
+    async def _wait_for_breaker_cooldown(
+        self,
+        job: _ManagedJob,
+        backend: Any,
+        cache: TranslationCache,
+    ) -> bool:
+        """Wait out an open circuit-breaker cooldown cooperatively; return True if cancelled."""
+        breaker = getattr(backend, "circuit_breaker", None)
+        if breaker is None:
+            return job.cancel_event.is_set()
+        while breaker.state == "open":
+            if await self._await_pause_gate(job, cache):
+                return True
+            remaining = breaker.remaining_cooldown_seconds()
+            if remaining <= 0:
+                break
+            await asyncio.sleep(min(0.25, remaining))
+        return await self._await_pause_gate(job, cache)
+
     def _build_artifacts_sync(self, job: _ManagedJob) -> None:
         ws = job.workspace
         with TranslationCache(ws.db_path) as cache:
@@ -687,26 +715,65 @@ class JobManager:
             skipped = 0
             cache_hits = 0
             retries = 0
+            cooldown_waits_used = 0
+            max_cooldown_waits = 6
 
             async with translator_ctx as backend:
+                breaker = getattr(backend, "circuit_breaker", None)
                 for chunk in chunks:
                     if await self._await_pause_gate(job, cache):
                         await asyncio.to_thread(cache.update_job_status, job_id, "cancelled")
                         self._update_snapshot(job, status="cancelled")
                         return
 
+                    if (
+                        breaker is not None
+                        and breaker.state == "open"
+                        and cooldown_waits_used < max_cooldown_waits
+                    ):
+                        cooldown_waits_used += 1
+                        if await self._wait_for_breaker_cooldown(job, backend, cache):
+                            await asyncio.to_thread(cache.update_job_status, job_id, "cancelled")
+                            self._update_snapshot(job, status="cancelled")
+                            return
+
                     chunk_res = await backend.translate_batch(chunk)
                     cache_hits += chunk_res.stats.get("cache_hits", 0)
-                    retries += (
-                        chunk_res.stats.get("fallback_tier2", 0)
-                        + chunk_res.stats.get("fallback_tier3", 0)
-                        + chunk_res.stats.get("retries", 0)
-                    )
-                    updates: list[UnitProgressRecord] = []
-                    item_map = {it.unit_id: it for it in chunk}
+                    retries += _extract_retry_count(chunk_res.stats)
+                    merged_results = {res.unit_id: res for res in chunk_res.results}
 
-                    for res in chunk_res.results:
-                        it = item_map[res.unit_id]
+                    if (
+                        breaker is not None
+                        and breaker.state == "open"
+                        and cooldown_waits_used < max_cooldown_waits
+                    ):
+                        item_map = {it.unit_id: it for it in chunk}
+                        retry_items = [
+                            item_map[res.unit_id]
+                            for res in chunk_res.results
+                            if res.quarantined
+                            and not normalize_for_translation(
+                                item_map[res.unit_id].source_text
+                            ).skip_translation
+                        ]
+                        if retry_items:
+                            cooldown_waits_used += 1
+                            if await self._wait_for_breaker_cooldown(job, backend, cache):
+                                await asyncio.to_thread(
+                                    cache.update_job_status, job_id, "cancelled"
+                                )
+                                self._update_snapshot(job, status="cancelled")
+                                return
+                            retry_res = await backend.translate_batch(retry_items)
+                            cache_hits += retry_res.stats.get("cache_hits", 0)
+                            retries += 1 + _extract_retry_count(retry_res.stats)
+                            for retry_item_res in retry_res.results:
+                                merged_results[retry_item_res.unit_id] = retry_item_res
+
+                    updates: list[UnitProgressRecord] = []
+
+                    for it in chunk:
+                        res = merged_results[it.unit_id]
                         is_noise = normalize_for_translation(it.source_text).skip_translation
                         if res.quarantined:
                             u_status: Literal["translated", "quarantined", "skipped"] = (
