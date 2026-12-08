@@ -1035,8 +1035,8 @@ def test_postedit_mid_sentence_pronouns_natural_possessives_and_i_do_short_phras
         == "Bantu \\C[2]aku\\C[0] dulu! Kamu siap?"
     )
     assert (
-        editor.postedit("\\n<Lyra>Saya siap! Itu tas Anda.", bucket="DIALOGUE")
-        == "\\n<Lyra>Aku siap! Itu tas kamu."
+        editor.postedit("\\n<Lyra>Saya siap! Mereka menunggu Anda.", bucket="DIALOGUE")
+        == "\\n<Lyra>Aku siap! Mereka menunggu kamu."
     )
 
     # Literal possessives and stiff textbook words in DIALOGUE / CHOICE (santai).
@@ -1153,3 +1153,187 @@ def test_gtx_rate_limit_does_not_trip_clients5_breaker() -> None:
     assert final_state == "closed"
     assert res2.results[0].quarantined is False
     assert res2.results[0].translated_text == "Terjemahan: The village lantern shines."
+
+
+def test_possessive_clitics_netral_formal_verb_guards_and_stardust_line() -> None:
+    """Verify aku/-ku and kamu/-mu collapse safely without touching verbs or formal speakers."""
+
+    def mt_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=[
+                (
+                    "Aku harus melanjutkan studi aku, sehingga aku dapat "
+                    "mengesankan Mentor ketika dia kembali!"
+                )
+            ],
+        )
+
+    item = TranslationItem(
+        unit_id="stardust_1",
+        source_text="I must continue my studies, so I can impress Mentor when he returns!",
+        bucket="DIALOGUE",
+    )
+    _, clock, sleep_fn = _instant_clock_and_sleep()
+
+    async def run() -> BatchTranslationResult:
+        async with FreeGoogleTranslator(
+            transport=httpx.MockTransport(mt_handler),
+            sleep_fn=sleep_fn,
+            clock=clock,
+        ) as tr:
+            return await tr.translate_batch([item])
+
+    mt_res = asyncio.run(run())
+    assert mt_res.results[0].translated_text == (
+        "Aku harus melanjutkan studiku, jadi aku bisa mengesankan Mentor ketika dia kembali!"
+    )
+
+    editor = PostEditor()
+    stardust_mt = (
+        "Aku harus melanjutkan studi aku, sehingga aku dapat mengesankan Mentor ketika dia kembali!"
+    )
+    expected_stardust = (
+        "Aku harus melanjutkan studiku, jadi aku bisa mengesankan Mentor ketika dia kembali!"
+    )
+    assert editor.postedit(stardust_mt, bucket="DIALOGUE") == expected_stardust
+    assert (
+        editor.postedit(stardust_mt, bucket="DIALOGUE", speaker_style="netral")
+        == expected_stardust
+    )
+    assert (
+        editor.postedit(stardust_mt, bucket="DIALOGUE", speaker="King")
+        == stardust_mt
+    )
+
+    # Both kamu and Anda collapse for curated RPG nouns; case-insensitive bucket match works too.
+    assert editor.postedit("Apa pertanyaan kamu?", bucket="dialogue") == "Apa pertanyaanmu?"  # type: ignore[arg-type]
+    assert editor.postedit("Apa pertanyaan Anda?", bucket="CHOICE") == "Apa pertanyaanmu?"
+    assert editor.postedit("Mereka datang di rumah kamu.", bucket="DIALOGUE") == (
+        "Mereka datang di rumahmu."
+    )
+    assert editor.postedit("Dia teman kamu.", bucket="DIALOGUE") == "Dia temanmu."
+    assert editor.postedit("Ambil tas aku di kamar kamu!", bucket="DIALOGUE") == (
+        "Ambil tasku di kamarmu!"
+    )
+    assert editor.postedit("Rahasia aku dan kekuatan kamu.", bucket="DIALOGUE") == (
+        "Rahasiaku dan kekuatanmu."
+    )
+
+    # Prepositions & verbs preceding aku/kamu must NEVER receive -ku/-mu suffixes.
+    assert (
+        editor.postedit("Aku punya pertanyaan untuk kamu.", bucket="DIALOGUE")
+        == "Aku punya pertanyaan untuk kamu."
+    )
+    assert editor.postedit("Tolong bantu aku!", bucket="DIALOGUE") == "Tolong bantu aku!"
+    assert (
+        editor.postedit("Aku melihat kamu di sana.", bucket="DIALOGUE")
+        == "Aku melihat kamu di sana."
+    )
+    assert editor.postedit("Tunggu aku!", bucket="DIALOGUE") == "Tunggu aku!"
+    assert editor.postedit("Aku ajak kamu pergi.", bucket="DIALOGUE") == "Aku ajak kamu pergi."
+    assert editor.postedit("Tolong percaya aku.", bucket="DIALOGUE") == "Tolong percaya aku."
+
+
+def test_free_mode_cache_invalidates_when_postedit_or_short_phrases_change(
+    tmp_path: Path,
+) -> None:
+    """Changing postedit rules or short phrases must bust stale Mode Gratis SQLite cache keys."""
+    from rpgmv_id.cache import compute_free_rules_fingerprint
+
+    fp1 = compute_free_rules_fingerprint()
+    assert len(fp1) == 64
+
+    db_path = tmp_path / "rules_cache.db"
+    rules_path = tmp_path / "rules.yaml"
+    phrases_path = tmp_path / "phrases.json"
+
+    base_rules = (
+        "default_register: santai\n"
+        "formal_speakers: []\n"
+        "formal_face_names: []\n"
+        "registers:\n"
+        "  santai:\n"
+        '    - pattern: "dapat"\n'
+        '      replacement: "dapat"\n'
+        "  netral: []\n"
+        "  formal: []\n"
+        "calques:\n"
+        "  global: []\n"
+        "  by_bucket: {}\n"
+        "interjections_and_honorifics: []\n"
+    )
+    rules_path.write_text(base_rules, encoding="utf-8")
+    phrases_path.write_text('{"by_bucket": {}, "shared": {}}', encoding="utf-8")
+
+    custom_fp_v1 = compute_free_rules_fingerprint(rules_path, phrases_path)
+    calls = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(200, json=["Aku dapat mencoba lagi."])
+
+    item = TranslationItem(unit_id="r1", source_text="I can try again.", bucket="DIALOGUE")
+    human_item = TranslationItem(unit_id="h1", source_text="Keep human edit.", bucket="DIALOGUE")
+    _, clock, sleep_fn = _instant_clock_and_sleep()
+
+    with TranslationCache(db_path) as cache:
+        cache.upsert_translations(
+            [
+                CacheEntry(
+                    cache_key=build_cache_key(
+                        mode="human",
+                        provider="manual",
+                        model_id="xlsx",
+                        prompt_ver="v1",
+                        glossary_hash="none",
+                        pronoun_matrix_hash="none",
+                        style_guide_hash="none",
+                        speaker_id="NARRATOR",
+                        context_bucket="DIALOGUE",
+                        normalized_source=human_item.source_text,
+                    ),
+                    source_hash=hash_source_text(human_item.source_text),
+                    context_bucket="DIALOGUE",
+                    speaker_id="NARRATOR",
+                    mode="human",
+                    provider="manual",
+                    model_id="xlsx",
+                    source_text=human_item.source_text,
+                    translated_text="Suntingan manual tetap aman.",
+                    origin="human_edit",
+                )
+            ]
+        )
+
+        async def run_pass() -> BatchTranslationResult:
+            async with FreeGoogleTranslator(
+                cache=cache,
+                transport=httpx.MockTransport(handler),
+                post_editor=PostEditor(rules_path=rules_path),
+                short_phrases_path=phrases_path,
+                sleep_fn=sleep_fn,
+                clock=clock,
+            ) as tr:
+                return await tr.translate_batch([item, human_item])
+
+        res_v1 = asyncio.run(run_pass())
+        assert res_v1.results[0].translated_text == "Aku dapat mencoba lagi."
+        assert res_v1.results[0].from_cache is False
+        assert calls == 1
+
+        # Update YAML rule cleanly without deleting cache.db.
+        rules_path.write_text(
+            base_rules.replace('replacement: "dapat"', 'replacement: "bisa"'),
+            encoding="utf-8",
+        )
+        custom_fp_v2 = compute_free_rules_fingerprint(rules_path, phrases_path)
+        assert custom_fp_v2 != custom_fp_v1
+
+        res_v2 = asyncio.run(run_pass())
+        assert calls == 2
+        assert res_v2.results[0].from_cache is False
+        assert res_v2.results[0].translated_text == "Aku bisa mencoba lagi."
+        assert res_v2.results[1].translated_text == "Suntingan manual tetap aman."
+        assert res_v2.results[1].from_cache is True

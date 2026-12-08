@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import html
 import json
 import random
@@ -65,7 +66,9 @@ class ShortPhraseDict:
 
     def __init__(self, path: Path | None = None) -> None:
         dict_path = path or DEFAULT_SHORT_PHRASES_PATH
-        data = json.loads(dict_path.read_text(encoding="utf-8"))
+        raw_bytes = dict_path.read_bytes()
+        self.phrases_hash: str = hashlib.sha256(raw_bytes).hexdigest()
+        data = json.loads(raw_bytes.decode("utf-8"))
         self._by_bucket: dict[str, dict[str, str]] = {
             str(b): {str(k): str(v) for k, v in entries.items()}
             for b, entries in data.get("by_bucket", {}).items()
@@ -162,7 +165,7 @@ class FreeGoogleTranslator:
         max_batch_chars: int = 2000,
         max_batch_items: int = 25,
         max_rate_limit_retries: int = 1,
-        prompt_ver: str = "v1",
+        prompt_ver: str | None = None,
         glossary_hash: str = "none",
         pronoun_matrix_hash: str = "none",
         style_guide_hash: str = "none",
@@ -195,7 +198,13 @@ class FreeGoogleTranslator:
         self.max_batch_chars = max(1, max_batch_chars)
         self.max_batch_items = max(1, max_batch_items)
         self.max_rate_limit_retries = max(0, max_rate_limit_retries)
-        self.prompt_ver = prompt_ver
+        if prompt_ver is None:
+            rules_fp = hashlib.sha256(
+                f"{self.post_editor.rules_hash}:{self.short_phrases.phrases_hash}".encode()
+            ).hexdigest()[:16]
+            self.prompt_ver = f"v1:{rules_fp}"
+        else:
+            self.prompt_ver = prompt_ver
         self.glossary_hash = glossary_hash
         self.pronoun_matrix_hash = pronoun_matrix_hash
         self.style_guide_hash = style_guide_hash

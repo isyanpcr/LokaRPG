@@ -1,4 +1,9 @@
-# RPGMV-ID Translator (`v0.1.0`)
+# RPGMV-ID Translator (`v0.1.1`)
+
+[![CI](https://github.com/isyanpcr/rpgmv-id-translator/actions/workflows/ci.yml/badge.svg)](https://github.com/isyanpcr/rpgmv-id-translator/actions/workflows/ci.yml)
+![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)
+![License: MIT](https://img.shields.io/badge/License-MIT-15803D)
+![Version v0.1.1](https://img.shields.io/badge/Version-v0.1.1-16A34A)
 
 Alat penerjemah khusus game **RPG Maker MV dari Bahasa Inggris ke Bahasa Indonesia (EN &rarr; ID)** yang menjaga keutuhan kode kontrol MV, logika event, dan tata letak kotak dialog.
 
@@ -111,3 +116,44 @@ mv-id apply-delta "<folder-game-asli>" patch-delta.json --out patch-id.zip
 
 - **Hak Cipta**: Jangan mendistribusikan ulang `patch-id.zip` maupun file `data/*.json` asli milik developer game secara publik. Bagikan terjemahan komunitas dalam format **`patch-delta.json`**.
 - **Privasi**: Backend Web UI hanya mengikat ke loopback (`127.0.0.1` / `localhost`) dengan validasi `Host`, `Origin`, token sesi acak `X-Local-Token`, dan kredensial disimpan terpisah lewat memory sesi / Credential Manager OS (tidak pernah ditulis ke SQLite atau `manifest.json`).
+
+---
+
+## Testing & Verification
+
+### Uji Nyata Pada Game (*Playtest Verification*)
+
+- **Target Uji**: *A Kin of Stardust* (Mode Gratis + Post-Edit + Layout Engine)
+- **Hasil**: **1.994 / 1.994 unit** berhasil diterjemahkan (**0 dikarantina**), **4.202 string logika/skrip** tidak tersentuh, tanpa crash struktur event maupun teks terpotong di tepi kanan kotak dialog.
+
+### Perbandingan Sebelum vs. Sesudah (`EN` &rarr; `ID`)
+
+| Kasus Uji | Teks Sumber (`EN`) | Output Mesin Mentah | Hasil Akhir `RPGMV-ID` (`ID`) |
+|---|---|---|---|
+| **Pelindung Token Escape MV** | `\n<Aldric>Halt! Are you carrying the \C[2]Red Potion\C[0] that \N[2] asked for?` | Terjemahan memutus atau mengubah tag `<c>` / `\N[2]` | `\n<Aldric>Berhenti! Apakah kamu membawa \C[2]Red Potion\C[0] yang diminta \N[2]?` |
+| **Klitik `-ku`/`-mu` & Diksi Alami** | `I must continue my studies, so I can impress Mentor when he returns!` | `Aku harus melanjutkan studi aku, sehingga aku dapat mengesankan Mentor ketika dia kembali!` | `Aku harus melanjutkan studiku, jadi aku bisa mengesankan Mentor ketika dia kembali!` |
+| **Anti-Kliping & Auto-Pagination** | Kalimat panjang >4 baris atau melebihi lebar kotak `816px` dengan portrait | Teks keluar batas kanan / menimpa jendela pilihan | Dibungkus berdasar piksel (`safety_margin` `0.85` / `0.82` fallback) dan dipecah aman ke halaman `101+401` berikutnya |
+
+### Ringkasan Automated Test Suite (`129 passed`, 100% Offline)
+
+| Modul | Berkas Uji | Jumlah Lolos | Fokus Verifikasi |
+|---|---|---|---|
+| Inspector & Preflight | `tests/test_inspector.py` | 20 | Deteksi `www/data`, MZ/Enigma guard, Strict JSON BOM, font/plugin |
+| Parser & Logic Scanner | `tests/test_parser.py`, `tests/test_roundtrip.py` | 13 | Ekstraksi `101/401`, `102/402`, `105/405`, pelindung `355/111/note` |
+| Escape Shield & Validator | `tests/test_shield_validator.py` | 11 | Shielding HTML/AI, stutter/ALL-CAPS, 3-layer invariant guard |
+| SQLite Cache & TM | `tests/test_cache.py` | 9 | WAL concurrency, human-edit guard, secret guardrail |
+| Mode Gratis & Post-Edit ID | `tests/test_free_translator.py` | 21 | `clients5` query params, `gtx` fallback, klitik `-ku`/`-mu`, invalidasi hash |
+| Mode AI & Auto-Profiler | `tests/test_ai_translator.py` | 17 | Gemini/DeepSeek/Groq/OpenRouter/Ollama, refusal & binary split |
+| Layout Engine (`Pillow`) | `tests/test_layout.py` | 13 | Normalisasi ASCII, `font.getlength()`, pagination & safety margin |
+| QA, Builder & CLI (`mv-id`) | `tests/test_qa_builder_cli.py` | 11 | QA EN&rarr;ID, ekspor `patch-id.zip`, `patch-delta.json`, `.xlsx`, MTool |
+| Web API, Keamanan & Web UI | `tests/test_web_api.py`, `tests/test_web_ui.py` | 14 | 3-layer localhost auth, SSE cooldown retry, DPI Windows, nonce CSP |
+| **Total** | **11 berkas uji** | **129 passed** | Berjalan di Python `3.11`, `3.12`, dan `3.13` (GitHub Actions CI) |
+
+### Menjalankan Pengujian Secara Lokal
+
+```bash
+pytest -v
+ruff check src tests scripts/spike_roundtrip.py
+ruff check --select E501 src tests scripts/spike_roundtrip.py
+node --check src/rpgmv_id/web/static/app.js
+```

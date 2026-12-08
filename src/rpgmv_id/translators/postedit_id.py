@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -37,6 +38,14 @@ class _CompiledRule:
     buckets: frozenset[str] | None = None
 
 
+@dataclass(frozen=True)
+class _PossessiveClitics:
+    registers: frozenset[str]
+    buckets: frozenset[str]
+    first_person_re: re.Pattern[str]
+    second_person_re: re.Pattern[str]
+
+
 def _compile_rule(entry: dict[str, Any]) -> _CompiledRule:
     pattern = str(entry["pattern"])
     replacement = str(entry["replacement"])
@@ -45,7 +54,11 @@ def _compile_rule(entry: dict[str, Any]) -> _CompiledRule:
     case_sensitive = bool(entry.get("case_sensitive", False))
     next_capitalized = bool(entry.get("next_capitalized", False))
     raw_buckets = entry.get("buckets")
-    buckets = frozenset(str(b) for b in raw_buckets) if raw_buckets else None
+    buckets = (
+        frozenset(str(b).strip().upper() for b in raw_buckets)
+        if raw_buckets
+        else None
+    )
 
     left = r"(?<!\w)" if pattern[0].isalnum() or pattern[0] == "_" else ""
     if next_capitalized:
@@ -73,16 +86,56 @@ def _is_match_at_sentence_start(span: str, start: int, span_starts_sentence: boo
     return bool(_AFTER_SENTENCE_END_RE.search(prefix))
 
 
+def _compile_possessive_clitics(cfg: Any) -> _PossessiveClitics | None:
+    if not isinstance(cfg, Mapping):
+        return None
+    raw_nouns = [str(n).strip() for n in cfg.get("nouns", []) if str(n).strip()]
+    if not raw_nouns:
+        return None
+    unique_nouns = sorted(set(raw_nouns), key=lambda item: (-len(item), item))
+    noun_alt = "|".join(re.escape(n) for n in unique_nouns)
+    registers = frozenset(
+        str(r).strip().lower() for r in cfg.get("registers", ("santai", "netral"))
+    )
+    buckets = frozenset(
+        str(b).strip().upper() for b in cfg.get("buckets", ("DIALOGUE", "CHOICE"))
+    )
+    return _PossessiveClitics(
+        registers=registers,
+        buckets=buckets,
+        first_person_re=re.compile(rf"(?<!\w)({noun_alt})[ \t]+(?:saya|aku)(?!\w)", re.IGNORECASE),
+        second_person_re=re.compile(
+            rf"(?<!\w)({noun_alt})[ \t]+(?:anda|kamu)(?!\w)",
+            re.IGNORECASE,
+        ),
+    )
+
+
+def _apply_possessive_clitics(text: str, clitics: _PossessiveClitics) -> str:
+    def _sub(pattern: re.Pattern[str], suffix: str, src: str) -> str:
+        def repl(match: re.Match[str]) -> str:
+            noun = match.group(1)
+            if match.group(0).isupper() and len(match.group(0)) > 1:
+                return f"{noun.upper()}{suffix.upper()}"
+            return f"{noun}{suffix}"
+
+        return pattern.sub(repl, src)
+
+    out = _sub(clitics.first_person_re, "ku", text)
+    return _sub(clitics.second_person_re, "mu", out)
+
+
 def _apply_compiled_rules(
     text: str,
     rules: Sequence[_CompiledRule],
     *,
-    bucket: UnitBucket,
+    bucket: str,
     span_starts_sentence: bool = True,
 ) -> str:
+    bucket_key = bucket.strip().upper()
     out = text
     for rule in rules:
-        if rule.buckets is not None and bucket not in rule.buckets:
+        if rule.buckets is not None and bucket_key not in rule.buckets:
             continue
         if rule.sentence_start_case:
 
@@ -143,7 +196,9 @@ class PostEditor:
         default_register: RegisterKind | None = None,
     ) -> None:
         path = rules_path or DEFAULT_POSTEDIT_RULES_PATH
-        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+        raw_bytes = path.read_bytes()
+        self.rules_hash: str = hashlib.sha256(raw_bytes).hexdigest()
+        raw = yaml.safe_load(raw_bytes.decode("utf-8"))
         if not isinstance(raw, dict):
             raise TypeError(f"Expected mapping in post-edit rules: {path}")
 
@@ -160,10 +215,20 @@ class PostEditor:
             raw.get("capitalize_after_color_at_sentence_start", True)
         )
 
-        self._register_rules: dict[str, tuple[_CompiledRule, ...]] = {
-            reg_name: tuple(_compile_rule(item) for item in reg_items or [])
-            for reg_name, reg_items in raw.get("registers", {}).items()
-        }
+        self._possessive_clitics = _compile_possessive_clitics(raw.get("possessive_clitics"))
+        casual_dialogue = tuple(
+            _compile_rule(item) for item in raw.get("casual_dialogue_rules", []) or []
+        )
+        raw_registers = raw.get("registers", {})
+        self._register_rules: dict[str, tuple[_CompiledRule, ...]] = {}
+        for reg_name in ("santai", "netral", "formal", *raw_registers.keys()):
+            if reg_name in self._register_rules:
+                continue
+            reg_items = tuple(_compile_rule(item) for item in raw_registers.get(reg_name) or [])
+            if reg_name in ("santai", "netral"):
+                self._register_rules[reg_name] = casual_dialogue + reg_items
+            else:
+                self._register_rules[reg_name] = reg_items
         calques = raw.get("calques", {})
         self._global_calques: tuple[_CompiledRule, ...] = tuple(
             _compile_rule(item) for item in calques.get("global", [])
@@ -257,6 +322,12 @@ class PostEditor:
                 continue
 
             span = payload.raw
+            if (
+                self._possessive_clitics is not None
+                and register in self._possessive_clitics.registers
+                and bucket.strip().upper() in self._possessive_clitics.buckets
+            ):
+                span = _apply_possessive_clitics(span, self._possessive_clitics)
             span = _apply_compiled_rules(
                 span,
                 reg_rules,

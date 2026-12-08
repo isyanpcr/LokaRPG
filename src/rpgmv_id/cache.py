@@ -24,6 +24,8 @@ from rpgmv_id.models import (
 )
 
 _SQLITE_MAX_PARAMS = 500
+_DEFAULT_POSTEDIT_RULES_PATH = Path(__file__).resolve().parent / "data" / "postedit_rules_id.yaml"
+_DEFAULT_SHORT_PHRASES_PATH = Path(__file__).resolve().parent / "data" / "short_phrases_id.json"
 
 _SECRET_EXACT_KEYS: frozenset[str] = frozenset(
     {
@@ -180,6 +182,18 @@ def _utc_now_iso() -> str:
 def hash_source_text(normalized_source: str) -> str:
     """Compute SHA-256 hex digest of normalized source text."""
     return hashlib.sha256(normalized_source.encode("utf-8")).hexdigest()
+
+
+def compute_free_rules_fingerprint(
+    rules_path: Path | None = None,
+    phrases_path: Path | None = None,
+) -> str:
+    """Compute deterministic SHA-256 hex digest over Mode Free post-edit and short-phrase files."""
+    r_path = rules_path or _DEFAULT_POSTEDIT_RULES_PATH
+    p_path = phrases_path or _DEFAULT_SHORT_PHRASES_PATH
+    rules_digest = hashlib.sha256(r_path.read_bytes()).hexdigest()
+    phrases_digest = hashlib.sha256(p_path.read_bytes()).hexdigest()
+    return hashlib.sha256(f"{rules_digest}:{phrases_digest}".encode()).hexdigest()
 
 
 def hash_canonical_json(data: Any) -> str:
