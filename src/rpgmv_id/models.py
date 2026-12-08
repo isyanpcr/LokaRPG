@@ -655,7 +655,7 @@ class LayoutConfig(BaseModel):
 
     box_width: int = 816
     padding: int = 36
-    safety_margin: float = 0.93
+    safety_margin: float = 0.85
     default_rows: int = 4
     font_size: int = 28
     face_indent: int = 168

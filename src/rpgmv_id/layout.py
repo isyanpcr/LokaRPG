@@ -22,7 +22,8 @@ from rpgmv_id.shield import _LEADING_NAMEBOX_RE, tokenize_mv_escapes
 
 _DEFAULT_BOX_WIDTH = 816
 _DEFAULT_PADDING = 36
-_DEFAULT_SAFETY_MARGIN = 0.93
+_DEFAULT_SAFETY_MARGIN = 0.85
+_CONSERVATIVE_SAFETY_MARGIN = 0.82
 _DEFAULT_ROWS = 4
 _DEFAULT_FONT_SIZE = 28
 _DEFAULT_FACE_INDENT = 168
@@ -160,7 +161,11 @@ def _parse_bool_param(params: Mapping[str, Any], keys: Sequence[str], default: b
     return default
 
 
-def resolve_layout_config(profile: ProjectProfile) -> LayoutConfig:
+def resolve_layout_config(
+    profile: ProjectProfile,
+    *,
+    used_fallback_font: bool = False,
+) -> LayoutConfig:
     """Derive effective box geometry and plugin flags from active js/plugins.js settings."""
     plugins = profile.plugins
     params_map = plugins.plugin_params
@@ -218,11 +223,21 @@ def resolve_layout_config(profile: ProjectProfile) -> LayoutConfig:
     font_size = max(_MIN_FONT_SIZE, min(_MAX_FONT_SIZE, font_size))
     face_indent = max(0, face_indent)
     choice_max_width = float(max(120, box_width - _DEFAULT_CHOICE_MARGIN))
+    font_label = (
+        profile.font.font_filename
+        or (profile.font.font_path.name if profile.font.font_path is not None else "")
+    ).lower()
+    is_custom_non_mplus = bool(font_label) and "mplus" not in font_label
+    safety_margin = (
+        _CONSERVATIVE_SAFETY_MARGIN
+        if (used_fallback_font or is_custom_non_mplus)
+        else _DEFAULT_SAFETY_MARGIN
+    )
 
     return LayoutConfig(
         box_width=box_width,
         padding=_DEFAULT_PADDING,
-        safety_margin=_DEFAULT_SAFETY_MARGIN,
+        safety_margin=safety_margin,
         default_rows=default_rows,
         font_size=font_size,
         face_indent=face_indent,
@@ -306,6 +321,8 @@ class TextWidthMeasurer:
             and not self._load_font(self.config.font_size)
         ):
             self._fallback = True
+        if config is None and self._fallback:
+            self.config = resolve_layout_config(profile, used_fallback_font=True)
 
     @property
     def using_fallback_font(self) -> bool:
@@ -935,13 +952,17 @@ def apply_layout(
     force_fallback_font: bool = False,
 ) -> LayoutPlan:
     """Normalize typography, wrap paragraphs, paginate safe boxes, and flag overflows."""
-    config = resolve_layout_config(parsed.profile)
+    initial_fallback = force_fallback_font
+    config = resolve_layout_config(parsed.profile, used_fallback_font=initial_fallback)
     measurer = TextWidthMeasurer(
         parsed.profile,
         config=config,
         font_path_override=font_path_override,
         force_fallback=force_fallback_font,
     )
+    if measurer.using_fallback_font and not initial_fallback:
+        config = resolve_layout_config(parsed.profile, used_fallback_font=True)
+        measurer.config = config
     warnings: list[LayoutWarning] = []
 
     if measurer.using_fallback_font and not force_fallback_font:

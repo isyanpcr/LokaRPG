@@ -37,12 +37,76 @@ registers:
     - pattern: "diri Anda"
       replacement: "dirimu"
       preserve_initial_case: true
+    - pattern: "pertanyaan Anda"
+      replacement: "pertanyaanmu"
+      preserve_initial_case: true
+      buckets: ["DIALOGUE", "CHOICE"]
+    - pattern: "studi saya"
+      replacement: "studiku"
+      preserve_initial_case: true
+      buckets: ["DIALOGUE", "CHOICE"]
+    - pattern: "hidup saya"
+      replacement: "hidupku"
+      preserve_initial_case: true
+      buckets: ["DIALOGUE", "CHOICE"]
+    - pattern: "rumah saya"
+      replacement: "rumahku"
+      preserve_initial_case: true
+      buckets: ["DIALOGUE", "CHOICE"]
+    - pattern: "nama saya"
+      replacement: "namaku"
+      preserve_initial_case: true
+      buckets: ["DIALOGUE", "CHOICE"]
+    - pattern: "teman saya"
+      replacement: "temanku"
+      preserve_initial_case: true
+      buckets: ["DIALOGUE", "CHOICE"]
+    - pattern: "tangan saya"
+      replacement: "tanganku"
+      preserve_initial_case: true
+      buckets: ["DIALOGUE", "CHOICE"]
+    - pattern: "hati saya"
+      replacement: "hatiku"
+      preserve_initial_case: true
+      buckets: ["DIALOGUE", "CHOICE"]
+    - pattern: "keluarga saya"
+      replacement: "keluargaku"
+      preserve_initial_case: true
+      buckets: ["DIALOGUE", "CHOICE"]
+    - pattern: "suara saya"
+      replacement: "suaraku"
+      preserve_initial_case: true
+      buckets: ["DIALOGUE", "CHOICE"]
+    - pattern: "mata saya"
+      replacement: "mataku"
+      preserve_initial_case: true
+      buckets: ["DIALOGUE", "CHOICE"]
+    - pattern: "sehingga"
+      replacement: "jadi"
+      preserve_initial_case: true
+      buckets: ["DIALOGUE", "CHOICE"]
+    - pattern: "dapat"
+      replacement: "bisa"
+      preserve_initial_case: true
+      buckets: ["DIALOGUE", "CHOICE"]
+    - pattern: "sayangku"
+      replacement: "sayang"
+      preserve_initial_case: true
+      buckets: ["DIALOGUE", "CHOICE"]
+    - pattern: "Ya Tuhanku"
+      replacement: "Ya Tuhan"
+      preserve_initial_case: false
+      buckets: ["DIALOGUE", "CHOICE"]
+    - pattern: "Oh Tuhanku"
+      replacement: "Ya Tuhan"
+      preserve_initial_case: false
+      buckets: ["DIALOGUE", "CHOICE"]
     - pattern: "Saya"
       replacement: "Aku"
-      preserve_initial_case: true
+      sentence_start_case: true
     - pattern: "Anda"
       replacement: "Kamu"
-      preserve_initial_case: true
+      sentence_start_case: true
   netral:
     - pattern: "diri Anda"
       replacement: "diri Anda"

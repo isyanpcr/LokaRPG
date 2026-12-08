@@ -96,8 +96,9 @@ def test_plugin_layout_overrides_yep_core_message_core_and_galv_busts() -> None:
     assert base_cfg.default_rows == 4
     assert base_cfg.font_size == 28
     assert base_cfg.face_indent == 168
-    assert base_cfg.effective_width(has_face=False) == (816 - 36) * 0.93
-    assert base_cfg.effective_width(has_face=True) == (816 - 36 - 168) * 0.93
+    assert base_cfg.safety_margin == 0.85
+    assert base_cfg.effective_width(has_face=False) == (816 - 36) * 0.85
+    assert base_cfg.effective_width(has_face=True) == (816 - 36 - 168) * 0.85
 
     yep_plugins = PluginFlags(
         yep_core_engine=True,
@@ -122,7 +123,7 @@ def test_plugin_layout_overrides_yep_core_message_core_and_galv_busts() -> None:
     assert yep_cfg.face_indent == 350
     assert yep_cfg.yep_word_wrap is True
     assert yep_cfg.mog_active is True
-    assert yep_cfg.effective_width(has_face=True) == (1280 - 36 - 350) * 0.93
+    assert yep_cfg.effective_width(has_face=True) == (1280 - 36 - 350) * 0.85
 
 
 def test_escape_token_pixel_width_accounting_and_font_scaling() -> None:
@@ -589,4 +590,35 @@ def test_font_fallback_line_overflow_guards_and_nested_pixel_pos_disable(tmp_pat
     )
     patched_common = read_mv_json(out_dir / "CommonEvents.json")
     assert verify_structure_invariant(common_data[2]["list"], patched_common[2]["list"]).valid
+
+
+def test_conservative_safety_margin_for_custom_and_fallback_fonts(tmp_path: Path) -> None:
+    from rpgmv_id.models import LayoutConfig
+
+    assert LayoutConfig().safety_margin == 0.85
+
+    base_profile = inspect_project(FIXTURE_ROOT)
+    assert resolve_layout_config(base_profile).safety_margin == 0.85
+
+    fallback_cfg = resolve_layout_config(base_profile, used_fallback_font=True)
+    assert fallback_cfg.safety_margin == 0.82
+
+    custom_font_profile = base_profile.model_copy(
+        update={"font": FontInfo(font_filename="pixel-retro.ttf")}
+    )
+    custom_cfg = resolve_layout_config(custom_font_profile)
+    assert custom_cfg.safety_margin == 0.82
+
+    broken_woff = tmp_path / "broken.woff2"
+    broken_woff.write_bytes(b"invalid font bytes")
+    parsed = extract_project(base_profile)
+    sample_unit = next(u for u in parsed.units if u.unit_id.startswith("Map001:ev1"))
+    plan = apply_layout(
+        parsed,
+        {sample_unit.unit_id: "Baris uji sangat panjang " * 3},
+        font_path_override=broken_woff,
+        force_fallback_font=False,
+    )
+    assert plan.report.used_fallback_font is True
+    assert plan.config.safety_margin == 0.82
 

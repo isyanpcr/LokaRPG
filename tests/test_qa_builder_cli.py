@@ -285,7 +285,9 @@ def test_delta_patch_export_and_reapply_across_shifted_event_index(tmp_path: Pat
     assert matched == 1
     with zipfile.ZipFile(out_zip, "r") as zf:
         patched_v2 = json.loads(zf.read("www/data/Map001.json").decode("utf-8"))
-        assert "Ada bahaya!" in json.dumps(patched_v2)
+        dumped_v2 = json.dumps(patched_v2)
+        assert "Syukurlah!" in dumped_v2
+        assert "bahaya!" in dumped_v2
 
 
 def test_xlsx_formula_safety_priority_sort_and_human_edit_cache_roundtrip(tmp_path: Path) -> None:

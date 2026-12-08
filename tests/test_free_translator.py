@@ -328,7 +328,7 @@ def test_postedit_yaml_rules_pronouns_calques_honorifics_and_token_safety() -> N
         protected_terms=("Red Potion",),
     )
     assert out_casual == (
-        r"\C[1]Selamat pagi! Sayangnya Aku melihat Kamu dan pedang milikmu di Red Potion?"
+        r"\C[1]Selamat pagi! Sayangnya aku melihat kamu dan pedang milikmu di Red Potion?"
     )
 
     # Mid-sentence color tag must NOT trigger forced capitalization.
@@ -363,7 +363,7 @@ def test_postedit_yaml_rules_pronouns_calques_honorifics_and_token_safety() -> N
         bucket="DIALOGUE",
         protected_terms=("Poin kesehatan",),
     )
-    assert db_safe == "Gunakan Poin kesehatan untuk Kamu."
+    assert db_safe == "Gunakan Poin kesehatan untuk kamu."
 
 
 def test_free_google_integrates_with_translation_cache_and_human_edit(tmp_path: Path) -> None:
@@ -1020,6 +1020,70 @@ def test_clients5_puts_metadata_in_url_params_not_only_form_body() -> None:
     assert res.results[0].translated_text == "Halo: Hello world!"
     assert res.results[1].translated_text == "Halo: The stars shimmer tonight."
     assert [host for host, _, _ in seen] == ["clients5"]
+
+
+def test_postedit_mid_sentence_pronouns_natural_possessives_and_i_do_short_phrases() -> None:
+    editor = PostEditor()
+
+    # Mid-sentence Anda/Saya -> lowercase kamu/aku; sentence-start -> capitalized Kamu/Aku.
+    assert (
+        editor.postedit("Apakah itu keputusan Anda?", bucket="DIALOGUE")
+        == "Apakah itu keputusan kamu?"
+    )
+    assert (
+        editor.postedit("Bantu \\C[2]Saya\\C[0] dulu! Anda siap?", bucket="DIALOGUE")
+        == "Bantu \\C[2]aku\\C[0] dulu! Kamu siap?"
+    )
+    assert (
+        editor.postedit("\\n<Lyra>Saya siap! Itu tas Anda.", bucket="DIALOGUE")
+        == "\\n<Lyra>Aku siap! Itu tas kamu."
+    )
+
+    # Literal possessives and stiff textbook words in DIALOGUE / CHOICE (santai).
+    possessives = editor.postedit(
+        "Maafkan pertanyaan Anda tentang studi saya, hidup saya, rumah saya, nama saya, "
+        "teman saya, tangan saya, hati saya, keluarga saya, suara saya, dan mata saya.",
+        bucket="DIALOGUE",
+    )
+    assert possessives == (
+        "Maafkan pertanyaanmu tentang studiku, hidupku, rumahku, namaku, "
+        "temanku, tanganku, hatiku, keluargaku, suaraku, dan mataku."
+    )
+
+    casual = editor.postedit(
+        "Ya Tuhanku! Sayangku pergi sehingga aku tidak dapat menemuinya. Oh Tuhanku!",
+        bucket="CHOICE",
+    )
+    assert casual == "Ya Tuhan! Sayang pergi jadi aku tidak bisa menemuinya. Ya Tuhan!"
+
+    # Stiff lexical swaps stay scoped to DIALOGUE/CHOICE so UI/SYSTEM strings remain untouched.
+    assert editor.postedit("Tidak dapat menyimpan.", bucket="UI_MENU") == "Tidak dapat menyimpan."
+
+    # Short phrases "I do!" and "I do." bypass Google Translate wedding literal.
+    calls = 0
+
+    def fail_if_called(_request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(500)
+
+    items = [
+        TranslationItem(unit_id="d1", source_text="I do!", bucket="DIALOGUE"),
+        TranslationItem(unit_id="d2", source_text="I do.", bucket="DIALOGUE"),
+    ]
+    _, clock, sleep_fn = _instant_clock_and_sleep()
+
+    async def run() -> BatchTranslationResult:
+        async with FreeGoogleTranslator(
+            transport=httpx.MockTransport(fail_if_called),
+            sleep_fn=sleep_fn,
+            clock=clock,
+        ) as tr:
+            return await tr.translate_batch(items)
+
+    res = asyncio.run(run())
+    assert calls == 0
+    assert [r.translated_text for r in res.results] == ["Aku serius!", "Aku serius."]
 
 
 def test_gtx_rate_limit_does_not_trip_clients5_breaker() -> None:

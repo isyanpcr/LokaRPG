@@ -216,7 +216,7 @@ async def test_web_api_estimate_scan_breakdown_telemetry_and_summary(tmp_path: P
 
 
 def test_run_bat_packaging_version_and_indonesian_readme() -> None:
-    assert rpgmv_id.__version__ == "0.1.0"
+    assert rpgmv_id.__version__ == "0.1.1"
     with pytest.raises(TypeError):
         GameStyleProfile.from_yaml("- item\n")
 
@@ -229,7 +229,7 @@ def test_run_bat_packaging_version_and_indonesian_readme() -> None:
         assert "rpgmv_id" in res_path.parts
 
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "0.1.0"
+    assert pyproject["project"]["version"] == "0.1.1"
     pkg_data = pyproject["tool"]["setuptools"]["package-data"]
     assert "rpgmv_id" in pkg_data
     assert "data/*" in pkg_data["rpgmv_id"]

@@ -24,6 +24,8 @@ _SPACE_BEFORE_ELLIPSIS_RE = re.compile(r"[ \t]+(\.{3}|…)")
 _SPACE_BEFORE_PERIOD_RE = re.compile(r"[ \t]+(\.)(?!\.)")
 _MULTI_SPACE_RE = re.compile(r" {2,}")
 _SENTENCE_END_RE = re.compile(r"[.!?…][\"')\]”’]*$")
+_LEADING_OPENERS_RE = re.compile(r'^[ \t"\'(\[]*$')
+_AFTER_SENTENCE_END_RE = re.compile(r'(?:[.!?…]["\')\]]*[ \t]+|\n[ \t]*)["\'(\[]*$')
 
 
 @dataclass(frozen=True)
@@ -31,14 +33,19 @@ class _CompiledRule:
     regex: re.Pattern[str]
     replacement: str
     preserve_initial_case: bool
+    sentence_start_case: bool = False
+    buckets: frozenset[str] | None = None
 
 
 def _compile_rule(entry: dict[str, Any]) -> _CompiledRule:
     pattern = str(entry["pattern"])
     replacement = str(entry["replacement"])
     preserve_initial_case = bool(entry.get("preserve_initial_case", False))
+    sentence_start_case = bool(entry.get("sentence_start_case", False))
     case_sensitive = bool(entry.get("case_sensitive", False))
     next_capitalized = bool(entry.get("next_capitalized", False))
+    raw_buckets = entry.get("buckets")
+    buckets = frozenset(str(b) for b in raw_buckets) if raw_buckets else None
 
     left = r"(?<!\w)" if pattern[0].isalnum() or pattern[0] == "_" else ""
     if next_capitalized:
@@ -54,13 +61,45 @@ def _compile_rule(entry: dict[str, Any]) -> _CompiledRule:
         regex=regex,
         replacement=replacement,
         preserve_initial_case=preserve_initial_case,
+        sentence_start_case=sentence_start_case,
+        buckets=buckets,
     )
 
 
-def _apply_compiled_rules(text: str, rules: Sequence[_CompiledRule]) -> str:
+def _is_match_at_sentence_start(span: str, start: int, span_starts_sentence: bool) -> bool:
+    prefix = span[:start]
+    if span_starts_sentence and _LEADING_OPENERS_RE.match(prefix):
+        return True
+    return bool(_AFTER_SENTENCE_END_RE.search(prefix))
+
+
+def _apply_compiled_rules(
+    text: str,
+    rules: Sequence[_CompiledRule],
+    *,
+    bucket: UnitBucket,
+    span_starts_sentence: bool = True,
+) -> str:
     out = text
     for rule in rules:
-        if rule.preserve_initial_case:
+        if rule.buckets is not None and bucket not in rule.buckets:
+            continue
+        if rule.sentence_start_case:
+
+            def sent_repl(
+                match: re.Match[str],
+                rep: str = rule.replacement,
+                src: str = out,
+            ) -> str:
+                matched = match.group(0)
+                if matched.isupper() and len(matched) > 1:
+                    return rep.upper()
+                if _is_match_at_sentence_start(src, match.start(), span_starts_sentence):
+                    return rep[0].upper() + rep[1:]
+                return rep[0].lower() + rep[1:]
+
+            out = rule.regex.sub(sent_repl, out)
+        elif rule.preserve_initial_case:
 
             def repl(match: re.Match[str], rep: str = rule.replacement) -> str:
                 matched = match.group(0)
@@ -189,34 +228,10 @@ class PostEditor:
         tokens = tokenize_mv_escapes(text)
         items = split_text_with_terms(tokens, sorted_terms)
 
-        processed: list[tuple[bool, EscapeToken | str]] = []
-        for is_term, payload in items:
-            if is_term:
-                processed.append((True, payload))
-                continue
-            assert isinstance(payload, EscapeToken)
-            if payload.kind != "TEXT":
-                processed.append((False, payload))
-                continue
-
-            span = payload.raw
-            span = _apply_compiled_rules(span, reg_rules)
-            span = _apply_compiled_rules(span, self._global_calques)
-            span = _apply_compiled_rules(span, bucket_rules)
-            span = _apply_compiled_rules(span, self._interjections)
-            span = _cleanup_punctuation(span)
-            processed.append((False, EscapeToken(kind="TEXT", raw=span)))
-
-        if not self.capitalize_after_color:
-            return "".join(
-                p if is_term else p.raw  # type: ignore[union-attr]
-                for is_term, p in processed
-            )
-
         out: list[str] = []
         at_sentence_start = True
         cap_next_text = False
-        for is_term, payload in processed:
+        for is_term, payload in items:
             if is_term:
                 assert isinstance(payload, str)
                 out.append(payload)
@@ -230,7 +245,8 @@ class PostEditor:
                 if payload.kind == "ESCAPE_YANFLY" and _LEADING_NAMEBOX_RE.match(payload.raw):
                     continue
                 if (
-                    payload.kind == "ESCAPE_COLOR"
+                    self.capitalize_after_color
+                    and payload.kind == "ESCAPE_COLOR"
                     and payload.code_key != "\\c[0]"
                     and at_sentence_start
                 ):
@@ -241,7 +257,33 @@ class PostEditor:
                 continue
 
             span = payload.raw
-            if cap_next_text and span.strip():
+            span = _apply_compiled_rules(
+                span,
+                reg_rules,
+                bucket=bucket,
+                span_starts_sentence=at_sentence_start,
+            )
+            span = _apply_compiled_rules(
+                span,
+                self._global_calques,
+                bucket=bucket,
+                span_starts_sentence=at_sentence_start,
+            )
+            span = _apply_compiled_rules(
+                span,
+                bucket_rules,
+                bucket=bucket,
+                span_starts_sentence=at_sentence_start,
+            )
+            span = _apply_compiled_rules(
+                span,
+                self._interjections,
+                bucket=bucket,
+                span_starts_sentence=at_sentence_start,
+            )
+            span = _cleanup_punctuation(span)
+
+            if self.capitalize_after_color and cap_next_text and span.strip():
                 span = _capitalize_leading_word(span)
                 cap_next_text = False
 

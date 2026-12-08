@@ -844,3 +844,67 @@ async def test_web_free_job_waits_cooldown_and_retries_after_rate_limit(
             assert snap["quarantined_units"] == 0
             assert snap["translated_units"] == snap["total_units"]
             assert snap["retries"] >= 1
+
+
+def test_windows_dpi_awareness_helper_priority_and_fallbacks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ctypes
+    import sys
+    from types import SimpleNamespace
+
+    from rpgmv_id.web.server import _enable_windows_dpi_awareness
+
+    # Non-Windows host must exit cleanly without touching ctypes.windll.
+    monkeypatch.setattr(sys, "platform", "linux")
+    _enable_windows_dpi_awareness()
+
+    # Primary Per-Monitor v2 context API (-4) succeeds -> shcore/legacy DPI APIs skipped.
+    calls: list[tuple[str, Any]] = []
+
+    def ctx_ok(val: Any) -> int:
+        calls.append(("ctx", getattr(val, "value", val)))
+        return 1
+
+    fake_user32 = SimpleNamespace(
+        SetProcessDpiAwarenessContext=ctx_ok,
+        SetProcessDPIAware=lambda: calls.append(("legacy", None)) or 1,
+    )
+    fake_shcore = SimpleNamespace(
+        SetProcessDpiAwareness=lambda level: calls.append(("shcore", level)) or 0
+    )
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(
+        ctypes,
+        "windll",
+        SimpleNamespace(user32=fake_user32, shcore=fake_shcore),
+        raising=False,
+    )
+    _enable_windows_dpi_awareness()
+    assert fake_user32.SetProcessDpiAwarenessContext.argtypes == [ctypes.c_void_p]
+    assert calls == [("ctx", ctypes.c_void_p(-4).value)]
+
+    # Fallback chain: ctx fails -> shcore fails -> legacy SetProcessDPIAware runs safely.
+    calls.clear()
+
+    def ctx_fail(_val: Any) -> int:
+        calls.append(("ctx_fail", None))
+        return 0
+
+    def shcore_fail(_level: int) -> int:
+        calls.append(("shcore_fail", None))
+        raise OSError("not supported")
+
+    fake_user32_fb = SimpleNamespace(
+        SetProcessDpiAwarenessContext=ctx_fail,
+        SetProcessDPIAware=lambda: calls.append(("legacy", None)) or 1,
+    )
+    fake_shcore_fb = SimpleNamespace(SetProcessDpiAwareness=shcore_fail)
+    monkeypatch.setattr(
+        ctypes,
+        "windll",
+        SimpleNamespace(user32=fake_user32_fb, shcore=fake_shcore_fb),
+        raising=False,
+    )
+    _enable_windows_dpi_awareness()
+    assert calls == [("ctx_fail", None), ("shcore_fail", None), ("legacy", None)]

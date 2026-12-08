@@ -7,11 +7,12 @@ import inspect
 import json
 import secrets
 import sqlite3
+import sys
 import threading
 import xml.etree.ElementTree as ET
 import zipfile
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any, Literal
 
@@ -115,6 +116,38 @@ class _StartJobBody(BaseModel):
     profile_yaml: str | None = None
 
 
+def _enable_windows_dpi_awareness() -> None:
+    """Enable per-monitor HiDPI awareness before opening Windows Tk dialogs."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        windll = getattr(ctypes, "windll", None)
+    except Exception:  # noqa: BLE001
+        return
+    if windll is None:
+        return
+
+    user32 = getattr(windll, "user32", None)
+    if user32 is not None and hasattr(user32, "SetProcessDpiAwarenessContext"):
+        with suppress(Exception):
+            fn = user32.SetProcessDpiAwarenessContext
+            fn.argtypes = [ctypes.c_void_p]
+            if fn(ctypes.c_void_p(-4)):
+                return
+
+    shcore = getattr(windll, "shcore", None)
+    if shcore is not None and hasattr(shcore, "SetProcessDpiAwareness"):
+        with suppress(Exception):
+            if shcore.SetProcessDpiAwareness(2) == 0:
+                return
+
+    if user32 is not None and hasattr(user32, "SetProcessDPIAware"):
+        with suppress(Exception):
+            user32.SetProcessDPIAware()
+
+
 def _pick_folder_tkinter() -> str | None:
     try:
         import tkinter as tk
@@ -122,6 +155,7 @@ def _pick_folder_tkinter() -> str | None:
     except ImportError:
         return None
     with _TK_PICKER_LOCK:
+        _enable_windows_dpi_awareness()
         try:
             root = tk.Tk()
         except tk.TclError:
