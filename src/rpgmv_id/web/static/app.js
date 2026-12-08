@@ -215,6 +215,10 @@
     }
 
     byId("profile-yaml").value = summary.style_profile_yaml || "";
+    const profDisclosure = byId("profiler-disclosure");
+    if (profDisclosure) {
+      profDisclosure.open = Boolean(summary.style_profile_yaml);
+    }
     renderCost(summary.estimated_cost);
     persistSessionState();
     if (!opts.skipStepChange) {
@@ -275,10 +279,10 @@
       const badge = byId("cred-status-badge");
       if (st && st.configured) {
         badge.textContent = `Tersimpan (${st.source})`;
-        badge.classList.remove("badge-muted");
+        badge.classList.remove("badge-muted", "status-tag-muted");
       } else {
         badge.textContent = "Belum dikonfigurasi";
-        badge.classList.add("badge-muted");
+        badge.classList.add("badge-muted", "status-tag-muted");
       }
     } catch (_err) {
       // Ignore transient startup checks before interaction.
@@ -762,6 +766,10 @@
         });
         const data = await resp.json();
         byId("profile-yaml").value = data.profile_yaml || "";
+        const profDisclosure = byId("profiler-disclosure");
+        if (profDisclosure) {
+          profDisclosure.open = true;
+        }
         showAlert("Auto-Profiler selesai. Silakan periksa Pronoun Matrix di bawah.", "info");
       } catch (err) {
         showAlert(err.message);
