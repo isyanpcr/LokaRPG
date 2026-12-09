@@ -3,12 +3,13 @@ requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "rpgmv-id-translator"
+name = "lokarpg"
 version = "0.2.1"
 description = "LokaRPG — Penerjemah otomatis dialog game RPG Maker MV (EN -> ID) dengan Pronoun Matrix, Layout Engine, dan Web UI Lokal"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
+keywords = ["rpg-maker-mv", "game-localization", "indonesian", "translation", "fastapi", "cli"]
 dependencies = [
     "pydantic>=2.11",
     "httpx>=0.27",
