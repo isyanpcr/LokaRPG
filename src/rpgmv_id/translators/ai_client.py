@@ -314,14 +314,12 @@ def estimate_translation_cost(
     out_min = round(source_tokens * 1.25) + wrapper_overhead
     out_max = round(source_tokens * 1.40) + wrapper_overhead
 
-    min_usd = (
-        (min_effective_input_tokens / 1_000_000.0) * pricing.in_min_per_1m
-        + (out_min / 1_000_000.0) * pricing.out_min_per_1m
-    )
-    max_usd = (
-        (total_input_tokens / 1_000_000.0) * pricing.in_max_per_1m
-        + (out_max / 1_000_000.0) * pricing.out_max_per_1m
-    )
+    min_usd = (min_effective_input_tokens / 1_000_000.0) * pricing.in_min_per_1m + (
+        out_min / 1_000_000.0
+    ) * pricing.out_min_per_1m
+    max_usd = (total_input_tokens / 1_000_000.0) * pricing.in_max_per_1m + (
+        out_max / 1_000_000.0
+    ) * pricing.out_max_per_1m
 
     return CostEstimate(
         provider=provider,
@@ -526,9 +524,7 @@ class AIClient:
             text_chunks = [
                 str(p["text"])
                 for p in parts
-                if isinstance(p, dict)
-                and not p.get("thought")
-                and isinstance(p.get("text"), str)
+                if isinstance(p, dict) and not p.get("thought") and isinstance(p.get("text"), str)
             ]
             joined = "".join(text_chunks).strip()
             usage = data.get("usageMetadata") if isinstance(data.get("usageMetadata"), dict) else {}

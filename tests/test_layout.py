@@ -403,9 +403,8 @@ def test_path_a_wordwrap_pagination_br_multi_para_and_disabled_overflow(tmp_path
 
     # Path A block with \px[10] triggers pagination_disabled even as a single-paragraph unit.
     first_dlg = next(u for u in parsed.units if u.bucket == "DIALOGUE")
-    long_px = (
-        r"<WordWrap>\px[10]"
-        + ("Kalimat panjang untuk menguji peringatan ketika paginasi dimatikan. " * 6)
+    long_px = r"<WordWrap>\px[10]" + (
+        "Kalimat panjang untuk menguji peringatan ketika paginasi dimatikan. " * 6
     )
     plan = apply_layout(parsed, {first_dlg.unit_id: long_px}, force_fallback_font=True)
     assert first_dlg.unit_id in plan.translations
@@ -621,4 +620,3 @@ def test_conservative_safety_margin_for_custom_and_fallback_fonts(tmp_path: Path
     )
     assert plan.report.used_fallback_font is True
     assert plan.config.safety_margin == 0.82
-

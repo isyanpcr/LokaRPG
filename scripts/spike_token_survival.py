@@ -1,4 +1,4 @@
-﻿"""Spike Tahap 0: Uji Token Survival pada Google Translate Gratis (clients5 & gtx).
+"""Spike Tahap 0: Uji Token Survival pada Google Translate Gratis (clients5 & gtx).
 
 Jalankan di komputer lokal Anda yang memiliki akses internet:
     python scripts/spike_token_survival.py --limit 15
@@ -25,10 +25,12 @@ DUMMY_NAMES = ["Alex", "Maya", "Budi", "Sari"]
 
 def mask_opaque(text: str) -> tuple[str, list[tuple[str, str]]]:
     mapping: list[tuple[str, str]] = []
+
     def repl(m: re.Match) -> str:
         tok = f"ZXC{len(mapping):02d}"
         mapping.append((tok, m.group(0)))
         return tok
+
     return ESCAPE_RE.sub(repl, text), mapping
 
 
@@ -36,6 +38,7 @@ def mask_semantic(text: str) -> tuple[str, list[tuple[str, str]]]:
     mapping: list[tuple[str, str]] = []
     name_idx = 0
     num_base = 7391
+
     def repl(m: re.Match) -> str:
         nonlocal name_idx, num_base
         code = m.group(0)
@@ -49,6 +52,7 @@ def mask_semantic(text: str) -> tuple[str, list[tuple[str, str]]]:
             tok = f"ZXC{len(mapping):02d}"
         mapping.append((tok, code))
         return tok
+
     return ESCAPE_RE.sub(repl, text), mapping
 
 
@@ -113,4 +117,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

@@ -105,9 +105,7 @@ def write_mv_json(path: Path, data: Any) -> bytes:
 def assert_strict_json_equal(a: Any, b: Any, path: str = "$") -> None:
     """Assert exact structural, value, key-order, and scalar-type equality."""
     if type(a) is not type(b):
-        raise AssertionError(
-            f"Type mismatch at {path}: {type(a).__name__} != {type(b).__name__}"
-        )
+        raise AssertionError(f"Type mismatch at {path}: {type(a).__name__} != {type(b).__name__}")
 
     if isinstance(a, dict):
         if list(a.keys()) != list(b.keys()):

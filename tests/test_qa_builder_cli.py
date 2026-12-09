@@ -121,9 +121,7 @@ def test_qa_five_checks_catch_defects_without_false_positives() -> None:
 
     # 2. Abnormal length ratio (>=25ch vs <25ch).
     u_long = _make_unit("u_long", "Enter the dark cavern and retrieve the sacred amulet quickly.")
-    assert {
-        i.code for i in check_unit_qa(u_long, "Masuk cepat.")
-    } & {"qa_length_ratio"}
+    assert {i.code for i in check_unit_qa(u_long, "Masuk cepat.")} & {"qa_length_ratio"}
     assert {
         i.code
         for i in check_unit_qa(
@@ -136,8 +134,7 @@ def test_qa_five_checks_catch_defects_without_false_positives() -> None:
     u_num = _make_unit("u_num", r"\N[1] took \C[2]500 damage from 2 traps!??")
     assert check_unit_qa(u_num, r"\N[1] menerima \C[2]500 kerusakan dari 2 jebakan!??") == []
     num_flags = {
-        i.code
-        for i in check_unit_qa(u_num, r"\N[1] menerima \C[2]banyak kerusakan dari jebakan.")
+        i.code for i in check_unit_qa(u_num, r"\N[1] menerima \C[2]banyak kerusakan dari jebakan.")
     }
     assert "qa_lost_number" in num_flags
     assert "qa_punctuation_drift" in num_flags
@@ -245,8 +242,9 @@ def test_build_patch_zip_allowlist_manifest_checksums_and_cara_pasang(tmp_path: 
         z_manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
         file_entries = {e["archive_path"]: e for e in z_manifest["files"]}
         assert "www/data/Map001.json" in file_entries
-        assert file_entries["www/data/Map001.json"]["orig_sha256"] != (
-            file_entries["www/data/Map001.json"]["patched_sha256"]
+        assert (
+            file_entries["www/data/Map001.json"]["orig_sha256"]
+            != (file_entries["www/data/Map001.json"]["patched_sha256"])
         )
         patched_map = json.loads(zf.read("www/data/Map001.json").decode("utf-8"))
         orig_map = read_mv_json(profile.data_dir / "Map001.json")
@@ -506,9 +504,7 @@ def test_cli_mv_id_end_to_end_scan_translate_export_import_delta(
     assert cli_main(["import-mtool", str(game_root), str(mtool_path), "--db", str(db_path)]) == 0
 
     delta_zip = tmp_path / "delta-applied.zip"
-    assert (
-        cli_main(["apply-delta", str(game_root), str(delta_path), "--out", str(delta_zip)]) == 0
-    )
+    assert cli_main(["apply-delta", str(game_root), str(delta_path), "--out", str(delta_zip)]) == 0
     assert delta_zip.is_file()
 
 
@@ -539,14 +535,12 @@ def test_qa_regression_protected_phrases_lingua_clitics_and_numbers() -> None:
         == []
     )
     u_potion = _make_unit("u_pot", "Take the Potion of Healing and wait for my signal now.")
-    assert (
-        check_unit_qa(
-            u_potion,
-            "You take the potion of healing and wait for signal.",
-            style_profile=profile,
-            protected_terms=db_terms,
-            force_no_lingua=True,
-        )
+    assert check_unit_qa(
+        u_potion,
+        "You take the potion of healing and wait for signal.",
+        style_profile=profile,
+        protected_terms=db_terms,
+        force_no_lingua=True,
     )
 
     # Mixed EN/ID failures must be caught by lingua + expanded stopwords.
@@ -574,9 +568,7 @@ def test_qa_regression_protected_phrases_lingua_clitics_and_numbers() -> None:
     assert check_unit_qa(u_gen, "Mereka bisa menyerang kita di rawa!", style_profile=profile) == []
 
     u_shout = _make_unit("u_shout", "DRINK RED POTION! Now!")
-    assert (
-        check_unit_qa(u_shout, "Minum Red Potion! Sekarang!", style_profile=profile) == []
-    )
+    assert check_unit_qa(u_shout, "Minum Red Potion! Sekarang!", style_profile=profile) == []
     u_clitic = _make_unit("u_cl", "Aldric held his sword tightly to stay strong!")
     assert (
         check_unit_qa(
@@ -735,9 +727,7 @@ def test_delta_quarantines_invalid_escapes_and_handles_cross_file_bucket(tmp_pat
     p = inspect_project(game_root)
     parsed = extract_project(p)
     u_esc = next(u for u in parsed.units if r"\N[2]" in u.source_text)
-    u_plain = next(
-        u for u in parsed.units if u.bucket == "DIALOGUE" and "\\" not in u.source_text
-    )
+    u_plain = next(u for u in parsed.units if u.bucket == "DIALOGUE" and "\\" not in u.source_text)
 
     delta_file = DeltaPatchFile(
         schema_version=1,
@@ -883,11 +873,7 @@ def test_cli_free_short_phrases_register_ai_mode_and_error_guards(
                 json={"candidates": [{"content": {"parts": [{"text": json.dumps(payload)}]}}]},
             )
         user_text = body["contents"][0]["parts"][0]["text"]
-        rows = [
-            json.loads(line)
-            for line in user_text.splitlines()
-            if line.strip().startswith("{")
-        ]
+        rows = [json.loads(line) for line in user_text.splitlines() if line.strip().startswith("{")]
         trans = [{"id": r["id"], "text": f"AI: {r['text']}"} for r in rows]
         return httpx.Response(
             200,

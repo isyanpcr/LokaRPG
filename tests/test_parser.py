@@ -323,9 +323,7 @@ def test_dialogue_101_preserves_extended_params_paragraphs_face_only_and_speaker
         "",
         "Paragraf kedua.",
     ]
-    face_only_idx = next(
-        i for i, c in enumerate(cmd_list) if c["code"] == 103
-    )
+    face_only_idx = next(i for i, c in enumerate(cmd_list) if c["code"] == 103)
     assert cmd_list[face_only_idx - 1] == {
         "code": 101,
         "indent": 0,
@@ -924,7 +922,7 @@ def test_logic_scanner_111_actor_name_apostrophes_common_troops_tilesets_and_jso
         data_dir / "Map001.json",
         {
             "displayName": "GuildHall",
-            "note": "<MapHelp: Player's guide>\n<Eval: check(\"MapSecret\")>",
+            "note": '<MapHelp: Player\'s guide>\n<Eval: check("MapSecret")>',
             "events": [
                 None,
                 {

@@ -59,11 +59,7 @@ def _compile_rule(entry: dict[str, Any]) -> _CompiledRule:
     case_sensitive = bool(entry.get("case_sensitive", False))
     next_capitalized = bool(entry.get("next_capitalized", False))
     raw_buckets = entry.get("buckets")
-    buckets = (
-        frozenset(str(b).strip().upper() for b in raw_buckets)
-        if raw_buckets
-        else None
-    )
+    buckets = frozenset(str(b).strip().upper() for b in raw_buckets) if raw_buckets else None
 
     left = r"(?<!\w)" if pattern[0].isalnum() or pattern[0] == "_" else ""
     if next_capitalized:
@@ -102,9 +98,7 @@ def _compile_possessive_clitics(cfg: Any) -> _PossessiveClitics | None:
     registers = frozenset(
         str(r).strip().lower() for r in cfg.get("registers", ("santai", "netral"))
     )
-    buckets = frozenset(
-        str(b).strip().upper() for b in cfg.get("buckets", ("DIALOGUE", "CHOICE"))
-    )
+    buckets = frozenset(str(b).strip().upper() for b in cfg.get("buckets", ("DIALOGUE", "CHOICE")))
     return _PossessiveClitics(
         registers=registers,
         buckets=buckets,
@@ -223,8 +217,8 @@ class PostEditor:
         )
         self._decade_fix_enabled: bool = bool(fw_raw.get("decade_fix", False))
 
-        self.default_register: RegisterKind = (
-            default_register or raw.get("default_register", "santai")
+        self.default_register: RegisterKind = default_register or raw.get(
+            "default_register", "santai"
         )
         self.formal_speakers: frozenset[str] = frozenset(
             str(s).strip().lower() for s in raw.get("formal_speakers", [])

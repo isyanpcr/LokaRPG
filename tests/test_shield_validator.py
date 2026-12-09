@@ -164,9 +164,7 @@ def test_shield_free_plain_avoids_collisions_and_protects_db_terms_not_stats() -
     assert "Red Potion" not in payload.masked_text
 
     # Simulate fuzzy case/space corruption by free MT.
-    fuzzy_gt = (
-        "Alex memberi maya zxc 00, BUKAN HP atau attack, dengan 7392 zxc01 dan 7391 emas."
-    )
+    fuzzy_gt = "Alex memberi maya zxc 00, BUKAN HP atau attack, dengan 7392 zxc01 dan 7391 emas."
     restored = unshield_text(fuzzy_gt, payload)
     assert restored == (
         r"Alex memberi \N[2] Red Potion, BUKAN HP atau attack, dengan \V[1] \G dan 7391 emas."
@@ -200,9 +198,7 @@ def test_context_scoped_dedup_key_separates_buckets_and_styles() -> None:
         make_dedup_key("DIALOGUE", "Aldric", "Run", speaker_style="formal"),
     }
     assert len(keys) == 7
-    assert make_dedup_key("UI_MENU", "Aldric", "Save") == make_dedup_key(
-        "UI_MENU", "Lyra", "Save"
-    )
+    assert make_dedup_key("UI_MENU", "Aldric", "Save") == make_dedup_key("UI_MENU", "Lyra", "Save")
 
 
 def test_validator_3_layers_accept_dm_flips_and_unbalanced_valid_codes() -> None:
@@ -233,8 +229,7 @@ def test_validator_3_layers_accept_dm_flips_and_unbalanced_valid_codes() -> None
     # Layer 3 failures: mid-string \^, embedded raw newline, inverted \>...\<.
     assert validate_translation(r"Watch out!\^", r"Awas!\^ sekarang").valid is False
     assert (
-        validate_translation("Line one", "Baris satu\nBaris dua", bucket="DIALOGUE").valid
-        is False
+        validate_translation("Line one", "Baris satu\nBaris dua", bucket="DIALOGUE").valid is False
     )
     assert validate_translation("Yes", "Ya\nTidak", bucket="CHOICE").valid is False
     assert validate_translation(r"\>Fast\<", r"\<Cepat\>").valid is False
@@ -422,4 +417,3 @@ def test_yanfly_namebox_protection_and_free_html_void_spacing() -> None:
     icon_id = next(k for k, v in tight_payload.inline_map.items() if v == r"\I[102]")
     tight_restored = unshield_text(f'Pasang<x id="{icon_id}"/>Moonlit Blade!', tight_payload)
     assert tight_restored == r"Pasang \I[102]Moonlit Blade!"
-

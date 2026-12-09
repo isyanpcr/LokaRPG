@@ -100,9 +100,7 @@ class CredentialStore:
         self._session: dict[str, SecretStr] = {}
         self._known_secrets: set[str] = set()
         self._environ: Mapping[str, str] = os.environ if environ is None else environ
-        self._keyring = (
-            _load_default_keyring() if keyring_backend is _UNSET else keyring_backend
-        )
+        self._keyring = _load_default_keyring() if keyring_backend is _UNSET else keyring_backend
         self._keyring_broken = self._keyring is None
         for p in _PROVIDERS:
             env_k = self._read_env(p)
@@ -240,8 +238,7 @@ class SecretRedactingFilter(logging.Filter):
             if isinstance(record.msg, str):
                 record.msg = self._scrub_text(record.msg)
             record.args = tuple(
-                self._scrub_text(arg) if isinstance(arg, str) else arg
-                for arg in record.args
+                self._scrub_text(arg) if isinstance(arg, str) else arg for arg in record.args
             )
             return True
 

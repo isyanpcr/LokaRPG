@@ -377,9 +377,7 @@ def _scan_plugin_value(
         for lit in quoted:
             _record_literal(lit, "plugins.js", "plugin_param", param_path, protected, hits, counts)
     elif _is_english_like(stripped):
-        _record_literal(
-            stripped, "plugins.js", "plugin_param", param_path, protected, hits, counts
-        )
+        _record_literal(stripped, "plugins.js", "plugin_param", param_path, protected, hits, counts)
 
 
 def _scan_map_file(

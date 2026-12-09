@@ -46,9 +46,7 @@ from rpgmv_id.translators.base import (
 from rpgmv_id.translators.postedit_id import PostEditor
 from rpgmv_id.validator import validate_translation
 
-DEFAULT_SHORT_PHRASES_PATH = (
-    Path(__file__).resolve().parents[1] / "data" / "short_phrases_id.json"
-)
+DEFAULT_SHORT_PHRASES_PATH = Path(__file__).resolve().parents[1] / "data" / "short_phrases_id.json"
 CLIENTS5_URL = "https://clients5.google.com/translate_a/t"
 GTX_URL = "https://translate.googleapis.com/translate_a/single"
 
@@ -73,9 +71,7 @@ class ShortPhraseDict:
             str(b): {str(k): str(v) for k, v in entries.items()}
             for b, entries in data.get("by_bucket", {}).items()
         }
-        self._shared: dict[str, str] = {
-            str(k): str(v) for k, v in data.get("shared", {}).items()
-        }
+        self._shared: dict[str, str] = {str(k): str(v) for k, v in data.get("shared", {}).items()}
 
     def lookup(self, normalized_body: str, bucket: UnitBucket) -> str | None:
         """Return static Indonesian phrase only on exact full-string match."""
@@ -133,9 +129,7 @@ def _decode_gtx_payload(data: Any, *, unescape: bool) -> str | None:
     if not isinstance(data, list) or not data or not isinstance(data[0], list):
         return None
     segments = [
-        seg[0]
-        for seg in data[0]
-        if isinstance(seg, list) and seg and isinstance(seg[0], str)
+        seg[0] for seg in data[0] if isinstance(seg, list) and seg and isinstance(seg[0], str)
     ]
     if not segments:
         return None
@@ -265,10 +259,7 @@ class FreeGoogleTranslator:
 
             if resp.status_code in _RATE_LIMIT_STATUSES:
                 self.circuit_breaker.record_failure()
-                if (
-                    self.circuit_breaker.state == "open"
-                    or attempt >= self.max_rate_limit_retries
-                ):
+                if self.circuit_breaker.state == "open" or attempt >= self.max_rate_limit_retries:
                     raise TranslationBackendError(
                         f"Rate limited by clients5 (HTTP {resp.status_code})",
                         status_code=resp.status_code,
@@ -632,9 +623,7 @@ class FreeGoogleTranslator:
 
         for d_key, payload, raw_mt in zip(dedup_keys, tier1_payloads, tier1_raw):
             unshielded_body = (
-                unshield_text(raw_mt, payload, restore_norm=False)
-                if raw_mt is not None
-                else None
+                unshield_text(raw_mt, payload, restore_norm=False) if raw_mt is not None else None
             )
             for member in dedup_groups[d_key]:
                 last_issues: tuple[ValidationIssue, ...] = ()

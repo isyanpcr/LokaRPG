@@ -571,9 +571,9 @@ def test_dedup_groups_preserve_wrappers_case_stutter_and_terms() -> None:
                 outs.append(q.replace("Stop running!", "Berhenti berlari!"))
             elif "Bring the " in q:
                 outs.append(
-                    q.replace("Bring the ", "Bawa ").replace("Crystal", "Kristal").replace(
-                        " now.", " sekarang."
-                    )
+                    q.replace("Bring the ", "Bawa ")
+                    .replace("Crystal", "Kristal")
+                    .replace(" now.", " sekarang.")
                 )
             else:
                 outs.append(q)
@@ -660,8 +660,7 @@ def test_postedit_edge_cases_register_face_case_cleanup_and_escapes(tmp_path: Pa
         == r"\C[1]\N[1] mengambil pedang."
     )
     assert (
-        editor.postedit(r"\C[1]100 emas terjatuh.", bucket="DIALOGUE")
-        == r"\C[1]100 emas terjatuh."
+        editor.postedit(r"\C[1]100 emas terjatuh.", bucket="DIALOGUE") == r"\C[1]100 emas terjatuh."
     )
     assert editor.postedit(r"  \C[1]selamat pagi !", bucket="DIALOGUE") == r"  \C[1]Selamat pagi!"
 
@@ -1162,10 +1161,7 @@ def test_possessive_clitics_netral_formal_verb_guards_and_casual_line() -> None:
         return httpx.Response(
             200,
             json=[
-                (
-                    "Aku harus menyelesaikan studi aku dulu, sehingga aku dapat "
-                    "memandu Alden besok!"
-                )
+                ("Aku harus menyelesaikan studi aku dulu, sehingga aku dapat memandu Alden besok!")
             ],
         )
 
@@ -1190,21 +1186,11 @@ def test_possessive_clitics_netral_formal_verb_guards_and_casual_line() -> None:
     )
 
     editor = PostEditor()
-    casual_mt = (
-        "Aku harus menyelesaikan studi aku dulu, sehingga aku dapat memandu Alden besok!"
-    )
-    expected_casual = (
-        "Aku harus menyelesaikan studiku dulu, jadi aku bisa memandu Alden besok!"
-    )
+    casual_mt = "Aku harus menyelesaikan studi aku dulu, sehingga aku dapat memandu Alden besok!"
+    expected_casual = "Aku harus menyelesaikan studiku dulu, jadi aku bisa memandu Alden besok!"
     assert editor.postedit(casual_mt, bucket="DIALOGUE") == expected_casual
-    assert (
-        editor.postedit(casual_mt, bucket="DIALOGUE", speaker_style="netral")
-        == expected_casual
-    )
-    assert (
-        editor.postedit(casual_mt, bucket="DIALOGUE", speaker="King")
-        == casual_mt
-    )
+    assert editor.postedit(casual_mt, bucket="DIALOGUE", speaker_style="netral") == expected_casual
+    assert editor.postedit(casual_mt, bucket="DIALOGUE", speaker="King") == casual_mt
 
     # Both kamu and Anda collapse for curated RPG nouns; case-insensitive bucket match works too.
     assert editor.postedit("Apa pertanyaan kamu?", bucket="dialogue") == "Apa pertanyaanmu?"  # type: ignore[arg-type]
@@ -1418,15 +1404,21 @@ def test_postedit_replaces_forbidden_tech_words_decades_and_busts_cache(
 def test_postedit_v021_spacing_ellipsis_and_smartphone_clitics() -> None:
     """Verify comma->escape spacing, ellipsis->word spacing, and ponsel cerdas -> HPmu."""
     editor = PostEditor()
-    assert editor.postedit(
-        r"Berhenti,\N[1]! Tunggu...apakah itu benar...?! Jangan...",
-        bucket="DIALOGUE",
-    ) == r"Berhenti, \N[1]! Tunggu... apakah itu benar...?! Jangan..."
+    assert (
+        editor.postedit(
+            r"Berhenti,\N[1]! Tunggu...apakah itu benar...?! Jangan...",
+            bucket="DIALOGUE",
+        )
+        == r"Berhenti, \N[1]! Tunggu... apakah itu benar...?! Jangan..."
+    )
 
-    assert editor.postedit(
-        "Cek ponsel cerdas kamu dan telepon pintar aku sekarang!",
-        bucket="DIALOGUE",
-    ) == "Cek HPmu dan HPku sekarang!"
+    assert (
+        editor.postedit(
+            "Cek ponsel cerdas kamu dan telepon pintar aku sekarang!",
+            bucket="DIALOGUE",
+        )
+        == "Cek HPmu dan HPku sekarang!"
+    )
 
 
 def test_postedit_deep_indonesian_naturalization_from_rulebooks() -> None:
@@ -1439,16 +1431,18 @@ def test_postedit_deep_indonesian_naturalization_from_rulebooks() -> None:
         "aplikasi percakapan pakai papan tombol, ya tuhanku!",
         bucket="DIALOGUE",
     ) == (
-        "Cek HPmu di situs itu, buka email atau email lewat "
-        "aplikasi chat pakai keyboard, ya Tuhan!"
+        "Cek HPmu di situs itu, buka email atau email lewat aplikasi chat pakai keyboard, ya Tuhan!"
     )
     assert editor.postedit("Buka halaman buku harianmu.", bucket="DIALOGUE") == (
         "Buka halaman buku harianmu."
     )
-    assert editor.postedit(
-        "Oh Tuhanku! Aku tetemu dia selarang dengan browsertku dan tanganku baal.",
-        bucket="DIALOGUE",
-    ) == "Ya Tuhan! Aku ketemu dia sekarang dengan browserku dan tanganku kebas."
+    assert (
+        editor.postedit(
+            "Oh Tuhanku! Aku tetemu dia selarang dengan browsertku dan tanganku baal.",
+            bucket="DIALOGUE",
+        )
+        == "Ya Tuhan! Aku ketemu dia sekarang dengan browserku dan tanganku kebas."
+    )
     # Capitalized proper noun Baal must stay intact.
     assert editor.postedit("Baal menunggu di altar.", bucket="DIALOGUE") == (
         "Baal menunggu di altar."
@@ -1483,15 +1477,21 @@ def test_postedit_deep_indonesian_naturalization_from_rulebooks() -> None:
     assert editor.postedit("Apa kabar kamu dan urusan kamu?", bucket="CHOICE") == (
         "Apa kabarmu dan urusanmu?"
     )
-    assert editor.postedit(
-        "Mengapa dia memiliki kunci apabila tidak dapat keluar, tetapi aman?",
-        bucket="UI_MENU",
-    ) == "Mengapa dia memiliki kunci apabila tidak dapat keluar, tetapi aman?"
-    assert editor.postedit(
-        "Mengapa Raja memiliki pedang itu apabila musuh dapat masuk, tetapi bertahan?",
-        bucket="DIALOGUE",
-        speaker="King",
-    ) == "Mengapa Raja memiliki pedang itu apabila musuh dapat masuk, tetapi bertahan?"
+    assert (
+        editor.postedit(
+            "Mengapa dia memiliki kunci apabila tidak dapat keluar, tetapi aman?",
+            bucket="UI_MENU",
+        )
+        == "Mengapa dia memiliki kunci apabila tidak dapat keluar, tetapi aman?"
+    )
+    assert (
+        editor.postedit(
+            "Mengapa Raja memiliki pedang itu apabila musuh dapat masuk, tetapi bertahan?",
+            bucket="DIALOGUE",
+            speaker="King",
+        )
+        == "Mengapa Raja memiliki pedang itu apabila musuh dapat masuk, tetapi bertahan?"
+    )
 
     # Naturalized short RPG phrases avoid textbook calques ("Jangan khawatir.", "[adj] sekali").
     calls = 0

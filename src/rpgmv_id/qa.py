@@ -47,12 +47,8 @@ _UNICODE_EMOJI_UNIT = (
     r"[\U0001F300-\U0001FAFF\u2600-\u27BF]"
     r"(?:[\uFE0E\uFE0F\U0001F3FB-\U0001F3FF])?"
 )
-_UNICODE_EMOJI_RE = re.compile(
-    rf"{_UNICODE_EMOJI_UNIT}(?:\u200D{_UNICODE_EMOJI_UNIT})*"
-)
-_ASCII_EMOTICON_RE = re.compile(
-    r"(?:(?<=^)|(?<=\s))(?::\)|:D|:3|xD)(?=$|\s|[.,!?])"
-)
+_UNICODE_EMOJI_RE = re.compile(rf"{_UNICODE_EMOJI_UNIT}(?:\u200D{_UNICODE_EMOJI_UNIT})*")
+_ASCII_EMOTICON_RE = re.compile(r"(?:(?<=^)|(?<=\s))(?::\)|:D|:3|xD)(?=$|\s|[.,!?])")
 _HAPAX_CONSONANT_CLUSTER_WHITELIST: frozenset[str] = frozenset(
     {
         "ngg",
@@ -171,6 +167,7 @@ def _extract_emoji_tokens(text: str) -> Counter[str]:
     for match in _ASCII_EMOTICON_RE.finditer(text):
         counts[match.group(0)] += 1
     return counts
+
 
 _LOANWORDS: frozenset[str] = frozenset(
     {
@@ -359,9 +356,7 @@ def _normalize_number_token(raw: str) -> str:
         int_part = re.sub(r"[.,]", "", raw[:last_sep])
         frac_part = raw[last_sep + 1 :]
         return f"{int_part}.{frac_part}"
-    if re.fullmatch(r"\d{1,3}(?:,\d{3}){2,}", raw) or re.fullmatch(
-        r"\d{1,3}(?:\.\d{3}){2,}", raw
-    ):
+    if re.fullmatch(r"\d{1,3}(?:,\d{3}){2,}", raw) or re.fullmatch(r"\d{1,3}(?:\.\d{3}){2,}", raw):
         return re.sub(r"[.,]", "", raw)
     match_single = re.fullmatch(r"(\d{1,3})[.,](\d{3})", raw)
     if match_single is not None and match_single.group(1) != "0":
@@ -456,11 +451,7 @@ def _glossary_target_present(target: str, plain_dst: str) -> bool:
         if cleaned[0].isalnum()
         else ""
     )
-    right = (
-        r"(?:kan|i|an)?(?:ku|mu|nya|lah|kah|pun)?(?!\w)"
-        if cleaned[-1].isalnum()
-        else ""
-    )
+    right = r"(?:kan|i|an)?(?:ku|mu|nya|lah|kah|pun)?(?!\w)" if cleaned[-1].isalnum() else ""
     if re.search(f"{left}{re.escape(cleaned)}{right}", plain_dst, re.IGNORECASE) is not None:
         return True
 
@@ -700,10 +691,7 @@ def audit_hapax_legomena(
         for phrase in _collect_protected_phrases(unit, protected_terms, style_profile):
             for tok in _PLAIN_WORD_ALPHA_RE.findall(phrase):
                 unit_protected.add(tok.lower())
-        tokens = [
-            _normalize_hapax_token(tok)
-            for tok in _PLAIN_WORD_ALPHA_RE.findall(plain_dst)
-        ]
+        tokens = [_normalize_hapax_token(tok) for tok in _PLAIN_WORD_ALPHA_RE.findall(plain_dst)]
         if not tokens:
             continue
         corpus_counts.update(tokens)
@@ -727,9 +715,7 @@ def audit_hapax_legomena(
                 QAIssue(
                     unit_id=unit_id,
                     code="qa_hapax_consonant_anomaly",
-                    detail=(
-                        f"Hapax word {word!r} has unusual consonant cluster {bad_run!r}"
-                    ),
+                    detail=(f"Hapax word {word!r} has unusual consonant cluster {bad_run!r}"),
                 )
             )
     return issues

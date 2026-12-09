@@ -512,9 +512,7 @@ class JobManager:
         _, manifest = build_patch_zip(ws.parsed, raw_translations, zip_path, layout_plan=plan)
         sys_data = manifest.get("system_report")
         sys_report = (
-            SystemTranslationReport.model_validate(sys_data)
-            if isinstance(sys_data, dict)
-            else None
+            SystemTranslationReport.model_validate(sys_data) if isinstance(sys_data, dict) else None
         )
         export_delta_patch(ws.parsed, raw_translations, delta_path)
         export_review_xlsx(

@@ -968,9 +968,7 @@ def apply_layout(
     if measurer.using_fallback_font and not force_fallback_font:
         missing_ref = measurer.effective_font_path or parsed.profile.font.font_filename
         if missing_ref is not None:
-            ref_name = (
-                missing_ref.name if isinstance(missing_ref, Path) else str(missing_ref)
-            )
+            ref_name = missing_ref.name if isinstance(missing_ref, Path) else str(missing_ref)
             warnings.append(
                 LayoutWarning(
                     code="font_fallback",

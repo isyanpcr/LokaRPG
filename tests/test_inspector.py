@@ -452,9 +452,9 @@ def test_strict_json_roundtrip_strips_bom_and_preserves_types(tmp_path: Path) ->
         },
     ]
     bom_source = tmp_path / "bom_input.json"
-    raw_with_bom = b"\xef\xbb\xbf" + json.dumps(
-        payload, ensure_ascii=False, indent=2
-    ).encode("utf-8")
+    raw_with_bom = b"\xef\xbb\xbf" + json.dumps(payload, ensure_ascii=False, indent=2).encode(
+        "utf-8"
+    )
     bom_source.write_bytes(raw_with_bom)
 
     parsed = read_mv_json(bom_source)

@@ -26,9 +26,7 @@ from rpgmv_id.models import (
     TextUnit,
 )
 
-DEFAULT_SYSTEM_DICT_PATH = (
-    Path(__file__).resolve().parent / "data" / "system_messages_id.json"
-)
+DEFAULT_SYSTEM_DICT_PATH = Path(__file__).resolve().parent / "data" / "system_messages_id.json"
 
 _MAP_FILE_RE = re.compile(r"^Map\d{3}\.json$")
 _SPEAKER_TAG_RE = re.compile(r"\\n[cr]?<([^>]+)>", re.IGNORECASE)
@@ -164,14 +162,10 @@ def _resolve_speaker(
             return tag_speaker
 
     face_name = (
-        header_params[0]
-        if len(header_params) > 0 and isinstance(header_params[0], str)
-        else ""
+        header_params[0] if len(header_params) > 0 and isinstance(header_params[0], str) else ""
     )
     face_index = (
-        header_params[1]
-        if len(header_params) > 1 and type(header_params[1]) is int
-        else None
+        header_params[1] if len(header_params) > 1 and type(header_params[1]) is int else None
     )
 
     if face_name and face_index is not None:
@@ -807,9 +801,7 @@ def inject_project(
     # Apply 102/402 edits before slice replacements because slice edits can change command indices.
     for group in parsed.choice_groups:
         updates = [
-            item
-            for item in group.items
-            if not item.unsupported and item.unit_id in eligible_ids
+            item for item in group.items if not item.unsupported and item.unit_id in eligible_ids
         ]
         if not updates:
             continue

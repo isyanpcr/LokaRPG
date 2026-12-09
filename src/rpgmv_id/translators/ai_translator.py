@@ -105,11 +105,7 @@ def _resolve_pronoun_guidance(
     if pr is None:
         return None
     sp_rule = style_profile.pronoun_matrix.get(speaker)
-    tier = (
-        sp_rule.casualness_tier
-        if sp_rule is not None
-        else style_profile.default_casualness_tier
-    )
+    tier = sp_rule.casualness_tier if sp_rule is not None else style_profile.default_casualness_tier
     guidance: dict[str, str] = {
         "self": pr.self_pronoun,
         "other": pr.other_pronoun,
@@ -119,6 +115,7 @@ def _resolve_pronoun_guidance(
     if sp_rule is not None and sp_rule.emotional_style_shifts:
         guidance["emotional_style_shifts"] = sp_rule.emotional_style_shifts
     return guidance
+
 
 _TRANSLATION_BATCH_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -163,10 +160,7 @@ def filter_batch_glossary(
     if not glossary or not texts:
         return {}
     plain_spans = [
-        tok.raw
-        for text in texts
-        for tok in tokenize_mv_escapes(text)
-        if tok.kind == "TEXT"
+        tok.raw for text in texts for tok in tokenize_mv_escapes(text) if tok.kind == "TEXT"
     ]
     if not plain_spans:
         return {}
@@ -640,13 +634,9 @@ class AITranslator:
         if glossary_hints:
             sections.append("<glossary>\n" + "\n".join(glossary_hints) + "\n</glossary>")
         if prev_context:
-            sections.append(
-                "<prev_context>\n" + "\n".join(prev_context) + "\n</prev_context>"
-            )
+            sections.append("<prev_context>\n" + "\n".join(prev_context) + "\n</prev_context>")
         if next_context:
-            sections.append(
-                "<next_context>\n" + "\n".join(next_context) + "\n</next_context>"
-            )
+            sections.append("<next_context>\n" + "\n".join(next_context) + "\n</next_context>")
 
         sections.append(
             "TARGET ITEMS TO TRANSLATE:\n"
@@ -870,9 +860,7 @@ class AITranslator:
             return
 
         # Downgrade to jsonl only when strict schema text was returned unparseable, not on refusal.
-        schema_parse_failed = (
-            fmt == "json_schema" and not chat_res.refused and not parsed_texts
-        )
+        schema_parse_failed = fmt == "json_schema" and not chat_res.refused and not parsed_texts
         retry_fmt: Literal["json_schema", "jsonl", "plain_text"] = (
             "jsonl" if schema_parse_failed else fmt
         )
@@ -1040,9 +1028,7 @@ class AITranslator:
 
         ordered = tuple(results_by_unit[item.unit_id] for item in items)
         ordered_refused = tuple(
-            refused_by_unit[item.unit_id]
-            for item in items
-            if item.unit_id in refused_by_unit
+            refused_by_unit[item.unit_id] for item in items if item.unit_id in refused_by_unit
         )
         return BatchTranslationResult(
             results=ordered,

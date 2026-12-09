@@ -268,14 +268,10 @@ def _check_logic_and_mapinfos_safety(
                 notes.append(f"{fname} structural drift: {inv.issues[0].code}")
 
             o_logic = [
-                (c.get("code"), c.get("parameters"))
-                for c in o_list
-                if c.get("code") in logic_codes
+                (c.get("code"), c.get("parameters")) for c in o_list if c.get("code") in logic_codes
             ]
             p_logic = [
-                (c.get("code"), c.get("parameters"))
-                for c in p_list
-                if c.get("code") in logic_codes
+                (c.get("code"), c.get("parameters")) for c in p_list if c.get("code") in logic_codes
             ]
             checks_total += 1
             if o_logic == p_logic:
@@ -427,9 +423,7 @@ def evaluate_game_folder(
         if isinstance(ev, dict) and ev.get("name")
     }
     ce_by_name: dict[str, dict[str, Any]] = {
-        ce["name"]: ce
-        for ce in ce_data
-        if isinstance(ce, dict) and ce.get("name")
+        ce["name"]: ce for ce in ce_data if isinstance(ce, dict) and ce.get("name")
     }
 
     choice_map: dict[str, str] = {}
@@ -514,9 +508,7 @@ async def _run_lokarpg_on_game(
         res = await tr.translate_batch(items)
 
     translations = {
-        r.unit_id: r.translated_text
-        for r in res.results
-        if not r.quarantined and r.translated_text
+        r.unit_id: r.translated_text for r in res.results if not r.quarantined and r.translated_text
     }
     plan = apply_layout(parsed, translations)
     inject_project(
@@ -542,8 +534,10 @@ def _create_isolated_venv(
         text=True,
         timeout=90,
     )
-    py_exe = venv_dir / ("Scripts" if os.name == "nt" else "bin") / (
-        "python.exe" if os.name == "nt" else "python"
+    py_exe = (
+        venv_dir
+        / ("Scripts" if os.name == "nt" else "bin")
+        / ("python.exe" if os.name == "nt" else "python")
     )
     if packages:
         subprocess.run(
@@ -571,9 +565,7 @@ def _sanitize_runtime_paths(text: str, roots: Sequence[Path] = ()) -> str:
 def _run_davide97l(repo_dir: Path, work_game: Path, venv_dir: Path) -> dict[str, Any]:
     t0 = time.perf_counter()
     req_file = repo_dir / "requirements.txt"
-    pkgs: list[str] = (
-        ["-r", str(req_file)] if req_file.is_file() else ["googletrans==4.0.0rc1"]
-    )
+    pkgs: list[str] = ["-r", str(req_file)] if req_file.is_file() else ["googletrans==4.0.0rc1"]
     pkgs.extend(("legacy-cgi", "aiofiles", "tqdm"))
     try:
         py_exe = _create_isolated_venv(venv_dir, pkgs, timeout_sec=180)
@@ -673,7 +665,7 @@ def _run_davide97l(repo_dir: Path, work_game: Path, venv_dir: Path) -> dict[str,
     }
 
 
-_HUCHUKATO_DRIVER = r'''
+_HUCHUKATO_DRIVER = r"""
 import json, os, sys
 from pathlib import Path
 
@@ -776,7 +768,7 @@ summary = {
     "patched": patched,
 }
 print(json.dumps(summary))
-'''
+"""
 
 
 def _isolated_home_env(venv_dir: Path) -> dict[str, str]:
@@ -851,7 +843,7 @@ def _run_huchukato(repo_dir: Path, work_game: Path, venv_dir: Path) -> dict[str,
     return {"status": "ok", "error": note, "elapsed_sec": round(time.perf_counter() - t0, 2)}
 
 
-_LORDOFTURK_PIPELINE_DRIVER = r'''
+_LORDOFTURK_PIPELINE_DRIVER = r"""
 import json, os, sys
 from pathlib import Path
 
@@ -888,7 +880,7 @@ if finished_events and not finished_events[-1][0]:
     sys.stderr.write(str(finished_events[-1][1]) + "\n")
     sys.exit(1)
 print(json.dumps({"finished": finished_events[-1] if finished_events else [True, "done"]}))
-'''
+"""
 
 
 def _run_lordofturk(repo_dir: Path, work_game: Path, venv_dir: Path) -> dict[str, Any]:

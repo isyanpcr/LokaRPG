@@ -1647,19 +1647,22 @@ def test_groq_and_ollama_gemma4_wiring() -> None:
 
     async def run() -> tuple[BatchTranslationResult, BatchTranslationResult]:
         _, clock, sleep_fn = _instant_clock_and_sleep()
-        async with AITranslator(
-            groq_cfg,
-            style_profile=_make_sample_profile(),
-            transport=httpx.MockTransport(groq_handler),
-            sleep_fn=sleep_fn,
-            clock=clock,
-        ) as t_groq, AITranslator(
-            gemma_cfg,
-            style_profile=_make_sample_profile(),
-            transport=httpx.MockTransport(gemma_handler),
-            sleep_fn=sleep_fn,
-            clock=clock,
-        ) as t_gemma:
+        async with (
+            AITranslator(
+                groq_cfg,
+                style_profile=_make_sample_profile(),
+                transport=httpx.MockTransport(groq_handler),
+                sleep_fn=sleep_fn,
+                clock=clock,
+            ) as t_groq,
+            AITranslator(
+                gemma_cfg,
+                style_profile=_make_sample_profile(),
+                transport=httpx.MockTransport(gemma_handler),
+                sleep_fn=sleep_fn,
+                clock=clock,
+            ) as t_gemma,
+        ):
             r1 = await t_groq.translate_batch(
                 [TranslationItem(unit_id="gr1", source_text="Line 1\nLine 2", bucket="BATTLE_LOG")]
             )

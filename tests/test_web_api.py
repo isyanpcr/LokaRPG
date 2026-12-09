@@ -643,11 +643,7 @@ async def test_web_ai_mode_validation_edges_and_sse_token_guards(tmp_path: Path)
                 json={"candidates": [{"content": {"parts": [{"text": json.dumps(payload)}]}}]},
             )
         user_text = body["contents"][0]["parts"][0]["text"]
-        rows = [
-            json.loads(line)
-            for line in user_text.splitlines()
-            if line.strip().startswith("{")
-        ]
+        rows = [json.loads(line) for line in user_text.splitlines() if line.strip().startswith("{")]
         trans = [{"id": r["id"], "text": f"AI: {r['text']}"} for r in rows]
         return httpx.Response(
             200,
@@ -735,9 +731,7 @@ async def test_web_ai_mode_validation_edges_and_sse_token_guards(tmp_path: Path)
                 files={"file": ("bad.xlsx", b"corrupt", "application/octet-stream")},
             )
             assert corrupt_xlsx.status_code == 400
-            assert (
-                await client.get(f"/api/jobs/{job_id}/events?token=ai-tok")
-            ).status_code == 403
+            assert (await client.get(f"/api/jobs/{job_id}/events?token=ai-tok")).status_code == 403
 
 
 @pytest.mark.anyio

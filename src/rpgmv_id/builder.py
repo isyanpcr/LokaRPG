@@ -107,9 +107,7 @@ def _verify_event_file_invariants(orig_path: Path, patched_path: Path, file_name
         ):
             if len(orig["events"]) != len(patched["events"]):
                 raise OutputBuildError(f"Event array length changed in {file_name}")
-            for idx, (o_ev, p_ev) in enumerate(
-                zip(orig["events"], patched["events"], strict=True)
-            ):
+            for idx, (o_ev, p_ev) in enumerate(zip(orig["events"], patched["events"], strict=True)):
                 if (
                     isinstance(o_ev, dict)
                     and isinstance(p_ev, dict)
@@ -435,9 +433,7 @@ def build_coverage_report(
             cov_item = CoverageQuarantinedItem(
                 unit_id=item.unit_id,
                 file_name=item.file_name,
-                location=units_by_id[item.unit_id].location
-                if item.unit_id in units_by_id
-                else "",
+                location=units_by_id[item.unit_id].location if item.unit_id in units_by_id else "",
                 reason=f"{item.reason}: {item.detail}".strip(": "),
             )
         else:
@@ -609,9 +605,7 @@ def import_review_xlsx(
         if header_row is None:
             return 0
         col_map = {
-            str(name).strip(): idx
-            for idx, name in enumerate(header_row)
-            if name is not None
+            str(name).strip(): idx for idx, name in enumerate(header_row) if name is not None
         }
         required = ("unit_id", "bucket", "speaker", "source_en", "translation_id")
         if any(req not in col_map for req in required):

@@ -920,12 +920,8 @@ def unshield_text(
         )
     elif payload.mode == "free_plain":
         # Restore ZXC and sentinel digits before dummy names so adjacent tokens get word bounds.
-        opaque_items = [
-            (k, v) for k, v in payload.inline_map.items() if k.startswith("ZXC")
-        ]
-        digit_items = [
-            (k, v) for k, v in payload.inline_map.items() if k.isdigit()
-        ]
+        opaque_items = [(k, v) for k, v in payload.inline_map.items() if k.startswith("ZXC")]
+        digit_items = [(k, v) for k, v in payload.inline_map.items() if k.isdigit()]
         name_items = [
             (k, v)
             for k, v in payload.inline_map.items()

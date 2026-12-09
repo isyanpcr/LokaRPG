@@ -252,18 +252,14 @@ def _is_secret_key_name(key: str) -> bool:
 def assert_no_secrets(value: Any, *, field_path: str = "config") -> None:
     """Reject secret keys or credential patterns before persisting job configuration."""
     if isinstance(value, SecretStr):
-        raise CacheSecurityError(
-            f"Refusing to persist SecretStr value in SQLite: {field_path}"
-        )
+        raise CacheSecurityError(f"Refusing to persist SecretStr value in SQLite: {field_path}")
 
     if isinstance(value, Mapping):
         for k, v in value.items():
             key_str = str(k)
             child_path = f"{field_path}.{key_str}"
             if _is_secret_key_name(key_str):
-                raise CacheSecurityError(
-                    f"Refusing to persist secret key in SQLite: {child_path}"
-                )
+                raise CacheSecurityError(f"Refusing to persist secret key in SQLite: {child_path}")
             assert_no_secrets(v, field_path=child_path)
         return
 
@@ -353,9 +349,9 @@ class AsyncCacheWriter:
     def __init__(self, cache: TranslationCache, *, max_batch_size: int = 64) -> None:
         self._cache = cache
         self._max_batch_size = max(1, max_batch_size)
-        self._queue: asyncio.Queue[
-            tuple[str, Any, bool, asyncio.Future[Any]] | None
-        ] = asyncio.Queue()
+        self._queue: asyncio.Queue[tuple[str, Any, bool, asyncio.Future[Any]] | None] = (
+            asyncio.Queue()
+        )
         self._task: asyncio.Task[None] | None = None
         self._closed = False
 

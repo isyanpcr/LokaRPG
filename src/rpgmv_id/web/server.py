@@ -77,12 +77,7 @@ class _EstimateBody(BaseModel):
 
 
 def _safe_json_for_html_script(value: str) -> str:
-    return (
-        json.dumps(value)
-        .replace("<", "\\u003c")
-        .replace(">", "\\u003e")
-        .replace("&", "\\u0026")
-    )
+    return json.dumps(value).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
 
 
 class _ScanJsonBody(BaseModel):
@@ -248,8 +243,8 @@ def create_app(
         nonce = secrets.token_urlsafe(16)
         token_literal = _safe_json_for_html_script(token)
         template = _TEMPLATE_PATH.read_text(encoding="utf-8")
-        html = (
-            template.replace("__CSP_NONCE__", nonce).replace("__LOCAL_TOKEN_JSON__", token_literal)
+        html = template.replace("__CSP_NONCE__", nonce).replace(
+            "__LOCAL_TOKEN_JSON__", token_literal
         )
         csp = (
             f"default-src 'self'; script-src 'self' 'nonce-{nonce}'; "

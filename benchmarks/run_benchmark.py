@@ -54,9 +54,7 @@ from rpgmv_id.validator import validate_translation
 BENCHMARK_DIR = Path(__file__).resolve().parent
 DEFAULT_DATASET_PATH = BENCHMARK_DIR / "dataset_en_id_mv.json"
 
-_GENERIC_MV_ESCAPE_RE = re.compile(
-    r"\\(?:[A-Za-z]+\[[^\]]*\]|[A-Za-z]+<[^>]*>|[.^|!<>\{\}]|\\)"
-)
+_GENERIC_MV_ESCAPE_RE = re.compile(r"\\(?:[A-Za-z]+\[[^\]]*\]|[A-Za-z]+<[^>]*>|[.^|!<>\{\}]|\\)")
 _REGEX_PLACEHOLDER_RE = re.compile(r"MVTAG(\d+)MV", re.IGNORECASE)
 _HTML_TAG_TOKEN_RE = re.compile(r"(</?b(?:\s+id=['\"]?\d+['\"]?)?>|<x\s+id=['\"]?\d+['\"]?/?>)")
 _WS_COLLAPSE_RE = re.compile(r"\s+")
@@ -613,9 +611,7 @@ def _evaluate_pipeline(
 
         prefix_preserved = (not prefix) or full_out.startswith(prefix)
         val = (
-            validate_translation(unit.source_text, pre_vis, bucket=unit.bucket)
-            if pre_vis
-            else None
+            validate_translation(unit.source_text, pre_vis, bucket=unit.bucket) if pre_vis else None
         )
         if bool(val and val.valid and prefix_preserved):
             escape_ok += 1
@@ -632,9 +628,7 @@ def _evaluate_pipeline(
             layout_ok += 1
 
         if pre_vis:
-            qa_codes = {
-                iss.code for iss in check_unit_qa(unit, pre_vis, force_no_lingua=True)
-            }
+            qa_codes = {iss.code for iss in check_unit_qa(unit, pre_vis, force_no_lingua=True)}
             if not (qa_codes & {"qa_forbidden_word", "qa_forbidden_format"}):
                 forbidden_free += 1
             if not (qa_codes & {"qa_end_punctuation_mismatch", "qa_emoji_parity"}):

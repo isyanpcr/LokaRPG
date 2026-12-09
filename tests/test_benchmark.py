@@ -366,8 +366,10 @@ def test_blind_judge_pack_anonymizes_and_excludes_tool_leaks(tmp_path: Path) -> 
     # Verify checked-in live blind_judge_scores.json decodes cleanly against Round 1 key.
     real_scores_file = REPO_ROOT / "benchmarks" / "blind_judge_scores.json"
     r1_key_file = REPO_ROOT / "benchmarks" / "blind_judge_key_round1.json"
-    real_key_file = r1_key_file if r1_key_file.is_file() else (
-        REPO_ROOT / "benchmarks" / "blind_judge_key.json"
+    real_key_file = (
+        r1_key_file
+        if r1_key_file.is_file()
+        else (REPO_ROOT / "benchmarks" / "blind_judge_key.json")
     )
     if real_scores_file.is_file() and real_key_file.is_file():
         real_summary = judge_mod.decode_judge_scores(

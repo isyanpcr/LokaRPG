@@ -383,8 +383,7 @@ def test_human_edit_protection_and_explicit_override(tmp_path: Path) -> None:
 
 def test_get_translations_batch_handles_empty_dedup_and_over_thousand_keys(tmp_path: Path) -> None:
     entries = [
-        _sample_entry(source_text=f"Item {i}", translated_text=f"Barang {i}")
-        for i in range(1200)
+        _sample_entry(source_text=f"Item {i}", translated_text=f"Barang {i}") for i in range(1200)
     ]
     with TranslationCache(tmp_path / "batch.db") as cache:
         assert cache.get_translations_batch([]) == {}

@@ -306,8 +306,7 @@ async def _run_translate_async(
             if non_skipped_count > 0 and quarantined_count == non_skipped_count:
                 cache.update_job_status(job_id, "failed")
                 print(
-                    f"Error: All {non_skipped_count} translatable units quarantined "
-                    f"(db={db_path})",
+                    f"Error: All {non_skipped_count} translatable units quarantined (db={db_path})",
                     file=sys.stderr,
                 )
                 return 1
@@ -351,9 +350,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
 
     any_explicit = any((args.zip, args.delta, args.xlsx, args.report, args.mtool))
     zip_out = (
-        Path(args.zip)
-        if args.zip
-        else (work_dir / "patch-id.zip" if not any_explicit else None)
+        Path(args.zip) if args.zip else (work_dir / "patch-id.zip" if not any_explicit else None)
     )
     report_out = (
         Path(args.report)
