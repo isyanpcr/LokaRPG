@@ -4,10 +4,10 @@
 
 Penerjemah otomatis game RPG Maker ke Bahasa Indonesia yang natural, aman dari *crash*, dan anti-terpotong. Saat ini mendukung **RPG Maker MV (`EN → ID`)**, menuju **seluruh keluarga RPG Maker (`EN / JP / ZH → ID`)** di `v1.0`.
 
+<a href="https://pypi.org/project/lokarpg/"><img src="https://img.shields.io/pypi/v/lokarpg?color=16A34A&label=PyPI&logo=pypi&logoColor=white" alt="PyPI" /></a>
 <a href="https://github.com/isyanpcr/LokaRPG/actions/workflows/ci.yml"><img src="https://github.com/isyanpcr/LokaRPG/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
 <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white" alt="Python 3.11+" />
 <img src="https://img.shields.io/badge/License-MIT-15803D" alt="License: MIT" />
-<img src="https://img.shields.io/badge/Version-v0.2.1-16A34A" alt="Version v0.2.1" />
 <a href="https://deepwiki.com/isyanpcr/LokaRPG"><img src="https://img.shields.io/badge/DeepWiki-Ask%20AI-4F46E5?logo=readthedocs&logoColor=white" alt="Ask DeepWiki" /></a>
 
 [Cara Pakai](#cara-pakai) · [Fitur](#kenapa-lokarpg) · [Benchmark](#benchmark-nyata) · [Roadmap v1.0](#roadmap-menuju-v10) · [Developer](#developer)
@@ -24,20 +24,32 @@ Penerjemah otomatis game RPG Maker ke Bahasa Indonesia yang natural, aman dari *
 
 ## Cara Pakai
 
+### Opsi 1: Instal Cepat lewat PyPI (Direkomendasikan)
+
+Membutuhkan Python `3.11+`:
+
+```bash
+pip install lokarpg
+lokarpg web
+```
+
+Atau jalankan langsung tanpa instalasi permanen dengan `uv`:
+
+```bash
+uvx lokarpg web
+```
+
+Setelah browser terbuka, pilih folder game RPG Maker MV Anda, tentukan **Mode Gratis** (`$0`) atau **Mode AI**, lalu jalankan penerjemahan hingga selesai untuk mengunduh `patch-id.zip`.
+
+### Opsi 2: Dari Source Code (Windows `run.bat`)
+
 1. **Unduh repositori** dengan `git clone https://github.com/isyanpcr/LokaRPG.git` (membutuhkan Python `3.11+`).
 2. **Klik dua kali [`run.bat`](run.bat)** di Windows untuk membuat virtual environment dan membuka Web UI lokal secara otomatis.
-3. **Pilih folder game** RPG Maker MV Anda di browser, tentukan **Mode Gratis** (`$0`) atau **Mode AI**, lalu jalankan penerjemahan hingga selesai untuk mengunduh `patch-id.zip`.
 
 <details>
 <summary>Pakai lewat Terminal / CLI</summary>
 
-```bash
-python -m venv .venv
-pip install -e ".[dev]"
-lokarpg web
-```
-
-Perintah alias `mv-id` didukung penuh sejajar dengan `lokarpg` (misalnya `mv-id web --no-browser`).
+Setelah instal lewat `pip install lokarpg` (atau `pip install -e ".[dev]"` dari source), perintah alias `mv-id` juga didukung penuh sejajar dengan `lokarpg` (misalnya `mv-id web --no-browser`).
 
 ```bash
 lokarpg scan "<game_dir>" --provider gemini
