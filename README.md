@@ -41,7 +41,15 @@ uvx lokarpg web
 
 Setelah browser terbuka, pilih folder game RPG Maker MV Anda, tentukan **Mode Gratis** (`$0`) atau **Mode AI**, lalu jalankan penerjemahan hingga selesai untuk mengunduh `patch-id.zip`.
 
-### Opsi 2: Dari Source Code (Windows `run.bat`)
+### Opsi 2: Unduh Langsung Paket QuickStart Windows (Tanpa Git / Terminal)
+
+Cocok untuk pengguna Windows yang ingin cara paling praktis (membutuhkan Python `3.11+`):
+
+1. **Unduh paket ZIP QuickStart** dari halaman resmi **[itch.io LokaRPG](https://isyanpcr.itch.io/lokarpg)**.
+2. **Ekstrak** file `.zip` tersebut ke folder mana saja.
+3. **Buka file `Jalankan-LokaRPG.bat`** untuk menginstal dan membuka Web UI lokal secara otomatis.
+
+### Opsi 3: Dari Source Code (Developer / Windows `run.bat`)
 
 1. **Unduh repositori** dengan `git clone https://github.com/isyanpcr/LokaRPG.git` (membutuhkan Python `3.11+`).
 2. **Klik dua kali [`run.bat`](run.bat)** di Windows untuk membuat virtual environment dan membuka Web UI lokal secara otomatis.
