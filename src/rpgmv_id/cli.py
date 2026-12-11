@@ -521,7 +521,7 @@ def _cmd_web(
 def build_parser() -> argparse.ArgumentParser:
     """Create the `mv-id` CLI parser with scan, translate, export, import, and delta."""
     parser = argparse.ArgumentParser(
-        prog="mv-id",
+        prog="lokarpg",
         description="RPG Maker MV EN->ID translation pipeline CLI",
     )
     sub = parser.add_subparsers(dest="command", required=True)
@@ -579,7 +579,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_delta.add_argument("--font", default=None)
     p_delta.add_argument("--force-fallback-font", action="store_true")
 
-    p_web = sub.add_parser("web", help="Launch local localhost Web UI backend")
+    p_web = sub.add_parser("web", help="Launch local Web UI backend")
     p_web.add_argument("--host", default=DEFAULT_WEB_HOST)
     p_web.add_argument("--port", type=int, default=DEFAULT_WEB_PORT)
     p_web.add_argument(
