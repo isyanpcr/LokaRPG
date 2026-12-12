@@ -259,7 +259,8 @@ def test_credential_store_precedence_headless_fallback_and_log_redaction(tmp_pat
     assert "AIzaSuperSecret123456" not in msg2
     assert "sk-or-v1-abcdef123456" not in msg2
 
-    # SecretRedactingFilter formats uvicorn.error color_message so %d / %s placeholders are not printed literally.
+    # SecretRedactingFilter formats uvicorn.error color_message so %d / %s
+    # placeholders are not printed literally.
     from uvicorn.logging import DefaultFormatter
 
     err_formatter = DefaultFormatter(fmt="%(levelprefix)s %(message)s", use_colors=True)

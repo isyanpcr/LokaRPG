@@ -1061,7 +1061,10 @@ class AIClient:
 
             if _is_daily_quota_exhausted(resp):
                 raise DailyQuotaExhaustedError(
-                    "Kuota harian AI (RPD) habis. Progres tersimpan di cache dan bisa dilanjutkan lagi nanti.",
+                    (
+                        "Kuota harian AI (RPD) habis. Progres tersimpan di cache "
+                        "dan bisa dilanjutkan lagi nanti."
+                    ),
                     status_code=resp.status_code,
                 )
 

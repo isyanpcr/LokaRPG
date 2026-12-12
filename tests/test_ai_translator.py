@@ -2385,14 +2385,19 @@ def test_ai_429_rpd_per_day_pauses_job_and_preserves_cache_without_mass_quaranti
             json={
                 "error": {
                     "code": 429,
-                    "message": "Quota exceeded for quota metric 'Requests' and limit 'Requests per day'.",
+                    "message": (
+                        "Quota exceeded for quota metric 'Requests' and limit 'Requests per day'."
+                    ),
                     "status": "RESOURCE_EXHAUSTED",
                     "details": [
                         {
                             "@type": "type.googleapis.com/google.rpc.QuotaFailure",
                             "violations": [
                                 {
-                                    "quotaMetric": "generativelanguage.googleapis.com/generate_content_free_tier_requests",
+                                    "quotaMetric": (
+                                        "generativelanguage.googleapis.com/"
+                                        "generate_content_free_tier_requests"
+                                    ),
                                     "quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier",
                                 }
                             ],
