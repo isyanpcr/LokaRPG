@@ -1529,3 +1529,11 @@ def test_postedit_deep_indonesian_naturalization_from_rulebooks() -> None:
     assert editor.postedit("Simpan di ponsel kamu dulu.", bucket="DIALOGUE") == (
         "Simpan di ponselmu dulu."
     )
+
+    assert (
+        editor.postedit(
+            "Kamu tidur lebih awal.  kamu bercita-cita tinggi.",
+            bucket="DIALOGUE",
+        )
+        == "Kamu tidur lebih awal.  Kamu bercita-cita tinggi."
+    )
