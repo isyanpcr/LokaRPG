@@ -31,7 +31,7 @@ _SPACE_BEFORE_PERIOD_RE = re.compile(r"[ \t]+(\.)(?!\.)")
 _MULTI_SPACE_RE = re.compile(r" {2,}")
 _SENTENCE_END_RE = re.compile(r"[.!?…][\"')\]”’]*$")
 _LEADING_OPENERS_RE = re.compile(r'^[ \t"\'(\[]*$')
-_AFTER_SENTENCE_END_RE = re.compile(r'(?:[.!?…]["\')\]]*[ \t]+|\n[ \t]*)["\'(\[]*$')
+_AFTER_SENTENCE_END_RE = re.compile(r'(?:[.!?…]["\')\]]*\\s+|\n[ \t]*)["\'(\[]*$')
 
 
 @dataclass(frozen=True)
