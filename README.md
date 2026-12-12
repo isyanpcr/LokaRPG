@@ -22,6 +22,15 @@ Penerjemah otomatis game RPG Maker ke Bahasa Indonesia yang natural, aman dari *
 - **Gratis `$0` atau Mode AI**, langsung berjalan tanpa API key lewat Mode Gratis, atau hubungkan Gemini, DeepSeek, Groq, OpenRouter, maupun `Ollama` lokal.
 - **Tinggal klik lewat Web UI lokal**, berjalan offline di browser komputer sendiri, dengan ekspor `patch-id.zip`, suntingan manual `review.xlsx`, dan `patch-delta.json` yang aman dibagikan ke komunitas.
 
+## Contoh Dialog Sebelum & Sesudah (`EN → ID`)
+
+| Sebelum (`EN`) | Sesudah (`ID`, aman *escape code* & maks. 4 baris) |
+|---|---|
+| `\C[6]Elder Rowan:\C[0] You hold \N[1]'s ancient crest. Bring \V[12] sunstones to the sanctum before nightfall or the seal weakens.` | `\C[6]Tetua Rowan:\C[0] Kamu memegang lambang kuno milik \N[1]. Bawa \V[12] batu surya ke tempat suci sebelum senja atau segelnya melemah.` |
+| `\N[2] whispers: "Don't open \C[2]Chest #4\C[0] yet! We still have \V[7] lockpicks left and traps might trigger."` | `\N[2] berbisik: "Jangan buka \C[2]Peti #4\C[0] dulu! Kita masih punya \V[7] congkelan tersisa dan jebakan bisa aktif."` |
+| `Shopkeeper: Welcome to \C[1]Dawnforge\C[0]! Current gold: \G. Need healing herbs or a sturdy shield for \N[1]?` | `Penjaga Toko: Selamat datang di \C[1]FajarTempa\C[0]! Emas saat ini: \G. Butuh ramuan penyembuh atau perisai kuat untuk \N[1]?` |
+| `\C[4]Guard Captain:\C[0] Only \N[1] may pass this gate. Present \V[3] seals to unlock the eastern bridge.` | `\C[4]Kapten Pengawal:\C[0] Hanya \N[1] yang boleh melewati gerbang ini. Tunjukkan \V[3] segel untuk membuka jembatan timur.` |
+
 ## Cara Pakai
 
 ### Opsi 1: Instal Cepat lewat PyPI (Direkomendasikan)
