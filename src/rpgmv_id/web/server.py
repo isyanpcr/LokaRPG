@@ -23,6 +23,7 @@ from openpyxl.utils.exceptions import InvalidFileException
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from rpgmv_id import __version__
 from rpgmv_id.builder import OutputBuildError
 from rpgmv_id.models import (
     AIProviderKind,
@@ -251,8 +252,10 @@ def create_app(
         nonce = secrets.token_urlsafe(16)
         token_literal = _safe_json_for_html_script(token)
         template = _TEMPLATE_PATH.read_text(encoding="utf-8")
-        html = template.replace("__CSP_NONCE__", nonce).replace(
-            "__LOCAL_TOKEN_JSON__", token_literal
+        html = (
+            template.replace("__CSP_NONCE__", nonce)
+            .replace("__LOCAL_TOKEN_JSON__", token_literal)
+            .replace("__APP_VERSION__", __version__)
         )
         csp = (
             f"default-src 'self'; script-src 'self' 'nonce-{nonce}'; "
