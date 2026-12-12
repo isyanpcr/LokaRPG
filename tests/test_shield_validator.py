@@ -417,3 +417,35 @@ def test_yanfly_namebox_protection_and_free_html_void_spacing() -> None:
     icon_id = next(k for k, v in tight_payload.inline_map.items() if v == r"\I[102]")
     tight_restored = unshield_text(f'Pasang<x id="{icon_id}"/>Moonlit Blade!', tight_payload)
     assert tight_restored == r"Pasang \I[102]Moonlit Blade!"
+
+
+def test_yanfly_italic_bold_font_and_position_escapes_shielded_and_validated() -> None:
+    """Shield \\fi, \\fb, \\fr, \\fs[...], \\fn<...>, \\px[...], \\py[...], and nameboxes."""
+    src = (
+        r"\nc<Lina>\px[10]\py[20]\fn<Sans>\fs[26]\fiItalic\fbBold\fr Normal "
+        r"with \n<Alden> and \nr<Raka>."
+    )
+    tokens = tokenize_mv_escapes(src)
+    yanfly_raws = [t.raw for t in tokens if t.kind == "ESCAPE_YANFLY"]
+    for expected_tok in (
+        r"\nc<Lina>",
+        r"\px[10]",
+        r"\py[20]",
+        r"\fn<Sans>",
+        r"\fs[26]",
+        r"\fi",
+        r"\fb",
+        r"\fr",
+        r"\n<Alden>",
+        r"\nr<Raka>",
+    ):
+        assert expected_tok in yanfly_raws
+
+    for mode in ("free_html", "ai"):
+        payload = shield_text(src, mode=mode)
+        for esc in (r"\fi", r"\fb", r"\fr", r"\fs[26]", r"\fn<Sans>", r"\px[10]", r"\py[20]"):
+            assert esc not in payload.masked_text
+        assert unshield_text(payload.masked_text, payload) == src
+
+    assert validate_translation(r"\fiSecret\fr", r"Rahasia").valid is False
+    assert validate_translation(r"\fiSecret\fr", r"\fiRahasia\fr").valid is True

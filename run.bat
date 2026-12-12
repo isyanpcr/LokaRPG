@@ -2,6 +2,14 @@
 setlocal EnableExtensions
 cd /d "%~dp0"
 
+echo  _          _         ____  ____   ____
+echo ^| ^|    ___ ^| ^| ____ _^|  _ \^|  _ \ / ___^|
+echo ^| ^|   / _ \^| ^|/ / _` ^| ^|_) ^| ^|_) ^| ^|  _
+echo ^| ^|__^| (_) ^|   ^< (_^| ^|  _ ^<^|  __/^| ^|_^| ^|
+echo ^|_____\___/^|_^|\_\__,_^|_^| \_\_^|    \____^|
+echo   LokaRPG - RPG Maker MV (EN -^> ID) Localizer
+echo.
+
 set "PY_CMD="
 python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >nul 2>&1
 if not errorlevel 1 (
@@ -40,6 +48,7 @@ if errorlevel 1 (
 )
 
 echo Menjalankan LokaRPG Web UI Lokal ...
+set "LOKARPG_NO_BANNER=1"
 ".venv\Scripts\python.exe" -m rpgmv_id.cli web %*
 if errorlevel 1 (
     echo [ERROR] Server berhenti dengan kesalahan.

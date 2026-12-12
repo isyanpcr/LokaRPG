@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import email.utils
 import importlib.util
 import math
 import random
@@ -10,6 +11,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any, Literal, Self
 
 import httpx
@@ -19,6 +21,8 @@ from rpgmv_id.models import AIProviderKind, CostEstimate, TranslationItem
 from rpgmv_id.translators.base import (
     AsyncRateLimiter,
     CircuitBreaker,
+    DailyQuotaExhaustedError,
+    TokenBucketPacer,
     TranslationBackendError,
 )
 
@@ -27,6 +31,15 @@ AIOutputFormat = Literal["auto", "json_schema", "jsonl", "plain_text"]
 
 PRICING_TABLE_DATE = "2026-12"
 _RATE_LIMIT_STATUSES = frozenset({429, 503})
+DEFAULT_RATE_LIMITS_BY_PROVIDER: dict[AIProviderKind, tuple[int | None, int | None]] = {
+    "gemini": (12, 200_000),
+    "groq": (25, 8_000),
+    "openrouter": (18, None),
+    "deepseek": (30, None),
+    "mistral": (25, None),
+    "openai_compat": (30, None),
+    "ollama": (None, None),
+}
 _GEMINI_BLOCK_FINISH_REASONS = frozenset(
     {"SAFETY", "PROHIBITED_CONTENT", "RECITATION", "BLOCKLIST", "SPII"}
 )
@@ -37,6 +50,7 @@ _DEFAULT_BASE_URLS: dict[AIProviderKind, str] = {
     "groq": "https://api.groq.com/openai/v1",
     "openrouter": "https://openrouter.ai/api/v1",
     "gemini": "https://generativelanguage.googleapis.com/v1beta",
+    "mistral": "https://api.mistral.ai/v1",
     "ollama": "http://localhost:11434",
 }
 
@@ -46,17 +60,267 @@ ENV_KEY_BY_PROVIDER: dict[str, tuple[str, ...]] = {
     "groq": ("GROQ_API_KEY",),
     "openrouter": ("OPENROUTER_API_KEY",),
     "openai_compat": ("OPENAI_API_KEY",),
+    "mistral": ("MISTRAL_API_KEY",),
     "ollama": (),
 }
 
 DEFAULT_MODEL_BY_PROVIDER: dict[AIProviderKind, str] = {
-    "gemini": "gemini-2.5-flash-lite",
+    "gemini": "gemini-3.5-flash-lite",
     "deepseek": "deepseek-flash",
     "groq": "openai/gpt-oss-20b",
-    "openrouter": "google/gemini-2.5-flash-lite",
-    "openai_compat": "gpt-4o-mini",
-    "ollama": "qwen3:8b",
+    "openrouter": "openrouter/free",
+    "openai_compat": "gpt-6-luna",
+    "mistral": "mistral-small-latest",
+    "ollama": "gemma4:12b",
 }
+
+PROVIDER_MODEL_PRESETS: dict[AIProviderKind, tuple[dict[str, Any], ...]] = {
+    "gemini": (
+        {
+            "id": "gemini-3.5-flash-lite",
+            "label": "gemini-3.5-flash-lite (Default)",
+            "note": "Free 15 RPM / 250K TPM / 500 RPD; Paid $0.30/$2.50",
+            "paid_only": False,
+        },
+        {
+            "id": "gemini-3.1-flash-lite",
+            "label": "gemini-3.1-flash-lite",
+            "note": "Free 15 RPM / 250K TPM / 500 RPD",
+            "paid_only": False,
+        },
+        {
+            "id": "gemini-3.6-flash",
+            "label": "gemini-3.6-flash",
+            "note": "Free 5 RPM / 20 RPD; Paid $0.75/$3.75",
+            "paid_only": False,
+        },
+        {
+            "id": "gemini-3.8-flash",
+            "label": "gemini-3.8-flash",
+            "note": "Free 5 RPM / 20 RPD; Paid $0.75/$3.75",
+            "paid_only": False,
+        },
+        {
+            "id": "gemma-4-31b-it",
+            "label": "gemma-4-31b-it",
+            "note": "Free-only 30 RPM / 16K TPM / 14.4K RPD",
+            "paid_only": False,
+        },
+        {
+            "id": "gemma-4-26b-a4b-it",
+            "label": "gemma-4-26b-a4b-it",
+            "note": "Free-only 30 RPM / 16K TPM / 14.4K RPD",
+            "paid_only": False,
+        },
+    ),
+    "deepseek": (
+        {
+            "id": "deepseek-flash",
+            "label": "deepseek-flash (Non-thinking)",
+            "note": "Cepat dan ekonomis untuk dialog RPG panjang",
+            "paid_only": False,
+        },
+        {
+            "id": "deepseek-v4-pro",
+            "label": "deepseek-v4-pro",
+            "note": "Kualitas naratif EN->ID tinggi",
+            "paid_only": False,
+        },
+    ),
+    "groq": (
+        {
+            "id": "openai/gpt-oss-120b",
+            "label": "openai/gpt-oss-120b",
+            "note": "Free 30 RPM / 8K TPM / 1K RPD",
+            "paid_only": False,
+        },
+        {
+            "id": "openai/gpt-oss-20b",
+            "label": "openai/gpt-oss-20b",
+            "note": "Free 30 RPM / 8K TPM / 1K RPD",
+            "paid_only": False,
+        },
+        {
+            "id": "qwen/qwen3.8-27b",
+            "label": "qwen/qwen3.8-27b",
+            "note": "Free 30 RPM / 8K TPM / 1K RPD",
+            "paid_only": False,
+        },
+    ),
+    "openrouter": (
+        {
+            "id": "openrouter/free",
+            "label": "openrouter/free",
+            "note": "Router gratis otomatis",
+            "paid_only": False,
+        },
+        {
+            "id": "google/gemma-4-26b-a4b-it:free",
+            "label": "google/gemma-4-26b-a4b-it:free",
+            "note": "Gemma 4 26B tier gratis",
+            "paid_only": False,
+        },
+        {
+            "id": "google/gemma-4-31b-it:free",
+            "label": "google/gemma-4-31b-it:free",
+            "note": "Gemma 4 31B tier gratis",
+            "paid_only": False,
+        },
+        {
+            "id": "tencent/hy4-flash:free",
+            "label": "tencent/hy4-flash:free",
+            "note": "Hunyuan Flash tier gratis",
+            "paid_only": False,
+        },
+        {
+            "id": "deepseek/deepseek-v4-flash-0731",
+            "label": "deepseek/deepseek-v4-flash-0731",
+            "note": "DeepSeek v4 Flash",
+            "paid_only": False,
+        },
+    ),
+    "openai_compat": (
+        {
+            "id": "gpt-6-luna",
+            "label": "gpt-6-luna",
+            "note": "OpenAI cepat (reasoning.effort=none)",
+            "paid_only": False,
+        },
+        {
+            "id": "gpt-6.1-terra",
+            "label": "gpt-6.1-terra",
+            "note": "OpenAI / kompatibel kualitas tinggi",
+            "paid_only": False,
+        },
+    ),
+    "mistral": (
+        {
+            "id": "mistral-small-latest",
+            "label": "mistral-small-latest",
+            "note": "Memerlukan tier berbayar Mistral (HTTP 402 pada tier gratis)",
+            "paid_only": True,
+        },
+        {
+            "id": "ministral-3-14b",
+            "label": "ministral-3-14b",
+            "note": "Memerlukan tier berbayar Mistral",
+            "paid_only": True,
+        },
+        {
+            "id": "ministral-3-8b",
+            "label": "ministral-3-8b",
+            "note": "Memerlukan tier berbayar Mistral",
+            "paid_only": True,
+        },
+    ),
+    "ollama": (
+        {
+            "id": "gemma4:12b",
+            "label": "gemma4:12b",
+            "note": "Lokal offline 12B",
+            "paid_only": False,
+        },
+        {
+            "id": "gemma4:e4b",
+            "label": "gemma4:e4b",
+            "note": "Lokal ringan edge 4B",
+            "paid_only": False,
+        },
+        {"id": "gemma4:26b", "label": "gemma4:26b", "note": "Lokal MoE 26B", "paid_only": False},
+        {
+            "id": "gemma4:31b",
+            "label": "gemma4:31b",
+            "note": "Lokal 31B akurasi tinggi",
+            "paid_only": False,
+        },
+        {"id": "qwen3:8b", "label": "qwen3:8b", "note": "Lokal 8B seimbang", "paid_only": False},
+        {"id": "qwen3:14b", "label": "qwen3:14b", "note": "Lokal 14B", "paid_only": False},
+        {
+            "id": "sailor2",
+            "label": "sailor2",
+            "note": "Model Asia Tenggara (ID)",
+            "paid_only": False,
+        },
+        {
+            "id": "translategemma:12b",
+            "label": "translategemma:12b",
+            "note": "Stage 2 khusus terjemah (bukan Stage 1)",
+            "paid_only": False,
+        },
+    ),
+}
+
+PROVIDER_METADATA: dict[AIProviderKind, dict[str, Any]] = {
+    "gemini": {
+        "label": "Google Gemini",
+        "hint": "Rekomendasi EN->ID cepat; Free 15 RPM / 250K TPM / 500 RPD.",
+        "notice": "",
+        "paid_only": False,
+        "supports_base_url": False,
+        "requires_api_key": True,
+    },
+    "deepseek": {
+        "label": "DeepSeek",
+        "hint": "Kualitas naratif EN->ID tinggi untuk dialog RPG panjang.",
+        "notice": "",
+        "paid_only": False,
+        "supports_base_url": False,
+        "requires_api_key": True,
+    },
+    "groq": {
+        "label": "Groq Cloud",
+        "hint": "Inferensi sangat cepat (batas Free 30 RPM / 8K TPM / 1K RPD).",
+        "notice": "Batas Free Groq Cloud: 30 RPM / 8K TPM / 1K RPD.",
+        "paid_only": False,
+        "supports_base_url": False,
+        "requires_api_key": True,
+    },
+    "openrouter": {
+        "label": "OpenRouter",
+        "hint": "Akses fleksibel ke model gratis (:free) maupun berbayar.",
+        "notice": "",
+        "paid_only": False,
+        "supports_base_url": False,
+        "requires_api_key": True,
+    },
+    "openai_compat": {
+        "label": "OpenAI / OpenAI-Compatible",
+        "hint": "OpenAI (gpt-6-luna / gpt-6.1-terra) atau endpoint /v1/chat/completions.",
+        "notice": "",
+        "paid_only": False,
+        "supports_base_url": True,
+        "requires_api_key": False,
+    },
+    "mistral": {
+        "label": "Mistral (Berbayar)",
+        "hint": "Model Mistral terbaru (memerlukan tier berbayar aktif).",
+        "notice": "Info: Mistral memerlukan tier berbayar (HTTP 402 pada akun gratis).",
+        "paid_only": True,
+        "supports_base_url": False,
+        "requires_api_key": True,
+    },
+    "ollama": {
+        "label": "Ollama (Lokal Offline)",
+        "hint": "100% offline di komputer sendiri tanpa API key.",
+        "notice": "",
+        "paid_only": False,
+        "supports_base_url": True,
+        "requires_api_key": False,
+    },
+}
+
+
+def get_provider_catalog_payload() -> dict[str, Any]:
+    """Return provider metadata and verified Dec 2026 model presets for the Web UI."""
+    providers: dict[str, Any] = {}
+    for prov_id, meta in PROVIDER_METADATA.items():
+        providers[prov_id] = {
+            **meta,
+            "default_model": DEFAULT_MODEL_BY_PROVIDER[prov_id],
+            "models": list(PROVIDER_MODEL_PRESETS[prov_id]),
+        }
+    return {"default_provider": "gemini", "providers": providers}
+
 
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
 _CODE_FENCE_RE = re.compile(r"^```(?:jsonl?|text)?\s*|\s*```$", re.IGNORECASE)
@@ -100,11 +364,12 @@ class _ModelPricing:
 
 
 _PROVIDER_DEFAULT_PRICING: dict[AIProviderKind, _ModelPricing] = {
-    "gemini": _ModelPricing(0.10, 0.40, 0.10, 0.40, cache_hit_factor=0.25),
+    "gemini": _ModelPricing(0.30, 2.50, 0.30, 2.50, cache_hit_factor=0.25),
     "deepseek": _ModelPricing(0.15, 0.60, 0.30, 1.20, cache_hit_factor=0.25),
     "groq": _ModelPricing(0.17, 0.36, 0.17, 0.36, cache_hit_factor=1.0),
     "openrouter": _ModelPricing(0.15, 0.60, 0.30, 1.20, cache_hit_factor=0.5),
-    "openai_compat": _ModelPricing(0.15, 0.60, 0.15, 0.60, cache_hit_factor=0.5),
+    "openai_compat": _ModelPricing(0.25, 1.00, 0.25, 1.00, cache_hit_factor=0.5),
+    "mistral": _ModelPricing(0.20, 0.60, 0.20, 0.60, cache_hit_factor=1.0),
     "ollama": _ModelPricing(0.0, 0.0, 0.0, 0.0, cache_hit_factor=1.0),
 }
 
@@ -135,6 +400,20 @@ class AIProviderConfig(BaseModel):
     concurrency: int | None = Field(default=None, ge=1)
     timeout_seconds: float | None = Field(default=None, gt=0.0)
     output_format: AIOutputFormat = "auto"
+    rpm_limit: int | None = Field(default=None, ge=0)
+    tpm_limit: int | None = Field(default=None, ge=0)
+
+    def resolved_rpm_limit(self) -> int | None:
+        """Return effective requests-per-minute limit (0 overrides to unlimited)."""
+        if self.rpm_limit is not None:
+            return None if self.rpm_limit == 0 else self.rpm_limit
+        return DEFAULT_RATE_LIMITS_BY_PROVIDER[self.provider][0]
+
+    def resolved_tpm_limit(self) -> int | None:
+        """Return effective tokens-per-minute limit (0 overrides to unlimited)."""
+        if self.tpm_limit is not None:
+            return None if self.tpm_limit == 0 else self.tpm_limit
+        return DEFAULT_RATE_LIMITS_BY_PROVIDER[self.provider][1]
 
     def resolved_concurrency(self) -> int:
         """Return safe worker concurrency (Ollama defaults strictly to 1)."""
@@ -178,6 +457,13 @@ class AIChatResult(BaseModel):
     refusal_detail: str = ""
     input_tokens: int = 0
     output_tokens: int = 0
+
+
+def is_gemini_3_or_4(model_id: str) -> bool:
+    """Return True for Gemini 3 / Gemini 4 families where sampling params must be omitted."""
+    lower = model_id.strip().lower()
+    bare = lower.split("/", 1)[-1]
+    return bare.startswith(("gemini-3", "gemini-4"))
 
 
 def is_translategemma(model_id: str) -> bool:
@@ -224,8 +510,14 @@ def _lookup_pricing(provider: AIProviderKind, model_id: str) -> _ModelPricing:
     if provider == "ollama":
         return _PROVIDER_DEFAULT_PRICING["ollama"]
     lower = model_id.lower()
+    if ":free" in lower or lower in ("openrouter/free", "gemma-4-31b-it", "gemma-4-26b-a4b-it"):
+        return _ModelPricing(0.0, 0.0, 0.0, 0.0, cache_hit_factor=1.0)
+    if "gemini-3.6-flash" in lower or "gemini-3.8-flash" in lower:
+        return _ModelPricing(0.75, 3.75, 0.75, 3.75, cache_hit_factor=0.25)
+    if "gemini-3.5-flash-lite" in lower or "gemini-3.1-flash-lite" in lower:
+        return _ModelPricing(0.30, 2.50, 0.30, 2.50, cache_hit_factor=0.25)
     if "gemini-2.5-flash-lite" in lower:
-        return _PROVIDER_DEFAULT_PRICING["gemini"]
+        return _ModelPricing(0.10, 0.40, 0.10, 0.40, cache_hit_factor=0.25)
     if "deepseek-flash" in lower or "deepseek" in lower:
         return _PROVIDER_DEFAULT_PRICING["deepseek"]
     if "gpt-oss-20b" in lower:
@@ -357,6 +649,89 @@ def _to_gemini_schema(schema: dict[str, Any]) -> dict[str, Any]:
     return converted
 
 
+_RETRY_DURATION_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(ms|s)\s*$", re.IGNORECASE)
+_MAX_PARSED_RETRY_DELAY = 120.0
+
+
+def _unwrap_error_payload(resp: httpx.Response) -> dict[str, Any] | None:
+    try:
+        raw = resp.json()
+    except ValueError:
+        return None
+    if isinstance(raw, list) and raw:
+        raw = raw[0]
+    if not isinstance(raw, dict):
+        return None
+    err = raw.get("error")
+    return err if isinstance(err, dict) else raw
+
+
+def _parse_retry_delay_seconds(resp: httpx.Response) -> float | None:
+    """Parse Gemini RetryInfo.retryDelay or HTTP Retry-After header in seconds."""
+    err = _unwrap_error_payload(resp)
+    if err is not None:
+        details = err.get("details")
+        if isinstance(details, list):
+            for entry in details:
+                if not isinstance(entry, dict):
+                    continue
+                type_tag = str(entry.get("@type", ""))
+                if type_tag.endswith("RetryInfo") or "retryDelay" in entry:
+                    raw_delay = entry.get("retryDelay")
+                    if isinstance(raw_delay, str):
+                        m = _RETRY_DURATION_RE.match(raw_delay)
+                        if m:
+                            val = float(m.group(1))
+                            if m.group(2).lower() == "ms":
+                                val /= 1000.0
+                            return max(0.0, min(_MAX_PARSED_RETRY_DELAY, val))
+
+    retry_after = resp.headers.get("retry-after")
+    if retry_after:
+        raw_hdr = retry_after.strip()
+        try:
+            return max(0.0, min(_MAX_PARSED_RETRY_DELAY, float(raw_hdr)))
+        except ValueError:
+            try:
+                dt = email.utils.parsedate_to_datetime(raw_hdr)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=UTC)
+                delta = (dt - datetime.now(UTC)).total_seconds()
+                return max(0.0, min(_MAX_PARSED_RETRY_DELAY, delta))
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def _is_daily_quota_exhausted(resp: httpx.Response) -> bool:
+    """Return True when HTTP 429 payload indicates daily (RPD / PerDay) quota exhaustion."""
+    if resp.status_code != 429:
+        return False
+    err = _unwrap_error_payload(resp)
+    if err is None:
+        return False
+    details = err.get("details")
+    if isinstance(details, list):
+        for entry in details:
+            if not isinstance(entry, dict):
+                continue
+            type_tag = str(entry.get("@type", ""))
+            if not type_tag.endswith("QuotaFailure") and "violations" not in entry:
+                continue
+            violations = entry.get("violations")
+            if isinstance(violations, list):
+                for v in violations:
+                    if not isinstance(v, dict):
+                        continue
+                    joined = " ".join(
+                        str(v.get(k, "")) for k in ("quotaId", "quotaMetric", "description")
+                    ).lower()
+                    if any(tok in joined for tok in ("perday", "per_day", "daily", "rpd")):
+                        return True
+    msg = str(err.get("message", "")).lower()
+    return any(tok in msg for tok in ("requests per day", "perday", "daily limit", "per day quota"))
+
+
 class AIClient:
     """Unified httpx-based client for OpenAI-compatible, Gemini REST, and Ollama."""
 
@@ -368,6 +743,7 @@ class AIClient:
         transport: httpx.AsyncBaseTransport | None = None,
         circuit_breaker: CircuitBreaker | None = None,
         rate_limiter: AsyncRateLimiter | None = None,
+        pacer: TokenBucketPacer | None = None,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock: Callable[[], float] = time.monotonic,
         rng: Callable[[], float] = random.random,
@@ -387,6 +763,12 @@ class AIClient:
             sleep_fn=sleep_fn,
             clock=clock,
             rng=rng,
+        )
+        self.pacer = pacer or TokenBucketPacer(
+            rpm=config.resolved_rpm_limit(),
+            tpm=config.resolved_tpm_limit(),
+            sleep_fn=sleep_fn,
+            clock=clock,
         )
         self._sleep_fn = sleep_fn
         self._rng = rng
@@ -423,14 +805,19 @@ class AIClient:
             if secret:
                 headers["x-goog-api-key"] = secret
             url = f"{base_url}/models/{self.config.model_id}:generateContent"
-            gen_cfg: dict[str, Any] = {"temperature": self.config.temperature}
+            gen_cfg: dict[str, Any] = {}
+            if not is_gemini_3_or_4(self.config.model_id):
+                gen_cfg["temperature"] = self.config.temperature
+            if "gemini-3.5-flash-lite" in self.config.model_id.lower():
+                gen_cfg["thinkingConfig"] = {"thinkingLevel": "minimal"}
             if json_schema is not None:
                 gen_cfg["responseMimeType"] = "application/json"
                 gen_cfg["responseSchema"] = _to_gemini_schema(json_schema)
             body: dict[str, Any] = {
                 "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-                "generationConfig": gen_cfg,
             }
+            if gen_cfg:
+                body["generationConfig"] = gen_cfg
             if system_prompt:
                 body["systemInstruction"] = {"parts": [{"text": system_prompt}]}
             return url, headers, body
@@ -458,7 +845,7 @@ class AIClient:
                 body["format"] = json_schema
             return url, headers, body
 
-        # OpenAI-compatible Chat Completions (DeepSeek, Groq, OpenRouter, custom OpenAI-compat).
+        # OpenAI-compatible Chat Completions (DeepSeek, Groq, OpenRouter, Mistral, OpenAI-compat).
         if secret:
             headers["Authorization"] = f"Bearer {secret}"
         url = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
@@ -469,8 +856,14 @@ class AIClient:
         body = {
             "model": self.config.model_id,
             "messages": messages,
-            "temperature": self.config.temperature,
         }
+        if not is_gemini_3_or_4(self.config.model_id):
+            body["temperature"] = self.config.temperature
+        lower_model = self.config.model_id.strip().lower()
+        if "deepseek-flash" in lower_model:
+            body["thinking"] = {"type": "disabled"}
+        if "gpt-6-luna" in lower_model:
+            body["reasoning"] = {"effort": "none"}
         if json_schema is not None:
             body["response_format"] = {
                 "type": "json_schema",
@@ -642,9 +1035,23 @@ class AIClient:
             schema_name=schema_name,
         )
         secret = self._secret_value()
+        est_tokens, _ = count_tokens_estimate(
+            f"{system_prompt}\n{user_prompt}",
+            self.config.model_id,
+        )
+        probed_after_cooldown = False
 
-        for attempt in range(self.max_retries + 1):
-            self.circuit_breaker.ensure_closed()
+        for attempt in range(self.max_retries + 2):
+            if self.circuit_breaker.state == "open":
+                if self.max_retries > 0 and not probed_after_cooldown:
+                    remaining = self.circuit_breaker.remaining_cooldown_seconds()
+                    if remaining > 0:
+                        await self._sleep_fn(remaining)
+                    probed_after_cooldown = True
+                else:
+                    self.circuit_breaker.ensure_closed()
+
+            await self.pacer.acquire(est_tokens)
             async with self.rate_limiter:
                 try:
                     resp = await self._client.post(url, headers=headers, json=body)
@@ -652,16 +1059,43 @@ class AIClient:
                     msg = sanitize_error_text(str(exc), secret)
                     raise TranslationBackendError(f"AI transport error: {msg}") from None
 
+            if _is_daily_quota_exhausted(resp):
+                raise DailyQuotaExhaustedError(
+                    "Kuota harian AI (RPD) habis. Progres tersimpan di cache dan bisa dilanjutkan lagi nanti.",
+                    status_code=resp.status_code,
+                )
+
             if resp.status_code in _RATE_LIMIT_STATUSES:
+                was_half_open = self.circuit_breaker.state == "half_open"
                 self.circuit_breaker.record_failure()
-                if self.circuit_breaker.state == "open" or attempt >= self.max_retries:
+                if was_half_open or (
+                    self.circuit_breaker.state == "open"
+                    and (self.max_retries == 0 or probed_after_cooldown)
+                ):
                     raise TranslationBackendError(
                         f"AI provider rate limited (HTTP {resp.status_code})",
                         status_code=resp.status_code,
                         retryable=True,
                     )
-                backoff = min(8.0, 1.0 * (2**attempt)) + 0.25 * self._rng()
-                await self._sleep_fn(backoff)
+                if self.circuit_breaker.state == "open" and self.max_retries > 0:
+                    remaining = self.circuit_breaker.remaining_cooldown_seconds()
+                    if remaining > 0:
+                        await self._sleep_fn(remaining)
+                    probed_after_cooldown = True
+                    continue
+                if attempt >= self.max_retries:
+                    raise TranslationBackendError(
+                        f"AI provider rate limited (HTTP {resp.status_code})",
+                        status_code=resp.status_code,
+                        retryable=True,
+                    )
+                parsed_delay = _parse_retry_delay_seconds(resp)
+                delay = (
+                    parsed_delay
+                    if parsed_delay is not None
+                    else min(8.0, 1.0 * (2**attempt)) + 0.25 * self._rng()
+                )
+                await self._sleep_fn(delay)
                 continue
 
             if resp.status_code >= 500 or resp.status_code != 200:

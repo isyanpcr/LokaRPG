@@ -108,6 +108,18 @@ async def test_web_ui_html_csp_static_assets_and_zero_external_cdns() -> None:
         trav_win = await client.get("/static/..%5C..%5Cpyproject.toml")
         assert trav_win.status_code in (400, 404)
 
+        # Provider dropdown, model preset dropdown, custom input, and /api/providers endpoint.
+        assert 'id="ai-model-preset"' in html
+        assert 'value="gemini-3.5-flash-lite"' in html
+        assert 'value="mistral"' in html
+        prov_resp = await client.get("/api/providers", headers={"X-Local-Token": "ui-tok-123"})
+        assert prov_resp.status_code == 200
+        prov_data = prov_resp.json()
+        assert prov_data["default_provider"] == "gemini"
+        assert "mistral" in prov_data["providers"]
+        assert prov_data["providers"]["gemini"]["default_model"] == "gemini-3.5-flash-lite"
+        assert prov_data["providers"]["mistral"]["paid_only"] is True
+
 
 @pytest.mark.anyio
 async def test_web_api_estimate_scan_breakdown_telemetry_and_summary(tmp_path: Path) -> None:

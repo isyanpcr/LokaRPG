@@ -23,7 +23,12 @@ from rpgmv_id.models import (
     PronounRule,
     TextUnit,
 )
-from rpgmv_id.shield import SHIELD_TERM_TABLES, STAT_ACRONYMS, normalize_for_translation
+from rpgmv_id.shield import (
+    SHIELD_TERM_TABLES,
+    STAT_ACRONYMS,
+    is_common_english_term,
+    normalize_for_translation,
+)
 from rpgmv_id.translators.ai_client import (
     AIClient,
     AIProviderConfig,
@@ -372,12 +377,20 @@ def _parse_profiler_response(raw_text: str, parsed: ParsedProject) -> GameStyleP
                 category=str(entry.get("category") or ""),
             )
 
-    # Default database entities (Items, Skills, Enemies, Classes, States, MapInfos, Actors) to keep.
+    # Filter accidental common dictionary words returned with keep when not actor names.
+    for term in list(glossary):
+        entry = glossary[term]
+        if entry.mode == "keep" and entry.category != "Actors" and is_common_english_term(term):
+            glossary.pop(term, None)
+
+    # Default unique database entities to keep, skipping generic single English nouns.
     existing_lower = {k.lower() for k in glossary}
     for table in _PROFILER_TERM_TABLES:
         for raw_term in parsed.profile.database.terms_by_table.get(table, ()):
             term = raw_term.strip()
             if not term or term.upper() in STAT_ACRONYMS:
+                continue
+            if table != "Actors" and is_common_english_term(term):
                 continue
             if term.lower() not in existing_lower:
                 glossary[term] = GlossaryTerm(
@@ -432,10 +445,13 @@ def _build_profiler_prompts(
         "medieval fantasy), per-speaker Indonesian pronoun rules (self_pronoun, other_pronoun, "
         "tone, casualness_tier, emotional_style_shifts naming specific emotion triggers like "
         "anger/panic/teasing/vulnerability and noting tone must revert to baseline once the "
-        "trigger ends, plus addressee_overrides when status/relationship differs), and "
-        "glossary entries. Keep canonical proper nouns, skills, items, and locations as 'keep' "
-        "unless clearly descriptive (apply natural Indonesian D-M noun order when translated), "
-        f"and mark uncertain invented lore terms as confidence='low'.{shape_hint}"
+        "trigger ends, plus addressee_overrides when status/relationship differs, including age/relationship "
+        "context for terms of endearment like sweetheart, kiddo, or buddy), and "
+        "glossary entries. Focus mode='keep' on unique proper nouns, character names (Actors), "
+        "factions, and unique lore/locations (never lock common single English words such as star, "
+        "candy, key, book, cake, or water into 'keep'), applying natural Indonesian D-M noun order "
+        "for translated items, and mark uncertain invented lore terms as confidence='low'."
+        f"{shape_hint}"
     )
 
     db_summary = {

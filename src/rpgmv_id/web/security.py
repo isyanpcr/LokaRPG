@@ -6,6 +6,7 @@ import hmac
 import io
 import logging
 import os
+import posixpath
 import re
 import socket
 import stat
@@ -21,6 +22,7 @@ from pydantic import SecretStr
 from starlette.datastructures import Headers, MutableHeaders, QueryParams
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from rpgmv_id.inspector import resolve_mv_layout
 from rpgmv_id.models import AIProviderKind, CredentialSource, CredentialStatus
 from rpgmv_id.translators.ai_client import ENV_KEY_BY_PROVIDER, sanitize_error_text
 
@@ -46,6 +48,66 @@ _SECURITY_HEADERS: dict[str, str] = {
     "Referrer-Policy": "no-referrer",
     "Cache-Control": "no-store, no-cache, must-revalidate",
 }
+
+
+def build_static_asset_allowlist(static_dir: Path) -> dict[str, Path]:
+    """Index bundled static files as `{rel_posix: resolved_path}` for taint-free lookup."""
+    root = static_dir.resolve()
+    root_str = os.path.normpath(str(root))
+    allowlist: dict[str, Path] = {}
+    if not root.is_dir():
+        return allowlist
+    for entry in root.rglob("*"):
+        if not entry.is_file():
+            continue
+        resolved = entry.resolve()
+        resolved_str = os.path.normpath(str(resolved))
+        if os.path.commonpath([root_str, resolved_str]) != root_str:
+            continue
+        rel = resolved.relative_to(root).as_posix()
+        allowlist[rel] = resolved
+    return allowlist
+
+
+def resolve_static_asset_path(
+    allowlist: Mapping[str, Path],
+    asset_path: str,
+) -> Path | None:
+    """Resolve an HTTP static asset request strictly from pre-indexed allowlist entries."""
+    if not asset_path or "\x00" in asset_path or "\\" in asset_path:
+        return None
+    if asset_path.startswith("/") or ".." in asset_path.split("/"):
+        return None
+    normalized = posixpath.normpath(asset_path).lstrip("/")
+    if not normalized or normalized == "." or normalized.startswith(".."):
+        return None
+    return allowlist.get(normalized)
+
+
+def validate_local_mv_project_path(raw_path: str) -> Path:
+    """Canonicalize and validate a local unpacked RPG Maker MV project directory."""
+    if not isinstance(raw_path, str):
+        raise TypeError("Project path must be a string")
+    if "\x00" in raw_path:
+        raise ValueError("Project path contains invalid null byte")
+    cleaned = raw_path.strip()
+    if not cleaned:
+        raise ValueError("Project path must not be empty")
+    if ".." in Path(cleaned).parts:
+        raise ValueError("Path traversal segments ('..') are not allowed in project path")
+
+    normalized_str = os.path.normpath(os.path.expanduser(cleaned))
+    try:
+        resolved = Path(normalized_str).resolve(strict=True)
+    except OSError as exc:
+        raise ValueError(f"Project directory does not exist: {cleaned}") from exc
+    if not resolved.is_dir():
+        raise ValueError(f"Project path is not a directory: {resolved}")
+
+    _, data_dir = resolve_mv_layout(resolved)
+    if not (data_dir / "System.json").is_file():
+        raise ValueError(f"RPG Maker MV System.json not found in {data_dir}")
+    return resolved
 
 
 class UnsafeArchiveError(ValueError):
@@ -241,6 +303,14 @@ class SecretRedactingFilter(logging.Filter):
                 self._scrub_text(arg) if isinstance(arg, str) else arg for arg in record.args
             )
             return True
+
+        color_message = record.__dict__.get("color_message")
+        if isinstance(color_message, str):
+            try:
+                formatted_color = color_message % record.args if record.args else color_message
+                record.__dict__["color_message"] = self._scrub_text(formatted_color)
+            except (TypeError, ValueError):
+                record.__dict__.pop("color_message", None)
 
         try:
             rendered = record.getMessage()

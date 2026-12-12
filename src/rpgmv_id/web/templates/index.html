@@ -169,18 +169,29 @@
               <div class="form-field">
                 <label class="field-label" for="ai-provider">Penyedia AI</label>
                 <select id="ai-provider">
-                  <option value="gemini">Google Gemini (gemini-2.5-flash-lite)</option>
+                  <option value="gemini">Google Gemini (gemini-3.5-flash-lite)</option>
                   <option value="deepseek">DeepSeek (deepseek-flash)</option>
-                  <option value="groq">Groq (openai/gpt-oss-20b)</option>
-                  <option value="openrouter">OpenRouter (google/gemini-2.5-flash-lite)</option>
-                  <option value="ollama">Ollama Lokal (qwen3:8b &mdash; 100% Offline)</option>
-                  <option value="openai_compat">OpenAI-Compatible Endpoint</option>
+                  <option value="groq">Groq Cloud (openai/gpt-oss-20b)</option>
+                  <option value="openrouter">OpenRouter (openrouter/free)</option>
+                  <option value="openai_compat">OpenAI / OpenAI-Compatible (gpt-6-luna)</option>
+                  <option value="mistral">Mistral (Berbayar: mistral-small-latest)</option>
+                  <option value="ollama">Ollama Lokal (gemma4:12b)</option>
                 </select>
               </div>
               <div class="form-field">
-                <label class="field-label" for="ai-model">Model ID</label>
-                <input id="ai-model" type="text" value="gemini-2.5-flash-lite" autocomplete="off" />
-                <small id="ai-model-hint" class="field-hint">Rekomendasi EN&rarr;ID cepat &amp; hemat token.</small>
+                <label class="field-label" for="ai-model-preset">Model AI</label>
+                <select id="ai-model-preset">
+                  <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (Default)</option>
+                  <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite</option>
+                  <option value="gemini-3.6-flash">gemini-3.6-flash</option>
+                  <option value="gemini-3.8-flash">gemini-3.8-flash</option>
+                  <option value="gemma-4-31b-it">gemma-4-31b-it</option>
+                  <option value="gemma-4-26b-a4b-it">gemma-4-26b-a4b-it</option>
+                  <option value="__custom__">Custom Model ID...</option>
+                </select>
+                <input id="ai-model" type="text" class="hidden" value="gemini-3.5-flash-lite" placeholder="Masukkan custom Model ID" aria-label="Custom Model ID" autocomplete="off" />
+                <small id="ai-model-hint" class="field-hint">Rekomendasi EN&rarr;ID cepat; Free 15 RPM / 250K TPM / 500 RPD.</small>
+                <small id="ai-provider-notice" class="field-hint hidden"></small>
               </div>
             </div>
 

@@ -30,6 +30,114 @@ STAT_ACRONYMS: frozenset[str] = frozenset(
     {"HP", "MP", "TP", "EXP", "ATK", "DEF", "MAT", "MDF", "AGI", "LUK"}
 )
 
+COMMON_ENGLISH_TERMS: frozenset[str] = frozenset(
+    {
+        "apple",
+        "badge",
+        "bag",
+        "book",
+        "box",
+        "bread",
+        "cake",
+        "candy",
+        "card",
+        "city",
+        "cloud",
+        "coat",
+        "coffee",
+        "coin",
+        "crown",
+        "crystal",
+        "cup",
+        "dark",
+        "day",
+        "death",
+        "diary",
+        "doll",
+        "dream",
+        "dress",
+        "eye",
+        "fire",
+        "flower",
+        "forest",
+        "gem",
+        "gift",
+        "glass",
+        "gold",
+        "hand",
+        "hat",
+        "heart",
+        "home",
+        "hope",
+        "house",
+        "key",
+        "letter",
+        "life",
+        "light",
+        "love",
+        "magic",
+        "map",
+        "medal",
+        "memory",
+        "milk",
+        "mind",
+        "moon",
+        "night",
+        "note",
+        "photo",
+        "picture",
+        "plate",
+        "potion",
+        "power",
+        "present",
+        "rain",
+        "ring",
+        "river",
+        "room",
+        "sea",
+        "secret",
+        "shadow",
+        "shield",
+        "shirt",
+        "shoe",
+        "silver",
+        "sky",
+        "smile",
+        "snow",
+        "song",
+        "soul",
+        "spirit",
+        "star",
+        "stone",
+        "story",
+        "sun",
+        "sword",
+        "tea",
+        "ticket",
+        "time",
+        "town",
+        "toy",
+        "tree",
+        "water",
+        "wind",
+        "world",
+    }
+)
+
+
+def is_common_english_term(term: str) -> bool:
+    """Return True for single everyday English nouns/adjectives that shouldn't auto-lock."""
+    cleaned = term.strip()
+    if not cleaned or any(ch.isspace() for ch in cleaned):
+        return False
+    lower = cleaned.lower()
+    if lower in COMMON_ENGLISH_TERMS:
+        return True
+    if len(lower) > 4 and lower.endswith("s") and not lower.endswith("ss"):
+        return lower[:-1] in COMMON_ENGLISH_TERMS
+    return False
+
+
 _DUMMY_NAMES: tuple[str, ...] = (
     "Alex",
     "Maya",
@@ -47,7 +155,7 @@ _BRACKET_PREFIX_RE = re.compile(
 )
 _BRACKET_NUM_ARG_RE = re.compile(r"[-+]?\d+\]")
 _YANFLY_ANGLE_RE = re.compile(r"\\(?:nd[cr]?|nt[cr]?|n[cr]?|fn)<[^>]+>", re.IGNORECASE)
-_YANFLY_FR_RE = re.compile(r"\\fr(?![A-Za-z0-9_<\[])", re.IGNORECASE)
+_YANFLY_FLAG_RE = re.compile(r"\\(?:fi|fb|fr)", re.IGNORECASE)
 _HTML_LAYOUT_RE = re.compile(r"</?WordWrap>|<br>", re.IGNORECASE)
 _PRINTF_RE = re.compile(r"%\d+")
 _LEADING_NAMEBOX_RE = re.compile(r"^(?:\\(?:nd[cr]?|nt[cr]?|n[cr]?)<[^>]+>)", re.IGNORECASE)
@@ -138,10 +246,10 @@ def _match_escape_at(text: str, pos: int) -> EscapeToken | None:
                 code_key=raw.lower(),
             )
 
-        fr_match = _YANFLY_FR_RE.match(text, pos)
-        if fr_match is not None:
-            raw = fr_match.group(0)
-            return EscapeToken(kind="ESCAPE_YANFLY", raw=raw, code_key="\\fr")
+        flag_match = _YANFLY_FLAG_RE.match(text, pos)
+        if flag_match is not None:
+            raw = flag_match.group(0)
+            return EscapeToken(kind="ESCAPE_YANFLY", raw=raw, code_key=raw.lower())
 
         if pos + 1 < len(text):
             nxt = text[pos + 1]
@@ -464,12 +572,16 @@ def restore_normalization(translated_body: str, state: NormalizationState) -> st
 
 
 def collect_shield_terms(database: DatabaseTerms) -> tuple[str, ...]:
-    """Collect protected database terms (excluding Actors) sorted longest-first."""
+    """Collect protected database terms (excluding Actors and common words) sorted longest-first."""
     terms: set[str] = set()
     for table in SHIELD_TERM_TABLES:
         for term in database.terms_by_table.get(table, ()):
             cleaned = term.strip()
-            if cleaned and cleaned.upper() not in STAT_ACRONYMS:
+            if (
+                cleaned
+                and cleaned.upper() not in STAT_ACRONYMS
+                and not is_common_english_term(cleaned)
+            ):
                 terms.add(cleaned)
     return tuple(sorted(terms, key=lambda t: (-len(t), t)))
 

@@ -1889,3 +1889,725 @@ def test_ai_and_profiler_prompts_cover_universal_rulebook_pragmatics() -> None:
         "syahwat",
     ):
         assert banned not in corpus, banned
+
+
+def test_ai_json_escape_recovery_fixes_formfeed_italic_bold_reset() -> None:
+    """Recover single-backslash \\fi/\\fb/\\fr/\\b JSON artifacts without \\x0c corruption."""
+    from rpgmv_id.translators.ai_translator import _parse_batch_output
+
+    raw_json_with_single_slash = (
+        '{"translations": [{"id": 0, "text": "Bisikan \\fiLina\\fb keras\\fr! \\brStop"}]}'
+    )
+    recovered = _parse_batch_output(raw_json_with_single_slash, fmt="json_schema", expected_count=1)
+    assert "\x0c" not in recovered[0]
+    assert "\x08" not in recovered[0]
+    assert r"\fiLina\fb keras\fr! \frStop" in recovered[0]
+
+    # End-to-end AITranslator with literal JSON control escape artifacts preserves MV codes cleanly.
+    async def run_end_to_end() -> BatchTranslationResult:
+        def malformed_json_handler(request: httpx.Request) -> httpx.Response:
+            raw_body = '{"translations": [{"id": 0, "text": "<Y1>Miring \\fiLina\\fr<Y2>"}]}'
+            return httpx.Response(
+                200,
+                json={"candidates": [{"content": {"parts": [{"text": raw_body}]}}]},
+            )
+
+        cfg = AIProviderConfig(
+            provider="gemini",
+            model_id="gemini-3.5-flash-lite",
+            api_key=SecretStr("AIzaFakeKey123456"),
+        )
+        items = [TranslationItem(unit_id="it1", source_text=r"\fiSecret\fr", bucket="DIALOGUE")]
+        async with AITranslator(
+            cfg,
+            style_profile=_make_sample_profile(),
+            transport=httpx.MockTransport(malformed_json_handler),
+        ) as tr:
+            return await tr.translate_batch(items)
+
+    res = asyncio.run(run_end_to_end())
+    assert "\x0c" not in res.results[0].translated_text
+    assert r"\fi" in res.results[0].translated_text and r"\fr" in res.results[0].translated_text
+
+
+def test_common_item_nouns_star_and_candy_do_not_block_dialogue_translation(
+    tmp_path: Path,
+) -> None:
+    """Common single-word items like Star/Candy must not lock into protected_terms or keep."""
+    import shutil
+
+    from rpgmv_id.inspector import read_mv_json, write_mv_json
+    from rpgmv_id.shield import collect_shield_terms
+    from rpgmv_id.translators.profiler import _parse_profiler_response
+
+    game_root = tmp_path / "game_common_items"
+    shutil.copytree(FIXTURE_ROOT, game_root)
+    data_dir = game_root / "www" / "data"
+    items_path = data_dir / "Items.json"
+    items_data = read_mv_json(items_path)
+    items_data.extend(
+        [
+            {"id": 10, "name": "Star"},
+            {"id": 11, "name": "Candy"},
+            {"id": 12, "name": "Lunar Elixir"},
+        ]
+    )
+    write_mv_json(items_path, items_data)
+
+    # Also ensure Actors named Aldric stay protected while common Items Star / Candy do not.
+    profile = inspect_project(game_root)
+    assert "Star" not in profile.database.protected_terms
+    assert "Candy" not in profile.database.protected_terms
+    assert "Lunar Elixir" in profile.database.protected_terms
+    assert "Aldric" in profile.database.protected_terms
+
+    db_shield = collect_shield_terms(profile.database)
+    assert "Star" not in db_shield
+    assert "Candy" not in db_shield
+    assert "Lunar Elixir" in db_shield
+
+    parsed = extract_project(profile)
+    raw_prof = json.dumps(
+        {
+            "genre_and_tone": "Slice of life RPG",
+            "default_casualness_tier": "tier_2_santai_natural",
+            "genre_guard": "Modern natural Indonesian",
+            "pronoun_entries": [],
+            "glossary_entries": [],
+        }
+    )
+    style_prof = _parse_profiler_response(raw_prof, parsed)
+    assert "Star" not in style_prof.glossary
+    assert "Candy" not in style_prof.glossary
+    assert style_prof.glossary["Lunar Elixir"].mode == "keep"
+    assert style_prof.glossary["Aldric"].mode == "keep"
+
+    captured_prompts: list[str] = []
+
+    def ai_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        user_txt = body["contents"][0]["parts"][0]["text"]
+        captured_prompts.append(user_txt)
+        sys_txt = body["systemInstruction"]["parts"][0]["text"]
+        assert "cheesecake" in sys_txt.lower()
+        assert "proper" in sys_txt.lower()
+        trans = [
+            {"id": 0, "text": "Bagaikan bintang yang sekarat, <T0> bersinar!"},
+            {"id": 1, "text": "Jangan makan terlalu banyak permen hari ini."},
+        ]
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {"content": {"parts": [{"text": json.dumps({"translations": trans})}]}}
+                ]
+            },
+        )
+
+    async def run_dialogue() -> BatchTranslationResult:
+        cfg = AIProviderConfig(
+            provider="gemini",
+            model_id="gemini-3.5-flash-lite",
+            api_key=SecretStr("AIzaFakeKey123456"),
+        )
+        dlg_items = [
+            TranslationItem(
+                unit_id="d1",
+                source_text="Like a dying star, Lunar Elixir shines!",
+                bucket="DIALOGUE",
+                protected_terms=tuple(t for t in ("Star", "Lunar Elixir") if t in db_shield),
+            ),
+            TranslationItem(
+                unit_id="d2",
+                source_text="Don't eat too much Candy today.",
+                bucket="DIALOGUE",
+                protected_terms=tuple(t for t in ("Candy",) if t in db_shield),
+            ),
+        ]
+        async with AITranslator(
+            cfg,
+            style_profile=style_prof,
+            transport=httpx.MockTransport(ai_handler),
+        ) as tr:
+            return await tr.translate_batch(dlg_items)
+
+    res = asyncio.run(run_dialogue())
+    assert "star" in captured_prompts[0].lower()
+    assert "candy" in captured_prompts[0].lower()
+    assert "bintang" in res.results[0].translated_text.lower()
+    assert "permen" in res.results[1].translated_text.lower()
+    assert "Lunar Elixir" in res.results[0].translated_text
+
+
+def test_dec2026_presets_gemini3_param_omission_and_provider_flags() -> None:
+    """Verify Dec 2026 presets, Gemini 3/4 temperature/top_p/top_k omission, and reasoning opts."""
+    from rpgmv_id.translators.ai_client import DEFAULT_MODEL_BY_PROVIDER, PROVIDER_MODEL_PRESETS
+
+    assert DEFAULT_MODEL_BY_PROVIDER["gemini"] == "gemini-3.5-flash-lite"
+    assert DEFAULT_MODEL_BY_PROVIDER["mistral"] == "mistral-small-latest"
+    assert DEFAULT_MODEL_BY_PROVIDER["openai_compat"] == "gpt-6-luna"
+
+    gem_ids = [p["id"] for p in PROVIDER_MODEL_PRESETS["gemini"]]
+    for expected in (
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gemini-3.6-flash",
+        "gemini-3.8-flash",
+        "gemma-4-31b-it",
+        "gemma-4-26b-a4b-it",
+    ):
+        assert expected in gem_ids
+
+    assert [p["id"] for p in PROVIDER_MODEL_PRESETS["deepseek"]] == [
+        "deepseek-flash",
+        "deepseek-v4-pro",
+    ]
+    assert [p["id"] for p in PROVIDER_MODEL_PRESETS["groq"]] == [
+        "openai/gpt-oss-120b",
+        "openai/gpt-oss-20b",
+        "qwen/qwen3.8-27b",
+    ]
+    assert [p["id"] for p in PROVIDER_MODEL_PRESETS["openrouter"]] == [
+        "openrouter/free",
+        "google/gemma-4-26b-a4b-it:free",
+        "google/gemma-4-31b-it:free",
+        "tencent/hy4-flash:free",
+        "deepseek/deepseek-v4-flash-0731",
+    ]
+    assert [p["id"] for p in PROVIDER_MODEL_PRESETS["openai_compat"]] == [
+        "gpt-6-luna",
+        "gpt-6.1-terra",
+    ]
+    assert [p["id"] for p in PROVIDER_MODEL_PRESETS["mistral"]] == [
+        "mistral-small-latest",
+        "ministral-3-14b",
+        "ministral-3-8b",
+    ]
+    assert [p["id"] for p in PROVIDER_MODEL_PRESETS["ollama"]] == [
+        "gemma4:12b",
+        "gemma4:e4b",
+        "gemma4:26b",
+        "gemma4:31b",
+        "qwen3:8b",
+        "qwen3:14b",
+        "sailor2",
+        "translategemma:12b",
+    ]
+
+    # Gemini 3 & Gemini 4 omit temperature/top_p/top_k; 3.5-flash-lite sets thinkingLevel minimal.
+    for g_model in ("gemini-3.5-flash-lite", "gemini-4.0-flash"):
+        c = AIClient(AIProviderConfig(provider="gemini", model_id=g_model, api_key=SecretStr("k1")))
+        _, _, g_body = c._build_request(
+            system_prompt="s",
+            user_prompt="u",
+            stage="translator",
+            json_schema=None,
+            schema_name="batch",
+        )
+        gen_cfg = g_body.get("generationConfig", {})
+        assert "temperature" not in gen_cfg
+        assert "top_p" not in gen_cfg and "topP" not in gen_cfg
+        assert "top_k" not in gen_cfg and "topK" not in gen_cfg
+        if g_model == "gemini-3.5-flash-lite":
+            assert gen_cfg.get("thinkingConfig") == {"thinkingLevel": "minimal"}
+
+    # Non-Gemini-3/4 models (e.g. gemma-4-31b-it) still carry temperature cleanly.
+    gemma_client = AIClient(
+        AIProviderConfig(provider="gemini", model_id="gemma-4-31b-it", api_key=SecretStr("k1"))
+    )
+    _, _, gemma_body = gemma_client._build_request(
+        system_prompt="s",
+        user_prompt="u",
+        stage="translator",
+        json_schema=None,
+        schema_name="batch",
+    )
+    assert gemma_body["generationConfig"]["temperature"] == 0.2
+
+    # deepseek-flash disables thinking, gpt-6-luna sets reasoning.effort="none", mistral URL checks.
+    ds_client = AIClient(
+        AIProviderConfig(provider="deepseek", model_id="deepseek-flash", api_key=SecretStr("sk-1"))
+    )
+    _, _, ds_body = ds_client._build_request(
+        system_prompt="s",
+        user_prompt="u",
+        stage="translator",
+        json_schema=None,
+        schema_name="batch",
+    )
+    assert ds_body.get("thinking") == {"type": "disabled"}
+
+    oa_client = AIClient(
+        AIProviderConfig(provider="openai_compat", model_id="gpt-6-luna", api_key=SecretStr("sk-1"))
+    )
+    _, _, oa_body = oa_client._build_request(
+        system_prompt="s",
+        user_prompt="u",
+        stage="translator",
+        json_schema=None,
+        schema_name="batch",
+    )
+    assert oa_body.get("reasoning") == {"effort": "none"}
+
+    mis_client = AIClient(
+        AIProviderConfig(
+            provider="mistral",
+            model_id="mistral-small-latest",
+            api_key=SecretStr("ms-secret-key"),
+        )
+    )
+    mis_url, mis_hdr, _ = mis_client._build_request(
+        system_prompt="s",
+        user_prompt="u",
+        stage="translator",
+        json_schema=None,
+        schema_name="batch",
+    )
+    assert mis_url == "https://api.mistral.ai/v1/chat/completions"
+    assert mis_hdr["Authorization"] == "Bearer ms-secret-key"
+
+
+def test_token_bucket_pacer_rpm_and_tpm_defaults_and_override() -> None:
+    from rpgmv_id.translators.base import TokenBucketPacer
+
+    gem_cfg = AIProviderConfig(provider="gemini", model_id="gemini-3.5-flash-lite")
+    assert gem_cfg.resolved_rpm_limit() == 12
+    groq_cfg = AIProviderConfig(provider="groq", model_id="openai/gpt-oss-20b")
+    assert groq_cfg.resolved_tpm_limit() == 8000
+
+    paid_cfg = AIProviderConfig(
+        provider="gemini",
+        model_id="gemini-3.5-flash-lite",
+        rpm_limit=0,
+        tpm_limit=0,
+    )
+    assert paid_cfg.resolved_rpm_limit() is None
+    assert paid_cfg.resolved_tpm_limit() is None
+
+    custom_cfg = AIProviderConfig(
+        provider="groq",
+        model_id="openai/gpt-oss-20b",
+        rpm_limit=60,
+        tpm_limit=40000,
+    )
+    assert custom_cfg.resolved_rpm_limit() == 60
+    assert custom_cfg.resolved_tpm_limit() == 40000
+
+    now = 0.0
+    sleeps: list[float] = []
+
+    def clock() -> float:
+        return now
+
+    async def sleep_fn(sec: float) -> None:
+        nonlocal now
+        sleeps.append(sec)
+        now += sec
+
+    async def run() -> None:
+        pacer = TokenBucketPacer(rpm=12, tpm=8000, sleep_fn=sleep_fn, clock=clock)
+        await pacer.acquire(4000)  # 1st req: immediate (1 RPM token, 4000 TPM tokens used)
+        assert sleeps == []
+        await pacer.acquire(4000)  # 2nd req: waits 5s for RPM (refills 666.7 TPM tokens too)
+        assert len(sleeps) == 1
+        assert sleeps[0] == pytest.approx(5.0, abs=0.01)
+        await pacer.acquire(4000)  # 3rd req: TPM bucket needs ~3333 tokens -> ~25s wait
+        assert sleeps[-1] >= 20.0
+
+    asyncio.run(run())
+
+
+def test_ai_429_rpm_respects_retry_info_delay_and_retry_after() -> None:
+    gem_calls = 0
+
+    def gem_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal gem_calls
+        gem_calls += 1
+        if gem_calls == 1:
+            return httpx.Response(
+                429,
+                json={
+                    "error": {
+                        "code": 429,
+                        "message": "Resource has been exhausted (e.g. check quota).",
+                        "status": "RESOURCE_EXHAUSTED",
+                        "details": [
+                            {
+                                "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                                "retryDelay": "4.5s",
+                            }
+                        ],
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "finishReason": "STOP",
+                        "content": {
+                            "parts": [
+                                {"text": json.dumps({"translations": [{"id": 0, "text": "Halo!"}]})}
+                            ]
+                        },
+                    }
+                ]
+            },
+        )
+
+    sleeps: list[float] = []
+    now = 0.0
+
+    def clock() -> float:
+        return now
+
+    async def sleep_fn(sec: float) -> None:
+        nonlocal now
+        sleeps.append(sec)
+        now += sec
+
+    gem_cfg = AIProviderConfig(
+        provider="gemini",
+        model_id="gemini-3.5-flash-lite",
+        api_key=SecretStr("AIzaTestKey123456"),
+        rpm_limit=0,
+        tpm_limit=0,
+    )
+
+    async def run_gem() -> str:
+        async with AIClient(
+            gem_cfg,
+            transport=httpx.MockTransport(gem_handler),
+            sleep_fn=sleep_fn,
+            clock=clock,
+            max_retries=2,
+        ) as client:
+            res = await client.complete(
+                system_prompt="sys",
+                user_prompt="usr",
+                stage="translator",
+            )
+            return res.text
+
+    out_gem = asyncio.run(run_gem())
+    assert "Halo!" in out_gem
+    assert gem_calls == 2
+    assert any(s >= 4.5 for s in sleeps)
+
+    # Also verify HTTP Retry-After header parsing on OpenAI-compatible 429.
+    oa_calls = 0
+
+    def oa_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal oa_calls
+        oa_calls += 1
+        if oa_calls == 1:
+            return httpx.Response(429, headers={"Retry-After": "3"}, text="Rate limited")
+        return httpx.Response(
+            200,
+            json={"choices": [{"finish_reason": "stop", "message": {"content": "Oke."}}]},
+        )
+
+    sleeps.clear()
+    oa_cfg = AIProviderConfig(
+        provider="openai_compat",
+        model_id="gpt-4o-mini",
+        api_key=SecretStr("sk-retry-after-123456"),
+        base_url="https://api.example.invalid/v1",
+        rpm_limit=0,
+        tpm_limit=0,
+    )
+
+    async def run_oa() -> str:
+        async with AIClient(
+            oa_cfg,
+            transport=httpx.MockTransport(oa_handler),
+            sleep_fn=sleep_fn,
+            clock=clock,
+            max_retries=2,
+        ) as client:
+            res = await client.complete(
+                system_prompt="sys",
+                user_prompt="usr",
+                stage="translator",
+            )
+            return res.text
+
+    assert asyncio.run(run_oa()) == "Oke."
+    assert oa_calls == 2
+    assert any(s >= 3.0 for s in sleeps)
+
+
+def test_ai_429_rpd_per_day_pauses_job_and_preserves_cache_without_mass_quarantine(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import shutil
+
+    from rpgmv_id.translators.ai_client import DEFAULT_RATE_LIMITS_BY_PROVIDER
+    from rpgmv_id.translators.base import DailyQuotaExhaustedError
+    from rpgmv_id.web.job_manager import JobManager
+    from rpgmv_id.web.security import CredentialStore
+
+    monkeypatch.setitem(DEFAULT_RATE_LIMITS_BY_PROVIDER, "gemini", (60000, None))
+
+    game_root = tmp_path / "game"
+    shutil.copytree(FIXTURE_ROOT, game_root)
+
+    call_idx = 0
+
+    def rpd_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_idx
+        call_idx += 1
+        body = json.loads(request.content.decode("utf-8"))
+        user_text = body["contents"][0]["parts"][0]["text"]
+        if call_idx == 1:
+            # First chunk/subbatch succeeds cleanly.
+            rows = []
+            for line in user_text.splitlines():
+                if line.startswith('{"id":'):
+                    obj = json.loads(line)
+                    rows.append({"id": obj["id"], "text": f"Terjemahan {obj['id']}."})
+            return httpx.Response(
+                200,
+                json={
+                    "candidates": [
+                        {
+                            "finishReason": "STOP",
+                            "content": {"parts": [{"text": json.dumps({"translations": rows})}]},
+                        }
+                    ]
+                },
+            )
+        # Second call hits Gemini daily RPD limit.
+        return httpx.Response(
+            429,
+            json={
+                "error": {
+                    "code": 429,
+                    "message": "Quota exceeded for quota metric 'Requests' and limit 'Requests per day'.",
+                    "status": "RESOURCE_EXHAUSTED",
+                    "details": [
+                        {
+                            "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                            "violations": [
+                                {
+                                    "quotaMetric": "generativelanguage.googleapis.com/generate_content_free_tier_requests",
+                                    "quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier",
+                                }
+                            ],
+                        }
+                    ],
+                }
+            },
+        )
+
+    # First verify AIClient raises DailyQuotaExhaustedError directly.
+    gem_cfg = AIProviderConfig(
+        provider="gemini",
+        model_id="gemini-3.5-flash-lite",
+        api_key=SecretStr("AIzaDailyQuota123456"),
+        rpm_limit=0,
+        tpm_limit=0,
+    )
+
+    async def check_direct() -> None:
+        _, clock, sleep_fn = _instant_clock_and_sleep()
+        async with AIClient(
+            gem_cfg,
+            transport=httpx.MockTransport(lambda _r: rpd_handler(_r)),
+            sleep_fn=sleep_fn,
+            clock=clock,
+            max_retries=2,
+        ) as client:
+            with pytest.raises(DailyQuotaExhaustedError):
+                await client.complete(system_prompt="s", user_prompt="u", stage="translator")
+
+    # Reset call_idx after direct check.
+    call_idx = 1
+    asyncio.run(check_direct())
+
+    # Now test JobManager AI job pausing cleanly with cached progress and 0 mass-quarantine.
+    call_idx = 0
+    store = CredentialStore(environ={})
+    store.set_key("gemini", "AIzaDailyQuota123456", persist="session")
+    jm = JobManager(
+        credential_store=store,
+        transport=httpx.MockTransport(rpd_handler),
+        keepalive_interval=0.05,
+    )
+
+    async def run_job_flow() -> Any:
+        try:
+            scan = await jm.register_scan(project_path=game_root, provider="gemini")
+            snap = await jm.start_job(
+                scan_id=scan.scan_id,
+                mode="ai",
+                provider="gemini",
+                model_id="gemini-3.5-flash-lite",
+                profile_yaml=GameStyleProfile(genre_and_tone="Fantasy RPG").to_yaml(),
+            )
+            for _ in range(100):
+                cur = jm.get_snapshot(snap.job_id)
+                if cur.status in ("paused", "completed", "failed", "cancelled"):
+                    return cur
+                await asyncio.sleep(0.02)
+            return jm.get_snapshot(snap.job_id)
+        finally:
+            await jm.shutdown()
+
+    final_snap = asyncio.run(run_job_flow())
+    assert final_snap.status == "paused"
+    assert final_snap.error is not None
+    assert "kuota harian" in final_snap.error.lower() or "rpd" in final_snap.error.lower()
+    assert final_snap.quarantined_units == 0
+
+    # Verify subbatch 1's progress is already persisted in SQLite cache for resume.
+    from rpgmv_id.cache import TranslationCache
+
+    ws = jm._get_workspace(final_snap.scan_id)
+    with TranslationCache(ws.db_path) as cache:
+        cached_rows = cache._conn.execute("SELECT COUNT(*) FROM translations").fetchone()[0]
+    assert cached_rows >= 1
+
+
+def test_ai_503_cooldown_wait_and_half_open_probe_recovery() -> None:
+    calls = 0
+
+    def handler_503_recover(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls <= 2:
+            return httpx.Response(503, text="Service Unavailable")
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": json.dumps({"translations": [{"id": 0, "text": "Pulih!"}]})
+                        },
+                    }
+                ]
+            },
+        )
+
+    now = 0.0
+    sleeps: list[float] = []
+
+    def clock() -> float:
+        return now
+
+    async def sleep_fn(sec: float) -> None:
+        nonlocal now
+        sleeps.append(sec)
+        now += sec
+
+    breaker = CircuitBreaker(
+        failure_threshold=2,
+        cooldown_seconds=30.0,
+        jitter_ratio=0.0,
+        clock=clock,
+    )
+    cfg = AIProviderConfig(
+        provider="openai_compat",
+        model_id="gpt-4o-mini",
+        api_key=SecretStr("sk-503-probe-123456"),
+        base_url="https://api.example.invalid/v1",
+        rpm_limit=0,
+        tpm_limit=0,
+    )
+    items = [TranslationItem(unit_id="u1", source_text="Recovered!", bucket="DIALOGUE")]
+
+    async def run_recover() -> BatchTranslationResult:
+        client = AIClient(
+            cfg,
+            transport=httpx.MockTransport(handler_503_recover),
+            circuit_breaker=breaker,
+            sleep_fn=sleep_fn,
+            clock=clock,
+            max_retries=2,
+        )
+        async with AITranslator(
+            cfg,
+            style_profile=_make_sample_profile(),
+            client=client,
+            sleep_fn=sleep_fn,
+            clock=clock,
+        ) as translator:
+            return await translator.translate_batch(items)
+
+    res = asyncio.run(run_recover())
+    assert calls == 3
+    assert any(s >= 30.0 for s in sleeps)
+    assert breaker.state == "closed"
+    assert res.results[0].translated_text == "Pulih!"
+    assert not res.results[0].quarantined
+
+    # If the HALF_OPEN probe also returns 503, stop cleanly without infinite retries.
+    fail_calls = 0
+
+    def handler_503_always(request: httpx.Request) -> httpx.Response:
+        nonlocal fail_calls
+        fail_calls += 1
+        return httpx.Response(503, text="Still Unavailable")
+
+    now = 0.0
+    sleeps.clear()
+    fail_breaker = CircuitBreaker(
+        failure_threshold=2,
+        cooldown_seconds=30.0,
+        jitter_ratio=0.0,
+        clock=clock,
+    )
+
+    async def run_always_503() -> None:
+        async with AIClient(
+            cfg,
+            transport=httpx.MockTransport(handler_503_always),
+            circuit_breaker=fail_breaker,
+            sleep_fn=sleep_fn,
+            clock=clock,
+            max_retries=2,
+        ) as client:
+            with pytest.raises(TranslationBackendError):
+                await client.complete(system_prompt="s", user_prompt="u", stage="translator")
+
+    asyncio.run(run_always_503())
+    assert fail_calls == 3  # 2 initial failures + 1 half-open probe
+    assert fail_breaker.state == "open"
+
+
+def test_ws7_ai_prompts_register_consistency_letters_and_endearments() -> None:
+    from rpgmv_id.shield import normalize_for_translation, shield_text
+    from rpgmv_id.translators.ai_translator import _PreparedItem
+    from rpgmv_id.translators.profiler import _build_profiler_prompts
+
+    cfg = AIProviderConfig(
+        provider="gemini",
+        model_id="gemini-3.5-flash-lite",
+        api_key=SecretStr("AIzaWs7PromptTest123"),
+    )
+    translator = AITranslator(cfg, style_profile=_make_sample_profile())
+    item = TranslationItem(
+        unit_id="w1", source_text="I think this is fine, sweetheart.", bucket="DIALOGUE"
+    )
+    payload = shield_text(item.source_text, mode="ai")
+
+    prep = _PreparedItem(index=0, item=item, state=normalize_for_translation(item.source_text))
+    sys_prompt, _ = translator._build_prompts(
+        [prep],
+        [payload],
+        fmt="json_schema",
+        prev_context=(),
+        next_context=(),
+    )
+    lower_sys = sys_prompt.lower()
+    assert "kayaknya" in lower_sys
+    assert "semoga surat ini menjumpaimu" in lower_sys
+    assert "sweetheart" in lower_sys and "kiddo" in lower_sys
+
+    parsed = extract_project(inspect_project(FIXTURE_ROOT))
+    prof_sys, _ = _build_profiler_prompts(parsed, [], {})
+    assert "endearment" in prof_sys.lower() or "sweetheart" in prof_sys.lower()

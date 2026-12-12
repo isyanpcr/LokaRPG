@@ -258,6 +258,41 @@ def test_credential_store_precedence_headless_fallback_and_log_redaction(tmp_pat
     assert "custom-openai-key" not in msg2
     assert "AIzaSuperSecret123456" not in msg2
     assert "sk-or-v1-abcdef123456" not in msg2
+
+    # SecretRedactingFilter formats uvicorn.error color_message so %d / %s placeholders are not printed literally.
+    from uvicorn.logging import DefaultFormatter
+
+    err_formatter = DefaultFormatter(fmt="%(levelprefix)s %(message)s", use_colors=True)
+    rec_err = logging.LogRecord(
+        name="uvicorn.error",
+        level=logging.INFO,
+        pathname="",
+        lineno=0,
+        msg="Started server process [%d]",
+        args=(43210,),
+        exc_info=None,
+    )
+    rec_err.color_message = "Started server process [\x1b[36m%d\x1b[0m]"
+    assert filt.filter(rec_err) is True
+    rendered_err = err_formatter.format(rec_err)
+    assert "43210" in rendered_err
+    assert "%d" not in rendered_err
+
+    rec_url = logging.LogRecord(
+        name="uvicorn.error",
+        level=logging.INFO,
+        pathname="",
+        lineno=0,
+        msg="Uvicorn running on %s://%s:%d (Press CTRL+C to quit)",
+        args=("http", "127.0.0.1", 18470),
+        exc_info=None,
+    )
+    rec_url.color_message = "Uvicorn running on \x1b[1m%s://%s:%d\x1b[0m (Press CTRL+C to quit)"
+    assert filt.filter(rec_url) is True
+    rendered_url = err_formatter.format(rec_url)
+    assert "http://127.0.0.1:18470" in rendered_url
+    assert "%s" not in rendered_url
+    assert "%d" not in rendered_url
     assert "customtok" not in msg2
     assert "abc123" not in msg2
 
@@ -267,6 +302,17 @@ def test_credential_store_precedence_headless_fallback_and_log_redaction(tmp_pat
         zf.writestr(".", b"x")
     with pytest.raises(UnsafeArchiveError):
         safe_extract_zip(dot_buf.getvalue(), tmp_path / "unused-dest")
+
+
+def test_favicon_route_returns_204() -> None:
+    from fastapi.testclient import TestClient
+
+    from rpgmv_id.web.server import create_app
+
+    app = create_app(port=18470, session_token="tok-favicon-test")
+    with TestClient(app, base_url="http://127.0.0.1:18470") as client:
+        resp = client.get("/favicon.ico")
+        assert resp.status_code == 204
 
 
 @pytest.mark.anyio
@@ -624,7 +670,13 @@ def test_cli_web_subcommand_invokes_uvicorn_and_loopback_browser(
 
 
 @pytest.mark.anyio
-async def test_web_ai_mode_validation_edges_and_sse_token_guards(tmp_path: Path) -> None:
+async def test_web_ai_mode_validation_edges_and_sse_token_guards(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rpgmv_id.translators.ai_client import DEFAULT_RATE_LIMITS_BY_PROVIDER
+
+    monkeypatch.setitem(DEFAULT_RATE_LIMITS_BY_PROVIDER, "gemini", (60000, None))
     game_root = _copy_fixture_game(tmp_path / "game")
     store = CredentialStore(keyring_backend=_FakeKeyring(), environ={})
     store.set_key("gemini", "AIzaWebModeSecret12345", persist="session")
@@ -902,3 +954,83 @@ def test_windows_dpi_awareness_helper_priority_and_fallbacks(
     )
     _enable_windows_dpi_awareness()
     assert calls == [("ctx_fail", None), ("shcore_fail", None), ("legacy", None)]
+
+
+@pytest.mark.anyio
+async def test_path_injection_guards_and_workflow_permissions(tmp_path: Path) -> None:
+    import yaml
+
+    from rpgmv_id.models import NotMVProjectError
+    from rpgmv_id.web.security import validate_local_mv_project_path
+
+    # 1. Helper accepts unpacked MV folders with spaces (both parent and www/) cleanly.
+    spaced_parent = _copy_fixture_game(tmp_path / "Tes game")
+    assert validate_local_mv_project_path(str(spaced_parent)) == spaced_parent.resolve()
+    assert (
+        validate_local_mv_project_path(str(spaced_parent / "www"))
+        == (spaced_parent / "www").resolve()
+    )
+
+    # 2. Traversal, null-byte, empty, missing, and non-MV directories must raise ValueError/NotMV.
+    with pytest.raises(ValueError):
+        validate_local_mv_project_path("")
+    with pytest.raises(ValueError):
+        validate_local_mv_project_path(f"{spaced_parent}\x00evil")
+    with pytest.raises(ValueError):
+        validate_local_mv_project_path(f"{spaced_parent}/../{spaced_parent.name}")
+
+    non_mv_dir = tmp_path / "plain_dir"
+    non_mv_dir.mkdir()
+    with pytest.raises((ValueError, NotMVProjectError)):
+        validate_local_mv_project_path(str(non_mv_dir))
+
+    # 3. HTTP routes reject traversal/null bytes while serving allowlisted static & spaced MV paths.
+    app = create_app(port=18470, session_token="sec-path-tok")
+    headers = _auth_headers("sec-path-tok")
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:18470",
+        ) as client,
+    ):
+        ok_scan = await client.post(
+            "/api/scan",
+            headers=headers,
+            json={"project_path": str(spaced_parent / "www"), "provider": "gemini"},
+        )
+        assert ok_scan.status_code == 200
+
+        for bad_path in (
+            f"{spaced_parent}/../{spaced_parent.name}",
+            f"{spaced_parent}\x00bad",
+            str(non_mv_dir),
+        ):
+            bad_scan = await client.post(
+                "/api/scan",
+                headers=headers,
+                json={"project_path": bad_path, "provider": "gemini"},
+            )
+            assert bad_scan.status_code == 400
+
+        assert (await client.get("/static/app.js")).status_code == 200
+        for bad_static in (
+            "/static/..%2F..%2Fpyproject.toml",
+            "/static/..%5C..%5Cpyproject.toml",
+            "/static/app.js%00.txt",
+        ):
+            assert (await client.get(bad_static)).status_code == 404
+
+    # 4. CI and PyPI publish workflows declare explicit least-privilege permissions.
+    repo_root = Path(__file__).resolve().parent.parent
+    ci_wf = yaml.safe_load((repo_root / ".github" / "workflows" / "ci.yml").read_text("utf-8"))
+    assert ci_wf.get("permissions") == {"contents": "read"}
+
+    pub_wf = yaml.safe_load(
+        (repo_root / ".github" / "workflows" / "publish.yml").read_text("utf-8")
+    )
+    assert pub_wf.get("permissions") == {"contents": "read"}
+    assert pub_wf["jobs"]["pypi-publish"].get("permissions") == {
+        "id-token": "write",
+        "contents": "read",
+    }

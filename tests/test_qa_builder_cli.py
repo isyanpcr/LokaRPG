@@ -1100,3 +1100,100 @@ def test_qa_rulebook_expanded_forbidden_words_and_hyphen_formats() -> None:
         )
         == []
     )
+
+
+def test_cli_ascii_banner_tty_quiet_json_and_run_bat(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import io
+    import sys
+
+    import rpgmv_id
+    from rpgmv_id.cli import build_ascii_banner
+
+    banner = build_ascii_banner()
+    lines = banner.splitlines()
+    assert len(lines) >= 5
+    assert all(len(line) <= 72 for line in lines)
+    assert all(ch == "\n" or (0x20 <= ord(ch) <= 0x7E) for ch in banner)
+    assert f"v{rpgmv_id.__version__}" in banner
+
+    game_root = _copy_fixture_game(tmp_path / "game")
+
+    class _FakeTTY(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    # 1. Interactive TTY normal command shows ASCII banner cleanly.
+    tty_out = _FakeTTY()
+    monkeypatch.setattr(sys, "stdout", tty_out)
+    assert cli_main(["scan", str(game_root)]) == 0
+    assert banner.splitlines()[0] in tty_out.getvalue()
+
+    # 2. Interactive --help shows ASCII banner cleanly before parser help exits.
+    tty_help = _FakeTTY()
+    monkeypatch.setattr(sys, "stdout", tty_help)
+    with pytest.raises(SystemExit) as help_exc:
+        cli_main(["--help"])
+    assert help_exc.value.code == 0
+    assert banner.splitlines()[0] in tty_help.getvalue()
+
+    # 3. --quiet / -q and --json suppress banner even on interactive TTY.
+    tty_quiet = _FakeTTY()
+    monkeypatch.setattr(sys, "stdout", tty_quiet)
+    assert cli_main(["-q", "scan", str(game_root)]) == 0
+    assert banner.splitlines()[0] not in tty_quiet.getvalue()
+
+    tty_json = _FakeTTY()
+    monkeypatch.setattr(sys, "stdout", tty_json)
+    assert cli_main(["scan", str(game_root), "--json"]) == 0
+    json_payload = json.loads(tty_json.getvalue())
+    assert json_payload["translatable_units"] >= 1
+
+    # 4. Non-TTY piped stdout suppresses banner automatically.
+    assert cli_main(["scan", str(game_root)]) == 0
+    assert banner.splitlines()[0] not in capsys.readouterr().out
+
+    # 5. LOKARPG_NO_BANNER=1 suppresses banner even on interactive TTY.
+    tty_env = _FakeTTY()
+    monkeypatch.setattr(sys, "stdout", tty_env)
+    monkeypatch.setenv("LOKARPG_NO_BANNER", "1")
+    assert cli_main(["scan", str(game_root)]) == 0
+    assert banner.splitlines()[0] not in tty_env.getvalue()
+    monkeypatch.delenv("LOKARPG_NO_BANNER", raising=False)
+
+    # 6. run.bat contains safe pure-ASCII banner lines and sets LOKARPG_NO_BANNER=1.
+    repo_root = Path(__file__).resolve().parent.parent
+    run_bat = (repo_root / "run.bat").read_text(encoding="utf-8")
+    assert all(ord(ch) <= 0x7E or ch in "\r\n" for ch in run_bat)
+    assert "LokaRPG" in run_bat
+    assert "_|" in run_bat or "/ ___|" in run_bat or "____" in run_bat
+    assert "LOKARPG_NO_BANNER=1" in run_bat
+
+
+def test_export_review_xlsx_sanitizes_illegal_xml_control_chars(tmp_path: Path) -> None:
+    """export_review_xlsx strips XML-illegal control chars (\\x0c/\\x08/\\x00) without crash."""
+    import openpyxl
+
+    game_root = _copy_fixture_game(tmp_path / "game")
+    parsed = extract_project(inspect_project(game_root))
+    target_unit = next(u for u in parsed.units if not u.protected_logic and not u.unsupported)
+
+    out_xlsx = tmp_path / "review.xlsx"
+    dirty_text = "Bisikan \x0ciLina\x0cb! \x08Teks\x00 bersih\x0b."
+    written = export_review_xlsx(parsed, {target_unit.unit_id: dirty_text}, out_xlsx)
+    assert written.is_file()
+
+    wb = openpyxl.load_workbook(written, data_only=False)
+    try:
+        ws = wb["Review"]
+        cells = [ws.cell(row=r, column=7).value for r in range(2, ws.max_row + 1)]
+        matched = next(v for v in cells if isinstance(v, str) and "Bisikan" in v)
+        assert "\x0c" not in matched
+        assert "\x08" not in matched
+        assert "\x00" not in matched
+        assert "\x0b" not in matched
+    finally:
+        wb.close()

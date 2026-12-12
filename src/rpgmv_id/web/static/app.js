@@ -2,21 +2,85 @@
   "use strict";
 
   const TOKEN = typeof window.__LOCAL_TOKEN__ === "string" ? window.__LOCAL_TOKEN__ : "";
-  const DEFAULT_MODELS = {
-    gemini: "gemini-2.5-flash-lite",
-    deepseek: "deepseek-flash",
-    groq: "openai/gpt-oss-20b",
-    openrouter: "google/gemini-2.5-flash-lite",
-    ollama: "qwen3:8b",
-    openai_compat: "gpt-4o-mini",
-  };
-  const MODEL_HINTS = {
-    gemini: "Rekomendasi EN->ID cepat, murah, mendukung JSON schema & prefix cache.",
-    deepseek: "Kualitas naratif EN->ID tinggi untuk dialog RPG panjang.",
-    groq: "Inferensi super cepat dengan throughput tinggi.",
-    openrouter: "Akses fleksibel ke beragam model cloud dari satu kunci.",
-    ollama: "100% offline. Model 7B-8B bagus untuk netral/formal; slang kasual kadang kaku.",
-    openai_compat: "Endpoint kompatibel /v1/chat/completions kustom Anda.",
+  const FALLBACK_PROVIDER_CATALOG = {
+    gemini: {
+      default_model: "gemini-3.5-flash-lite",
+      hint: "Rekomendasi EN->ID cepat; Free 15 RPM / 250K TPM / 500 RPD.",
+      notice: "",
+      models: [
+        { id: "gemini-3.5-flash-lite", label: "gemini-3.5-flash-lite (Default)", note: "Free 15 RPM / 250K TPM / 500 RPD" },
+        { id: "gemini-3.1-flash-lite", label: "gemini-3.1-flash-lite", note: "Free 15 RPM / 250K TPM / 500 RPD" },
+        { id: "gemini-3.6-flash", label: "gemini-3.6-flash", note: "Free 5 RPM / 20 RPD" },
+        { id: "gemini-3.8-flash", label: "gemini-3.8-flash", note: "Free 5 RPM / 20 RPD" },
+        { id: "gemma-4-31b-it", label: "gemma-4-31b-it", note: "Free-only 30 RPM / 16K TPM" },
+        { id: "gemma-4-26b-a4b-it", label: "gemma-4-26b-a4b-it", note: "Free-only 30 RPM / 16K TPM" },
+      ],
+    },
+    deepseek: {
+      default_model: "deepseek-flash",
+      hint: "Kualitas naratif EN->ID tinggi untuk dialog RPG panjang.",
+      notice: "",
+      models: [
+        { id: "deepseek-flash", label: "deepseek-flash (Non-thinking)", note: "Cepat & ekonomis" },
+        { id: "deepseek-v4-pro", label: "deepseek-v4-pro", note: "Naratif kualitas tinggi" },
+      ],
+    },
+    groq: {
+      default_model: "openai/gpt-oss-20b",
+      hint: "Inferensi sangat cepat (batas Free 30 RPM / 8K TPM / 1K RPD).",
+      notice: "Batas Free Groq Cloud: 30 RPM / 8K TPM / 1K RPD.",
+      models: [
+        { id: "openai/gpt-oss-120b", label: "openai/gpt-oss-120b", note: "Free 30 RPM / 8K TPM" },
+        { id: "openai/gpt-oss-20b", label: "openai/gpt-oss-20b", note: "Free 30 RPM / 8K TPM" },
+        { id: "qwen/qwen3.8-27b", label: "qwen/qwen3.8-27b", note: "Free 30 RPM / 8K TPM" },
+      ],
+    },
+    openrouter: {
+      default_model: "openrouter/free",
+      hint: "Akses fleksibel ke model gratis (:free) maupun berbayar.",
+      notice: "",
+      models: [
+        { id: "openrouter/free", label: "openrouter/free", note: "Router gratis otomatis" },
+        { id: "google/gemma-4-26b-a4b-it:free", label: "google/gemma-4-26b-a4b-it:free", note: "Tier gratis" },
+        { id: "google/gemma-4-31b-it:free", label: "google/gemma-4-31b-it:free", note: "Tier gratis" },
+        { id: "tencent/hy4-flash:free", label: "tencent/hy4-flash:free", note: "Tier gratis" },
+        { id: "deepseek/deepseek-v4-flash-0731", label: "deepseek/deepseek-v4-flash-0731", note: "DeepSeek v4 Flash" },
+      ],
+    },
+    openai_compat: {
+      default_model: "gpt-6-luna",
+      hint: "OpenAI (gpt-6-luna / gpt-6.1-terra) atau endpoint /v1/chat/completions.",
+      notice: "",
+      models: [
+        { id: "gpt-6-luna", label: "gpt-6-luna", note: "Cepat, reasoning=none" },
+        { id: "gpt-6.1-terra", label: "gpt-6.1-terra", note: "Kualitas tinggi" },
+      ],
+    },
+    mistral: {
+      default_model: "mistral-small-latest",
+      hint: "Model Mistral terbaru (memerlukan tier berbayar aktif).",
+      notice: "Info: Mistral memerlukan tier berbayar (HTTP 402 pada akun gratis).",
+      models: [
+        { id: "mistral-small-latest", label: "mistral-small-latest", note: "Tier berbayar" },
+        { id: "ministral-3-14b", label: "ministral-3-14b", note: "Tier berbayar" },
+        { id: "ministral-3-8b", label: "ministral-3-8b", note: "Tier berbayar" },
+      ],
+    },
+    ollama: {
+      default_model: "gemma4:12b",
+      hint: "100% offline di komputer sendiri tanpa API key.",
+      notice: "",
+      models: [
+        { id: "gemma4:12b", label: "gemma4:12b", note: "Lokal 12B" },
+        { id: "gemma4:e4b", label: "gemma4:e4b", note: "Lokal ringan" },
+        { id: "gemma4:26b", label: "gemma4:26b", note: "Lokal 26B" },
+        { id: "gemma4:31b", label: "gemma4:31b", note: "Lokal 31B" },
+        { id: "qwen3:8b", label: "qwen3:8b", note: "Lokal 8B" },
+        { id: "qwen3:14b", label: "qwen3:14b", note: "Lokal 14B" },
+        { id: "sailor2", label: "sailor2", note: "Asia Tenggara" },
+        { id: "translategemma:12b", label: "translategemma:12b", note: "Stage 2 khusus terjemah" },
+      ],
+    },
   };
 
   const state = {
@@ -29,6 +93,7 @@
     mode: "free",
     persistMode: "session",
     sseController: null,
+    providerCatalog: FALLBACK_PROVIDER_CATALOG,
   };
 
   function persistSessionState() {
@@ -325,6 +390,8 @@
 
     if (snap.status === "failed" && snap.error) {
       showAlert(`Penerjemahan gagal: ${snap.error}`);
+    } else if (snap.status === "paused" && snap.error) {
+      showAlert(snap.error);
     }
     if (snap.status === "completed") {
       state.maxStep = 5;
@@ -591,7 +658,59 @@
     }
   }
 
+  function applyProviderPresets(provider) {
+    const info =
+      state.providerCatalog[provider] || FALLBACK_PROVIDER_CATALOG[provider] || {
+        default_model: "",
+        hint: "",
+        notice: "",
+        models: [],
+      };
+    const presetSel = byId("ai-model-preset");
+    const modelInput = byId("ai-model");
+    if (presetSel) {
+      presetSel.replaceChildren();
+      (info.models || []).forEach((item) => {
+        const opt = document.createElement("option");
+        opt.value = item.id;
+        opt.textContent = item.note ? `${item.label} (${item.note})` : item.label;
+        presetSel.appendChild(opt);
+      });
+      const customOpt = document.createElement("option");
+      customOpt.value = "__custom__";
+      customOpt.textContent = "Custom Model ID...";
+      presetSel.appendChild(customOpt);
+      presetSel.value = info.default_model || "__custom__";
+    }
+    if (modelInput) {
+      modelInput.value = info.default_model || "";
+      modelInput.classList.toggle("hidden", presetSel && presetSel.value !== "__custom__");
+    }
+    byId("ai-model-hint").textContent = info.hint || "";
+    const noticeEl = byId("ai-provider-notice");
+    if (noticeEl) {
+      const noticeText = info.notice || "";
+      noticeEl.textContent = noticeText;
+      noticeEl.classList.toggle("hidden", !noticeText);
+    }
+  }
+
+  async function loadProviderCatalog() {
+    try {
+      const resp = await apiFetch("/api/providers");
+      const data = await resp.json();
+      if (data && data.providers) {
+        state.providerCatalog = data.providers;
+        applyProviderPresets(byId("ai-provider").value);
+      }
+    } catch (_err) {
+      // Keep bundled fallback catalog if startup fetch fails.
+    }
+  }
+
   document.addEventListener("DOMContentLoaded", () => {
+    applyProviderPresets(byId("ai-provider").value);
+    loadProviderCatalog();
     refreshCredentials();
 
     byId("btn-close-alert").addEventListener("click", hideAlert);
@@ -701,11 +820,26 @@
 
     byId("ai-provider").addEventListener("change", () => {
       const prov = byId("ai-provider").value;
-      byId("ai-model").value = DEFAULT_MODELS[prov] || "";
-      byId("ai-model-hint").textContent = MODEL_HINTS[prov] || "";
+      applyProviderPresets(prov);
       refreshCredentials();
       refreshEstimate();
     });
+
+    const presetSelect = byId("ai-model-preset");
+    if (presetSelect) {
+      presetSelect.addEventListener("change", () => {
+        const selected = presetSelect.value;
+        const customInput = byId("ai-model");
+        if (selected === "__custom__") {
+          customInput.classList.remove("hidden");
+          customInput.focus();
+        } else {
+          customInput.classList.add("hidden");
+          customInput.value = selected;
+          refreshEstimate();
+        }
+      });
+    }
 
     byId("ai-model").addEventListener("change", refreshEstimate);
 
@@ -971,6 +1105,32 @@
       });
       bc.postMessage({ type: "ping" });
     }
+    async function syncActiveJob() {
+      if (!state.jobId) {
+        return;
+      }
+      const isTerminal = ["completed", "cancelled", "failed"].includes(state.jobStatus);
+      if (isTerminal) {
+        return;
+      }
+      try {
+        const resp = await apiFetch(`/api/jobs/${encodeURIComponent(state.jobId)}`);
+        const snap = await resp.json();
+        applyJobSnapshot(snap);
+        if (!["completed", "cancelled", "failed"].includes(snap.status)) {
+          connectJobStream(state.jobId);
+        }
+      } catch (_err) {
+        // Ignore transient resync failure; active SSE reconnects automatically.
+      }
+    }
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") {
+        syncActiveJob();
+      }
+    });
+
     restoreSession();
   });
 })();

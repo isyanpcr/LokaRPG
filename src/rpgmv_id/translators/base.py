@@ -38,6 +38,13 @@ class TranslationBackendError(RuntimeError):
         self.retryable = retryable
 
 
+class DailyQuotaExhaustedError(TranslationBackendError):
+    """Raised when the upstream provider reports daily (RPD) quota exhaustion."""
+
+    def __init__(self, message: str, *, status_code: int | None = 429) -> None:
+        super().__init__(message, status_code=status_code, retryable=False)
+
+
 class CircuitBreaker:
     """Consecutive-failure circuit breaker with cooldown and jitter."""
 
@@ -137,6 +144,71 @@ class AsyncRateLimiter:
 
     async def __aexit__(self, *_exc: object) -> None:
         self._semaphore.release()
+
+
+class TokenBucketPacer:
+    """Async dual token-bucket pacer enforcing RPM and TPM limits."""
+
+    def __init__(
+        self,
+        *,
+        rpm: float | None = None,
+        tpm: float | None = None,
+        sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.rpm = float(rpm) if rpm is not None and rpm > 0 else None
+        self.tpm = float(tpm) if tpm is not None and tpm > 0 else None
+        self._sleep_fn = sleep_fn
+        self._clock = clock
+        self._lock = asyncio.Lock()
+        self._rpm_capacity = 1.0 if self.rpm is not None else 0.0
+        self._rpm_tokens = self._rpm_capacity
+        self._tpm_capacity = float(self.tpm) if self.tpm is not None else 0.0
+        self._tpm_tokens = self._tpm_capacity
+        self._last_refill = clock()
+
+    def _refill(self, now: float) -> None:
+        elapsed = max(0.0, now - self._last_refill)
+        if elapsed <= 0.0:
+            return
+        if self.rpm is not None:
+            self._rpm_tokens = min(
+                self._rpm_capacity,
+                self._rpm_tokens + elapsed * (self.rpm / 60.0),
+            )
+        if self.tpm is not None:
+            self._tpm_tokens = min(
+                self._tpm_capacity,
+                self._tpm_tokens + elapsed * (self.tpm / 60.0),
+            )
+        self._last_refill = now
+
+    async def acquire(self, estimated_tokens: int = 0) -> float:
+        """Wait until both RPM and TPM buckets can satisfy one request."""
+        if self.rpm is None and self.tpm is None:
+            return 0.0
+        slept = 0.0
+        tok_need = min(float(max(0, estimated_tokens)), self._tpm_capacity) if self.tpm else 0.0
+        async with self._lock:
+            while True:
+                now = self._clock()
+                self._refill(now)
+                wait_rpm = 0.0
+                if self.rpm is not None and self._rpm_tokens < 1.0:
+                    wait_rpm = (1.0 - self._rpm_tokens) / (self.rpm / 60.0)
+                wait_tpm = 0.0
+                if self.tpm is not None and tok_need > 0.0 and self._tpm_tokens < tok_need:
+                    wait_tpm = (tok_need - self._tpm_tokens) / (self.tpm / 60.0)
+                wait = max(wait_rpm, wait_tpm)
+                if wait <= 1e-9:
+                    if self.rpm is not None:
+                        self._rpm_tokens = max(0.0, self._rpm_tokens - 1.0)
+                    if self.tpm is not None and tok_need > 0.0:
+                        self._tpm_tokens = max(0.0, self._tpm_tokens - tok_need)
+                    return slept
+                await self._sleep_fn(wait)
+                slept += wait
 
 
 class TranslatorBackend(Protocol):

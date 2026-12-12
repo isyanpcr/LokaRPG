@@ -170,10 +170,16 @@ registers:
     - pattern: "Anda"
       replacement: "Kamu"
       sentence_start_case: true
+    - pattern: ", bukan?"
+      replacement: ", kan?"
+      buckets: ["DIALOGUE", "CHOICE"]
   netral:
     - pattern: "diri Anda"
       replacement: "diri Anda"
       preserve_initial_case: true
+    - pattern: ", bukan?"
+      replacement: ", kan?"
+      buckets: ["DIALOGUE", "CHOICE"]
   formal: []
 
 calques:
@@ -198,6 +204,25 @@ calques:
       replacement: "Naik Level"
     - pattern: "Tingkat atas"
       replacement: "Naik Level"
+    - pattern: "Aku pikir"
+      replacement: "Kurasa"
+      preserve_initial_case: true
+      buckets: ["DIALOGUE", "CHOICE"]
+    - pattern: "Saya pikir"
+      replacement: "Kurasa"
+      preserve_initial_case: true
+      buckets: ["DIALOGUE", "CHOICE"]
+    - pattern: "mencoba untuk"
+      replacement: "berusaha"
+      preserve_initial_case: true
+      buckets: ["DIALOGUE", "CHOICE"]
+    - pattern: "tahu begitu"
+      replacement: "memang tahu"
+      preserve_initial_case: true
+      buckets: ["DIALOGUE", "CHOICE"]
+    - pattern: "kue keju"
+      replacement: "cheesecake"
+      preserve_initial_case: true
   by_bucket:
     BATTLE_LOG:
       - pattern: "Tidak ada efek pada"

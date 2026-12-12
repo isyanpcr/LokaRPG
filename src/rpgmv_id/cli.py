@@ -20,6 +20,7 @@ from typing import Any, Literal
 import httpx
 from pydantic import SecretStr
 
+from rpgmv_id import __version__
 from rpgmv_id.builder import (
     OutputBuildError,
     apply_delta_patch,
@@ -70,6 +71,42 @@ from rpgmv_id.web.security import (
     find_available_port,
 )
 from rpgmv_id.web.server import create_app
+
+_ASCII_BANNER_ART = (
+    " _          _         ____  ____   ____ \n"
+    "| |    ___ | | ____ _|  _ \\|  _ \\ / ___|\n"
+    "| |   / _ \\| |/ / _` | |_) | |_) | |  _ \n"
+    "| |__| (_) |   < (_| |  _ <|  __/| |_| |\n"
+    "|_____\\___/|_|\\_\\__,_|_| \\_\\_|    \\____|"
+)
+
+
+def build_ascii_banner(version: str | None = None) -> str:
+    """Return a pure 7-bit ASCII banner (<= 72 columns) with the active version."""
+    ver = version or __version__
+    tagline = f"  LokaRPG v{ver} - RPG Maker MV (EN -> ID) Localizer"
+    return f"{_ASCII_BANNER_ART}\n{tagline}\n"
+
+
+def _has_banner_suppressor(raw_args: Sequence[str]) -> bool:
+    return any(tok in ("-q", "--quiet", "--json") for tok in raw_args)
+
+
+def _should_show_banner(
+    raw_args: Sequence[str],
+    *,
+    stream: Any = None,
+) -> bool:
+    if os.environ.get("LOKARPG_NO_BANNER", "").strip().lower() in ("1", "true", "yes"):
+        return False
+    target = sys.stdout if stream is None else stream
+    try:
+        if not target.isatty():
+            return False
+    except Exception:  # noqa: BLE001
+        return False
+    return not _has_banner_suppressor(raw_args)
+
 
 _resolve_cached_translations = resolve_cached_translations
 
@@ -518,31 +555,59 @@ def _cmd_web(
     return 0
 
 
+_PROVIDER_CHOICES = (
+    "gemini",
+    "deepseek",
+    "groq",
+    "openrouter",
+    "openai_compat",
+    "mistral",
+    "ollama",
+)
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Create the `mv-id` CLI parser with scan, translate, export, import, and delta."""
+    common_flags = argparse.ArgumentParser(add_help=False)
+    common_flags.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        help="Suppress decorative CLI banner output",
+    )
     parser = argparse.ArgumentParser(
         prog="lokarpg",
         description="RPG Maker MV EN->ID translation pipeline CLI",
+        parents=[common_flags],
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_scan = sub.add_parser("scan", help="Inspect MV project and estimate translation cost")
+    p_scan = sub.add_parser(
+        "scan",
+        aliases=("inspect",),
+        parents=[common_flags],
+        help="Inspect MV project and estimate translation cost",
+    )
     p_scan.add_argument("game_dir", help="Path to unpacked RPG Maker MV project root")
     p_scan.add_argument(
         "--provider",
-        choices=("gemini", "deepseek", "groq", "openrouter", "openai_compat", "ollama"),
+        choices=_PROVIDER_CHOICES,
         default="gemini",
     )
     p_scan.add_argument("--model", default=None)
     p_scan.add_argument("--json", action="store_true", help="Print scan summary as JSON")
 
-    p_tr = sub.add_parser("translate", help="Translate extracted units into SQLite cache")
+    p_tr = sub.add_parser(
+        "translate",
+        parents=[common_flags],
+        help="Translate extracted units into SQLite cache",
+    )
     p_tr.add_argument("game_dir", help="Path to unpacked RPG Maker MV project root")
     p_tr.add_argument("--mode", choices=("free", "ai"), required=True)
     p_tr.add_argument("--register", choices=("santai", "netral", "formal"), default=None)
     p_tr.add_argument(
         "--provider",
-        choices=("gemini", "deepseek", "groq", "openrouter", "openai_compat", "ollama"),
+        choices=_PROVIDER_CHOICES,
         default="gemini",
     )
     p_tr.add_argument("--model", default=None)
@@ -550,7 +615,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--db", default=None)
     p_tr.add_argument("--profile", default=None)
 
-    p_exp = sub.add_parser("export", help="Run layout + QA and export patch ZIP/delta/XLSX/report")
+    p_exp = sub.add_parser(
+        "export",
+        parents=[common_flags],
+        help="Run layout + QA and export patch ZIP/delta/XLSX/report",
+    )
     p_exp.add_argument("game_dir", help="Path to unpacked RPG Maker MV project root")
     p_exp.add_argument("--db", default=None)
     p_exp.add_argument("--profile", default=None)
@@ -562,24 +631,41 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--font", default=None)
     p_exp.add_argument("--force-fallback-font", action="store_true")
 
-    p_imp = sub.add_parser("import-xlsx", help="Import human-edited review XLSX into cache")
+    p_imp = sub.add_parser(
+        "import-xlsx",
+        parents=[common_flags],
+        help="Import human-edited review XLSX into cache",
+    )
     p_imp.add_argument("game_dir", help="Path to unpacked RPG Maker MV project root")
     p_imp.add_argument("xlsx_path", help="Path to edited review .xlsx file")
     p_imp.add_argument("--db", default=None)
 
-    p_mtool = sub.add_parser("import-mtool", help="Import edited MTool ManualTransFile.json")
+    p_mtool = sub.add_parser(
+        "import-mtool",
+        parents=[common_flags],
+        help="Import edited MTool ManualTransFile.json",
+    )
     p_mtool.add_argument("game_dir", help="Path to unpacked RPG Maker MV project root")
     p_mtool.add_argument("mtool_path", help="Path to ManualTransFile.json")
     p_mtool.add_argument("--db", default=None)
 
-    p_delta = sub.add_parser("apply-delta", help="Apply community delta JSON to build patch ZIP")
+    p_delta = sub.add_parser(
+        "apply-delta",
+        parents=[common_flags],
+        help="Apply community delta JSON to build patch ZIP",
+    )
     p_delta.add_argument("game_dir", help="Path to unpacked RPG Maker MV project root")
     p_delta.add_argument("delta_path", help="Path to patch-delta.json")
     p_delta.add_argument("--out", required=True, help="Output patch-id.zip path")
     p_delta.add_argument("--font", default=None)
     p_delta.add_argument("--force-fallback-font", action="store_true")
 
-    p_web = sub.add_parser("web", help="Launch local Web UI backend")
+    p_web = sub.add_parser(
+        "web",
+        aliases=("serve",),
+        parents=[common_flags],
+        help="Launch local Web UI backend",
+    )
     p_web.add_argument("--host", default=DEFAULT_WEB_HOST)
     p_web.add_argument("--port", type=int, default=DEFAULT_WEB_PORT)
     p_web.add_argument(
@@ -597,11 +683,14 @@ def main(
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> int:
     """CLI entrypoint for `mv-id`."""
+    raw_args = list(argv) if argv is not None else sys.argv[1:]
+    if _should_show_banner(raw_args):
+        print(build_ascii_banner())
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     try:
-        if args.command == "scan":
+        if args.command in ("scan", "inspect"):
             return _cmd_scan(args)
         if args.command == "translate":
             return asyncio.run(_run_translate_async(args, transport=transport))
@@ -613,7 +702,7 @@ def main(
             return _cmd_import_mtool(args)
         if args.command == "apply-delta":
             return _cmd_apply_delta(args)
-        if args.command == "web":
+        if args.command in ("web", "serve"):
             return _cmd_web(args, transport=transport)
     except (
         NotMVProjectError,

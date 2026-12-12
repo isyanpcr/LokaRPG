@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, get_args
 
 import openpyxl
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 
 from rpgmv_id.cache import TranslationCache, assert_no_secrets, build_cache_key, hash_source_text
 from rpgmv_id.inspector import inspect_project, read_mv_json
@@ -472,7 +473,7 @@ def build_coverage_report(
 
 def _write_str_cell(ws: Any, row: int, col: int, value: str) -> None:
     cell = ws.cell(row=row, column=col)
-    cell.value = value
+    cell.value = ILLEGAL_CHARACTERS_RE.sub("", value)
     cell.data_type = "s"
     cell.number_format = "@"
 

@@ -1529,3 +1529,74 @@ def test_postedit_deep_indonesian_naturalization_from_rulebooks() -> None:
     assert editor.postedit("Simpan di ponsel kamu dulu.", bucket="DIALOGUE") == (
         "Simpan di ponselmu dulu."
     )
+
+
+def test_ws7_free_mode_calques_color_preposition_and_fingerprint_invalidation(
+    tmp_path: Path,
+) -> None:
+    from rpgmv_id.cache import compute_free_rules_fingerprint
+    from rpgmv_id.shield import shield_text, unshield_text
+
+    editor = PostEditor()
+
+    # 1. ", bukan?" -> ", kan?" in santai/netral dialogue & choice, untouched in formal/UI.
+    assert (
+        editor.postedit("Kamu sudah makan, bukan?", bucket="DIALOGUE", speaker="Alden")
+        == "Kamu sudah makan, kan?"
+    )
+    assert (
+        editor.postedit("Dia temanmu, bukan?", bucket="CHOICE", speaker_style="netral")
+        == "Dia temanmu, kan?"
+    )
+    assert (
+        editor.postedit("Anda setuju, bukan?", bucket="DIALOGUE", speaker="King")
+        == "Anda setuju, bukan?"
+    )
+
+    # 2. "Aku pikir" / "Saya pikir" -> "Kurasa"
+    assert editor.postedit("Aku pikir Alden benar.", bucket="DIALOGUE") == "Kurasa Alden benar."
+    assert (
+        editor.postedit("Kalau aku pikir lagi, itu masuk akal.", bucket="DIALOGUE")
+        == "Kalau kurasa lagi, itu masuk akal."
+    )
+    assert (
+        editor.postedit("Saya pikir itu rencana bagus.", bucket="DIALOGUE", speaker_style="netral")
+        == "Kurasa itu rencana bagus."
+    )
+
+    # 3. "mencoba untuk " -> "berusaha "
+    assert (
+        editor.postedit("Lina mencoba untuk membantu Raka.", bucket="DIALOGUE")
+        == "Lina berusaha membantu Raka."
+    )
+
+    # 4. "tahu begitu" -> "memang tahu"
+    assert (
+        editor.postedit("Aku tahu begitu sejak awal.", bucket="DIALOGUE")
+        == "Aku memang tahu sejak awal."
+    )
+
+    # 5. "kue keju" -> "cheesecake"
+    assert (
+        editor.postedit("Alden membeli kue keju di toko.", bucket="DIALOGUE")
+        == "Alden membeli cheesecake di toko."
+    )
+
+    # 6. Prepositions before color tags ("untuk" / "buat") survive shield + unshield + postedit.
+    for prep in ("untuk", "buat"):
+        payload = shield_text("A gift for \\C[3]Alden\\C[0]!", mode="free_html")
+        translated_masked = payload.masked_text.replace("A gift for ", f"Hadiah {prep} ")
+        restored = unshield_text(translated_masked, payload)
+        final = editor.postedit(restored, bucket="DIALOGUE", protected_terms=("Alden",))
+        assert final == f"Hadiah {prep} \\C[3]Alden\\C[0]!"
+
+    # 7. Fingerprint changes when postedit_rules_id.yaml changes (auto cache invalidation).
+    from rpgmv_id.translators.postedit_id import DEFAULT_POSTEDIT_RULES_PATH
+
+    baseline_fp = compute_free_rules_fingerprint()
+    modified_rules = tmp_path / "postedit_rules_id.yaml"
+    modified_rules.write_text(
+        DEFAULT_POSTEDIT_RULES_PATH.read_text(encoding="utf-8") + "\n# ws7-test-marker\n",
+        encoding="utf-8",
+    )
+    assert compute_free_rules_fingerprint(rules_path=modified_rules) != baseline_fp

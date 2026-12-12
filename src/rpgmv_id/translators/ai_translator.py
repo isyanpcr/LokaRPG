@@ -37,6 +37,7 @@ from rpgmv_id.models import (
 from rpgmv_id.shield import (
     STAT_ACRONYMS,
     collect_shield_terms,
+    is_common_english_term,
     normalize_for_translation,
     restore_normalization,
     shield_text,
@@ -57,12 +58,32 @@ from rpgmv_id.translators.base import (
     AsyncRateLimiter,
     CircuitBreaker,
     CircuitBreakerOpenError,
+    DailyQuotaExhaustedError,
     TranslationBackendError,
 )
 from rpgmv_id.translators.postedit_id import _cleanup_punctuation
 from rpgmv_id.validator import validate_translation
 
 _BR_TAG_RE = re.compile(r"<BR>", re.IGNORECASE)
+_FORMFEED_YANFLY_RE = re.compile(r"\x0c([ibr])", re.IGNORECASE)
+_BACKSPACE_YANFLY_RE = re.compile(r"\x08([ibr]?)", re.IGNORECASE)
+
+
+def _recover_malformed_json_escapes(text: str) -> str:
+    """Restore \\fi/\\fb/\\fr when an LLM emits single-backslash \\f or \\b in JSON."""
+    if "\x0c" not in text and "\x08" not in text:
+        return text
+    out = _FORMFEED_YANFLY_RE.sub(lambda m: f"\\f{m.group(1)}", text)
+
+    def _replace_bs(match: re.Match[str]) -> str:
+        suffix = match.group(1)
+        if suffix.lower() in ("i", "r"):
+            return f"\\f{suffix}"
+        return "\\fb"
+
+    out = _BACKSPACE_YANFLY_RE.sub(_replace_bs, out)
+    return out.replace("\x0c", "")
+
 
 _INDONESIAN_PRAGMATIC_RULES = (
     "Casualness tiers: tier_1_sopan_santai (polite/warm aku-kamu or saya-Anda; keep -kan/-i "
@@ -84,6 +105,13 @@ _INDONESIAN_PRAGMATIC_RULES = (
     "Indonesian D-M head-first order for items/skills (Pedang Besi, Ramuan Penyembuh); infer "
     "short 1-3 word lines from neighboring context; allow max 2 archaic words per line only "
     "for nobles/elders/lore without mixing modern slang. "
+    "Register consistency & naturalization: in casual dialogue using particles (nggak, deh, sih, dong), "
+    "render 'I think'/'I guess' as 'Kayaknya' instead of stiff mixed 'Aku rasa ... nggak ... deh'; "
+    "avoid literal English letter cliches like 'Semoga surat ini menjumpaimu dalam keadaan baik' "
+    "('I hope this letter finds you well') unless the speaker is genuinely archaic—use natural "
+    "'Semoga kabarmu baik-baik saja' or 'Semoga kamu selalu sehat'; translate terms of endearment "
+    "(sweetheart, honey, dear, kiddo, buddy, pal) contextually by age and relationship rather than "
+    "stiff literal glosses. "
     "Zero-tolerance bans: avoid textbook connectors in casual chat (tetapi, mengapa, "
     "memiliki, sehingga, dapat -> use tapi, kenapa, punya, jadi, bisa), stiff KBBI tech "
     "calques (swafoto, gawai, telepon genggam/seluler, surel, pos-el, daring, luring, laman, "
@@ -92,7 +120,11 @@ _INDONESIAN_PRAGMATIC_RULES = (
     "browsertku, ya/oh tuhanku), digit-2 reduplication (bener2), hyphenated decades (90-an -> "
     "tahun 90an), or hyphenated loanword affixes/clitics (ngechat, dighosting, vibesnya, HPmu, "
     "makeup, nonstop; keep -nya directly on base words, never hyphenated after escape tags) "
-    "and keep ending punctuation/emojis verbatim."
+    "and keep ending punctuation/emojis verbatim. "
+    "Protected terms & loanwords: keep <T*> tokens and glossary entries only when referring to "
+    "proper names or unique entities contextually (never leave common English nouns untranslated "
+    "in ordinary dialogue); keep popular culinary/cultural loanwords natural in Indonesian "
+    "(cheesecake, ramen, pizza, pancake, cupcake, croissant, sushi, latte; never 'kue keju')."
 )
 
 
@@ -272,7 +304,7 @@ def _parse_batch_output(
     if fmt == "plain_text":
         if expected_count != 1:
             return {}
-        return {0: cleaned}
+        return {0: _recover_malformed_json_escapes(cleaned)}
 
     parsed_map: dict[int, str] = {}
     if fmt == "json_schema":
@@ -287,14 +319,14 @@ def _parse_batch_output(
                     and type(entry.get("id")) is int
                     and isinstance(entry.get("text"), str)
                 ):
-                    parsed_map[entry["id"]] = entry["text"]
+                    parsed_map[entry["id"]] = _recover_malformed_json_escapes(entry["text"])
             return parsed_map
         if (
             isinstance(obj, dict)
             and type(obj.get("id")) is int
             and isinstance(obj.get("text"), str)
         ):
-            return {obj["id"]: obj["text"]}
+            return {obj["id"]: _recover_malformed_json_escapes(obj["text"])}
         return {}
 
     # JSONL fallback: parse line-by-line so partial valid lines survive corrupted siblings.
@@ -313,13 +345,13 @@ def _parse_batch_output(
                     and type(item.get("id")) is int
                     and isinstance(item.get("text"), str)
                 ):
-                    parsed_map[item["id"]] = item["text"]
+                    parsed_map[item["id"]] = _recover_malformed_json_escapes(item["text"])
         elif (
             isinstance(entry, dict)
             and type(entry.get("id")) is int
             and isinstance(entry.get("text"), str)
         ):
-            parsed_map[entry["id"]] = entry["text"]
+            parsed_map[entry["id"]] = _recover_malformed_json_escapes(entry["text"])
     return parsed_map
 
 
@@ -331,7 +363,7 @@ def _effective_protected_terms(
     terms: set[str] = {
         t.strip()
         for t in item.protected_terms
-        if t.strip() and t.strip().upper() not in STAT_ACRONYMS
+        if t.strip() and t.strip().upper() not in STAT_ACRONYMS and not is_common_english_term(t)
     }
     if style_profile is None:
         return tuple(sorted(terms, key=lambda t: (-len(t), t)))
@@ -345,11 +377,16 @@ def _effective_protected_terms(
             continue
         filtered.add(term)
 
-    # Also protect active glossary 'keep' terms found in the current item body.
+    # Also protect active glossary 'keep' terms unless generic non-Actor common words.
     active = filter_batch_glossary(style_profile.glossary, [normalized_body])
     for term, entry in active.items():
         cleaned = term.strip()
-        if cleaned and entry.mode == "keep" and cleaned.upper() not in STAT_ACRONYMS:
+        if (
+            cleaned
+            and entry.mode == "keep"
+            and cleaned.upper() not in STAT_ACRONYMS
+            and (entry.category == "Actors" or not is_common_english_term(cleaned))
+        ):
             filtered.add(cleaned)
 
     return tuple(sorted(filtered, key=lambda t: (-len(t), t)))
@@ -599,7 +636,8 @@ class AITranslator:
             f"You are an expert EN->ID RPG localizer. Style: {tone_hint} "
             f"{_INDONESIAN_PRAGMATIC_RULES} "
             f"{fmt_instr} Preserve all <N*>, <V*>, <C*>, <I*>, <F*>, <G*>, <P*>, <Y*>, <T*> tags "
-            "exactly in natural Indonesian syntax. Never omit items or include context lines."
+            "exactly in natural Indonesian syntax. Double-escape any backslashes (\\\\) inside "
+            "JSON strings (e.g. \\\\fi, \\\\fb, \\\\fr). Never omit items or include context lines."
         )
 
         target_rows: list[dict[str, Any]] = []
@@ -752,7 +790,8 @@ class AITranslator:
         transport_status: int | None = None
 
         try:
-            self._client.circuit_breaker.ensure_closed()
+            if self._client.max_retries == 0:
+                self._client.circuit_breaker.ensure_closed()
             stats["api_calls"] = stats.get("api_calls", 0) + 1
             chat_res = await self._client.complete(
                 system_prompt=system_prompt,
@@ -761,6 +800,8 @@ class AITranslator:
                 json_schema=schema,
                 schema_name="translation_batch",
             )
+        except DailyQuotaExhaustedError:
+            raise
         except CircuitBreakerOpenError as exc:
             transport_error = str(exc)
         except TranslationBackendError as exc:

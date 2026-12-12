@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from fastapi import FastAPI, HTTPException, Request, UploadFile
+from fastapi import FastAPI, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from openpyxl.utils.exceptions import InvalidFileException
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
@@ -36,6 +36,7 @@ from rpgmv_id.models import (
 from rpgmv_id.translators.ai_client import (
     AIRefusalError,
     UnsupportedModelStageError,
+    get_provider_catalog_payload,
     sanitize_error_text,
 )
 from rpgmv_id.translators.base import TranslationBackendError
@@ -55,7 +56,10 @@ from rpgmv_id.web.security import (
     CredentialStore,
     LocalSecurityMiddleware,
     UnsafeArchiveError,
+    build_static_asset_allowlist,
     read_upload_bounded,
+    resolve_static_asset_path,
+    validate_local_mv_project_path,
 )
 
 FolderPickerFn = Callable[[], Awaitable[str | None] | str | None]
@@ -238,6 +242,10 @@ def create_app(
     async def _handle_backend_error(_req: Request, exc: Exception) -> JSONResponse:
         return JSONResponse({"detail": sanitize_error_text(str(exc))}, status_code=502)
 
+    @app.get("/favicon.ico", include_in_schema=False)
+    async def favicon() -> Response:
+        return Response(status_code=204)
+
     @app.get("/", response_class=HTMLResponse)
     async def index() -> HTMLResponse:
         nonce = secrets.token_urlsafe(16)
@@ -253,14 +261,19 @@ def create_app(
         )
         return HTMLResponse(content=html, headers={"Content-Security-Policy": csp})
 
+    static_assets = build_static_asset_allowlist(_STATIC_DIR)
+
     @app.get("/static/{asset_path:path}")
     async def serve_static_asset(asset_path: str) -> FileResponse:
-        static_root = _STATIC_DIR.resolve()
-        candidate = (static_root / asset_path).resolve()
-        if not candidate.is_relative_to(static_root) or not candidate.is_file():
+        candidate = resolve_static_asset_path(static_assets, asset_path)
+        if candidate is None or not candidate.is_file():
             raise HTTPException(status_code=404, detail="Static asset not found")
         media_type = _STATIC_MEDIA_TYPES.get(candidate.suffix.lower(), "application/octet-stream")
         return FileResponse(path=candidate, media_type=media_type)
+
+    @app.get("/api/providers")
+    async def list_ai_providers() -> dict[str, Any]:
+        return get_provider_catalog_payload()
 
     @app.get("/api/scans/{scan_id}", response_model=WebScanSummary)
     async def get_scan_details(scan_id: str) -> WebScanSummary:
@@ -317,11 +330,9 @@ def create_app(
 
         raw_json = await request.json()
         body = _ScanJsonBody.model_validate(raw_json)
-        cleaned_path = body.project_path.strip()
-        if not cleaned_path:
-            raise ValueError("Project path must not be empty")
+        validated_root = validate_local_mv_project_path(body.project_path)
         return await manager.register_scan(
-            project_path=Path(cleaned_path),
+            project_path=validated_root,
             provider=body.provider,
             model_id=body.model,
         )

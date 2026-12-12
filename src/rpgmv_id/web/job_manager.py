@@ -53,6 +53,7 @@ from rpgmv_id.translators.ai_client import (
     sanitize_error_text,
 )
 from rpgmv_id.translators.ai_translator import AITranslator, translation_items_from_parsed
+from rpgmv_id.translators.base import DailyQuotaExhaustedError
 from rpgmv_id.translators.free_google import FreeGoogleTranslator
 from rpgmv_id.translators.postedit_id import PostEditor, RegisterKind
 from rpgmv_id.translators.profiler import GameStyleProfiler
@@ -735,7 +736,27 @@ class JobManager:
                             self._update_snapshot(job, status="cancelled")
                             return
 
-                    chunk_res = await backend.translate_batch(chunk)
+                    while True:
+                        try:
+                            chunk_res = await backend.translate_batch(chunk)
+                            break
+                        except DailyQuotaExhaustedError as exc:
+                            job.pause_event.clear()
+                            await asyncio.to_thread(cache.update_job_status, job_id, "paused")
+                            self._update_snapshot(
+                                job,
+                                status="paused",
+                                error=sanitize_error_text(str(exc)),
+                            )
+                            await job.pause_event.wait()
+                            if job.cancel_event.is_set():
+                                await asyncio.to_thread(
+                                    cache.update_job_status, job_id, "cancelled"
+                                )
+                                self._update_snapshot(job, status="cancelled")
+                                return
+                            await asyncio.to_thread(cache.update_job_status, job_id, "running")
+                            self._update_snapshot(job, status="running", error=None)
                     cache_hits += chunk_res.stats.get("cache_hits", 0)
                     retries += _extract_retry_count(chunk_res.stats)
                     merged_results = {res.unit_id: res for res in chunk_res.results}
@@ -968,7 +989,12 @@ class JobManager:
                 self._broadcast(job, "snapshot", job.snapshot)
 
         filename, media_type = _ARTIFACT_META[artifact]
-        return job.artifact_paths[artifact], filename, media_type
+        artifact_root = os.path.normpath(str(job.artifact_dir.resolve()))
+        resolved_artifact = job.artifact_paths[artifact].resolve()
+        resolved_str = os.path.normpath(str(resolved_artifact))
+        if os.path.commonpath([artifact_root, resolved_str]) != artifact_root:
+            raise JobConflictError("Resolved artifact path escaped job artifact directory")
+        return resolved_artifact, filename, media_type
 
     async def get_job_summary(self, job_id: str) -> WebJobSummary:
         """Return structured coverage report, QA flags, and EN->ID sample preview rows."""

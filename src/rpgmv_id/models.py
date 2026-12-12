@@ -496,6 +496,7 @@ AIProviderKind = Literal[
     "groq",
     "openrouter",
     "gemini",
+    "mistral",
     "ollama",
 ]
 GlossaryMode = Literal["keep", "translate"]

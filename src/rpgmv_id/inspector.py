@@ -17,6 +17,7 @@ from rpgmv_id.models import (
     PluginFlags,
     ProjectProfile,
 )
+from rpgmv_id.shield import is_common_english_term
 
 ENIGMA_EXE_THRESHOLD_BYTES = 50 * 1024 * 1024
 
@@ -388,7 +389,8 @@ def load_database_terms(data_dir: Path) -> DatabaseTerms:
             name = raw_name.strip() if isinstance(raw_name, str) else ""
             if name:
                 table_names.append(name)
-                all_terms.add(name)
+                if table == "Actors" or not is_common_english_term(name):
+                    all_terms.add(name)
 
             if table == "Actors":
                 _record_actor_entry(entry, name, actor_names_by_id, face_candidates)
