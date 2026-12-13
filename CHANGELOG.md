@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.3.0](https://github.com/isyanpcr/LokaRPG/compare/v0.2.3...v0.3.0) (2026-12-13)
+
+
+### Features
+
+* add Hybrid mode, multi-provider AI/Ollama offline, live telemetry, and v0.3.0 benchmarks ([9645c50](https://github.com/isyanpcr/LokaRPG/commit/9645c5067de71e644163f8f18322257c2c95cdf3))
+* add RPG Maker MZ Phase 1 support and security hardening ([8e8ce72](https://github.com/isyanpcr/LokaRPG/commit/8e8ce72ef44a5924ba42d510d21070fbd11bfd56))
+* add RPG Maker MZ Phase 2 VisuStella and FOSSIL plugin support ([c084a74](https://github.com/isyanpcr/LokaRPG/commit/c084a74d01a1bc76ab97e3bff64884746bfbd725))
+* integrate LokaRPG brand logos and favicons in README and Web UI ([6df3058](https://github.com/isyanpcr/LokaRPG/commit/6df3058b8accc4d07c1dadf320e2ad633cf99ccb))
+* **l10n,qa:** protect MPP_ChoiceEX, dummy-name masking, MT auto-heal & EN-ID post-edit upgrades ([253f536](https://github.com/isyanpcr/LokaRPG/commit/253f536ae4493027017a400f9f9b9711c36ba1e1))
+
+
+### Bug Fixes
+
+* enforce deterministic JSON nesting depth limit in read_mv_json ([fbea834](https://github.com/isyanpcr/LokaRPG/commit/fbea83472b6cf2166e8c0beb480e289f34e4c57b))
+
+
+### Performance Improvements
+
+* **web,core:** speed up export/layout, 4-step UI, non-blocking job start & SSE shutdown ([7f1a835](https://github.com/isyanpcr/LokaRPG/commit/7f1a835f758e6491f5e8118ccd020a9387c615cd))
+
 ## [0.2.3](https://github.com/isyanpcr/LokaRPG/compare/v0.2.2...v0.2.3) (2026-12-13)
 
 
