@@ -5,7 +5,9 @@ from __future__ import annotations
 import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from functools import lru_cache
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -20,14 +22,28 @@ from lokarpg.core.models import (
     QAReport,
     TextUnit,
 )
-from lokarpg.core.shield import is_common_english_term, tokenize_mv_escapes
+from lokarpg.core.shield import (
+    is_common_english_term,
+    match_choice_directive_at,
+    strip_inline_speaker_for_check,
+    tokenize_mv_escapes,
+)
+from lokarpg.l10n.en_id.postedit import DEFAULT_DEITY_NYA_WHITELIST
 
 DEFAULT_FORBIDDEN_WORDS_PATH = EN_ID_DATA_DIR / "forbidden_words_id.yaml"
 
 _ALPHA_RE = re.compile(r"[A-Za-z]")
+_ALNUM_RE = re.compile(r"[A-Za-z0-9]")
+_QA_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?…])\s+")
 _WORD_RE = re.compile(r"[A-Za-z]+(?:-[A-Za-z]+)*")
 _PLAIN_WORD_ALPHA_RE = re.compile(r"[A-Za-z]+")
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_WHITESPACE_RE = re.compile(r"\s+")
+_WORD_TOKEN_RE = re.compile(r"\w+")
+_SEP_PUNCT_RE = re.compile(r"[.,]")
+_THOUSANDS_MULTI_COMMA_RE = re.compile(r"\d{1,3}(?:,\d{3}){2,}")
+_THOUSANDS_MULTI_DOT_RE = re.compile(r"\d{1,3}(?:\.\d{3}){2,}")
+_THOUSANDS_SINGLE_RE = re.compile(r"(\d{1,3})[.,](\d{3})")
 _NUM_RE = re.compile(r"\d+(?:[.,]\d+)*")
 _MULTI_Q_RE = re.compile(r"\?{2,}")
 _BANG_RE = re.compile(r"!+")
@@ -84,6 +100,91 @@ _HAPAX_CONSONANT_CLUSTER_WHITELIST: frozenset[str] = frozenset(
 )
 _CONSONANT_RUN_RE = re.compile(r"[bcdfghjklmnpqrstvwxz]{3,}")
 _CLITIC_SUFFIX_RE = re.compile(r"(?:ku|mu|nya|lah|kah|pun)$")
+_VALID_ID_CLITICS: frozenset[str] = frozenset({"ku", "mu", "nya", "lah", "kah", "pun"})
+_TRAILING_ALPHA_RE = re.compile(r"[A-Za-z]+$")
+_CAMEL_GLUE_RE = re.compile(r"\b[A-Za-z]*[a-z]{2,}[A-Z][a-z]{2,}[A-Za-z]*\b")
+_TRANSLATED_CHOICE_COND_RE = re.compile(
+    r"(?:jika|apabila|kalau|bila|aktifkan|nyalakan)\s*\(\s*!?\s*(?:[svap]\s*\[|\$game|\$data)",
+    re.IGNORECASE,
+)
+_CHOICE_COND_START_RE = re.compile(r"(?:if|en)\(")
+_LOWERCASE_PRONOUN_AFTER_PUNCT_RE = re.compile(r'(?:(?<!\.)\.|[!?])\s+(?:["\'«“]\s*)?(aku|kamu)\b')
+_LOWERCASE_PRONOUN_AFTER_SPEAKER_RE = re.compile(
+    r"^(?:\?{2,}|[A-Z][A-Za-z0-9\'.-]*(?:\s+[A-Z0-9][A-Za-z0-9\'.-]*){0,2}):\s+"
+    r'(?:["\'«“]\s*)?(aku|kamu)\b'
+)
+_VOWEL_OR_Y_RE = re.compile(r"[aeiouy]")
+_VOCALIZATION_CONSONANTS: frozenset[str] = frozenset("bcfgkhmnprstz")
+_SHORT_2_VOCALIZATIONS: frozenset[str] = frozenset({"hm", "hn", "mm", "nn", "sh", "zz"})
+_EXACT_SHORT_VOCALIZATIONS: frozenset[str] = frozenset(
+    {"tsk", "tch", "mph", "ngh", "rgh", "ghk", "mgh", "hgh", "ngk", "mnh", "hnh"}
+)
+_UPPER_ALLOWED_VOCALIZATIONS: frozenset[str] = frozenset(
+    {"ngh", "nrgh", "hngh", "hmph", "tch", "tchk", "hrgh", "ghk", "rgh", "mgh", "hgh", "mph", "tsk"}
+)
+_NON_INTERJECTION_ACRONYMS: frozenset[str] = frozenset(
+    {
+        "npc",
+        "rpg",
+        "bgm",
+        "bgs",
+        "sfx",
+        "dps",
+        "str",
+        "dmg",
+        "fps",
+        "rng",
+        "crt",
+        "mvp",
+        "dlc",
+        "pdf",
+        "txt",
+        "sql",
+        "cpu",
+        "gpu",
+        "usb",
+        "lcd",
+        "gps",
+        "brb",
+        "wtf",
+        "tbh",
+        "tbd",
+        "http",
+        "https",
+        "html",
+        "php",
+        "ssh",
+        "ghz",
+        "mhz",
+        "khz",
+        "chm",
+        "fhd",
+        "uhd",
+        "rgb",
+        "cmyk",
+        "kph",
+        "smp",
+        "smk",
+        "ktp",
+        "pln",
+        "pns",
+        "tni",
+        "mpr",
+        "dpr",
+        "kpk",
+        "bnn",
+        "bpjs",
+        "rsvp",
+        "css",
+        "xml",
+        "ctrl",
+        "mgmt",
+        "dept",
+        "govt",
+        "bldg",
+        "blvd",
+    }
+)
 
 
 def _compile_pattern_entries(
@@ -133,8 +234,8 @@ def _load_forbidden_rules(
     return word_patterns, plain_formats, raw_formats
 
 
-def _extract_end_punctuation(text: str) -> str:
-    tokens = list(tokenize_mv_escapes(text))
+def _extract_end_punctuation_from_tokens(tokens_seq: Sequence[Any]) -> str:
+    tokens = list(tokens_seq)
     while tokens:
         last = tokens[-1]
         if last.kind == "TEXT" and not last.raw.strip():
@@ -161,6 +262,10 @@ def _extract_end_punctuation(text: str) -> str:
     return match.group(0) if match is not None else "bare"
 
 
+def _extract_end_punctuation(text: str) -> str:
+    return _extract_end_punctuation_from_tokens(tokenize_mv_escapes(text))
+
+
 def _extract_emoji_tokens(text: str) -> Counter[str]:
     counts: Counter[str] = Counter()
     for match in _UNICODE_EMOJI_RE.finditer(text):
@@ -173,6 +278,7 @@ def _extract_emoji_tokens(text: str) -> Counter[str]:
 _LOANWORDS: frozenset[str] = frozenset(
     {
         "hp",
+        "sp",
         "mp",
         "tp",
         "exp",
@@ -339,30 +445,566 @@ def _get_lingua_detector() -> Any | None:
         return None
 
 
-def strip_escapes_to_plain(text: str) -> str:
-    """Extract only visible prose TEXT spans without MV escape sequences."""
+def _strip_escapes_from_tokens(tokens: Sequence[Any]) -> str:
     pieces: list[str] = []
-    for tok in tokenize_mv_escapes(text):
+    for tok in tokens:
         if tok.kind != "TEXT" or not tok.raw:
             continue
         if pieces and pieces[-1][-1].isalnum() and tok.raw[0].isalnum():
             pieces.append(" ")
         pieces.append(tok.raw)
-    return re.sub(r"\s+", " ", "".join(pieces)).strip()
+    return _WHITESPACE_RE.sub(" ", "".join(pieces)).strip()
+
+
+def strip_escapes_to_plain(text: str) -> str:
+    """Extract only visible prose TEXT spans without MV escape sequences."""
+    return _strip_escapes_from_tokens(tokenize_mv_escapes(text))
 
 
 def _normalize_number_token(raw: str) -> str:
     if "." in raw and "," in raw:
         last_sep = max(raw.rfind("."), raw.rfind(","))
-        int_part = re.sub(r"[.,]", "", raw[:last_sep])
+        int_part = _SEP_PUNCT_RE.sub("", raw[:last_sep])
         frac_part = raw[last_sep + 1 :]
         return f"{int_part}.{frac_part}"
-    if re.fullmatch(r"\d{1,3}(?:,\d{3}){2,}", raw) or re.fullmatch(r"\d{1,3}(?:\.\d{3}){2,}", raw):
-        return re.sub(r"[.,]", "", raw)
-    match_single = re.fullmatch(r"(\d{1,3})[.,](\d{3})", raw)
+    if _THOUSANDS_MULTI_COMMA_RE.fullmatch(raw) or _THOUSANDS_MULTI_DOT_RE.fullmatch(raw):
+        return _SEP_PUNCT_RE.sub("", raw)
+    match_single = _THOUSANDS_SINGLE_RE.fullmatch(raw)
     if match_single is not None and match_single.group(1) != "0":
         return match_single.group(1) + match_single.group(2)
     return raw.replace(",", ".")
+
+
+def _extract_prose_numbers(text: str) -> list[str]:
+    """Extract prose numeric tokens while ignoring leetspeak digits embedded inside letters."""
+    numbers: list[str] = []
+    length = len(text)
+    for match in _NUM_RE.finditer(text):
+        start, end = match.start(), match.end()
+        if start > 0 and end < length and text[start - 1].isalpha() and text[end].isalpha():
+            continue
+        numbers.append(match.group(0))
+    return numbers
+
+
+def _extract_choice_conditions(text: str) -> list[str]:
+    """Extract balanced MPP_ChoiceEX if(...)/en(...) directives via shield matcher."""
+    conditions: list[str] = []
+    pos = 0
+    length = len(text)
+    while pos < length:
+        match = _CHOICE_COND_START_RE.search(text, pos)
+        if match is None:
+            break
+        hit = match_choice_directive_at(text, match.start())
+        if hit is not None:
+            raw, end_pos = hit
+            conditions.append(raw)
+            pos = end_pos
+        else:
+            pos = match.end()
+    return conditions
+
+
+def _is_whitelisted_deity_nya(matched: str) -> bool:
+    return matched.endswith("-Nya") and matched[:-4].lower() in DEFAULT_DEITY_NYA_WHITELIST
+
+
+def _check_choice_condition_leak(unit: TextUnit, translated_text: str) -> str | None:
+    """Detect translated/leaked or missing/altered MPP_ChoiceEX choice conditions."""
+    leak_hit = _TRANSLATED_CHOICE_COND_RE.search(translated_text)
+    if leak_hit is not None:
+        return f"Translated choice condition leaked: {leak_hit.group(0)!r}"
+    if unit.bucket == "CHOICE":
+        src_conds = _extract_choice_conditions(unit.source_text)
+        if src_conds:
+            dst_conds = _extract_choice_conditions(translated_text)
+            if Counter(src_conds) != Counter(dst_conds):
+                return (
+                    f"Choice condition directive mismatch: expected {src_conds!r}, "
+                    f"got {dst_conds!r}"
+                )
+    return None
+
+
+def _is_nonverbal_token(token: str) -> bool:
+    """Return True if a single token is a pure vowel-less non-verbal vocalization."""
+    compact = token.replace("-", "")
+    if not compact or not compact.isascii() or not compact.isalpha():
+        return False
+    lower = compact.lower()
+    if _VOWEL_OR_Y_RE.search(lower) is not None:
+        return False
+    if len(lower) < 2:
+        return False
+    if len(lower) == 2:
+        return lower in _SHORT_2_VOCALIZATIONS and not compact.isupper()
+    if lower in _NON_INTERJECTION_ACRONYMS:
+        return False
+    if not set(lower).issubset(_VOCALIZATION_CONSONANTS):
+        return False
+    if lower in _EXACT_SHORT_VOCALIZATIONS:
+        return True
+    distinct = len(set(lower))
+    has_repeat = any(a == b for a, b in pairwise(lower))
+    if has_repeat and distinct <= 3:
+        return True
+    if "h" in lower and distinct <= 4:
+        if not compact.isupper():
+            return True
+        return has_repeat or lower in _UPPER_ALLOWED_VOCALIZATIONS
+    return False
+
+
+def _is_nonverbal_interjection(text: str) -> bool:
+    """Recognize pure vowel-less non-verbal onomatopoeia / vocalization units."""
+    cleaned = strip_escapes_to_plain(text) if any(ch in text for ch in ("\\", "<", "%")) else text
+    if not cleaned or any(ch.isdigit() for ch in cleaned):
+        return False
+    tokens = _WORD_RE.findall(cleaned)
+    if not tokens:
+        return False
+    return all(_is_nonverbal_token(tok) for tok in tokens)
+
+
+def _find_lowercase_pronoun_boundary(plain_dst: str) -> list[str]:
+    """Detect lowercase aku/kamu after sentence-ending .!? (not ellipsis) or speaker prefix."""
+    if not plain_dst:
+        return []
+    hits: list[str] = []
+    speaker_hit = _LOWERCASE_PRONOUN_AFTER_SPEAKER_RE.match(plain_dst)
+    if speaker_hit is not None:
+        hits.append(speaker_hit.group(0))
+    for match in _LOWERCASE_PRONOUN_AFTER_PUNCT_RE.finditer(plain_dst):
+        hits.append(match.group(0))
+    return list(dict.fromkeys(hits))
+
+
+def _compile_phrase_patterns(phrase: str) -> tuple[re.Pattern[str], ...]:
+    left = r"(?<!\w)" if phrase[0].isalnum() or phrase[0] == "_" else ""
+    right = r"(?!\w)" if phrase[-1].isalnum() or phrase[-1] == "_" else ""
+    ignore_case = (" " in phrase) or (phrase == phrase.lower())
+    flags = re.IGNORECASE if ignore_case else 0
+    pats = [re.compile(f"{left}{re.escape(phrase)}{right}", flags)]
+    if not ignore_case:
+        upper_phrase = phrase.upper()
+        if upper_phrase != phrase:
+            pats.append(re.compile(f"{left}{re.escape(upper_phrase)}{right}"))
+    return tuple(pats)
+
+
+def _compile_word_boundary_re(pattern: str, *, ignore_case: bool = True) -> re.Pattern[str] | None:
+    cleaned = pattern.strip()
+    if not cleaned:
+        return None
+    left = r"(?<!\w)" if cleaned[0].isalnum() or cleaned[0] == "_" else ""
+    right = r"(?!\w)" if cleaned[-1].isalnum() or cleaned[-1] == "_" else ""
+    flags = re.IGNORECASE if ignore_case else 0
+    return re.compile(f"{left}{re.escape(cleaned)}{right}", flags)
+
+
+class _ProtectedPhraseIndex:
+    """Rarest-word-indexed precompiled matcher avoiding O(N*M) regex compilation in run_qa()."""
+
+    def __init__(self, phrases: Sequence[str]) -> None:
+        self._phrase_set: set[str] = set()
+        self._by_word: dict[str, list[tuple[int, int, str, tuple[re.Pattern[str], ...]]]] = {}
+        self._fallback_rules: list[tuple[int, int, str, tuple[re.Pattern[str], ...]]] = []
+
+        deduped: list[str] = []
+        for phrase in phrases:
+            if phrase and phrase not in self._phrase_set:
+                self._phrase_set.add(phrase)
+                deduped.append(phrase)
+
+        safe_tokens_per_phrase: list[tuple[str, ...]] = []
+        token_freq: Counter[str] = Counter()
+        for phrase in deduped:
+            if not phrase.isascii():
+                safe_tokens_per_phrase.append(())
+                continue
+            toks = [tok.lower() for tok in _WORD_TOKEN_RE.findall(phrase)]
+            if not toks:
+                safe_tokens_per_phrase.append(())
+                continue
+            starts_word = phrase[0].isalnum() or phrase[0] == "_"
+            ends_word = phrase[-1].isalnum() or phrase[-1] == "_"
+            if len(toks) == 1:
+                safe = (toks[0],) if (starts_word and ends_word) else ()
+            else:
+                candidates_tok: list[str] = []
+                if starts_word:
+                    candidates_tok.append(toks[0])
+                candidates_tok.extend(toks[1:-1])
+                if ends_word:
+                    candidates_tok.append(toks[-1])
+                safe = tuple(dict.fromkeys(candidates_tok))
+            safe_tokens_per_phrase.append(safe)
+            token_freq.update(safe)
+
+        for idx, (phrase, safe_toks) in enumerate(
+            zip(deduped, safe_tokens_per_phrase, strict=True)
+        ):
+            patterns = _compile_phrase_patterns(phrase)
+            neg_len = -len(phrase)
+            if safe_toks:
+                key = min(safe_toks, key=lambda t: (token_freq[t], -len(t)))
+                self._by_word.setdefault(key, []).append((neg_len, idx, phrase.lower(), patterns))
+            else:
+                self._fallback_rules.append((neg_len, idx, phrase.casefold(), patterns))
+
+    def mask(
+        self,
+        text: str,
+        *,
+        extra_phrase: str | None = None,
+        extra_patterns: tuple[re.Pattern[str], ...] = (),
+    ) -> str:
+        if not text:
+            return ""
+        candidates: list[tuple[int, int, tuple[re.Pattern[str], ...]]] = []
+        text_lower = text.lower()
+        if self._by_word:
+            words = set(_WORD_TOKEN_RE.findall(text_lower))
+            for word in words:
+                bucket = self._by_word.get(word)
+                if bucket is not None:
+                    for neg_len, idx, phrase_lower, patterns in bucket:
+                        if phrase_lower in text_lower:
+                            candidates.append((neg_len, idx, patterns))
+        if self._fallback_rules:
+            folded = text.casefold()
+            for neg_len, idx, cf_phrase, patterns in self._fallback_rules:
+                if cf_phrase in folded:
+                    candidates.append((neg_len, idx, patterns))
+        if (
+            extra_phrase
+            and extra_patterns
+            and extra_phrase not in self._phrase_set
+            and extra_phrase.casefold() in text.casefold()
+        ):
+            candidates.append((-len(extra_phrase), -1, extra_patterns))
+
+        if not candidates:
+            return _WHITESPACE_RE.sub(" ", text).strip()
+
+        if len(candidates) > 1:
+            candidates.sort(key=lambda item: (item[0], item[1]))
+        masked = text
+        for _, _, patterns in candidates:
+            for pat in patterns:
+                masked = pat.sub(" ", masked)
+        return _WHITESPACE_RE.sub(" ", masked).strip()
+
+
+class _GluedEntityIndex:
+    """Trie-indexed glued-entity detector running in O(len(plain_dst)) per unit."""
+
+    def __init__(self, phrases: Sequence[str]) -> None:
+        self.phrase_lower_set: set[str] = set()
+        self.word_lower_set: set[str] = set()
+        self._trie: dict[str, Any] = {}
+        seen_entries: set[tuple[str, str, str]] = set()
+
+        for phrase in phrases:
+            cleaned = phrase.strip()
+            if not cleaned:
+                continue
+            cleaned_lower = cleaned.lower()
+            self.phrase_lower_set.add(cleaned_lower)
+            for tok in _PLAIN_WORD_ALPHA_RE.findall(cleaned):
+                self.word_lower_set.add(tok.lower())
+            if len(cleaned) < 4:
+                continue
+            tail_match = _TRAILING_ALPHA_RE.search(cleaned)
+            if tail_match is None:
+                continue
+            tail = tail_match.group(0)
+            prefix = cleaned[: tail_match.start()]
+            key = (cleaned, prefix, tail)
+            if key in seen_entries:
+                continue
+            seen_entries.add(key)
+            node = self._trie
+            for ch in tail.lower():
+                node = node.setdefault(ch, {})
+            entries: list[tuple[str, str, str, bool]] = node.setdefault("", [])
+            entries.append((cleaned, prefix, tail, any(c.isupper() for c in tail)))
+
+    def find_glued(
+        self,
+        plain_src_lower: str,
+        plain_dst: str,
+        *,
+        all_protected_lower: set[str] | frozenset[str] | None = None,
+    ) -> list[str]:
+        if not self._trie or not plain_dst:
+            return []
+        protected_lower = (
+            all_protected_lower if all_protected_lower is not None else self.phrase_lower_set
+        )
+        hits: list[str] = []
+        for match in _PLAIN_WORD_ALPHA_RE.finditer(plain_dst):
+            tok = match.group(0)
+            tok_len = len(tok)
+            if tok_len < 5:
+                continue
+            tok_lower = tok.lower()
+            node: dict[str, Any] | None = self._trie
+            for idx in range(tok_len - 2):
+                assert node is not None
+                node = node.get(tok_lower[idx])
+                if node is None:
+                    break
+                entries = node.get("")
+                if not entries:
+                    continue
+                split_pos = idx + 1
+                suffix = tok[split_pos:]
+                if not suffix.islower() or suffix in _VALID_ID_CLITICS:
+                    continue
+                matched_tail = tok[:split_pos]
+                for full_phrase, prefix, tail, has_upper in entries:
+                    phrase_lower = full_phrase.lower()
+                    if (
+                        has_upper
+                        and matched_tail != tail
+                        and not (len(full_phrase) >= 5 and phrase_lower in plain_src_lower)
+                    ):
+                        continue
+                    if prefix:
+                        start = match.start()
+                        p_start = start - len(prefix)
+                        if p_start < 0:
+                            continue
+                        before = plain_dst[p_start:start]
+                        if before.lower() != prefix.lower():
+                            continue
+                        if p_start > 0 and (
+                            plain_dst[p_start - 1].isalnum() or plain_dst[p_start - 1] == "_"
+                        ):
+                            continue
+                        candidate = before + tok
+                    else:
+                        candidate = tok
+                    if (
+                        len(full_phrase) == 4
+                        and plain_src_lower
+                        and (phrase_lower not in plain_src_lower)
+                    ):
+                        continue
+                    cand_lower = candidate.lower()
+                    if (
+                        cand_lower in protected_lower
+                        or cand_lower in _ID_STOPWORDS
+                        or (plain_src_lower and cand_lower in plain_src_lower)
+                    ):
+                        continue
+                    hits.append(candidate)
+        return hits
+
+
+@dataclass(frozen=True)
+class _GlossaryKeepRule:
+    term: str
+    always_ci: bool
+    src_ci_re: re.Pattern[str]
+    src_cs_re: re.Pattern[str]
+    src_upper_re: re.Pattern[str] | None
+    dst_re: re.Pattern[str] | None
+
+
+@dataclass(frozen=True)
+class _GlossaryTranslateRule:
+    term: str
+    target: str
+    src_ci_re: re.Pattern[str]
+    dst_main_re: re.Pattern[str] | None
+    dst_nasal_re: re.Pattern[str] | None
+
+
+class _QAContext:
+    """Precompiled per-project QA lookup tables shared across all units in run_qa()."""
+
+    def __init__(
+        self,
+        protected_terms: Sequence[str],
+        style_profile: GameStyleProfile | None,
+    ) -> None:
+        base_phrases: dict[str, str] = {}
+        for term in protected_terms:
+            cleaned = term.strip()
+            if cleaned:
+                base_phrases.setdefault(cleaned, cleaned)
+        if style_profile is not None:
+            for term, entry in style_profile.glossary.items():
+                if entry.mode == "keep":
+                    cleaned = term.strip()
+                    if cleaned and (
+                        entry.category == "Actors" or not is_common_english_term(cleaned)
+                    ):
+                        base_phrases.setdefault(cleaned, cleaned)
+        ordered = sorted(base_phrases.values(), key=len, reverse=True)
+        self.phrase_index = _ProtectedPhraseIndex(ordered)
+        self.glued_entity_index = _GluedEntityIndex(ordered)
+        self._speaker_patterns: dict[str, tuple[re.Pattern[str], ...]] = {}
+        self._speaker_glued_indices: dict[str, _GluedEntityIndex] = {}
+        self.keep_rules: list[_GlossaryKeepRule] = []
+        self.translate_rules: list[_GlossaryTranslateRule] = []
+
+        if style_profile is not None:
+            for term, entry in style_profile.glossary.items():
+                if entry.mode == "keep":
+                    if entry.category != "Actors" and is_common_english_term(term):
+                        continue
+                    src_ci = _compile_word_boundary_re(term, ignore_case=True)
+                    src_cs = _compile_word_boundary_re(term, ignore_case=False)
+                    if src_ci is None or src_cs is None:
+                        continue
+                    upper_term = term.upper()
+                    src_upper = (
+                        _compile_word_boundary_re(upper_term, ignore_case=False)
+                        if upper_term != term
+                        else None
+                    )
+                    cleaned_t = term.strip()
+                    dst_re: re.Pattern[str] | None = None
+                    if cleaned_t:
+                        left = r"(?<!\w)" if cleaned_t[0].isalnum() or cleaned_t[0] == "_" else ""
+                        right = (
+                            r"(?:-(?:ku|mu|nya|lah|kah|pun)|ku|mu|nya)?(?!\w)"
+                            if cleaned_t[-1].isalnum() or cleaned_t[-1] == "_"
+                            else ""
+                        )
+                        dst_re = re.compile(f"{left}{re.escape(cleaned_t)}{right}", re.IGNORECASE)
+                    self.keep_rules.append(
+                        _GlossaryKeepRule(
+                            term=term,
+                            always_ci=(term == term.lower()),
+                            src_ci_re=src_ci,
+                            src_cs_re=src_cs,
+                            src_upper_re=src_upper,
+                            dst_re=dst_re,
+                        )
+                    )
+                else:
+                    src_ci = _compile_word_boundary_re(term, ignore_case=True)
+                    if src_ci is None:
+                        continue
+                    cleaned_tgt = entry.target.strip()
+                    dst_main: re.Pattern[str] | None = None
+                    dst_nasal: re.Pattern[str] | None = None
+                    if cleaned_tgt:
+                        left = (
+                            r"(?<!\w)(?:di(?:per)?|me(?:m(?:per)?|n|ng|ny)?|"
+                            r"ber|be|ter|ke|se|pe(?:m|n|ng|ny|r)?)?"
+                            if cleaned_tgt[0].isalnum()
+                            else ""
+                        )
+                        right = (
+                            r"(?:kan|i|an)?(?:ku|mu|nya|lah|kah|pun)?(?!\w)"
+                            if cleaned_tgt[-1].isalnum()
+                            else ""
+                        )
+                        dst_main = re.compile(
+                            f"{left}{re.escape(cleaned_tgt)}{right}",
+                            re.IGNORECASE,
+                        )
+                        nasal = _KTSP_NASAL.get(cleaned_tgt[0].lower())
+                        if nasal and len(cleaned_tgt) > 1:
+                            stem = re.escape(cleaned_tgt[1:])
+                            dst_nasal = re.compile(
+                                rf"(?<!\w)(?:me|pe){nasal}{stem}{right}",
+                                re.IGNORECASE,
+                            )
+                    self.translate_rules.append(
+                        _GlossaryTranslateRule(
+                            term=term,
+                            target=entry.target,
+                            src_ci_re=src_ci,
+                            dst_main_re=dst_main,
+                            dst_nasal_re=dst_nasal,
+                        )
+                    )
+
+    def speaker_patterns(self, speaker: str) -> tuple[re.Pattern[str], ...]:
+        pats = self._speaker_patterns.get(speaker)
+        if pats is None:
+            pats = _compile_phrase_patterns(speaker)
+            self._speaker_patterns[speaker] = pats
+        return pats
+
+    def speaker_glued_index(self, speaker: str) -> _GluedEntityIndex:
+        idx = self._speaker_glued_indices.get(speaker)
+        if idx is None:
+            idx = _GluedEntityIndex((speaker,))
+            self._speaker_glued_indices[speaker] = idx
+        return idx
+
+
+def _find_glued_entities(
+    plain_src: str,
+    plain_dst: str,
+    protected_phrases: Sequence[str],
+    qa_context: _QAContext | None,
+) -> list[str]:
+    """Detect glued protected entities and broken CamelCase merges in translated text."""
+    if not plain_dst:
+        return []
+    plain_src_lower = plain_src.lower()
+    hits: list[str] = []
+    protected_words_lower: set[str] | frozenset[str]
+
+    if qa_context is not None:
+        base_idx = qa_context.glued_entity_index
+        extra_phrases = [
+            p.strip()
+            for p in protected_phrases
+            if p and p.strip() and p.strip().lower() not in base_idx.phrase_lower_set
+        ]
+        if extra_phrases:
+            combined_phrases = base_idx.phrase_lower_set | {p.lower() for p in extra_phrases}
+            combined_words = set(base_idx.word_lower_set)
+            for phrase in extra_phrases:
+                for tok in _PLAIN_WORD_ALPHA_RE.findall(phrase):
+                    combined_words.add(tok.lower())
+            hits.extend(
+                base_idx.find_glued(
+                    plain_src_lower,
+                    plain_dst,
+                    all_protected_lower=combined_phrases,
+                )
+            )
+            if len(extra_phrases) == 1:
+                extra_idx = qa_context.speaker_glued_index(extra_phrases[0])
+            else:
+                extra_idx = _GluedEntityIndex(extra_phrases)
+            hits.extend(
+                extra_idx.find_glued(
+                    plain_src_lower,
+                    plain_dst,
+                    all_protected_lower=combined_phrases,
+                )
+            )
+            protected_words_lower = combined_words
+        else:
+            hits.extend(base_idx.find_glued(plain_src_lower, plain_dst))
+            protected_words_lower = base_idx.word_lower_set
+    else:
+        local_idx = _GluedEntityIndex(protected_phrases)
+        hits.extend(local_idx.find_glued(plain_src_lower, plain_dst))
+        protected_words_lower = local_idx.word_lower_set
+
+    for match in _CAMEL_GLUE_RE.finditer(plain_dst):
+        tok = match.group(0)
+        tok_lower = tok.lower()
+        if (plain_src_lower and tok_lower in plain_src_lower) or (
+            tok_lower in protected_words_lower
+        ):
+            continue
+        hits.append(tok)
+
+    return list(dict.fromkeys(hits))
 
 
 def _collect_protected_phrases(
@@ -389,18 +1031,9 @@ def _collect_protected_phrases(
 
 
 def _mask_protected_phrases(text: str, phrases: Sequence[str]) -> str:
-    masked = text
-    for phrase in phrases:
-        left = r"(?<!\w)" if phrase[0].isalnum() or phrase[0] == "_" else ""
-        right = r"(?!\w)" if phrase[-1].isalnum() or phrase[-1] == "_" else ""
-        ignore_case = (" " in phrase) or (phrase == phrase.lower())
-        flags = re.IGNORECASE if ignore_case else 0
-        masked = re.sub(f"{left}{re.escape(phrase)}{right}", " ", masked, flags=flags)
-        if not ignore_case:
-            upper_phrase = phrase.upper()
-            if upper_phrase != phrase:
-                masked = re.sub(f"{left}{re.escape(upper_phrase)}{right}", " ", masked)
-    return re.sub(r"\s+", " ", masked).strip()
+    if not text or not phrases:
+        return _WHITESPACE_RE.sub(" ", text).strip()
+    return _ProtectedPhraseIndex(phrases).mask(text)
 
 
 def _strip_loanwords(words: Sequence[str]) -> list[str]:
@@ -487,35 +1120,121 @@ def check_unit_qa(
     style_profile: GameStyleProfile | None = None,
     protected_terms: Sequence[str] = (),
     force_no_lingua: bool = False,
+    _qa_context: _QAContext | None = None,
+    _plain_dst_out: dict[str, str] | None = None,
 ) -> list[QAIssue]:
-    """Run all 5 deterministic EN->ID QA checks on one unit and return any issues."""
-    plain_src = strip_escapes_to_plain(unit.source_text)
+    """Run deterministic EN->ID QA checks on one unit and return any issues."""
+    src_tokens = tokenize_mv_escapes(unit.source_text)
+    plain_src = _strip_escapes_from_tokens(src_tokens)
+    choice_cond_issue = _check_choice_condition_leak(unit, translated_text)
     if not plain_src or not _ALPHA_RE.search(plain_src):
+        if choice_cond_issue is not None:
+            return [
+                QAIssue(
+                    unit_id=unit.unit_id,
+                    code="qa_choice_condition_leak",
+                    detail=choice_cond_issue,
+                )
+            ]
         return []
 
-    plain_dst = strip_escapes_to_plain(translated_text)
+    src_sp_prefix, src_body_raw = (
+        strip_inline_speaker_for_check(plain_src) if unit.bucket == "DIALOGUE" else ("", plain_src)
+    )
+    src_body = src_body_raw.strip() if src_sp_prefix else plain_src
+    if src_sp_prefix and (not src_body or not _ALPHA_RE.search(src_body)):
+        if choice_cond_issue is not None:
+            return [
+                QAIssue(
+                    unit_id=unit.unit_id,
+                    code="qa_choice_condition_leak",
+                    detail=choice_cond_issue,
+                )
+            ]
+        return []
+
+    dst_tokens = tokenize_mv_escapes(translated_text)
+    plain_dst = _strip_escapes_from_tokens(dst_tokens)
+    if _plain_dst_out is not None and plain_dst:
+        _plain_dst_out[unit.unit_id] = plain_dst
     issues: list[QAIssue] = []
 
     def add(code: QAFlagCode, detail: str) -> None:
         issues.append(QAIssue(unit_id=unit.unit_id, code=code, detail=detail))
 
-    if not plain_dst:
+    if src_sp_prefix:
+        _, dst_body_raw = strip_inline_speaker_for_check(plain_dst, expected_prefix=src_sp_prefix)
+        dst_body = dst_body_raw.strip()
+    else:
+        dst_body = plain_dst
+
+    if not plain_dst or not _ALNUM_RE.search(dst_body):
         add("qa_empty_translation", "Translated plain text is empty")
+        if choice_cond_issue is not None:
+            add("qa_choice_condition_leak", choice_cond_issue)
         return issues
 
-    protected_phrases = _collect_protected_phrases(unit, protected_terms, style_profile)
-    src_masked = _mask_protected_phrases(plain_src, protected_phrases)
-    dst_masked = _mask_protected_phrases(plain_dst, protected_phrases)
+    protected_phrases: tuple[str, ...] = ()
+    extra_sp: str | None = None
+    if _qa_context is not None:
+        extra_pats: tuple[re.Pattern[str], ...] = ()
+        if unit.speaker and unit.speaker != "NARRATOR":
+            cleaned_sp = unit.speaker.strip()
+            if cleaned_sp:
+                extra_sp = cleaned_sp
+                extra_pats = _qa_context.speaker_patterns(cleaned_sp)
+        src_masked = _qa_context.phrase_index.mask(
+            plain_src,
+            extra_phrase=extra_sp,
+            extra_patterns=extra_pats,
+        )
+        dst_masked = _qa_context.phrase_index.mask(
+            plain_dst,
+            extra_phrase=extra_sp,
+            extra_patterns=extra_pats,
+        )
+        src_check_masked = (
+            _qa_context.phrase_index.mask(
+                src_body,
+                extra_phrase=extra_sp,
+                extra_patterns=extra_pats,
+            )
+            if src_sp_prefix
+            else src_masked
+        )
+        dst_check_masked = (
+            _qa_context.phrase_index.mask(
+                dst_body,
+                extra_phrase=extra_sp,
+                extra_patterns=extra_pats,
+            )
+            if src_sp_prefix
+            else dst_masked
+        )
+    else:
+        protected_phrases = _collect_protected_phrases(unit, protected_terms, style_profile)
+        src_masked = _mask_protected_phrases(plain_src, protected_phrases)
+        dst_masked = _mask_protected_phrases(plain_dst, protected_phrases)
+        src_check_masked = (
+            _mask_protected_phrases(src_body, protected_phrases) if src_sp_prefix else src_masked
+        )
+        dst_check_masked = (
+            _mask_protected_phrases(dst_body, protected_phrases) if src_sp_prefix else dst_masked
+        )
+
+    is_nonverbal = _is_nonverbal_interjection(src_body) or (
+        bool(src_check_masked) and _is_nonverbal_interjection(src_check_masked)
+    )
 
     # 1. Untranslated / still English detection.
-    src_words = _strip_loanwords(_WORD_RE.findall(src_masked))
+    src_words = _strip_loanwords(_WORD_RE.findall(src_check_masked))
     dst_words_raw = _WORD_RE.findall(plain_dst)
-    dst_masked_words = _WORD_RE.findall(dst_masked)
+    dst_masked_words = _WORD_RE.findall(dst_check_masked)
     dst_words = _strip_loanwords(dst_masked_words)
 
-    if len(src_words) >= 3:
-        src_norm = _NON_ALNUM_RE.sub(" ", plain_src.lower()).strip()
-        dst_norm = _NON_ALNUM_RE.sub(" ", plain_dst.lower()).strip()
+    if not is_nonverbal and len(src_words) >= 3:
+        src_norm = _NON_ALNUM_RE.sub(" ", src_body.lower()).strip()
+        dst_norm = _NON_ALNUM_RE.sub(" ", dst_body.lower()).strip()
         if src_norm == dst_norm:
             add("qa_untranslated_exact", "Translation matches English source verbatim")
         else:
@@ -529,6 +1248,7 @@ def check_unit_qa(
             id_stops = sum(1 for w in dst_words if w in _ID_STOPWORDS)
             lingua_words = [w for w in dst_masked_words if w.lower() not in _LOANWORDS]
             detector = None if force_no_lingua else _get_lingua_detector()
+            still_english_flagged = False
             if detector is not None and len(lingua_words) >= 2:
                 from lingua import Language
 
@@ -543,20 +1263,73 @@ def check_unit_qa(
                         or en_stops > id_stops
                     ):
                         add("qa_still_english", "Language detector classified output as English")
-            elif en_stops >= 2 and en_stops > id_stops:
+                        still_english_flagged = True
+            if not still_english_flagged and en_stops >= 2 and en_stops > id_stops:
                 add("qa_still_english", "English stopwords dominate over Indonesian stopwords")
+                still_english_flagged = True
+
+            if not still_english_flagged:
+                src_sents = [
+                    s.strip() for s in _QA_SENTENCE_SPLIT_RE.split(src_check_masked) if s.strip()
+                ]
+                dst_sents = [
+                    s.strip() for s in _QA_SENTENCE_SPLIT_RE.split(dst_check_masked) if s.strip()
+                ]
+                if len(dst_sents) >= 2 or len(src_sents) >= 2:
+                    src_sent_norms = {
+                        _NON_ALNUM_RE.sub(" ", s.lower()).strip() for s in src_sents if s.strip()
+                    }
+                    for dst_sent in dst_sents:
+                        sent_non_loan = [
+                            w for w in _WORD_RE.findall(dst_sent) if w.lower() not in _LOANWORDS
+                        ]
+                        if len(sent_non_loan) < 4:
+                            continue
+                        dst_sent_norm = _NON_ALNUM_RE.sub(" ", dst_sent.lower()).strip()
+                        if dst_sent_norm in src_sent_norms:
+                            add(
+                                "qa_still_english",
+                                "Sentence in multi-sentence output matches English source",
+                            )
+                            break
+                        if detector is not None:
+                            from lingua import Language
+
+                            sent_confs = detector.compute_language_confidence_values(
+                                " ".join(sent_non_loan)
+                            )
+                            sent_en_stops = sum(
+                                1 for tok in sent_non_loan if tok.lower() in _EN_STOPWORDS
+                            )
+                            if sent_confs:
+                                sent_top = sent_confs[0].language
+                                sent_conf_map = {cv.language: cv.value for cv in sent_confs}
+                                if (
+                                    sent_top == Language.ENGLISH
+                                    and sent_conf_map.get(Language.ENGLISH, 0.0) >= 0.85
+                                    and sent_en_stops >= 1
+                                ):
+                                    add(
+                                        "qa_still_english",
+                                        "Sentence in multi-sentence output classified as English",
+                                    )
+                                    break
 
     # 2. Abnormal EN->ID length ratio bounds.
-    ratio = len(plain_dst) / len(plain_src)
-    if len(plain_src) >= 25:
-        if ratio < 0.65 or ratio > 2.2:
-            add("qa_length_ratio", f"Abnormal EN->ID length ratio {ratio:.2f} (expected 0.65-2.2)")
-    elif ratio < 0.25 or ratio > 3.5:
-        add("qa_length_ratio", f"Abnormal short-string length ratio {ratio:.2f} (max 3.5)")
+    if not is_nonverbal and src_body:
+        ratio = len(dst_body) / len(src_body)
+        if len(src_body) >= 25:
+            if ratio < 0.65 or ratio > 2.2:
+                add(
+                    "qa_length_ratio",
+                    f"Abnormal EN->ID length ratio {ratio:.2f} (expected 0.65-2.2)",
+                )
+        elif ratio < 0.25 or ratio > 3.5:
+            add("qa_length_ratio", f"Abnormal short-string length ratio {ratio:.2f} (max 3.5)")
 
     # 3. Lost prose numbers or emotional punctuation.
-    src_nums = Counter(_normalize_number_token(n) for n in _NUM_RE.findall(plain_src))
-    dst_nums = Counter(_normalize_number_token(n) for n in _NUM_RE.findall(plain_dst))
+    src_nums = Counter(_normalize_number_token(n) for n in _extract_prose_numbers(plain_src))
+    dst_nums = Counter(_normalize_number_token(n) for n in _extract_prose_numbers(plain_dst))
     if src_nums != dst_nums:
         add(
             "qa_lost_number",
@@ -571,7 +1344,36 @@ def check_unit_qa(
         add("qa_punctuation_drift", "Lost emotional punctuation (!, ??, or ...)")
 
     # 4. Indonesian affix-aware glossary compliance.
-    if style_profile is not None:
+    if _qa_context is not None:
+        src_is_upper = plain_src.isupper()
+        for keep_rule in _qa_context.keep_rules:
+            if src_is_upper or keep_rule.always_ci:
+                in_src = keep_rule.src_ci_re.search(plain_src) is not None
+            else:
+                in_src = keep_rule.src_cs_re.search(plain_src) is not None or (
+                    keep_rule.src_upper_re is not None
+                    and keep_rule.src_upper_re.search(plain_src) is not None
+                )
+            if in_src and keep_rule.dst_re is not None and not keep_rule.dst_re.search(plain_dst):
+                add(
+                    "qa_glossary_mismatch",
+                    f"Keep-term {keep_rule.term!r} missing from translation",
+                )
+        for tr_rule in _qa_context.translate_rules:
+            if tr_rule.src_ci_re.search(src_masked) is not None:
+                found = tr_rule.dst_main_re is None or (
+                    tr_rule.dst_main_re.search(plain_dst) is not None
+                    or (
+                        tr_rule.dst_nasal_re is not None
+                        and tr_rule.dst_nasal_re.search(plain_dst) is not None
+                    )
+                )
+                if not found:
+                    add(
+                        "qa_glossary_mismatch",
+                        f"Glossary target {tr_rule.target!r} for {tr_rule.term!r} not found",
+                    )
+    elif style_profile is not None:
         for term, entry in style_profile.glossary.items():
             if entry.mode == "keep":
                 if entry.category != "Actors" and is_common_english_term(term):
@@ -615,13 +1417,21 @@ def check_unit_qa(
         if hit is not None:
             add("qa_forbidden_format", f"Forbidden raw format {rule_name!r}: {hit.group(0)!r}")
     for rule_name, pat in plain_formats:
+        if rule_name == "hyphen_suffixed_loanword":
+            for hit in pat.finditer(dst_masked):
+                matched = hit.group(0)
+                if _is_whitelisted_deity_nya(matched):
+                    continue
+                add("qa_forbidden_format", f"Forbidden format {rule_name!r}: {matched!r}")
+                break
+            continue
         hit = pat.search(dst_masked)
         if hit is not None:
             add("qa_forbidden_format", f"Forbidden format {rule_name!r}: {hit.group(0)!r}")
 
     # 8. Strict ending punctuation parity.
-    src_punct = _extract_end_punctuation(unit.source_text)
-    dst_punct = _extract_end_punctuation(translated_text)
+    src_punct = _extract_end_punctuation_from_tokens(src_tokens)
+    dst_punct = _extract_end_punctuation_from_tokens(dst_tokens)
     if src_punct != dst_punct:
         add(
             "qa_end_punctuation_mismatch",
@@ -635,6 +1445,28 @@ def check_unit_qa(
         add(
             "qa_emoji_parity",
             f"Emoji parity mismatch: source {dict(src_emojis)} vs target {dict(dst_emojis)}",
+        )
+
+    # 10. MPP_ChoiceEX choice condition leak / altered directive.
+    if choice_cond_issue is not None:
+        add("qa_choice_condition_leak", choice_cond_issue)
+
+    # 11. Glued protected entity or broken CamelCase merge.
+    glued_extra: Sequence[str] = (
+        ((extra_sp,) if extra_sp else ()) if _qa_context is not None else protected_phrases
+    )
+    glued_hits = _find_glued_entities(plain_src, plain_dst, glued_extra, _qa_context)
+    if glued_hits:
+        joined = ", ".join(glued_hits)
+        add("qa_glued_entity", f"Glued entity or broken CamelCase merge: {joined}")
+
+    # 12. Lowercase aku/kamu after sentence boundary or speaker prefix.
+    pronoun_hits = _find_lowercase_pronoun_boundary(plain_dst)
+    if pronoun_hits:
+        joined = ", ".join(pronoun_hits)
+        add(
+            "qa_lowercase_pronoun_boundary",
+            f"Lowercase pronoun after sentence/speaker boundary: {joined}",
         )
 
     return issues
@@ -669,6 +1501,7 @@ def audit_hapax_legomena(
     *,
     style_profile: GameStyleProfile | None = None,
     protected_terms: Sequence[str] = (),
+    _precomputed_plain_dst: Mapping[str, str] | None = None,
 ) -> list[QAIssue]:
     """Flag corpus-wide hapax words that contain non-Indonesian 3+ consonant clusters."""
     global_protected_words: set[str] = set()
@@ -681,32 +1514,48 @@ def audit_hapax_legomena(
                 for tok in _PLAIN_WORD_ALPHA_RE.findall(phrase):
                     global_protected_words.add(tok.lower())
 
+    global_protected_frozen = frozenset(global_protected_words)
+    speaker_words_cache: dict[str, frozenset[str]] = {}
     corpus_counts: Counter[str] = Counter()
     unit_records: list[tuple[str, list[str], frozenset[str]]] = []
 
     for unit in units:
         if unit.protected_logic or unit.unsupported or unit.unit_id not in translations:
             continue
-        plain_dst = strip_escapes_to_plain(translations[unit.unit_id])
+        if _precomputed_plain_dst is not None and unit.unit_id in _precomputed_plain_dst:
+            plain_dst = _precomputed_plain_dst[unit.unit_id]
+        else:
+            plain_dst = strip_escapes_to_plain(translations[unit.unit_id])
         if not plain_dst:
             continue
-        unit_protected: set[str] = set(global_protected_words)
-        for phrase in _collect_protected_phrases(unit, protected_terms, style_profile):
-            for tok in _PLAIN_WORD_ALPHA_RE.findall(phrase):
-                unit_protected.add(tok.lower())
+        speaker_protected: frozenset[str] = frozenset()
+        if unit.speaker and unit.speaker != "NARRATOR":
+            cleaned_sp = unit.speaker.strip()
+            if cleaned_sp:
+                cached_sp = speaker_words_cache.get(cleaned_sp)
+                if cached_sp is None:
+                    cached_sp = frozenset(
+                        tok.lower() for tok in _PLAIN_WORD_ALPHA_RE.findall(cleaned_sp)
+                    )
+                    speaker_words_cache[cleaned_sp] = cached_sp
+                speaker_protected = cached_sp
         tokens = [_normalize_hapax_token(tok) for tok in _PLAIN_WORD_ALPHA_RE.findall(plain_dst)]
         if not tokens:
             continue
         corpus_counts.update(tokens)
-        unit_records.append((unit.unit_id, tokens, frozenset(unit_protected)))
+        unit_records.append((unit.unit_id, tokens, speaker_protected))
 
     issues: list[QAIssue] = []
     seen_per_unit: set[tuple[str, str]] = set()
-    for unit_id, tokens, unit_protected in unit_records:
+    for unit_id, tokens, speaker_protected in unit_records:
         for word in tokens:
             if corpus_counts[word] != 1:
                 continue
-            if _is_protected_hapax_word(word, unit_protected):
+            if _is_protected_hapax_word(word, global_protected_frozen) or (
+                bool(speaker_protected) and _is_protected_hapax_word(word, speaker_protected)
+            ):
+                continue
+            if _is_nonverbal_interjection(word):
                 continue
             bad_run = _find_unwhitelisted_consonant_run(word)
             if bad_run is None:
@@ -737,7 +1586,9 @@ def run_qa(
     flag_counts: dict[str, int] = {}
     checked = 0
     protected_db = tuple(parsed.profile.database.protected_terms)
+    qa_context = _QAContext(protected_db, style_profile)
     eligible_units: list[TextUnit] = []
+    plain_dst_cache: dict[str, str] = {}
 
     for unit in parsed.units:
         if unit.protected_logic or unit.unsupported or unit.unit_id not in translations:
@@ -750,6 +1601,8 @@ def run_qa(
             style_profile=style_profile,
             protected_terms=protected_db,
             force_no_lingua=force_no_lingua,
+            _qa_context=qa_context,
+            _plain_dst_out=plain_dst_cache,
         )
         if unit_issues:
             codes = tuple(dict.fromkeys(issue.code for issue in unit_issues))
@@ -763,6 +1616,7 @@ def run_qa(
         translations,
         style_profile=style_profile,
         protected_terms=protected_db,
+        _precomputed_plain_dst=plain_dst_cache,
     )
     for issue in hapax_issues:
         all_issues.append(issue)

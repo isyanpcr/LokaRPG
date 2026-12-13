@@ -200,6 +200,7 @@ _OFFLINE_LEXICAL_SUBS: tuple[tuple[str, str], ...] = (
     (r"\bwith\b", "dengan"),
     (r"\bbefore sending that\b", "sebelum mengirim"),
     (r"\bCheck your\b", "Periksa"),
+    (r"\bYou received\b", "Kamu menerima"),
     (r"\bListen closely, because\b", "Dengarkan baik-baik, karena"),
     (r"\bEvery merchant between\b", "Setiap pedagang di antara"),
     (r"\bRemember to pack\b", "Ingatlah untuk mengemas"),

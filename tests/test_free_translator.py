@@ -1600,3 +1600,1018 @@ def test_ws7_free_mode_calques_color_preposition_and_fingerprint_invalidation(
         encoding="utf-8",
     )
     assert compute_free_rules_fingerprint(rules_path=modified_rules) != baseline_fp
+
+
+def test_postedit_normalizes_free_mt_leetspeak_artifacts_and_preserves_tech_tokens() -> None:
+    """Normalize upstream Google Free MT leetspeak artifacts without touching technical tokens."""
+    editor = PostEditor()
+
+    # Case-preserving normalization across base stem, clitics (-nya/-ku/-mu), and clinical -l.
+    assert editor.postedit("Pemeriksaan anatomi v4gina tercatat normal.", bucket="DIALOGUE") == (
+        "Pemeriksaan anatomi vagina tercatat normal."
+    )
+    assert editor.postedit("Kondisi jaringan v4ginanya stabil.", bucket="DIALOGUE") == (
+        "Kondisi jaringan vaginanya stabil."
+    )
+    assert editor.postedit("Kondisi v4gina-nya, v4ginaku, dan v4ginamu.", bucket="DIALOGUE") == (
+        "Kondisi vaginanya, vaginaku, dan vaginamu."
+    )
+    assert editor.postedit(
+        "V4gina dan V4ginanya serta pemeriksaan V4ginal.", bucket="DIALOGUE"
+    ) == ("Vagina dan Vaginanya serta pemeriksaan Vaginal.")
+    assert editor.postedit("CATATAN ANATOMI V4GINA DAN V4GINANYA!", bucket="DIALOGUE") == (
+        "CATATAN ANATOMI VAGINA DAN VAGINANYA!"
+    )
+
+    # Technical identifiers, version tags, map IDs, and MV escape codes must remain 100% intact.
+    tech_sample = (
+        r"Protokol v4 dan v4.0 di sektor A1, Map001, serta Map004 bernilai \V[4] dan \C[4]V4\C[0]."
+    )
+    assert editor.postedit(tech_sample, bucket="DIALOGUE") == tech_sample
+
+    # End-to-end FreeGoogleTranslator verification with synthetic clinical payload.
+    def mt_handler(request: httpx.Request) -> httpx.Response:
+        queries = parse_qs(request.content.decode("utf-8"))["q"]
+        outs = [
+            q.replace(
+                "Clinical log records anatomical mucosa and tissue on v4.0 in ",
+                "Catatan klinis merekam mukosa v4gina dan jaringan v4ginanya pada v4.0 di ",
+            )
+            for q in queries
+        ]
+        return httpx.Response(200, json=outs)
+
+    item = TranslationItem(
+        unit_id="u_leet_clinical",
+        source_text=(
+            r"Clinical log records anatomical mucosa and tissue on v4.0 in Map004 [\V[4]]."
+        ),
+        bucket="DIALOGUE",
+        protected_terms=("Map004",),
+    )
+
+    async def run() -> BatchTranslationResult:
+        _, clock, sleep_fn = _instant_clock_and_sleep()
+        async with FreeGoogleTranslator(
+            transport=httpx.MockTransport(mt_handler),
+            sleep_fn=sleep_fn,
+            clock=clock,
+        ) as translator:
+            return await translator.translate_batch([item])
+
+    res = asyncio.run(run())
+    assert res.results[0].quarantined is False
+    assert res.results[0].translated_text == (
+        r"Catatan klinis merekam mukosa vagina dan jaringan vaginanya pada v4.0 di Map004 [\V[4]]."
+    )
+
+
+def test_dummy_name_survival_triggers_tier1_and_tier2_fallback_and_masks_possessives() -> None:
+    """Cluster 2: dummy name loss falls back Tier 1->2->3; possessives/objects unshield cleanly."""
+    from lokarpg.translators.free_google import _all_dummy_names_preserved
+
+    assert _all_dummy_names_preserved("Teks bebas tanpa nama.", {}) is True
+    assert _all_dummy_names_preserved("Pegang tangan Alex.", {"Alex": "Metcalfe"}) is True
+    assert _all_dummy_names_preserved("Pegang tangan alex.", {"Alex": "Metcalfe"}) is True
+    assert _all_dummy_names_preserved("Pegang tangan Alexander.", {"Alex": "Metcalfe"}) is False
+    assert (
+        _all_dummy_names_preserved("Alex menemui dia.", {"Alex": "Metcalfe", "Maya": "Logan"})
+        is False
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        queries = parse_qs(request.content.decode("utf-8"))["q"]
+        fmt = request.url.params.get("format", "html")
+        outs: list[str] = []
+        for q in queries:
+            if "Visit " in q and "workshop." in q and fmt == "html":
+                # Tier 1 drops dummy name on prose with zero MV escapes -> must trigger Tier 2.
+                outs.append("Kunjungi bengkel dia.")
+            elif "Visit " in q and "workshop." in q and fmt == "text":
+                # Tier 2 keeps dummy name intact.
+                outs.append(q.replace("Visit ", "Kunjungi bengkel ").replace("'s workshop.", "."))
+            elif q == "Meet":
+                outs.append("Temui")
+            elif q == "outside.":
+                outs.append("di luar.")
+            elif "Meet " in q and "outside." in q:
+                # Both Tier 1 and Tier 2 drop dummy name -> must fall back to Tier 3.
+                outs.append("Temui seseorang di luar.")
+            elif "Hold " in q and "'s hand." in q:
+                outs.append(q.replace("Hold ", "Pegang tangan ").replace("'s hand.", "."))
+            elif "Wait, you lost to " in q:
+                outs.append(q.replace("Wait, you lost to ", "Tunggu, Anda kalah dari "))
+            elif "Check " in q and "'s lantern." in q:
+                outs.append(q.replace("Check ", "Periksa lentera ").replace("'s lantern.", "."))
+            else:
+                outs.append(q)
+        return httpx.Response(200, json=outs)
+
+    items = [
+        TranslationItem(
+            unit_id="fb12",
+            source_text="Visit Metcalfe's workshop.",
+            bucket="DIALOGUE",
+            protected_terms=("Metcalfe",),
+        ),
+        TranslationItem(
+            unit_id="fb23",
+            source_text="Meet Logan outside.",
+            bucket="DIALOGUE",
+            protected_terms=("Logan",),
+        ),
+        TranslationItem(
+            unit_id="poss",
+            source_text="Hold Metcalfe's hand.",
+            bucket="DIALOGUE",
+            protected_terms=("Metcalfe",),
+        ),
+        TranslationItem(
+            unit_id="obj",
+            source_text="Wait, you lost to Logan.",
+            bucket="DIALOGUE",
+            protected_terms=("Logan",),
+        ),
+        TranslationItem(
+            unit_id="actor_poss",
+            source_text=r"Check \N[1]'s lantern.",
+            bucket="DIALOGUE",
+        ),
+    ]
+
+    async def run() -> BatchTranslationResult:
+        _, clock, sleep_fn = _instant_clock_and_sleep()
+        async with FreeGoogleTranslator(
+            transport=httpx.MockTransport(handler),
+            sleep_fn=sleep_fn,
+            clock=clock,
+        ) as translator:
+            return await translator.translate_batch(items)
+
+    res = asyncio.run(run())
+    by_id = {r.unit_id: r for r in res.results}
+
+    assert by_id["fb12"].quarantined is False
+    assert by_id["fb12"].translated_text == "Kunjungi bengkel Metcalfe."
+    assert "fallback_free_plain" in by_id["fb12"].qa_flags
+
+    assert by_id["fb23"].quarantined is False
+    assert by_id["fb23"].translated_text == "Temui Logan di luar."
+    assert "fallback_per_segment" in by_id["fb23"].qa_flags
+
+    assert by_id["poss"].quarantined is False
+    assert by_id["poss"].translated_text == "Pegang tangan Metcalfe."
+
+    assert by_id["obj"].quarantined is False
+    assert by_id["obj"].translated_text == "Tunggu, kamu kalah dari Logan."
+
+    assert by_id["actor_poss"].quarantined is False
+    assert by_id["actor_poss"].translated_text == r"Periksa lentera \N[1]."
+
+
+def test_bucket_normalization_and_postedit_before_stutter_restoration() -> None:
+    """Cluster 3: bucket-scoped speaker strip & PostEditor before stutter across all tiers."""
+    seen_queries: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        queries = parse_qs(request.content.decode("utf-8"))["q"]
+        fmt = request.url.params.get("format", "html")
+        seen_queries.extend(queries)
+        outs: list[str] = []
+        for q in queries:
+            if q == "I am sorry.":
+                outs.append("Saya minta maaf.")
+            elif "hello!" in q:
+                outs.append(q.replace("hello!", "halo!"))
+            elif q == "Aldric: Ready":
+                outs.append("Aldric: Siap")
+            elif "I found" in q and fmt == "html":
+                # Drop escape tag in Tier 1 to exercise Tier 2 postedit-before-stutter.
+                outs.append("Saya menemukan koin.")
+            elif "I found" in q and fmt == "text":
+                outs.append(q.replace("I found", "Saya menemukan").replace("coins.", "koin."))
+            elif q == "I took":
+                outs.append("Saya mengambil")
+            elif q == "gems.":
+                outs.append("permata.")
+            elif "I took" in q:
+                # Drop escape tag in Tier 1 & Tier 2 to exercise Tier 3 postedit-before-stutter.
+                outs.append("Saya mengambil permata.")
+            else:
+                outs.append(q)
+        return httpx.Response(200, json=outs)
+
+    items = [
+        TranslationItem(unit_id="st1", source_text="I-I am sorry.", bucket="DIALOGUE"),
+        TranslationItem(
+            unit_id="st2",
+            source_text="Aldric: I-I am sorry.",
+            bucket="DIALOGUE",
+            speaker="Aldric",
+        ),
+        TranslationItem(
+            unit_id="st3",
+            source_text="Lyra: I-I am sorry.",
+            bucket="DIALOGUE",
+            speaker="Lyra",
+        ),
+        TranslationItem(unit_id="sp_caps", source_text="WATCH OUT!", bucket="DIALOGUE"),
+        TranslationItem(
+            unit_id="sp_spk_caps",
+            source_text="Aldric: WATCH OUT!",
+            bucket="DIALOGUE",
+            speaker="Aldric",
+        ),
+        TranslationItem(unit_id="sp_nb", source_text=r"\n<Lyra>Wait!\^", bucket="DIALOGUE"),
+        TranslationItem(unit_id="sp_stut", source_text="Aldric: W-wait!", bucket="DIALOGUE"),
+        TranslationItem(unit_id="lead_c", source_text=r"  \C[1]hello!", bucket="DIALOGUE"),
+        TranslationItem(unit_id="ui_lbl", source_text="Aldric: Ready", bucket="UI_MENU"),
+        TranslationItem(
+            unit_id="t2_stut",
+            source_text=r"I-I found \V[1] coins.",
+            bucket="DIALOGUE",
+        ),
+        TranslationItem(
+            unit_id="t3_stut",
+            source_text=r"I-I took \V[2] gems.",
+            bucket="DIALOGUE",
+        ),
+    ]
+
+    async def run() -> BatchTranslationResult:
+        _, clock, sleep_fn = _instant_clock_and_sleep()
+        async with FreeGoogleTranslator(
+            transport=httpx.MockTransport(handler),
+            sleep_fn=sleep_fn,
+            clock=clock,
+        ) as translator:
+            return await translator.translate_batch(items)
+
+    res = asyncio.run(run())
+    by_id = {r.unit_id: r for r in res.results}
+
+    assert by_id["st1"].translated_text == "A-aku minta maaf."
+    assert by_id["st2"].translated_text == "Aldric: A-aku minta maaf."
+    assert by_id["st3"].translated_text == "Lyra: A-aku minta maaf."
+    assert by_id["sp_caps"].translated_text == "AWAS!"
+    assert by_id["sp_spk_caps"].translated_text == "Aldric: AWAS!"
+    assert by_id["sp_nb"].translated_text == r"\n<Lyra>Tunggu!\^"
+    assert by_id["sp_stut"].translated_text == "Aldric: T-tunggu!"
+    assert by_id["lead_c"].translated_text == r"  \C[1]Halo!"
+    # UI_MENU must NOT strip "Aldric: " as an inline dialogue speaker prefix.
+    assert "Aldric: Ready" in seen_queries
+    assert by_id["ui_lbl"].translated_text == "Aldric: Siap"
+    # Tier 2 and Tier 3 must also convert Saya -> Aku BEFORE applying stutter.
+    assert by_id["t2_stut"].translated_text == r"A-aku menemukan \V[1] koin."
+    assert "fallback_free_plain" in by_id["t2_stut"].qa_flags
+    assert by_id["t3_stut"].translated_text == r"A-aku mengambil \V[2] permata."
+    assert "fallback_per_segment" in by_id["t3_stut"].qa_flags
+
+
+def test_short_phrase_case_insensitive_fallback_and_nonverbal_onomatopoeia_bypass(
+    tmp_path: Path,
+) -> None:
+    """Cluster 4: CI ShortPhraseDict fallback and vowel-less onomatopoeia bypass."""
+    from lokarpg.translators.free_google import ShortPhraseDict, _is_nonverbal_onomatopoeia
+
+    custom_phrases = tmp_path / "phrases.json"
+    custom_phrases.write_text(
+        json.dumps(
+            {
+                "by_bucket": {
+                    "CHOICE": {"Back": "Mundur", "Go": "Pergi", "go": "Jalan"},
+                },
+                "shared": {
+                    "back": "Kembali",
+                    "Hello!": "Halo!",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    sp = ShortPhraseDict(custom_phrases)
+    assert sp.lookup("Go", "CHOICE") == "Pergi"
+    assert sp.lookup("go", "CHOICE") == "Jalan"
+    assert sp.lookup("GO", "CHOICE") == "Pergi"
+    assert sp.lookup("back", "CHOICE") == "Mundur"
+    assert sp.lookup("back", "DIALOGUE") == "Kembali"
+    assert sp.lookup("hello!", "DIALOGUE") == "Halo!"
+
+    for vocal in (
+        "Ngh♥!",
+        "Nngg♥!",
+        "Nnh...",
+        "Nrgh...",
+        "Hngh...",
+        "Mmph!",
+        "Hmm...",
+        "Hmph!",
+        "Grr...",
+        "Shh!",
+        "MMMPH!",
+        "HNGH!",
+        "NRGH!",
+        "NNGG!",
+        "NGH!",
+        "NNH...",
+        r"\C[1]Mmph!\C[0]",
+    ):
+        assert _is_nonverbal_onomatopoeia(vocal) is True, f"Expected True for {vocal!r}"
+
+    for non_vocal in (
+        "Why?",
+        "Cry!",
+        "Try",
+        "Shy",
+        "By",
+        "My",
+        "Fly",
+        "Sky",
+        "Spy",
+        "Dry",
+        "Gym",
+        "Myth",
+        "Sync",
+        "HP",
+        "SP",
+        "MP",
+        "TP",
+        "EXP",
+        "No",
+        "Mr.",
+        "Dr.",
+        "Ms.",
+        "Mrs.",
+        "Jr.",
+        "Sr.",
+        "St.",
+        "TV",
+        "PC",
+        "ID",
+        "OK",
+        "VS",
+        "XP",
+        "LV",
+        "NPC",
+        "RPG",
+        "BGM",
+        "BGS",
+        "SFX",
+        "CG",
+        "UI",
+        "AI",
+        "DM",
+        "PM",
+        "AM",
+        "B",
+        "K",
+        "S",
+        "XYZ",
+        "KGB",
+        "HTML",
+        "CTRL",
+        "NG",
+        "HM",
+        "MPH",
+        "Sgt.",
+        "Lt.",
+        "Cpt.",
+        "Cpl.",
+        "Pvt.",
+        "Cmdr.",
+        "Bldg.",
+        "Dept.",
+        "Mgmt.",
+        "MHz",
+        "GHz",
+        "kHz",
+        "Ngh... stop!",
+        "B2",
+        "10 mm",
+        "...",
+        "",
+    ):
+        assert _is_nonverbal_onomatopoeia(non_vocal) is False, f"Expected False for {non_vocal!r}"
+
+    http_seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        queries = parse_qs(request.content.decode("utf-8"))["q"]
+        http_seen.extend(queries)
+        return httpx.Response(200, json=[q.replace("Cry!", "Menangis!") for q in queries])
+
+    db_path = tmp_path / "nonverbal_cache.db"
+    items = [
+        TranslationItem(unit_id="ci_ch", source_text="back", bucket="CHOICE"),
+        TranslationItem(unit_id="ci_ui", source_text="back", bucket="UI_MENU"),
+        TranslationItem(unit_id="ci_sh", source_text="thank goodness!", bucket="DIALOGUE"),
+        TranslationItem(unit_id="ci_sp", source_text="not enough sp!", bucket="BATTLE_LOG"),
+        TranslationItem(unit_id="nv1", source_text="Ngh♥!", bucket="DIALOGUE"),
+        TranslationItem(unit_id="nv2", source_text="Nngg♥!", bucket="DIALOGUE"),
+        TranslationItem(unit_id="nv3", source_text="Nnh...", bucket="DIALOGUE"),
+        TranslationItem(unit_id="nv4", source_text="Nrgh...", bucket="DIALOGUE"),
+        TranslationItem(unit_id="nv5", source_text="Hngh...", bucket="DIALOGUE"),
+        TranslationItem(unit_id="nv6", source_text="Aldric: Mmph!", bucket="DIALOGUE"),
+        TranslationItem(unit_id="nv7", source_text=r"\n<Lyra>Ngh...\^", bucket="DIALOGUE"),
+        TranslationItem(unit_id="nv_human", source_text="Mmph!", bucket="DIALOGUE"),
+        TranslationItem(unit_id="y_word", source_text="Cry!", bucket="DIALOGUE"),
+    ]
+
+    async def run() -> BatchTranslationResult:
+        _, clock, sleep_fn = _instant_clock_and_sleep()
+        with TranslationCache(db_path) as cache:
+            cache.upsert_translations(
+                [
+                    CacheEntry(
+                        cache_key=build_cache_key(
+                            mode="human",
+                            provider="manual",
+                            model_id="xlsx",
+                            prompt_ver="v1",
+                            glossary_hash="none",
+                            pronoun_matrix_hash="none",
+                            style_guide_hash="none",
+                            speaker_id="NARRATOR",
+                            context_bucket="DIALOGUE",
+                            normalized_source="Mmph!",
+                        ),
+                        source_hash=hash_source_text("Mmph!"),
+                        context_bucket="DIALOGUE",
+                        speaker_id="NARRATOR",
+                        mode="human",
+                        provider="manual",
+                        model_id="xlsx",
+                        source_text="Mmph!",
+                        translated_text="Hmmph!",
+                        origin="human_edit",
+                    )
+                ]
+            )
+            async with FreeGoogleTranslator(
+                cache=cache,
+                transport=httpx.MockTransport(handler),
+                sleep_fn=sleep_fn,
+                clock=clock,
+            ) as translator:
+                return await translator.translate_batch(items)
+
+    res = asyncio.run(run())
+    by_id = {r.unit_id: r for r in res.results}
+
+    assert http_seen == ["Cry!"]
+    assert by_id["ci_ch"].translated_text == "Mundur"
+    assert by_id["ci_ui"].translated_text == "Kembali"
+    assert by_id["ci_sh"].translated_text == "Syukurlah!"
+    assert by_id["ci_sp"].translated_text == "Tidak cukup SP!"
+
+    for uid, expected in (
+        ("nv1", "Ngh♥!"),
+        ("nv2", "Nngg♥!"),
+        ("nv3", "Nnh..."),
+        ("nv4", "Nrgh..."),
+        ("nv5", "Hngh..."),
+        ("nv6", "Aldric: Mmph!"),
+        ("nv7", r"\n<Lyra>Ngh...\^"),
+    ):
+        assert by_id[uid].translated_text == expected
+        assert by_id[uid].origin == "draft_mt"
+        assert by_id[uid].qa_flags == ("nonverbal_onomatopoeia",)
+
+    assert by_id["nv_human"].translated_text == "Hmmph!"
+    assert by_id["nv_human"].origin == "human_edit"
+    assert by_id["nv_human"].from_cache is True
+
+    assert by_id["y_word"].translated_text == "Menangis!"
+
+
+def test_free_google_rejects_empty_mt_across_tiers_and_quarantines_without_speaker_stub() -> None:
+    """Empty or punctuation-only MT outputs must cascade tiers and quarantine, never emit stubs."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        fmt = request.url.params.get("format", "text")
+        queries = parse_qs(request.content.decode("utf-8"))["q"]
+        outs: list[str] = []
+        for q in queries:
+            if fmt == "html":
+                if "Please wait here." in q:
+                    outs.append("")
+                elif "Tell me everything." in q:
+                    outs.append("<b>...</b>")
+                elif "over there." in q:
+                    outs.append("Alex")
+                else:
+                    outs.append(q)
+            else:
+                if "Please wait here." in q:
+                    outs.append("...")
+                elif "Tell me everything." in q:
+                    outs.append("Beri tahu aku semuanya.")
+                elif q == "I see":
+                    outs.append("Aku melihat")
+                elif q == "over there.":
+                    outs.append("di sana.")
+                elif "over there." in q:
+                    outs.append("...")
+                else:
+                    outs.append("")
+        return httpx.Response(200, json=outs)
+
+    items = [
+        TranslationItem(
+            unit_id="empty_all",
+            source_text="Logan: Please wait here.",
+            bucket="DIALOGUE",
+            speaker="Logan",
+        ),
+        TranslationItem(
+            unit_id="tier2_ok",
+            source_text="Legislator Carter: Tell me everything.",
+            bucket="DIALOGUE",
+            speaker="Legislator Carter",
+        ),
+        TranslationItem(
+            unit_id="tier3_ok",
+            source_text=r"I see \N[1] over there.",
+            bucket="DIALOGUE",
+        ),
+        TranslationItem(unit_id="noise_dots", source_text="...", bucket="DIALOGUE"),
+    ]
+
+    async def run() -> BatchTranslationResult:
+        _, clock, sleep_fn = _instant_clock_and_sleep()
+        async with FreeGoogleTranslator(
+            transport=httpx.MockTransport(handler),
+            sleep_fn=sleep_fn,
+            clock=clock,
+        ) as translator:
+            return await translator.translate_batch(items)
+
+    res = asyncio.run(run())
+    by_id = {r.unit_id: r for r in res.results}
+
+    assert by_id["empty_all"].quarantined is True
+    assert by_id["empty_all"].translated_text == "Logan: Please wait here."
+    assert by_id["tier2_ok"].quarantined is False
+    assert by_id["tier2_ok"].translated_text == "Legislator Carter: Beri tahu aku semuanya."
+    assert by_id["tier2_ok"].qa_flags == ("fallback_free_plain",)
+    assert by_id["tier3_ok"].quarantined is False
+    assert by_id["tier3_ok"].translated_text == r"Aku melihat \N[1] di sana."
+    assert by_id["tier3_ok"].qa_flags == ("fallback_per_segment",)
+    assert by_id["noise_dots"].translated_text == "..."
+
+
+def test_free_google_rejects_partial_english_first_sentence_and_heals_corrupt_cache(
+    tmp_path: Path,
+) -> None:
+    """Tier 1 rejects <S1_EN> <S2_ID>, guards short/protected text, and heals corrupt cache."""
+    api_calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        fmt = request.url.params.get("format", "text")
+        queries = parse_qs(request.content.decode("utf-8"))["q"]
+        outs: list[str] = []
+        for q in queries:
+            api_calls.append(f"{fmt}:{q}")
+            if fmt == "html":
+                if q.startswith("Please check the front gate now."):
+                    outs.append("Please check the front gate now. Semua orang menunggu di dalam.")
+                elif q.startswith("[Notice] Check the front gate now."):
+                    outs.append("[Notice] Check the front gate now. Penjaga sedang menunggu.")
+                elif q.startswith("Wait!"):
+                    outs.append("Wait! Aku datang.")
+                elif q.startswith("Where is the key?"):
+                    outs.append("Di mana kuncinya?")
+                elif q.startswith("Please bring the lantern outside."):
+                    outs.append("Tolong bawa lentera ke luar. Di sini gelap.")
+                else:
+                    outs.append(q)
+            else:
+                if "Please check the front gate now." in q:
+                    outs.append(
+                        "Tolong periksa gerbang depan sekarang. Semua orang menunggu di dalam."
+                    )
+                elif "[Notice] Check the front gate now." in q:
+                    outs.append(
+                        "[Pemberitahuan] Periksa gerbang depan sekarang. Penjaga sedang menunggu."
+                    )
+                else:
+                    outs.append(q)
+        return httpx.Response(200, json=outs)
+
+    db_path = tmp_path / "heal_cache.db"
+    corrupt_empty = TranslationItem(
+        unit_id="c_empty",
+        source_text="Logan: Where is the key?",
+        bucket="DIALOGUE",
+        speaker="Logan",
+    )
+    corrupt_partial = TranslationItem(
+        unit_id="c_partial",
+        source_text="Please bring the lantern outside. It is dark here.",
+        bucket="DIALOGUE",
+    )
+    tier1_partial = TranslationItem(
+        unit_id="t1_partial",
+        source_text="Please check the front gate now. Everyone is waiting inside.",
+        bucket="DIALOGUE",
+    )
+    tag_partial = TranslationItem(
+        unit_id="tag_partial",
+        source_text="[Notice] Check the front gate now. The guard is waiting.",
+        bucket="DIALOGUE",
+    )
+    short_ok = TranslationItem(
+        unit_id="short_ok",
+        source_text="Wait! Come inside.",
+        bucket="DIALOGUE",
+    )
+    items = [corrupt_empty, corrupt_partial, tier1_partial, tag_partial, short_ok]
+
+    async def run() -> tuple[BatchTranslationResult, BatchTranslationResult]:
+        _, clock, sleep_fn = _instant_clock_and_sleep()
+        with TranslationCache(db_path) as cache:
+            async with FreeGoogleTranslator(
+                cache=cache,
+                transport=httpx.MockTransport(handler),
+                sleep_fn=sleep_fn,
+                clock=clock,
+            ) as translator:
+                cache.upsert_translations(
+                    [
+                        CacheEntry(
+                            cache_key=translator._build_key(corrupt_empty, "free_html"),
+                            source_hash=hash_source_text(corrupt_empty.source_text),
+                            context_bucket=corrupt_empty.bucket,
+                            speaker_id=corrupt_empty.speaker,
+                            mode="free_html",
+                            provider=translator.provider_name,
+                            model_id=translator.model_id,
+                            source_text=corrupt_empty.source_text,
+                            translated_text="Logan: ...",
+                            origin="draft_mt",
+                        ),
+                        CacheEntry(
+                            cache_key=translator._build_key(corrupt_partial, "free_html"),
+                            source_hash=hash_source_text(corrupt_partial.source_text),
+                            context_bucket=corrupt_partial.bucket,
+                            speaker_id=corrupt_partial.speaker,
+                            mode="free_html",
+                            provider=translator.provider_name,
+                            model_id=translator.model_id,
+                            source_text=corrupt_partial.source_text,
+                            translated_text="Please bring the lantern outside. Di sini gelap.",
+                            origin="draft_mt",
+                        ),
+                    ]
+                )
+                first = await translator.translate_batch(items)
+                calls_after_first = len(api_calls)
+                second = await translator.translate_batch(items)
+                assert len(api_calls) == calls_after_first
+                return first, second
+
+    first_res, second_res = asyncio.run(run())
+    by_id = {r.unit_id: r for r in first_res.results}
+
+    assert by_id["c_empty"].from_cache is False
+    assert by_id["c_empty"].translated_text == "Logan: Di mana kuncinya?"
+    assert by_id["c_partial"].from_cache is False
+    assert by_id["c_partial"].translated_text == "Tolong bawa lentera ke luar. Di sini gelap."
+    assert by_id["t1_partial"].translated_text == (
+        "Tolong periksa gerbang depan sekarang. Semua orang menunggu di dalam."
+    )
+    assert by_id["t1_partial"].qa_flags == ("fallback_free_plain",)
+    assert by_id["tag_partial"].translated_text == (
+        "[Pemberitahuan] Periksa gerbang depan sekarang. Penjaga sedang menunggu."
+    )
+    assert by_id["tag_partial"].qa_flags == ("fallback_free_plain",)
+    assert by_id["short_ok"].translated_text == "Wait! Aku datang."
+    assert by_id["short_ok"].qa_flags == ()
+
+    for r in second_res.results:
+        assert r.from_cache is True
+
+
+def test_free_google_persists_nonverbal_onomatopoeia_to_cache_and_exports(
+    tmp_path: Path,
+) -> None:
+    """Bypassed nonverbal_onomatopoeia items must persist in cache.db for 100% export coverage."""
+    import openpyxl
+
+    from lokarpg.core.builder import (
+        build_coverage_report,
+        export_mtool_json,
+        export_review_xlsx,
+        resolve_cached_translations,
+    )
+    from lokarpg.core.models import UnitProgressRecord
+    from lokarpg.engines.rm_json.inspector import inspect_project, write_mv_json
+    from lokarpg.engines.rm_json.parser import extract_project, inject_project
+
+    game_dir = tmp_path / "nv_game"
+    data_dir = game_dir / "www" / "data"
+    js_dir = game_dir / "www" / "js"
+    data_dir.mkdir(parents=True)
+    js_dir.mkdir(parents=True)
+    (js_dir / "plugins.js").write_text("var $plugins = [];\n", encoding="utf-8")
+    write_mv_json(
+        data_dir / "System.json",
+        {
+            "gameTitle": "NV Test",
+            "locale": "en_US",
+            "currencyUnit": "G",
+            "switches": ["", "S1"],
+            "variables": ["", "V1"],
+            "terms": {
+                "basic": ["Level", "Lv", "HP", "HP"],
+                "params": ["Max HP"],
+                "commands": ["Fight"],
+                "messages": {},
+            },
+        },
+    )
+    write_mv_json(
+        data_dir / "Actors.json",
+        [None, {"id": 1, "name": "Aldric", "faceName": "Actor1", "faceIndex": 0}],
+    )
+    write_mv_json(data_dir / "MapInfos.json", [None, {"id": 1, "name": "Map001"}])
+    write_mv_json(
+        data_dir / "Map001.json",
+        {
+            "displayName": "",
+            "events": [
+                None,
+                {
+                    "id": 1,
+                    "name": "Ev",
+                    "pages": [
+                        {
+                            "list": [
+                                {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2]},
+                                {"code": 401, "indent": 0, "parameters": ["Ngh♥!"]},
+                                {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2]},
+                                {"code": 401, "indent": 0, "parameters": ["Aldric: Mmph!"]},
+                                {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2]},
+                                {"code": 401, "indent": 0, "parameters": ["Hello friend."]},
+                                {"code": 0, "indent": 0, "parameters": []},
+                            ]
+                        }
+                    ],
+                },
+            ],
+        },
+    )
+
+    parsed = extract_project(inspect_project(game_dir))
+    items = [
+        TranslationItem(
+            unit_id=u.unit_id,
+            source_text=u.source_text,
+            bucket=u.bucket,
+            speaker=u.speaker,
+        )
+        for u in parsed.units
+        if not u.protected_logic and not u.unsupported
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        queries = parse_qs(request.content.decode("utf-8"))["q"]
+        return httpx.Response(
+            200, json=[q.replace("Hello friend.", "Halo teman.") for q in queries]
+        )
+
+    db_path = tmp_path / "nv_export.db"
+
+    async def run() -> BatchTranslationResult:
+        _, clock, sleep_fn = _instant_clock_and_sleep()
+        with TranslationCache(db_path) as cache:
+            async with FreeGoogleTranslator(
+                cache=cache,
+                transport=httpx.MockTransport(handler),
+                sleep_fn=sleep_fn,
+                clock=clock,
+            ) as translator:
+                res = await translator.translate_batch(items)
+                cache.create_job(
+                    job_id="job_nv",
+                    project_root=parsed.profile.project_root,
+                    mode="free",
+                    provider="google_free",
+                    model_id="clients5+gtx",
+                    config={"mode": "free"},
+                    total_units=len(items),
+                )
+                cache.mark_unit_progress(
+                    [
+                        UnitProgressRecord(
+                            job_id="job_nv",
+                            unit_id=it.unit_id,
+                            file_name=parsed.units[0].file_name,
+                            cache_key=translator._build_key(it, "free_html"),
+                            status="translated",
+                        )
+                        for it in items
+                    ]
+                )
+                cache.update_job_status("job_nv", "completed")
+                return res
+
+    asyncio.run(run())
+
+    with TranslationCache(db_path) as cache:
+        resolved, quarantined = resolve_cached_translations(parsed, cache, job_id="job_nv")
+    assert quarantined == []
+    assert len(resolved) == len(items) == 3
+
+    xlsx_path = tmp_path / "review.xlsx"
+    export_review_xlsx(parsed, resolved, xlsx_path)
+    wb = openpyxl.load_workbook(xlsx_path)
+    try:
+        ws = wb.active
+        assert ws is not None
+        rows = list(ws.iter_rows(values_only=True))
+    finally:
+        wb.close()
+    header = rows[0]
+    status_idx = header.index("status")
+    src_idx = header.index("source_en")
+    dst_idx = header.index("translation_id")
+    data_rows = rows[1:]
+    assert all(r[status_idx] == "translated" for r in data_rows)
+    for r in data_rows:
+        if r[src_idx] in ("Ngh♥!", "Aldric: Mmph!"):
+            assert r[dst_idx] == r[src_idx]
+
+    cov = build_coverage_report(parsed, resolved, quarantined_items=quarantined)
+    assert cov.translated_percent == 100.0
+    assert cov.translated_units == 3
+
+    mtool_path = tmp_path / "ManualTransFile.json"
+    export_mtool_json(parsed, resolved, mtool_path)
+    mtool_data = json.loads(mtool_path.read_text(encoding="utf-8"))
+    assert mtool_data["Ngh♥!"] == "Ngh♥!"
+    assert mtool_data["Aldric: Mmph!"] == "Aldric: Mmph!"
+
+    out_data_dir = tmp_path / "out_data"
+    inject_project(parsed, resolved, output_data_dir=out_data_dir, translate_system=False)
+
+
+def test_sentence_split_cross_re_preserves_title_abbreviations() -> None:
+    """Honorific abbreviations (Mr., Mrs., Ms., Dr., Prof., St.) must not split sentences."""
+    from lokarpg.translators.free_google import _SENTENCE_SPLIT_CROSS_RE
+
+    assert _SENTENCE_SPLIT_CROSS_RE.split("Mr. Smith went home. Then he slept.") == [
+        "Mr. Smith went home.",
+        "Then he slept.",
+    ]
+    assert _SENTENCE_SPLIT_CROSS_RE.split("Mrs. Bright met Dr. Vance. Prof. Oak agreed.") == [
+        "Mrs. Bright met Dr. Vance.",
+        "Prof. Oak agreed.",
+    ]
+    assert _SENTENCE_SPLIT_CROSS_RE.split("Ms. Vale walked past St. Jude Hall. Quiet night.") == [
+        "Ms. Vale walked past St. Jude Hall.",
+        "Quiet night.",
+    ]
+    assert _SENTENCE_SPLIT_CROSS_RE.split("Ask Jr. or Sr. first. Then decide.") == [
+        "Ask Jr. or Sr. first.",
+        "Then decide.",
+    ]
+
+
+def test_tier2_rejects_partial_english_first_sentence_and_falls_back_to_tier3() -> None:
+    """When both Tier 1 and Tier 2 return <S1_EN> <S2_ID>, Tier 2 must fall through to Tier 3."""
+    calls: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        fmt = request.url.params.get("format", "text")
+        queries = parse_qs(request.content.decode("utf-8"))["q"]
+        outs: list[str] = []
+        for q in queries:
+            calls.append((fmt, q))
+            if fmt == "html":
+                outs.append(
+                    'Please inspect the north gate now. <x id="0"/> Penjaga sedang menunggu.'
+                )
+            elif q.startswith("Please inspect the north gate now.") and "ZXC" in q:
+                outs.append("Please inspect the north gate now. ZXC00 Penjaga sedang menunggu.")
+            elif q == "Please inspect the north gate now.":
+                outs.append("Tolong periksa gerbang utara sekarang.")
+            elif q == "The guard is waiting.":
+                outs.append("Penjaga sedang menunggu.")
+            else:
+                outs.append(q)
+        return httpx.Response(200, json=outs)
+
+    item = TranslationItem(
+        unit_id="t2_partial",
+        source_text=r"Please inspect the north gate now. \i[5] The guard is waiting.",
+        bucket="DIALOGUE",
+    )
+
+    async def run() -> BatchTranslationResult:
+        _, clock, sleep_fn = _instant_clock_and_sleep()
+        async with FreeGoogleTranslator(
+            transport=httpx.MockTransport(handler),
+            sleep_fn=sleep_fn,
+            clock=clock,
+        ) as translator:
+            return await translator.translate_batch([item])
+
+    res = asyncio.run(run())
+    result = res.results[0]
+    assert result.quarantined is False
+    assert result.qa_flags == ("fallback_per_segment",)
+    assert result.translated_text == (
+        r"Tolong periksa gerbang utara sekarang. \i[5] Penjaga sedang menunggu."
+    )
+    assert res.stats["fallback_tier3"] == 1
+
+
+def test_tier3_protects_honorifics_and_roman_numerals() -> None:
+    """Tier 3 per-segment fallback must protect honorific proper nouns and Roman numerals."""
+    import re
+
+    sent_to_mt: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        fmt = request.url.params.get("format", "text")
+        queries = parse_qs(request.content.decode("utf-8"))["q"]
+        outs: list[str] = []
+        for q in queries:
+            sent_to_mt.append((fmt, q))
+            if fmt == "html":
+                # Drop <x> placeholder to force Tier 2 fallback.
+                outs.append("Tanya Dokter dan lihat Pertolongan Pertama.")
+            elif "ZXC" in q:
+                # Drop ZXC token to force Tier 3 per-segment fallback.
+                outs.append("Tanya Dokter dan lihat Pertolongan Pertama.")
+            elif q == "Ask Doctor":
+                outs.append("Tanya Dokter")
+            elif q == "as Cure":
+                outs.append("karena Obat")
+            elif q == "restores HP.":
+                outs.append("memulihkan HP.")
+            else:
+                outs.append(q)
+        return httpx.Response(200, json=outs)
+
+    item = TranslationItem(
+        unit_id="t3_ent",
+        source_text=r"Ask Doctor Sage \w[10] as Cure I restores HP.",
+        bucket="DIALOGUE",
+    )
+
+    async def run() -> BatchTranslationResult:
+        _, clock, sleep_fn = _instant_clock_and_sleep()
+        async with FreeGoogleTranslator(
+            transport=httpx.MockTransport(handler),
+            sleep_fn=sleep_fn,
+            clock=clock,
+        ) as translator:
+            return await translator.translate_batch([item])
+
+    res = asyncio.run(run())
+    result = res.results[0]
+    assert result.quarantined is False
+    assert result.qa_flags == ("fallback_per_segment",)
+    assert result.translated_text == r"Tanya Dokter Sage \w[10] karena Obat I memulihkan HP."
+    tier3_texts = [q for fmt, q in sent_to_mt if fmt == "text" and "ZXC" not in q]
+    assert all("Sage" not in q for q in tier3_texts)
+    assert not any(re.search(r"\bI\b", q) for q in tier3_texts)
+
+
+def test_tier3_rejects_partial_english_first_sentence_and_quarantines() -> None:
+    """Tier 3 must also reject <S1_EN> <S2_ID> and quarantine rather than cache corrupt MT."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        queries = parse_qs(request.content.decode("utf-8"))["q"]
+        return httpx.Response(
+            200,
+            json=[
+                "Please inspect the north gate now. Penjaga sedang menunggu."
+                if "Please inspect the north gate now." in q
+                else q
+                for q in queries
+            ],
+        )
+
+    item = TranslationItem(
+        unit_id="t3_partial",
+        source_text="Please inspect the north gate now. The guard is waiting.",
+        bucket="DIALOGUE",
+    )
+
+    async def run() -> BatchTranslationResult:
+        _, clock, sleep_fn = _instant_clock_and_sleep()
+        async with FreeGoogleTranslator(
+            transport=httpx.MockTransport(handler),
+            sleep_fn=sleep_fn,
+            clock=clock,
+        ) as translator:
+            return await translator.translate_batch([item])
+
+    res = asyncio.run(run())
+    result = res.results[0]
+    assert result.quarantined is True
+    assert result.qa_flags == ("quarantined_fallback_en",)
+    assert any(iss.code == "partial_english_first_sentence" for iss in result.issues)

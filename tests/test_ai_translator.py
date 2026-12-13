@@ -2621,3 +2621,230 @@ def test_ws7_ai_prompts_register_consistency_letters_and_endearments() -> None:
     parsed = extract_project(inspect_project(FIXTURE_ROOT))
     prof_sys, _ = _build_profiler_prompts(parsed, [], {})
     assert "endearment" in prof_sys.lower() or "sweetheart" in prof_sys.lower()
+
+
+def test_translation_items_harvests_safe_npc_speakers_only(tmp_path: Path) -> None:
+    """Non-Actors single-word Title-Case speakers >=2x are protected; roles/common are not."""
+    from lokarpg.core.models import (
+        DatabaseTerms,
+        FontInfo,
+        LogicScanReport,
+        PluginFlags,
+        ProjectProfile,
+    )
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    profile = ProjectProfile(
+        project_root=tmp_path,
+        app_root=tmp_path,
+        data_dir=data_dir,
+        game_title="NPC Test",
+        plugins=PluginFlags(),
+        font=FontInfo(),
+        database=DatabaseTerms(
+            terms_by_table={"Actors": ("Aldric",)},
+            protected_terms=frozenset({"Aldric"}),
+        ),
+    )
+    units = (
+        # Proper NPC names appearing >= 2x as speakers (not in Actors.json).
+        TextUnit(
+            unit_id="u1",
+            file_name="Map001.json",
+            bucket="DIALOGUE",
+            source_text="Isaac: Hello.",
+            speaker="Isaac",
+            location="e1",
+        ),
+        TextUnit(
+            unit_id="u2",
+            file_name="Map001.json",
+            bucket="DIALOGUE",
+            source_text="Isaac: Wait.",
+            speaker="Isaac",
+            location="e2",
+        ),
+        TextUnit(
+            unit_id="u3",
+            file_name="Map001.json",
+            bucket="DIALOGUE",
+            source_text="Benjamin: Over here.",
+            speaker="Benjamin",
+            location="e3",
+        ),
+        TextUnit(
+            unit_id="u4",
+            file_name="Map001.json",
+            bucket="DIALOGUE",
+            source_text="Benjamin: Follow me.",
+            speaker="Benjamin",
+            location="e4",
+        ),
+        TextUnit(
+            unit_id="u5",
+            file_name="Map001.json",
+            bucket="DIALOGUE",
+            source_text="Elena: Good morning.",
+            speaker="Elena",
+            location="e5",
+        ),
+        TextUnit(
+            unit_id="u6",
+            file_name="Map001.json",
+            bucket="DIALOGUE",
+            source_text="Elena: Be careful.",
+            speaker="Elena",
+            location="e6",
+        ),
+        # Appears only once -> must NOT be harvested.
+        TextUnit(
+            unit_id="u7",
+            file_name="Map001.json",
+            bucket="DIALOGUE",
+            source_text="Garrick: Once.",
+            speaker="Garrick",
+            location="e7",
+        ),
+        # Role / common English words appearing >= 2x -> must NOT be harvested.
+        TextUnit(
+            unit_id="u8",
+            file_name="Map001.json",
+            bucket="DIALOGUE",
+            source_text="Guard: Halt.",
+            speaker="Guard",
+            location="e8",
+        ),
+        TextUnit(
+            unit_id="u9",
+            file_name="Map001.json",
+            bucket="DIALOGUE",
+            source_text="Guard: Move.",
+            speaker="Guard",
+            location="e9",
+        ),
+        TextUnit(
+            unit_id="u10",
+            file_name="Map001.json",
+            bucket="DIALOGUE",
+            source_text="Man: Hi.",
+            speaker="Man",
+            location="e10",
+        ),
+        TextUnit(
+            unit_id="u11",
+            file_name="Map001.json",
+            bucket="DIALOGUE",
+            source_text="Man: Bye.",
+            speaker="Man",
+            location="e11",
+        ),
+        TextUnit(
+            unit_id="u12",
+            file_name="Map001.json",
+            bucket="DIALOGUE",
+            source_text="Wait: Hold on.",
+            speaker="Wait",
+            location="e12",
+        ),
+        TextUnit(
+            unit_id="u13",
+            file_name="Map001.json",
+            bucket="DIALOGUE",
+            source_text="Wait: Ready.",
+            speaker="Wait",
+            location="e13",
+        ),
+        TextUnit(
+            unit_id="u14",
+            file_name="Map001.json",
+            bucket="DIALOGUE",
+            source_text="Rush: Hurry!",
+            speaker="Rush",
+            location="e14",
+        ),
+        TextUnit(
+            unit_id="u15",
+            file_name="Map001.json",
+            bucket="DIALOGUE",
+            source_text="Rush: Now!",
+            speaker="Rush",
+            location="e15",
+        ),
+        TextUnit(
+            unit_id="u16",
+            file_name="Map001.json",
+            bucket="DIALOGUE",
+            source_text="Till: Later.",
+            speaker="Till",
+            location="e16",
+        ),
+        TextUnit(
+            unit_id="u17",
+            file_name="Map001.json",
+            bucket="DIALOGUE",
+            source_text="Till: Fine.",
+            speaker="Till",
+            location="e17",
+        ),
+        TextUnit(
+            unit_id="u18",
+            file_name="Map001.json",
+            bucket="DIALOGUE",
+            source_text="Mole: Quiet.",
+            speaker="Mole",
+            location="e18",
+        ),
+        TextUnit(
+            unit_id="u19",
+            file_name="Map001.json",
+            bucket="DIALOGUE",
+            source_text="Mole: Listen.",
+            speaker="Mole",
+            location="e19",
+        ),
+        TextUnit(
+            unit_id="u20",
+            file_name="Map001.json",
+            bucket="DIALOGUE",
+            source_text="Innkeeper: Welcome.",
+            speaker="Innkeeper",
+            location="e20",
+        ),
+        TextUnit(
+            unit_id="u21",
+            file_name="Map001.json",
+            bucket="DIALOGUE",
+            source_text="Innkeeper: Rest well.",
+            speaker="Innkeeper",
+            location="e21",
+        ),
+        # Target sentences containing mentions in prose/location.
+        TextUnit(
+            unit_id="target_house",
+            file_name="Map001.json",
+            bucket="UI_MENU",
+            source_text="Isaac's House",
+            speaker="NARRATOR",
+            location="displayName",
+        ),
+        TextUnit(
+            unit_id="target_ask",
+            file_name="Map001.json",
+            bucket="DIALOGUE",
+            source_text=(
+                "Ask Benjamin and Elena, not Garrick or the Guard or Man or Innkeeper. "
+                "Wait and Rush till morning."
+            ),
+            speaker="NARRATOR",
+            location="e20",
+        ),
+    )
+    parsed = ParsedProject(profile=profile, logic_scan=LogicScanReport(), units=units)
+    items = translation_items_from_parsed(parsed)
+    by_id = {it.unit_id: it for it in items}
+
+    assert "Isaac" in by_id["target_house"].protected_terms
+    assert set(by_id["target_ask"].protected_terms) == {"Benjamin", "Elena"}
+    for forbidden in ("Garrick", "Guard", "Man", "Innkeeper", "Wait", "Rush", "Till", "Mole"):
+        assert forbidden not in by_id["target_ask"].protected_terms

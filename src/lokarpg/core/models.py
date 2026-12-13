@@ -136,6 +136,7 @@ EscapeTokenKind = Literal[
     "ESCAPE_CARET",
     "ESCAPE_YANFLY",
     "ESCAPE_PRINTF",
+    "ESCAPE_CHOICE_COND",
 ]
 
 
@@ -189,6 +190,7 @@ class TextUnit(BaseModel):
     unsupported_reason: str | None = None
     location: str
     choice_prefix: str = ""
+    choice_suffix: str = ""
     choice_index: int | None = None
     has_choices_after: bool = False
 
@@ -233,6 +235,7 @@ class ChoiceItem(BaseModel):
     index: int
     raw_text: str
     prefix: str = ""
+    suffix: str = ""
     visible_text: str
     branch_indices: tuple[int, ...] = ()
     unit_id: str | None = None
@@ -335,6 +338,7 @@ class NormalizationState(BaseModel):
     leading_spaces: str = ""
     trailing_spaces: str = ""
     leading_namebox: str = ""
+    leading_speaker_prefix: str = ""
     leading_ornaments: str = ""
     trailing_ornaments: str = ""
     trailing_caret: str = ""
@@ -352,6 +356,7 @@ class ShieldedPayload(BaseModel):
     skip_translation: bool = False
     normalization: NormalizationState
     inline_map: dict[str, str] = Field(default_factory=dict)
+    name_map: dict[str, str] = Field(default_factory=dict)
     pair_map: dict[str, tuple[str, str, bool, bool]] = Field(default_factory=dict)
     void_spacing: dict[str, tuple[bool, bool]] = Field(default_factory=dict)
     pair_outer_spacing: dict[str, tuple[bool, bool]] = Field(default_factory=dict)
@@ -797,6 +802,9 @@ QAFlagCode = Literal[
     "qa_end_punctuation_mismatch",
     "qa_emoji_parity",
     "qa_hapax_consonant_anomaly",
+    "qa_choice_condition_leak",
+    "qa_glued_entity",
+    "qa_lowercase_pronoun_boundary",
 ]
 
 
@@ -881,6 +889,20 @@ class CoverageReport(BaseModel):
 
 
 WebJobStatus = Literal["queued", "running", "paused", "completed", "cancelled", "failed"]
+WebJobPhase = Literal[
+    "",
+    "preparing",
+    "profiling",
+    "translating",
+    "finalizing",
+    "layout",
+    "qa",
+    "packaging",
+    "exporting",
+    "completed",
+    "cancelled",
+    "failed",
+]
 CredentialSource = Literal["session", "keyring", "env", "none"]
 
 
@@ -912,6 +934,7 @@ class WebScanSummary(BaseModel):
     choice_groups: int
     scroll_blocks: int
     display_names_count: int = 0
+    map_files_count: int = 0
     protected_logic_count: int = 0
     untouched_logic_total: int
     speaker_name_units: int = 0
@@ -949,6 +972,9 @@ class JobSnapshot(BaseModel):
     cache_hits: int = 0
     retries: int = 0
     current_file: str = ""
+    phase: WebJobPhase = ""
+    phase_detail: str = ""
+    progress_percent: int | None = None
     artifacts_ready: bool = False
     artifacts_dirty: bool = False
     error: str | None = None

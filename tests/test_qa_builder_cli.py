@@ -1197,3 +1197,553 @@ def test_export_review_xlsx_sanitizes_illegal_xml_control_chars(tmp_path: Path) 
         assert "\x0b" not in matched
     finally:
         wb.close()
+
+
+def test_qa_extract_prose_numbers_ignores_leetspeak_preserves_game_numbers() -> None:
+    from lokarpg.core.qa import _extract_prose_numbers
+
+    # Digits embedded strictly between letters (leetspeak) are ignored.
+    assert _extract_prose_numbers("The h3ro found a sw0rd and p1rate map.") == []
+    assert _extract_prose_numbers("A t3st word with c0de inside.") == []
+
+    # Standalone numbers and prefix/suffix alphanumeric game tokens MUST be preserved.
+    assert _extract_prose_numbers("Restore 50HP, pay 100G at Lv5 (x2) on v1.2.") == [
+        "50",
+        "100",
+        "5",
+        "2",
+        "1.2",
+    ]
+    assert _extract_prose_numbers("Deal 100 damage with 3.5 multiplier.") == ["100", "3.5"]
+
+    # End-to-end check_unit_qa: leetspeak in source translated cleanly -> no qa_lost_number.
+    u_leet = _make_unit("num_leet", "The h3ro forged a legendary sw0rd today!")
+    flags = {
+        i.code for i in check_unit_qa(u_leet, "Pahlawan itu menempa pedang legendaris hari ini!")
+    }
+    assert "qa_lost_number" not in flags
+
+    # Real game numbers like 50HP / 100G / Lv5 / x2 / v1.2 still trigger qa_lost_number if dropped.
+    u_real = _make_unit("num_real", "Gain 50HP and 100G at Lv5 with x2 bonus in v1.2!")
+    assert (
+        check_unit_qa(
+            u_real,
+            "Dapatkan 50HP dan 100G di Lv5 dengan bonus x2 pada v1.2!",
+        )
+        == []
+    )
+    dropped = {
+        i.code
+        for i in check_unit_qa(
+            u_real,
+            "Dapatkan banyak nyawa dan emas dengan bonus ganda di versi baru!",
+        )
+    }
+    assert "qa_lost_number" in dropped
+
+
+def test_qa_choice_condition_leak_detects_translated_and_altered_directives() -> None:
+    from lokarpg.core.qa import _check_choice_condition_leak
+
+    # Translated MPP_ChoiceEX leaks caught case-insensitively on raw translated_text.
+    u_choice = _make_unit("ch_1", "Open the vault if(s[12])", bucket="CHOICE")
+    for leaked in (
+        "Buka brankas jika(s[12])",
+        "Buka brankas JIKA(v[4] >= 10)",
+        "Buka brankas apabila(v[3] == 1)",
+        "Buka brankas apabila(s[7])",
+        "Buka brankas kalau(s[2])",
+        "Buka brankas kalau(v[9] > 0)",
+        "Buka brankas aktifkan(s[5])",
+        "Buka brankas jika($gameSwitches.value(1))",
+        "Buka brankas apabila($gameParty.gold() >= 50)",
+    ):
+        assert _check_choice_condition_leak(u_choice, leaked) is not None, leaked
+        flags = {i.code for i in check_unit_qa(u_choice, leaked)}
+        assert "qa_choice_condition_leak" in flags, leaked
+
+    # Missing or altered balanced if(...)/en(...) on CHOICE bucket is flagged.
+    u_en = _make_unit(
+        "ch_2",
+        "Unlock secret gate en($gameParty.hasItem($dataItems[3]))",
+        bucket="CHOICE",
+    )
+    assert (
+        check_unit_qa(
+            u_en,
+            "Buka gerbang rahasia en($gameParty.hasItem($dataItems[3]))",
+        )
+        == []
+    )
+    missing_flags = {i.code for i in check_unit_qa(u_en, "Buka gerbang rahasia")}
+    assert "qa_choice_condition_leak" in missing_flags
+
+    altered_flags = {
+        i.code
+        for i in check_unit_qa(
+            u_en,
+            "Buka gerbang rahasia en($gameParty.hasItem($dataItems[9]))",
+        )
+    }
+    assert "qa_choice_condition_leak" in altered_flags
+
+    # Preserved if(s[12]) on CHOICE bucket stays clean.
+    assert check_unit_qa(u_choice, "Buka brankas if(s[12])") == []
+
+    # Glued choice conditions and glued translated leaks are caught too.
+    u_glued_ch = _make_unit("ch_glued", "Staffif(s[483])", bucket="CHOICE")
+    assert check_unit_qa(u_glued_ch, "Stafif(s[483])") == []
+    glued_leak_flags = {i.code for i in check_unit_qa(u_glued_ch, "Stafjika(s[483])")}
+    assert "qa_choice_condition_leak" in glued_leak_flags
+    glued_drop_flags = {i.code for i in check_unit_qa(u_glued_ch, "Staf")}
+    assert "qa_choice_condition_leak" in glued_drop_flags
+    glued_mut_flags = {i.code for i in check_unit_qa(u_glued_ch, "Stafif(s[999])")}
+    assert "qa_choice_condition_leak" in glued_mut_flags
+    assert _check_choice_condition_leak(u_glued_ch, "Stafapabila(a[1])") is not None
+
+    # Natural prose without JS signals inside parens does not false-trigger.
+    u_natural = _make_unit("ch_nat", "Ask if(someone) is inside.", bucket="CHOICE")
+    assert _check_choice_condition_leak(u_natural, "Tanyakan apakah ada orang di dalam.") is None
+
+
+def test_qa_glued_entity_and_broken_camelcase_merges() -> None:
+    from lokarpg.core.qa import _find_glued_entities, _QAContext
+
+    profile = GameStyleProfile(
+        genre_and_tone="Fantasy RPG",
+        glossary={
+            "Metcalfe": GlossaryTerm(target="Metcalfe", mode="keep", confidence="high"),
+            "Aldric": GlossaryTerm(target="Aldric", mode="keep", confidence="high"),
+            "PlayStation": GlossaryTerm(target="PlayStation", mode="keep", confidence="high"),
+        },
+    )
+    qa_ctx = _QAContext(("Metcalfe", "Aldric", "PlayStation", "Sam"), profile)
+
+    # Glued non-clitic suffix on protected entities is flagged (with & without _QAContext).
+    assert _find_glued_entities(
+        "Metcalfe reached out his hand.",
+        "Metcalfetangan itu menggapai.",
+        ("Metcalfe",),
+        None,
+    ) == ["Metcalfetangan"]
+    assert _find_glued_entities(
+        "Aldric dropped his sword.",
+        "Aldricpedang itu terjatuh.",
+        (),
+        qa_ctx,
+    ) == ["Aldricpedang"]
+
+    u_glue = _make_unit("gl_1", "Aldric lifted his heavy sword quickly!")
+    glue_flags = {
+        i.code
+        for i in check_unit_qa(
+            u_glue,
+            "Aldricpedang yang berat itu diangkat cepat!",
+            style_profile=profile,
+            protected_terms=("Aldric",),
+        )
+    }
+    assert "qa_glued_entity" in glue_flags
+
+    # Valid Indonesian clitics (-ku/-mu/-nya/-lah/-kah/-pun) are NOT flagged.
+    for clitic_line in (
+        "Aldricku menunggu di gerbang.",
+        "Aldricmu sudah datang tadi.",
+        "Aldricnya pergi ke menara.",
+        "Aldriclah yang menemukan peta.",
+        "Aldrickah yang membuka pintu?",
+        "Aldricpun ikut tersenyum lebar.",
+    ):
+        assert _find_glued_entities("Aldric waited at the gate.", clitic_line, (), qa_ctx) == [], (
+            clitic_line
+        )
+
+    # Short 3-letter actor name "Sam" must NOT false-trigger on Indonesian words like "Sampai".
+    assert _find_glued_entities("See you soon, Sam!", "Sampai jumpa, Sam!", (), qa_ctx) == []
+
+    # Broken CamelCase merges not in source/protected are flagged; known brands in src/terms ok.
+    assert _find_glued_entities(
+        "The guard held Metcalfe's lantern.",
+        "Penjaga memegang lenteraMetcalfe itu.",
+        (),
+        qa_ctx,
+    ) == ["lenteraMetcalfe"]
+    assert (
+        _find_glued_entities(
+            "Build JavaScript demos for YouTube and McDonald.",
+            "Buat demo JavaScript untuk YouTube dan McDonald di PlayStation.",
+            (),
+            qa_ctx,
+        )
+        == []
+    )
+
+
+def test_qa_lowercase_pronoun_boundary_flags_sentence_and_speaker_allows_ellipsis() -> None:
+    from lokarpg.core.qa import _find_lowercase_pronoun_boundary
+
+    # Sentence-ending ., !, ? followed by lowercase aku/kamu -> flagged.
+    assert _find_lowercase_pronoun_boundary("Baiklah. aku akan berangkat.") == [". aku"]
+    assert _find_lowercase_pronoun_boundary("Tunggu! kamu mau ke mana?") == ["! kamu"]
+    assert _find_lowercase_pronoun_boundary("Benarkah? aku tidak yakin.") == ["? aku"]
+    assert _find_lowercase_pronoun_boundary("Aldric: aku sudah siap.") == ["Aldric: aku"]
+    assert _find_lowercase_pronoun_boundary("Sir Aldric: kamu jaga pintu.") == ["Sir Aldric: kamu"]
+
+    # Ellipsis (... or …), capitalized pronouns, commas, and non-speaker clauses are allowed.
+    assert _find_lowercase_pronoun_boundary("... aku masih ragu.") == []
+    assert _find_lowercase_pronoun_boundary("Tunggu... kamu jangan pergi.") == []
+    assert _find_lowercase_pronoun_boundary("Tunggu… aku ikut juga.") == []
+    assert _find_lowercase_pronoun_boundary("Baiklah. Aku siap. Kamu juga!") == []
+    assert _find_lowercase_pronoun_boundary("Aldric: Aku sudah siap.") == []
+    assert _find_lowercase_pronoun_boundary("Baiklah, aku akan ikut.") == []
+    assert _find_lowercase_pronoun_boundary("Satu hal yang pasti: aku tidak takut.") == []
+
+    # Integrated into check_unit_qa.
+    u_pron = _make_unit("pr_1", "Wait! You forgot your shield.")
+    flags = {i.code for i in check_unit_qa(u_pron, "Tunggu! kamu melupakan perisaimu.")}
+    assert "qa_lowercase_pronoun_boundary" in flags
+
+    u_ell = _make_unit("pr_2", "Wait... I am coming too.")
+    assert check_unit_qa(u_ell, "Tunggu... aku ikut juga.") == []
+
+
+def test_qa_nonverbal_interjections_exempted_in_unit_and_hapax_checks() -> None:
+    from lokarpg.core.qa import _is_nonverbal_interjection
+
+    # Pure non-verbal vocalizations without vowels are recognized.
+    for vocal in (
+        "Ngh♥!",
+        "Nngg♥!",
+        "Nnh...",
+        "Nrgh...",
+        "Hngh...",
+        "Mmph!",
+        "Ghhk!",
+        "Hmph!",
+        "Pfft...",
+        "Brrr!",
+        "Shhh!",
+        "Ngh... Nnh... Mmph!",
+    ):
+        assert _is_nonverbal_interjection(vocal) is True, vocal
+
+    # Real words with 'y', acronyms, titles, and gibberish consonant typos are NOT interjections.
+    for non_vocal in (
+        "Why?",
+        "Cry!",
+        "Try",
+        "Shy...",
+        "By",
+        "My",
+        "HP",
+        "SP",
+        "MP",
+        "TP",
+        "No",
+        "Mr",
+        "Dr",
+        "NPC",
+        "xtprw",
+        "zqwpk",
+        "50HP",
+        "...",
+    ):
+        assert _is_nonverbal_interjection(non_vocal) is False, non_vocal
+
+    # Exempt in check_unit_qa: no false qa_untranslated_exact / qa_still_english / qa_length_ratio.
+    u_multi_nv = _make_unit("nv_1", "Ngh... Nnh... Mmph!")
+    assert check_unit_qa(u_multi_nv, "Ngh... Nnh... Mmph!") == []
+
+    # Inline speaker prefix before nonverbal vocalizations is also exempted.
+    u_sp_nv = _make_unit("nv_sp", "Aldric: Ngh... Nnh... Mmph!")
+    assert check_unit_qa(u_sp_nv, "Aldric: Ngh... Nnh... Mmph!") == []
+
+    u_stretch = _make_unit("nv_2", "Ngh!")
+    assert check_unit_qa(u_stretch, "Nngghhhhhhhh!") == []
+
+    # Emoji/punctuation parity still applies to nonverbal interjections.
+    u_heart = _make_unit("nv_3", "Ngh♥!")
+    assert check_unit_qa(u_heart, "Ngh♥!") == []
+    lost_heart = {i.code for i in check_unit_qa(u_heart, "Ngh!")}
+    assert "qa_emoji_parity" in lost_heart
+
+    # Exempt in audit_hapax_legomena while real gibberish typos remain flagged.
+    units = [
+        _make_unit("nv_h1", "Nngg♥!"),
+        _make_unit("nv_h2", "Nrgh... step back!"),
+        _make_unit("nv_h3", "Hngh... it is heavy."),
+        _make_unit("nv_h4", "Mmph! Let go!"),
+        _make_unit("nv_typo", "Inspect the ancient rune."),
+    ]
+    trans = {
+        "nv_h1": "Nngg♥!",
+        "nv_h2": "Nrgh... mundur sekarang!",
+        "nv_h3": "Hngh... ini terlalu berat.",
+        "nv_h4": "Mmph! Lepaskan tanganku!",
+        "nv_typo": "Periksa simbol kuno xtprw itu.",
+    }
+    hapax_ids = {iss.unit_id for iss in audit_hapax_legomena(units, trans)}
+    assert "nv_h1" not in hapax_ids
+    assert "nv_h2" not in hapax_ids
+    assert "nv_h3" not in hapax_ids
+    assert "nv_h4" not in hapax_ids
+    assert "nv_typo" in hapax_ids
+
+
+def test_qa_deity_nya_whitelist_exempt_and_sp_loanword() -> None:
+    # Whitelisted deity -Nya stems stay clean while non-whitelisted or lowercase -nya still flag.
+    u_deity = _make_unit("deity_ok", "May His will and blessing guide your path.")
+    assert check_unit_qa(u_deity, "Semoga kehendak-Nya dan berkat-Nya membimbing langkahmu.") == []
+
+    u_bad_nya = _make_unit("deity_bad", "She longed for his warm embrace tonight.")
+    bad_nya_flags = {
+        i.code for i in check_unit_qa(u_bad_nya, "Dia merindukan pelukan-Nya malam ini.")
+    }
+    assert "qa_forbidden_format" in bad_nya_flags
+
+    u_vibes = _make_unit("deity_vibes", "The tavern atmosphere feels quite cozy.")
+    vibes_flags = {i.code for i in check_unit_qa(u_vibes, "Suasana dan vibes-nya terasa hangat.")}
+    assert "qa_forbidden_format" in vibes_flags
+
+    # Whitelisted deity -Nya alongside a real hyphen loanword must still flag the loanword.
+    u_mixed = _make_unit("deity_mix", "By His will, upgrade your combat skill now.")
+    mixed_flags = {
+        i.code
+        for i in check_unit_qa(u_mixed, "Dengan kehendak-Nya, tingkatkan skill-nya sekarang.")
+    }
+    assert "qa_forbidden_format" in mixed_flags
+
+    # SP is treated as a standard RPG stat loanword alongside HP/MP/TP.
+    u_sp = _make_unit("sp_loan", "Restore 20 SP and 30 HP now.")
+    assert check_unit_qa(u_sp, "Pulihkan 20 SP dan 30 HP sekarang.") == []
+
+
+def test_qa_empty_speaker_stripping_and_sentence_level_still_english() -> None:
+    """QA strips speaker prefix on DIALOGUE, catches empty body, and detects partial-EN."""
+    # 1. Empty body after speaker prefix or punctuation-only output.
+    u_logan = _make_unit("q_emp1", "Logan: Wait a minute.", speaker="Logan")
+    flags_logan = {i.code for i in check_unit_qa(u_logan, "Logan: ...")}
+    assert "qa_empty_translation" in flags_logan
+
+    u_carter = _make_unit("q_emp2", "Legislator Carter: Hello there.", speaker="Legislator Carter")
+    flags_carter = {i.code for i in check_unit_qa(u_carter, "Legislator Carter: ")}
+    assert "qa_empty_translation" in flags_carter
+
+    u_dots = _make_unit("q_emp3", "Wait a minute.")
+    assert "qa_empty_translation" in {i.code for i in check_unit_qa(u_dots, "...")}
+
+    # Source with no alphabetic body after speaker prefix should not false-trigger.
+    u_src_dots = _make_unit("q_emp4", "Logan: ...", speaker="Logan")
+    assert check_unit_qa(u_src_dots, "Logan: ...") == []
+
+    # 2. Suffixed inline speaker prefix stripped before english/overlap/ratio checks.
+    for uid, src, dst in (
+        ("sp_a", "Guard A: I am going now.", "Guard A: Aku pergi sekarang."),
+        (
+            "sp_b",
+            "Bathing Customer A: The water feels great.",
+            "Bathing Customer A: Airnya terasa hangat.",
+        ),
+        ("sp_c", "Customer 1: I want a room.", "Customer 1: Aku ingin pesan kamar."),
+    ):
+        u_sp = _make_unit(uid, src, speaker="NARRATOR")
+        assert check_unit_qa(u_sp, dst) == [], (uid, check_unit_qa(u_sp, dst))
+
+    # 3. Multi-sentence partial-EN detection (identical sentence OR Lingua EN >= 0.85 + stop).
+    u_partial_ident = _make_unit(
+        "part_ident",
+        "First sentence stays in English here. Second sentence translates fine.",
+    )
+    ident_flags = {
+        i.code
+        for i in check_unit_qa(
+            u_partial_ident,
+            "First sentence stays in English here. Kalimat kedua sudah diterjemahkan.",
+            force_no_lingua=True,
+        )
+    }
+    assert "qa_still_english" in ident_flags
+
+    u_partial_lingua = _make_unit(
+        "part_lingua",
+        "Leave the chamber immediately. We should head back to town now.",
+    )
+    lingua_flags = {
+        i.code
+        for i in check_unit_qa(
+            u_partial_lingua,
+            "You must leave this room right away. Kita harus segera kembali ke kota sekarang.",
+        )
+    }
+    assert "qa_still_english" in lingua_flags
+
+    # Mixed EN/ID clause where en_stops > id_stops even if Lingua top_lang is ID.
+    u_mix_stop = _make_unit(
+        "mix_stop",
+        "Please bring the lantern with you now. Let us hurry.",
+    )
+    mix_flags = {
+        i.code
+        for i in check_unit_qa(
+            u_mix_stop,
+            "You should bring the lantern with you from there, ayo cepat.",
+        )
+    }
+    assert "qa_still_english" in mix_flags
+
+    # 4. Zero false positives for pure Indonesian using 1-2 RPG loanwords.
+    u_loan = _make_unit("loan_ok", "Use this skill to defeat the boss at level 5.")
+    assert check_unit_qa(u_loan, "Gunakan Skill ini untuk mengalahkan Boss di Level 5.") == []
+
+
+def test_mpp_choice_ex_excel_roundtrip_and_double_directive_rejection(tmp_path: Path) -> None:
+    """End-to-end XLSX round-trip for prefix, spaced suffix, and glued MPP_ChoiceEX choices."""
+    from lokarpg.core.builder import resolve_cached_translations
+
+    game_dir = tmp_path / "mpp_game"
+    data_dir = game_dir / "www" / "data"
+    js_dir = game_dir / "www" / "js"
+    data_dir.mkdir(parents=True)
+    js_dir.mkdir(parents=True)
+    (js_dir / "plugins.js").write_text(
+        json.dumps(
+            [{"name": "MPP_ChoiceEX", "status": True, "description": "", "parameters": {}}]
+        ).join(["var $plugins = ", ";\n"]),
+        encoding="utf-8",
+    )
+    write_mv_json(
+        data_dir / "System.json",
+        {
+            "gameTitle": "MPP Roundtrip",
+            "locale": "en_US",
+            "currencyUnit": "G",
+            "switches": ["", "FlagA", "FlagB"],
+            "variables": ["", "VarA", "VarB", "VarC"],
+            "terms": {
+                "basic": ["Level", "Lv", "HP", "HP"],
+                "params": ["Max HP"],
+                "commands": ["Fight"],
+                "messages": {},
+            },
+        },
+    )
+    write_mv_json(data_dir / "Actors.json", [None, {"id": 1, "name": "Aldric"}])
+    write_mv_json(data_dir / "MapInfos.json", [None, {"id": 1, "name": "Map001"}])
+
+    raw_choices = [
+        r"\i[84]Speak with Museum Staffif(s[483])",
+        "Enter en(s[1])",
+        "if(s[1])Check Vault if(s[2])en(v[3]>0)",
+    ]
+    orig_cmd_list = [
+        {"code": 102, "indent": 0, "parameters": [raw_choices, 1, 0, 2, 0]},
+        {"code": 402, "indent": 0, "parameters": [0, raw_choices[0]]},
+        {"code": 0, "indent": 1, "parameters": []},
+        {"code": 402, "indent": 0, "parameters": [1, raw_choices[1]]},
+        {"code": 0, "indent": 1, "parameters": []},
+        {"code": 402, "indent": 0, "parameters": [2, raw_choices[2]]},
+        {"code": 0, "indent": 1, "parameters": []},
+        {"code": 404, "indent": 0, "parameters": []},
+        {"code": 0, "indent": 0, "parameters": []},
+    ]
+    write_mv_json(
+        data_dir / "Map001.json",
+        {
+            "displayName": "",
+            "events": [None, {"id": 1, "name": "Ev", "pages": [{"list": orig_cmd_list}]}],
+        },
+    )
+
+    parsed = extract_project(inspect_project(game_dir))
+    assert parsed.profile.plugins.mpp_choice_ex is True
+    choice_units = [u for u in parsed.units if u.bucket == "CHOICE"]
+    assert [(u.choice_prefix, u.source_text, u.choice_suffix) for u in choice_units] == [
+        ("", r"\i[84]Speak with Museum Staff", "if(s[483])"),
+        ("", "Enter", " en(s[1])"),
+        ("if(s[1])", "Check Vault", " if(s[2])en(v[3]>0)"),
+    ]
+
+    db_path = tmp_path / "mpp_cache.db"
+    initial_drafts = {
+        choice_units[0].unit_id: r"\i[84]Bicara dengan Staf Museum",
+        choice_units[1].unit_id: "Masuk",
+        choice_units[2].unit_id: "Periksa Brankas",
+    }
+
+    # 1. Export review.xlsx, verify accidental double if(...) is rejected by import_review_xlsx.
+    bad_xlsx = tmp_path / "bad_review.xlsx"
+    export_review_xlsx(parsed, initial_drafts, bad_xlsx)
+    wb = openpyxl.load_workbook(bad_xlsx)
+    try:
+        ws = wb.active
+        assert ws is not None
+        headers = [cell.value for cell in ws[1]]
+        uid_col = headers.index("unit_id") + 1
+        dst_col = headers.index("translation_id") + 1
+        for row_idx in range(2, ws.max_row + 1):
+            uid = ws.cell(row=row_idx, column=uid_col).value
+            if uid == choice_units[0].unit_id:
+                ws.cell(
+                    row=row_idx,
+                    column=dst_col,
+                    value=r"\i[84]Bicara dengan Staf Museumif(s[483])",
+                )
+            elif uid == choice_units[1].unit_id:
+                ws.cell(row=row_idx, column=dst_col, value="Masuk en(s[1])")
+            elif uid == choice_units[2].unit_id:
+                ws.cell(row=row_idx, column=dst_col, value="if(s[1])Periksa Brankas")
+        wb.save(bad_xlsx)
+    finally:
+        wb.close()
+
+    with TranslationCache(db_path) as cache:
+        rejected_imported = import_review_xlsx(bad_xlsx, cache, parsed=parsed)
+    assert rejected_imported == 0
+
+    # 2. Valid human edits in review.xlsx -> import -> resolve -> inject + patch ZIP.
+    good_xlsx = tmp_path / "good_review.xlsx"
+    export_review_xlsx(parsed, {}, good_xlsx)
+    edited_map = {
+        choice_units[0].unit_id: r"\i[84]Bicara dengan Staf Museum (Sunting)",
+        choice_units[1].unit_id: "Masuk Sekarang",
+        choice_units[2].unit_id: "Cek Brankas",
+    }
+    wb = openpyxl.load_workbook(good_xlsx)
+    try:
+        ws = wb.active
+        assert ws is not None
+        headers = [cell.value for cell in ws[1]]
+        uid_col = headers.index("unit_id") + 1
+        dst_col = headers.index("translation_id") + 1
+        for row_idx in range(2, ws.max_row + 1):
+            uid = ws.cell(row=row_idx, column=uid_col).value
+            if uid in edited_map:
+                ws.cell(row=row_idx, column=dst_col, value=edited_map[str(uid)])
+        wb.save(good_xlsx)
+    finally:
+        wb.close()
+
+    with TranslationCache(db_path) as cache:
+        assert import_review_xlsx(good_xlsx, cache, parsed=parsed) == 3
+        resolved, quarantined = resolve_cached_translations(parsed, cache)
+    assert quarantined == []
+    assert resolved == edited_map
+
+    zip_path = tmp_path / "patch-id.zip"
+    _, manifest = build_patch_zip(parsed, resolved, zip_path, translate_system=False)
+    assert any(rec["file_name"] == "Map001.json" for rec in manifest["files"])
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        patched_map = json.loads(zf.read("www/data/Map001.json").decode("utf-8"))
+
+    patched_list = patched_map["events"][1]["pages"][0]["list"]
+    expected_final = [
+        r"\i[84]Bicara dengan Staf Museum (Sunting)if(s[483])",
+        "Masuk Sekarang en(s[1])",
+        "if(s[1])Cek Brankas if(s[2])en(v[3]>0)",
+    ]
+    assert patched_list[0]["parameters"][0] == expected_final
+    assert patched_list[1]["parameters"][1] == expected_final[0]
+    assert patched_list[3]["parameters"][1] == expected_final[1]
+    assert patched_list[5]["parameters"][1] == expected_final[2]
+    assert verify_structure_invariant(orig_cmd_list, patched_list).valid is True

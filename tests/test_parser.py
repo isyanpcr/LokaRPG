@@ -22,6 +22,7 @@ from lokarpg.engines.rm_json.logic_scanner import scan_project_logic
 from lokarpg.engines.rm_json.parser import (
     extract_project,
     inject_project,
+    parse_mpp_choice_affixes,
     parse_mpp_choice_prefix,
     translate_system_json,
 )
@@ -1069,3 +1070,193 @@ def test_multiline_slice_expansion_shrinking_partial_protection_and_output_dir(
     ]
     assert out_cmds[11]["parameters"] == ["Satu baris ringkas."]
     assert (out_dir / "System.json").is_file()
+
+
+def test_mpp_choice_trailing_glued_and_chained_affixes_roundtrip(tmp_path: Path) -> None:
+    assert parse_mpp_choice_affixes("Staffif(s[483])") == ("", "Staff", "if(s[483])", True)
+    assert parse_mpp_choice_affixes("Enter en(s[1])") == ("", "Enter", " en(s[1])", True)
+    assert parse_mpp_choice_affixes("Enter if(s[1]) en(v[2]>=3)") == (
+        "",
+        "Enter",
+        " if(s[1]) en(v[2]>=3)",
+        True,
+    )
+    assert parse_mpp_choice_affixes("if(s[1])Open Vault en(s[2])") == (
+        "if(s[1])",
+        "Open Vault",
+        " en(s[2])",
+        True,
+    )
+    assert parse_mpp_choice_affixes("Staffif(s[483]") == ("", "Staffif(s[483]", "", False)
+    assert parse_mpp_choice_affixes("open(s)") == ("", "open(s)", "", True)
+    assert parse_mpp_choice_affixes("green(s)") == ("", "green(s)", "", True)
+    assert parse_mpp_choice_affixes("motif(s)") == ("", "motif(s)", "", True)
+
+    # Backward-compatible parse_mpp_choice_prefix wrapper preserves leading-only behavior.
+    assert parse_mpp_choice_prefix("if(s[1])Enter en(s[2])") == (
+        "if(s[1])",
+        "Enter en(s[2])",
+        True,
+    )
+
+    root = _make_minimal_project(
+        tmp_path,
+        plugins=[{"name": "MPP_ChoiceEX", "status": True, "description": "", "parameters": {}}],
+    )
+    data_dir = root / "www" / "data"
+    raw_choices = [
+        "Staffif(s[483])",
+        "Enter en(s[1])",
+        "if(s[1])Check Vault if(s[2])en(v[3]>0)",
+        "Staffif(s[483]",
+    ]
+    _write_json(
+        data_dir / "Map001.json",
+        {
+            "displayName": "",
+            "events": [
+                None,
+                {
+                    "id": 1,
+                    "name": "TrailingChoiceDirectives",
+                    "pages": [
+                        {
+                            "list": [
+                                {"code": 102, "indent": 0, "parameters": [raw_choices, 1, 0, 2, 0]},
+                                {"code": 402, "indent": 0, "parameters": [0, raw_choices[0]]},
+                                {"code": 0, "indent": 1, "parameters": []},
+                                {"code": 402, "indent": 0, "parameters": [1, raw_choices[1]]},
+                                {"code": 0, "indent": 1, "parameters": []},
+                                {"code": 402, "indent": 0, "parameters": [2, raw_choices[2]]},
+                                {"code": 0, "indent": 1, "parameters": []},
+                                {"code": 402, "indent": 0, "parameters": [3, raw_choices[3]]},
+                                {"code": 0, "indent": 1, "parameters": []},
+                                {"code": 404, "indent": 0, "parameters": []},
+                                {"code": 0, "indent": 0, "parameters": []},
+                            ]
+                        }
+                    ],
+                },
+            ],
+        },
+    )
+
+    parsed = extract_project(inspect_project(root))
+    choice_units = [u for u in parsed.units if u.bucket == "CHOICE"]
+    assert [
+        (u.choice_prefix, u.source_text, u.choice_suffix, u.unsupported, u.unsupported_reason)
+        for u in choice_units
+    ] == [
+        ("", "Staff", "if(s[483])", False, None),
+        ("", "Enter", " en(s[1])", False, None),
+        ("if(s[1])", "Check Vault", " if(s[2])en(v[3]>0)", False, None),
+        ("", "Staffif(s[483]", "", True, "unbalanced_mpp_choice_condition"),
+    ]
+    assert [it.suffix for it in parsed.choice_groups[0].items] == [
+        "if(s[483])",
+        " en(s[1])",
+        " if(s[2])en(v[3]>0)",
+        "",
+    ]
+
+    translations = {
+        choice_units[0].unit_id: "Tongkat",
+        choice_units[1].unit_id: "Masuk",
+        choice_units[2].unit_id: "Periksa Brankas",
+        choice_units[3].unit_id: "MUST_SKIP",
+    }
+    inject_project(parsed, translations, translate_system=False)
+
+    cmds = read_mv_json(data_dir / "Map001.json")["events"][1]["pages"][0]["list"]
+    expected = [
+        "Tongkatif(s[483])",
+        "Masuk en(s[1])",
+        "if(s[1])Periksa Brankas if(s[2])en(v[3]>0)",
+        "Staffif(s[483]",
+    ]
+    assert cmds[0]["parameters"][0] == expected
+    assert cmds[1]["parameters"] == [0, expected[0]]
+    assert cmds[3]["parameters"] == [1, expected[1]]
+    assert cmds[5]["parameters"] == [2, expected[2]]
+    assert cmds[7]["parameters"] == [3, expected[3]]
+
+
+def test_mpp_trailing_choice_marked_unsupported_when_plugin_disabled(tmp_path: Path) -> None:
+    root = _make_minimal_project(tmp_path, plugins=[])
+    data_dir = root / "www" / "data"
+    _write_json(
+        data_dir / "Map001.json",
+        {
+            "displayName": "",
+            "events": [
+                None,
+                {
+                    "id": 1,
+                    "name": "NoMPPTrailing",
+                    "pages": [
+                        {
+                            "list": [
+                                {
+                                    "code": 102,
+                                    "indent": 0,
+                                    "parameters": [["Staffif(s[483])", "Enter en(s[1])"], 1],
+                                },
+                                {"code": 402, "indent": 0, "parameters": [0, "Staffif(s[483])"]},
+                                {"code": 402, "indent": 0, "parameters": [1, "Enter en(s[1])"]},
+                                {"code": 404, "indent": 0, "parameters": []},
+                                {"code": 0, "indent": 0, "parameters": []},
+                            ]
+                        }
+                    ],
+                },
+            ],
+        },
+    )
+
+    parsed = extract_project(inspect_project(root))
+    choice_units = [u for u in parsed.units if u.bucket == "CHOICE"]
+    assert all(u.unsupported is True for u in choice_units)
+    assert all(
+        u.unsupported_reason == "choice_condition_without_mpp_choice_ex" for u in choice_units
+    )
+
+
+def test_resolve_speaker_inline_mv_speaker_fallback(tmp_path: Path) -> None:
+    root = _make_minimal_project(tmp_path)
+    data_dir = root / "www" / "data"
+    _write_json(
+        data_dir / "Map001.json",
+        {
+            "displayName": "",
+            "events": [
+                None,
+                {
+                    "id": 1,
+                    "name": "InlineSpeakers",
+                    "pages": [
+                        {
+                            "list": [
+                                {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2]},
+                                {"code": 401, "indent": 0, "parameters": ["Elder Rowan: Welcome."]},
+                                {"code": 101, "indent": 0, "parameters": ["People1", 2, 0, 2]},
+                                {
+                                    "code": 401,
+                                    "indent": 0,
+                                    "parameters": [r"\c[1]Guard:\c[0] Halt!"],
+                                },
+                                {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2]},
+                                {"code": 401, "indent": 0, "parameters": [r"\n[1]: Ready!"]},
+                                {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2]},
+                                {"code": 401, "indent": 0, "parameters": ["Note: Press Z."]},
+                                {"code": 0, "indent": 0, "parameters": []},
+                            ]
+                        }
+                    ],
+                },
+            ],
+        },
+    )
+
+    parsed = extract_project(inspect_project(root))
+    dlg_units = [u for u in parsed.units if u.bucket == "DIALOGUE"]
+    assert [u.speaker for u in dlg_units] == ["Elder Rowan", "Guard", "Aldric", "NARRATOR"]

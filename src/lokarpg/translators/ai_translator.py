@@ -41,6 +41,7 @@ from lokarpg.core.qa import check_unit_qa
 from lokarpg.core.shield import (
     STAT_ACRONYMS,
     collect_actor_shield_terms,
+    collect_safe_speaker_names,
     collect_shield_terms,
     is_common_english_term,
     make_dedup_key,
@@ -258,6 +259,10 @@ def translation_items_from_parsed(
     db = database or parsed.profile.database
     all_terms = collect_shield_terms(db)
     actor_terms = collect_actor_shield_terms(db)
+    npc_speaker_terms = collect_safe_speaker_names(
+        parsed.units,
+        exclude_terms=(*all_terms, *actor_terms),
+    )
     term_patterns: list[tuple[str, re.Pattern[str]]] = []
     for term in all_terms:
         left = r"(?<!\w)" if term[0].isalnum() or term[0] == "_" else ""
@@ -265,7 +270,7 @@ def translation_items_from_parsed(
         term_patterns.append((term, re.compile(f"{left}{re.escape(term)}{right}", re.IGNORECASE)))
 
     actor_patterns: list[tuple[str, re.Pattern[str], re.Pattern[str]]] = []
-    for term in actor_terms:
+    for term in (*actor_terms, *npc_speaker_terms):
         left = r"(?<!\w)" if term[0].isalnum() or term[0] == "_" else ""
         right = r"(?!\w)" if term[-1].isalnum() or term[-1] == "_" else ""
         actor_patterns.append(

@@ -9,7 +9,8 @@ import json
 import random
 import re
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from itertools import pairwise
 from pathlib import Path
 from typing import Any, Literal, Self
 from urllib.parse import urlencode
@@ -21,6 +22,7 @@ from lokarpg.core.cache import TranslationCache, build_cache_key, hash_source_te
 from lokarpg.core.models import (
     BatchTranslationResult,
     CacheEntry,
+    EscapeToken,
     NormalizationState,
     ShieldedPayload,
     TranslatedItemResult,
@@ -32,6 +34,7 @@ from lokarpg.core.shield import (
     STAT_ACRONYMS,
     make_dedup_key,
     normalize_for_translation,
+    protect_inline_entities,
     restore_normalization,
     shield_text,
     split_text_with_terms,
@@ -54,6 +57,302 @@ GTX_URL = "https://translate.googleapis.com/translate_a/single"
 _RATE_LIMIT_STATUSES = frozenset({302, 403, 429, 503})
 _BISECT_STATUSES = frozenset({400, 414})
 _WORD_RE = re.compile(r"[A-Za-z]")
+_ALNUM_RE = re.compile(r"[A-Za-z0-9]")
+_ALPHA_WORD_RE = re.compile(r"[A-Za-z]+")
+_WHITESPACE_RE = re.compile(r"\s+")
+_SENTENCE_SPLIT_CROSS_RE = re.compile(
+    r"(?<=[.!?…])"
+    r"(?<!\bMr\.)(?<!\bMs\.)(?<!\bDr\.)(?<!\bJr\.)"
+    r"(?<!\bSr\.)(?<!\bSt\.)(?<!\bMrs\.)(?<!\bProf\.)\s+",
+    re.IGNORECASE,
+)
+_LEADING_BRACKET_TAG_RE = re.compile(r"^(?:\[[^\]]+\]\s*)+")
+_VOWEL_OR_Y_RE = re.compile(r"[aeiouyAEIOUY]")
+_VOCALIZATION_CONSONANTS: frozenset[str] = frozenset("bcfgkhmnprstz")
+_SHORT_2_VOCALIZATIONS: frozenset[str] = frozenset({"hm", "hn", "nn", "sh", "zz"})
+_EXACT_SHORT_VOCALIZATIONS: frozenset[str] = frozenset(
+    {"tsk", "tch", "ngh", "rgh", "ghk", "mgh", "hgh", "ngk", "mnh", "hnh"}
+)
+_NONVERBAL_ACRONYM_BLOCKLIST: frozenset[str] = STAT_ACRONYMS | frozenset(
+    {
+        "AI",
+        "AM",
+        "BGM",
+        "BGS",
+        "BHP",
+        "BLDG",
+        "BLVD",
+        "BRB",
+        "BTW",
+        "CD",
+        "CF",
+        "CG",
+        "CH",
+        "CHP",
+        "CHR",
+        "CM",
+        "CMD",
+        "CMDR",
+        "CMYK",
+        "CO",
+        "CPL",
+        "CPT",
+        "CPU",
+        "CRT",
+        "CSS",
+        "CSV",
+        "CTRL",
+        "CWM",
+        "DEPT",
+        "DLC",
+        "DM",
+        "DMG",
+        "DPS",
+        "DR",
+        "DVD",
+        "EXP",
+        "FAQ",
+        "FHD",
+        "FPS",
+        "FT",
+        "FYI",
+        "GHZ",
+        "GOVT",
+        "GPS",
+        "GPU",
+        "GTG",
+        "HD",
+        "HDD",
+        "HR",
+        "HTML",
+        "HTTP",
+        "HTTPS",
+        "ID",
+        "IMO",
+        "INC",
+        "JPG",
+        "JR",
+        "JSON",
+        "KG",
+        "KHZ",
+        "KM",
+        "KPH",
+        "LB",
+        "LBS",
+        "LCD",
+        "LED",
+        "LN",
+        "LT",
+        "LTD",
+        "LV",
+        "LVL",
+        "MGMT",
+        "MHZ",
+        "MM",
+        "MPH",
+        "MR",
+        "MRS",
+        "MS",
+        "MSG",
+        "MT",
+        "MV",
+        "MVP",
+        "MZ",
+        "NO",
+        "NPC",
+        "NTH",
+        "NVM",
+        "OK",
+        "PC",
+        "PDF",
+        "PG",
+        "PHP",
+        "PKG",
+        "PL",
+        "PLS",
+        "PLZ",
+        "PM",
+        "PNG",
+        "PP",
+        "PR",
+        "PT",
+        "PTS",
+        "PVE",
+        "PVP",
+        "PVT",
+        "RD",
+        "RGB",
+        "RNG",
+        "RPG",
+        "SD",
+        "SFX",
+        "SGT",
+        "SHFT",
+        "SMH",
+        "SMS",
+        "SNS",
+        "SPD",
+        "SQ",
+        "SQL",
+        "SR",
+        "SSD",
+        "SSH",
+        "ST",
+        "STR",
+        "TBC",
+        "TBD",
+        "TBH",
+        "THX",
+        "TV",
+        "TXT",
+        "UHD",
+        "UI",
+        "URL",
+        "USB",
+        "VIP",
+        "VR",
+        "VS",
+        "WTF",
+        "XML",
+        "XP",
+        "XV",
+        "XX",
+        "XXX",
+        "YD",
+    }
+)
+_KNOWN_UPPER_ONOMATOPOEIA_RE = re.compile(
+    r"^(?:"
+    r"N+G+H+"
+    r"|N+G{2,}H*"
+    r"|N+N+H+"
+    r"|N+N+G+H*"
+    r"|N+R+G+H+"
+    r"|H+N+G+H*"
+    r"|M{2,}P*H+"
+    r"|M{3,}P*H*"
+    r"|M+G+H+"
+    r"|H+M{2,}P*H*"
+    r"|H+M+P+H+"
+    r"|G+R{2,}"
+    r"|B+R{2,}"
+    r"|S+H{2,}"
+    r"|Z{3,}"
+    r"|P+F{2,}T*"
+    r"|P+F+T+"
+    r"|P+S{2,}T*"
+    r"|T+S+K+"
+    r"|T+C+H+"
+    r"|K+H{2,}"
+    r"|G+H{2,}"
+    r")$"
+)
+
+
+def _all_dummy_names_preserved(raw_mt: str, name_map: Mapping[str, str]) -> bool:
+    """Return True when every masked dummy name still appears at a word boundary in MT."""
+    if not name_map:
+        return True
+    return all(
+        re.search(rf"\b{re.escape(dummy)}\b", raw_mt, re.IGNORECASE) is not None
+        for dummy in name_map
+    )
+
+
+def _is_nonverbal_token(tok: str) -> bool:
+    """Return True if a single alphabetic token matches a vowel-less vocalization structure."""
+    if len(tok) < 2 or _VOWEL_OR_Y_RE.search(tok) is not None:
+        return False
+    upper = tok.upper()
+    if upper in _NONVERBAL_ACRONYM_BLOCKLIST:
+        return False
+    lower = tok.lower()
+    if len(lower) == 2:
+        return lower in _SHORT_2_VOCALIZATIONS and not tok.isupper()
+    if tok.isupper() and _KNOWN_UPPER_ONOMATOPOEIA_RE.fullmatch(tok) is None:
+        return False
+    if not set(lower).issubset(_VOCALIZATION_CONSONANTS):
+        return False
+    if lower in _EXACT_SHORT_VOCALIZATIONS:
+        return True
+    distinct = len(set(lower))
+    has_repeat = any(a == b for a, b in pairwise(lower))
+    if has_repeat and distinct <= 3:
+        return True
+    return "h" in lower and distinct <= 4
+
+
+def _is_nonverbal_onomatopoeia(text: str) -> bool:
+    """Return True if text (minus MV escapes) is solely vowel-less non-verbal vocalizations."""
+    plain = "".join(tok.raw for tok in tokenize_mv_escapes(text) if tok.kind == "TEXT")
+    if any(ch.isdigit() or (ch.isalpha() and not ch.isascii()) for ch in plain):
+        return False
+    words = _ALPHA_WORD_RE.findall(plain)
+    return bool(words) and all(_is_nonverbal_token(tok) for tok in words)
+
+
+def _plain_text_of(text: str) -> str:
+    return "".join(tok.raw for tok in tokenize_mv_escapes(text) if tok.kind == "TEXT")
+
+
+def _has_alnum_translation_body(
+    raw_mt: str | None,
+    unshielded_body: str | None,
+    state: NormalizationState,
+) -> bool:
+    """Return False when alphabetic source yielded an empty or punctuation-only MT body."""
+    if state.skip_translation:
+        return True
+    if not _WORD_RE.search(_plain_text_of(state.normalized_body)):
+        return True
+    if raw_mt is None or _ALNUM_RE.search(raw_mt) is None:
+        return False
+    if unshielded_body is None:
+        return False
+    return _ALNUM_RE.search(_plain_text_of(unshielded_body)) is not None
+
+
+def _strip_protected_terms_from_sentence(
+    sentence: str,
+    protected_terms: Sequence[str],
+    *,
+    ignore_case: bool,
+) -> str:
+    out = _LEADING_BRACKET_TAG_RE.sub("", sentence).strip()
+    flags = re.IGNORECASE if ignore_case else 0
+    for term in sorted({t.strip() for t in protected_terms if t.strip()}, key=len, reverse=True):
+        left = r"(?<!\w)" if term[0].isalnum() or term[0] == "_" else ""
+        right = r"(?!\w)" if term[-1].isalnum() or term[-1] == "_" else ""
+        out = re.sub(f"{left}{re.escape(term)}{right}", " ", out, flags=flags)
+    return out
+
+
+def _has_partial_english_first_sentence(
+    state: NormalizationState,
+    candidate_body: str,
+    protected_terms: Sequence[str],
+) -> bool:
+    """Detect cross-sentence partial MT where Sentence 1 stays identically English."""
+    if (
+        state.skip_translation
+        or len(state.normalized_body) < 25
+        or _is_nonverbal_onomatopoeia(state.normalized_body)
+    ):
+        return False
+    src_plain = _WHITESPACE_RE.sub(" ", _plain_text_of(state.normalized_body)).strip()
+    dst_plain = _WHITESPACE_RE.sub(" ", _plain_text_of(candidate_body)).strip()
+    src_sents = [s.strip() for s in _SENTENCE_SPLIT_CROSS_RE.split(src_plain) if s.strip()]
+    dst_sents = [s.strip() for s in _SENTENCE_SPLIT_CROSS_RE.split(dst_plain) if s.strip()]
+    if len(src_sents) < 2 or len(dst_sents) < 2:
+        return False
+    if src_sents[0] != dst_sents[0]:
+        return False
+    s1_probe = _strip_protected_terms_from_sentence(
+        src_sents[0],
+        protected_terms,
+        ignore_case=state.was_all_caps,
+    )
+    return len(_ALPHA_WORD_RE.findall(s1_probe)) >= 4
 
 
 class _NeedsBisectionError(Exception):
@@ -61,7 +360,7 @@ class _NeedsBisectionError(Exception):
 
 
 class ShortPhraseDict:
-    """Exact-match static EN->ID lookup table respecting context buckets."""
+    """Static EN->ID lookup table respecting context buckets with CI fallback."""
 
     def __init__(self, path: Path | None = None) -> None:
         dict_path = path or DEFAULT_SHORT_PHRASES_PATH
@@ -73,13 +372,29 @@ class ShortPhraseDict:
             for b, entries in data.get("by_bucket", {}).items()
         }
         self._shared: dict[str, str] = {str(k): str(v) for k, v in data.get("shared", {}).items()}
+        self._by_bucket_ci: dict[str, dict[str, str]] = {}
+        for bucket_name, entries in self._by_bucket.items():
+            ci_map: dict[str, str] = {}
+            for key, val in entries.items():
+                ci_map.setdefault(key.lower(), val)
+            self._by_bucket_ci[bucket_name] = ci_map
+        self._shared_ci: dict[str, str] = {}
+        for key, val in self._shared.items():
+            self._shared_ci.setdefault(key.lower(), val)
 
     def lookup(self, normalized_body: str, bucket: UnitBucket) -> str | None:
-        """Return static Indonesian phrase only on exact full-string match."""
+        """Return static Indonesian phrase on exact match, falling back to case-insensitive."""
         bucket_hit = self._by_bucket.get(bucket, {}).get(normalized_body)
         if bucket_hit is not None:
             return bucket_hit
-        return self._shared.get(normalized_body)
+        lower_body = normalized_body.lower()
+        bucket_ci_hit = self._by_bucket_ci.get(bucket, {}).get(lower_body)
+        if bucket_ci_hit is not None:
+            return bucket_ci_hit
+        shared_hit = self._shared.get(normalized_body)
+        if shared_hit is not None:
+            return shared_hit
+        return self._shared_ci.get(lower_body)
 
 
 def _chunk_by_char_budget(
@@ -465,11 +780,12 @@ class FreeGoogleTranslator:
             sorted_terms,
             ignore_case=state.was_all_caps,
         )
+        expanded = protect_inline_entities(expanded, case_insensitive=state.was_all_caps)
         text_indices = [
             idx
             for idx, (is_term, payload) in enumerate(expanded)
             if not is_term
-            and isinstance(payload, type(tokens[0]))
+            and isinstance(payload, EscapeToken)
             and payload.kind == "TEXT"
             and _WORD_RE.search(payload.raw)
         ]
@@ -488,8 +804,17 @@ class FreeGoogleTranslator:
             seg_spaces.append((lead, trail))
 
         translated_segs = await self._translate_texts(seg_inputs, fmt="text", stats=stats)
-        if any(seg is None for seg in translated_segs):
-            return None, ()
+        if any(
+            seg is None or (_WORD_RE.search(seg_in) and _ALNUM_RE.search(seg) is None)
+            for seg_in, seg in zip(seg_inputs, translated_segs)
+        ):
+            return None, (
+                ValidationIssue(
+                    layer=1,
+                    code="empty_translation_body",
+                    message="Per-segment MT returned empty or non-alphanumeric output",
+                ),
+            )
 
         seg_lookup = {
             tok_idx: f"{seg_spaces[pos][0]}{translated_segs[pos]}{seg_spaces[pos][1]}"
@@ -505,8 +830,21 @@ class FreeGoogleTranslator:
             else:
                 reassembled_parts.append(payload.raw)  # type: ignore[union-attr]
 
-        restored = restore_normalization("".join(reassembled_parts), state)
-        final_text = self._finalize_candidate(item, restored)
+        reassembled_body = "".join(reassembled_parts)
+        if _has_partial_english_first_sentence(state, reassembled_body, item.protected_terms):
+            return None, (
+                ValidationIssue(
+                    layer=1,
+                    code="partial_english_first_sentence",
+                    message="Tier 3 MT left first English sentence untranslated",
+                ),
+            )
+
+        final_text = restore_normalization(
+            reassembled_body,
+            state,
+            postedit_fn=lambda body: self._finalize_candidate(item, body),
+        )
         validation = validate_translation(item.source_text, final_text, bucket=item.bucket)
         if not validation.valid:
             return None, validation.issues
@@ -536,12 +874,13 @@ class FreeGoogleTranslator:
         }
         results_by_unit: dict[str, TranslatedItemResult] = {}
         short_phrase_items: list[TranslationItem] = []
+        nonverbal_items: list[TranslationItem] = []
         dedup_groups: dict[tuple[str, str, str, tuple[str, ...]], list[TranslationItem]] = {}
         states_by_unit: dict[str, NormalizationState] = {}
 
         non_noise: list[tuple[TranslationItem, NormalizationState, str]] = []
         for item in items:
-            state = normalize_for_translation(item.source_text)
+            state = normalize_for_translation(item.source_text, bucket=item.bucket)
             states_by_unit[item.unit_id] = state
             if state.skip_translation:
                 results_by_unit[item.unit_id] = TranslatedItemResult(
@@ -565,6 +904,22 @@ class FreeGoogleTranslator:
                         hash_source_text(item.source_text),
                         item.bucket,
                     )
+                if cached is not None and cached.origin == "draft_mt":
+                    cached_val = validate_translation(
+                        item.source_text,
+                        cached.translated_text,
+                        bucket=item.bucket,
+                    )
+                    cached_body = normalize_for_translation(
+                        cached.translated_text,
+                        bucket=item.bucket,
+                    ).normalized_body
+                    if not cached_val.valid or _has_partial_english_first_sentence(
+                        state,
+                        cached_body,
+                        item.protected_terms,
+                    ):
+                        cached = None
                 if cached is not None:
                     stats["cache_hits"] += 1
                     results_by_unit[item.unit_id] = TranslatedItemResult(
@@ -579,8 +934,11 @@ class FreeGoogleTranslator:
 
             static_hit = self.short_phrases.lookup(state.normalized_body, item.bucket)
             if static_hit is not None:
-                restored = restore_normalization(static_hit, state)
-                final_static = self._finalize_candidate(item, restored)
+                final_static = restore_normalization(
+                    static_hit,
+                    state,
+                    postedit_fn=lambda body, cur=item: self._finalize_candidate(cur, body),
+                )
                 stats["short_phrase_hits"] += 1
                 short_phrase_items.append(item)
                 results_by_unit[item.unit_id] = TranslatedItemResult(
@@ -589,6 +947,17 @@ class FreeGoogleTranslator:
                     translated_text=final_static,
                     origin="draft_mt",
                     qa_flags=("short_phrase_dict",),
+                )
+                continue
+
+            if _is_nonverbal_onomatopoeia(state.normalized_body):
+                nonverbal_items.append(item)
+                results_by_unit[item.unit_id] = TranslatedItemResult(
+                    unit_id=item.unit_id,
+                    source_text=item.source_text,
+                    translated_text=item.source_text,
+                    origin="draft_mt",
+                    qa_flags=("nonverbal_onomatopoeia",),
                 )
                 continue
 
@@ -624,31 +993,56 @@ class FreeGoogleTranslator:
         dedup_keys = list(dedup_groups.keys())
 
         for d_key, payload, raw_mt in zip(dedup_keys, tier1_payloads, tier1_raw):
-            unshielded_body = (
-                unshield_text(raw_mt, payload, restore_norm=False) if raw_mt is not None else None
-            )
+            if raw_mt is not None and _all_dummy_names_preserved(raw_mt, payload.name_map):
+                unshielded_body = unshield_text(raw_mt, payload, restore_norm=False)
+            else:
+                unshielded_body = None
             for member in dedup_groups[d_key]:
+                member_state = states_by_unit[member.unit_id]
                 last_issues: tuple[ValidationIssue, ...] = ()
                 if unshielded_body is not None:
-                    restored = restore_normalization(
-                        unshielded_body,
-                        states_by_unit[member.unit_id],
-                    )
-                    candidate = self._finalize_candidate(member, restored)
-                    validation = validate_translation(
-                        member.source_text,
-                        candidate,
-                        bucket=member.bucket,
-                    )
-                    if validation.valid:
-                        results_by_unit[member.unit_id] = TranslatedItemResult(
-                            unit_id=member.unit_id,
-                            source_text=member.source_text,
-                            translated_text=candidate,
-                            origin="draft_mt",
+                    if not _has_alnum_translation_body(raw_mt, unshielded_body, member_state):
+                        last_issues = (
+                            ValidationIssue(
+                                layer=1,
+                                code="empty_translation_body",
+                                message="Tier 1 MT returned empty or non-alphanumeric body",
+                            ),
                         )
-                        continue
-                    last_issues = validation.issues
+                    elif _has_partial_english_first_sentence(
+                        member_state,
+                        unshielded_body,
+                        member.protected_terms,
+                    ):
+                        last_issues = (
+                            ValidationIssue(
+                                layer=1,
+                                code="partial_english_first_sentence",
+                                message="Tier 1 MT left first English sentence untranslated",
+                            ),
+                        )
+                    else:
+                        candidate = restore_normalization(
+                            unshielded_body,
+                            member_state,
+                            postedit_fn=lambda body, cur=member: self._finalize_candidate(
+                                cur, body
+                            ),
+                        )
+                        validation = validate_translation(
+                            member.source_text,
+                            candidate,
+                            bucket=member.bucket,
+                        )
+                        if validation.valid:
+                            results_by_unit[member.unit_id] = TranslatedItemResult(
+                                unit_id=member.unit_id,
+                                source_text=member.source_text,
+                                translated_text=candidate,
+                                origin="draft_mt",
+                            )
+                            continue
+                        last_issues = validation.issues
 
                 if self.circuit_breaker.state != "open":
                     member_state = states_by_unit[member.unit_id]
@@ -679,29 +1073,55 @@ class FreeGoogleTranslator:
             )
             for (member, plain_payload, prev_issues), raw_mt in zip(tier2_pending, tier2_raw):
                 last_issues = prev_issues
-                if raw_mt is not None:
+                if raw_mt is not None and _all_dummy_names_preserved(
+                    raw_mt, plain_payload.name_map
+                ):
                     unshielded_body = unshield_text(raw_mt, plain_payload, restore_norm=False)
-                    restored = restore_normalization(
-                        unshielded_body,
-                        states_by_unit[member.unit_id],
-                    )
-                    candidate = self._finalize_candidate(member, restored)
-                    validation = validate_translation(
-                        member.source_text,
-                        candidate,
-                        bucket=member.bucket,
-                    )
-                    if validation.valid:
-                        stats["fallback_tier2"] += 1
-                        results_by_unit[member.unit_id] = TranslatedItemResult(
-                            unit_id=member.unit_id,
-                            source_text=member.source_text,
-                            translated_text=candidate,
-                            origin="draft_mt",
-                            qa_flags=("fallback_free_plain",),
+                    member_state = states_by_unit[member.unit_id]
+                    if not _has_alnum_translation_body(raw_mt, unshielded_body, member_state):
+                        last_issues = (
+                            ValidationIssue(
+                                layer=1,
+                                code="empty_translation_body",
+                                message="Tier 2 MT returned empty or non-alphanumeric body",
+                            ),
                         )
-                        continue
-                    last_issues = validation.issues
+                    elif _has_partial_english_first_sentence(
+                        member_state,
+                        unshielded_body,
+                        member.protected_terms,
+                    ):
+                        last_issues = (
+                            ValidationIssue(
+                                layer=1,
+                                code="partial_english_first_sentence",
+                                message="Tier 2 MT left first English sentence untranslated",
+                            ),
+                        )
+                    else:
+                        candidate = restore_normalization(
+                            unshielded_body,
+                            member_state,
+                            postedit_fn=lambda body, cur=member: self._finalize_candidate(
+                                cur, body
+                            ),
+                        )
+                        validation = validate_translation(
+                            member.source_text,
+                            candidate,
+                            bucket=member.bucket,
+                        )
+                        if validation.valid:
+                            stats["fallback_tier2"] += 1
+                            results_by_unit[member.unit_id] = TranslatedItemResult(
+                                unit_id=member.unit_id,
+                                source_text=member.source_text,
+                                translated_text=candidate,
+                                origin="draft_mt",
+                                qa_flags=("fallback_free_plain",),
+                            )
+                            continue
+                        last_issues = validation.issues
 
                 tier3_res: TranslatedItemResult | None = None
                 if self.circuit_breaker.state != "open":
@@ -726,7 +1146,7 @@ class FreeGoogleTranslator:
                     )
 
         new_cache_entries: list[CacheEntry] = []
-        for sp_item in short_phrase_items:
+        for sp_item in (*short_phrase_items, *nonverbal_items):
             if self.cache is not None:
                 sp_res = results_by_unit[sp_item.unit_id]
                 new_cache_entries.append(

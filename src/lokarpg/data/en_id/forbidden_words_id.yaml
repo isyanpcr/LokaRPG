@@ -160,6 +160,12 @@ replacements:
     replacement: "diprank"
     preserve_initial_case: true
 
+mt_leetspeak_stems:
+  - pattern: "v4gina"
+    replacement: "vagina"
+  - pattern: "p3nis"
+    replacement: "penis"
+
 decade_fix: true
 
 qa_forbidden_words:
@@ -188,6 +194,8 @@ qa_forbidden_words:
   - '\bpranala\b'
   - '\btetikus\b'
   - '\bpapan\s+(?:ketik|tombol)\b'
+  - '\bp3nis(?:nya|ku|mu)?\b'
+  - '\bv4gina(?:nya|ku|mu|l)?\b'
 
 qa_forbidden_formats:
   plain:
@@ -198,7 +206,7 @@ qa_forbidden_formats:
     - name: hyphen_prefixed_loanword
       regex: '\b(?:di|nge|ku|me|ke)-[A-Za-z]{2,}\b'
     - name: hyphen_suffixed_loanword
-      regex: '\b[A-Za-z]{2,}-(?:nya|ku|mu)\b'
+      regex: '\b[A-Za-z]{2,}-(?:[Nn]ya|ku|mu)\b'
     - name: hyphen_an_loanword
       regex: '\b(?:chat|dm|sms)-an\b'
     - name: hyphen_make_up

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -15,11 +16,67 @@ from lokarpg.core.models import (
     ValidationIssue,
     ValidationResult,
 )
-from lokarpg.core.shield import tokenize_mv_escapes
+from lokarpg.core.shield import (
+    _LEADING_NAMEBOX_RE,
+    _LEADING_ORNAMENTS_RE,
+    _TRAILING_ORNAMENTS_RE,
+    match_choice_directive_at,
+    normalize_for_translation,
+    strip_inline_speaker_for_check,
+    tokenize_mv_escapes,
+)
+
+_VAL_ALPHA_RE = re.compile(r"[A-Za-z]")
+_VAL_ALNUM_RE = re.compile(r"[A-Za-z0-9]")
+
+
+def _extract_unwrapped_body_plain(
+    text: str,
+    *,
+    bucket: UnitBucket,
+    expected_speaker_prefix: str = "",
+) -> str:
+    work = text.strip()
+    namebox_match = _LEADING_NAMEBOX_RE.match(work)
+    if namebox_match is not None:
+        work = work[len(namebox_match.group(0)) :]
+    if bucket == "DIALOGUE":
+        _, work = strip_inline_speaker_for_check(work, expected_prefix=expected_speaker_prefix)
+    tokens = tokenize_mv_escapes(work)
+    if tokens and tokens[-1].kind == "ESCAPE_CARET":
+        work = work[: -len(tokens[-1].raw)].rstrip()
+    lead_orn = _LEADING_ORNAMENTS_RE.match(work)
+    if lead_orn is not None:
+        work = work[len(lead_orn.group(1)) :]
+    trail_orn = _TRAILING_ORNAMENTS_RE.search(work)
+    if trail_orn is not None:
+        work = work[: trail_orn.start()]
+    return "".join(t.raw for t in tokenize_mv_escapes(work) if t.kind == "TEXT")
 
 
 def _is_layer1_token(tok: EscapeToken) -> bool:
-    return tok.kind in ("ESCAPE_PRINTF", "ESCAPE_CORE", "ESCAPE_NESTED")
+    return tok.kind in (
+        "ESCAPE_PRINTF",
+        "ESCAPE_CORE",
+        "ESCAPE_NESTED",
+        "ESCAPE_CHOICE_COND",
+    )
+
+
+def _extract_choice_directives(text: str) -> Counter[str]:
+    counts: Counter[str] = Counter()
+    pos = 0
+    length = len(text)
+    while pos < length:
+        if text.startswith(("if(", "en("), pos):
+            hit = match_choice_directive_at(text, pos)
+            if hit is not None:
+                raw, end_pos = hit
+                counts[raw] += 1
+                pos = end_pos
+                continue
+        pos += 1
+    return counts
 
 
 def _is_layer2_token(tok: EscapeToken) -> bool:
@@ -62,6 +119,21 @@ def validate_translation(
                 message=f"Semantic token mismatch: expected {dict(src_l1)}, got {dict(dst_l1)}",
             )
         )
+
+    if bucket == "CHOICE":
+        src_conds = _extract_choice_directives(source_text)
+        dst_conds = _extract_choice_directives(translated_text)
+        if src_conds != dst_conds:
+            issues.append(
+                ValidationIssue(
+                    layer=1,
+                    code="choice_condition_mismatch",
+                    message=(
+                        f"Choice condition directive mismatch: expected {dict(src_conds)}, "
+                        f"got {dict(dst_conds)}"
+                    ),
+                )
+            )
 
     # Layer 2: source-matched color, size, and Yanfly style multiset without requiring balance.
     src_l2 = Counter(t.code_key for t in src_tokens if _is_layer2_token(t))
@@ -134,6 +206,26 @@ def validate_translation(
                 message=r"Paired '\>...\<' markers became unbalanced or inverted",
             )
         )
+
+    src_state = normalize_for_translation(source_text, bucket=bucket)
+    if not src_state.skip_translation:
+        src_body_plain = "".join(
+            t.raw for t in tokenize_mv_escapes(src_state.normalized_body) if t.kind == "TEXT"
+        )
+        if _VAL_ALPHA_RE.search(src_body_plain):
+            dst_body_plain = _extract_unwrapped_body_plain(
+                translated_text,
+                bucket=bucket,
+                expected_speaker_prefix=src_state.leading_speaker_prefix,
+            )
+            if not _VAL_ALNUM_RE.search(dst_body_plain):
+                issues.append(
+                    ValidationIssue(
+                        layer=1,
+                        code="empty_translation_body",
+                        message="Translated body is empty or lacks alphanumeric characters",
+                    )
+                )
 
     return ValidationResult(valid=not issues, issues=tuple(issues))
 

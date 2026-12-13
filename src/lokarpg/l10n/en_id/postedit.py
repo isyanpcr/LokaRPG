@@ -13,28 +13,68 @@ import yaml
 
 from lokarpg._paths import EN_ID_DATA_DIR
 from lokarpg.core.models import EscapeToken, UnitBucket
-from lokarpg.core.shield import STAT_ACRONYMS, split_text_with_terms, tokenize_mv_escapes
+from lokarpg.core.shield import (
+    STAT_ACRONYMS,
+    extract_inline_speaker_prefix,
+    split_text_with_terms,
+    tokenize_mv_escapes,
+)
 
 DEFAULT_POSTEDIT_RULES_PATH = EN_ID_DATA_DIR / "postedit_rules_id.yaml"
 DEFAULT_FORBIDDEN_WORDS_PATH = EN_ID_DATA_DIR / "forbidden_words_id.yaml"
 _DECADE_FIX_RE = re.compile(r"(?:tahun[ \t]+)?\b(\d{2})-an\b", re.IGNORECASE)
 
 RegisterKind = Literal["santai", "netral", "formal"]
+_LEADING_NAMEBOX_PREFIX_RE = re.compile(r"^\\(?:nd[cr]?|nt[cr]?|n[cr]?)<[^>]+>", re.IGNORECASE)
 _LEADING_NAMEBOX_RE = re.compile(r"^\\(?:nd[cr]?|nt[cr]?|n[cr]?)<[^>]+>$", re.IGNORECASE)
 _SPACE_BEFORE_PUNCT_RE = re.compile(r"[ \t]+([?!,;]|:(?![)D(\[/PpOo*]|3(?![0-9])))")
 _SPACE_BEFORE_ELLIPSIS_RE = re.compile(r"[ \t]+(\.{3}|…)")
 _ELLIPSIS_BEFORE_WORD_RE = re.compile(r"(\.{3}|…)(?=[A-Za-z0-9])")
 _SPACE_BEFORE_PERIOD_RE = re.compile(r"[ \t]+(\.)(?!\.)")
 _MULTI_SPACE_RE = re.compile(r" {2,}")
-_SENTENCE_END_RE = re.compile(r"[.!?…][\"')\]”’]*$")
-_LEADING_OPENERS_RE = re.compile(r'^[ \t"\'(\[“‘]*$')
-_AFTER_SENTENCE_END_RE = re.compile(r'(?:[.!?…]["\')\]]*[ \t]+|\n[ \t]*)["\'(\[]*$')
+_SENTENCE_END_RE = re.compile(r"(?:[.!?…][\"')\]”’»]*|:(?![)D(\[/PpOo*]|3(?![0-9]))[\"'\]”’»]*)$")
+_LEADING_OPENERS_RE = re.compile(r'^[ \t"\'(\[“‘—–\-~♪«]*$')
+_AFTER_SENTENCE_END_RE = re.compile(
+    r'(?:[.!?…]["\')\]»]*|:(?![)D(\[/PpOo*]|3(?![0-9]))["\'\]»]*|\n)'
+    r'["\'(\[—–\-~♪« \t]*$'
+)
 _CURVED_QUOTE_TRANS = str.maketrans({"“": '"', "”": '"', "‘": "'", "’": "'"})
 _LOWERCASE_PRONOUN_RE = re.compile(r"(?<!\w)(?:aku|kamu)(?!\w)")
+_STUTTER_PRONOUN_RE = re.compile(r"(?<!\w)([A-Za-z])-(saya|anda)(?!\w)", re.IGNORECASE)
+_STUTTER_PRONOUN_BUCKETS: frozenset[str] = frozenset({"DIALOGUE", "CHOICE", "SCROLL"})
+_SRC_TAG_RIGHT_RE = re.compile(r",\s*right\?", re.IGNORECASE)
+_SRC_LEFT_RIGHT_RE = re.compile(r"\bleft\s*,\s*right\?", re.IGNORECASE)
+_ID_TAG_KANAN_RE = re.compile(r",\s*kanan\?", re.IGNORECASE)
+_SOURCE_TAG_KANAN_BUCKETS: frozenset[str] = frozenset({"DIALOGUE", "CHOICE"})
+DEFAULT_DEITY_NYA_WHITELIST: frozenset[str] = frozenset(
+    {
+        "kehendak",
+        "berkat",
+        "rahmat",
+        "kuasa",
+        "firman",
+        "ajaran",
+        "kasih",
+        "ciptaan",
+        "hadirat",
+        "murka",
+        "ampunan",
+        "perlindungan",
+        "petunjuk",
+        "nama",
+    }
+)
+_MISUSED_DEITY_NYA_RE = re.compile(r"\b([A-Za-z]{2,})-Nya\b")
+_DOUBLE_NYA_SAFE_STEMS: tuple[str, ...] = ("tanya", "nanya", "hanya", "punya", "nyonya")
+_DOUBLE_NYA_RE = re.compile(r"\b([A-Za-z]+?)(nya)nya\b", re.IGNORECASE)
 _ACRONYM_RE = re.compile(r"\b(?:" + "|".join(sorted(STAT_ACRONYMS, key=len, reverse=True)) + r")\b")
 _PRINTING_ESCAPE_KINDS: frozenset[str] = frozenset(
     {"ESCAPE_CORE", "ESCAPE_NESTED", "ESCAPE_PRINTF", "ESCAPE_LITERAL"}
 )
+_ICON_ESCAPE_PREFIX_RE = re.compile(r"^\\(?:i|ii|iw|ia|is|it)\[", re.IGNORECASE)
+_PROSE_OPENERS_STRIP = " \t\"'([{“‘—–-~♪«." + "…"
+_URL_START_RE = re.compile(r"^(?:https?://|www\.)", re.IGNORECASE)
+_QUANTITY_PREFIX_RE = re.compile(r"^x\d+\b", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -44,6 +84,12 @@ class _CompiledRule:
     preserve_initial_case: bool
     sentence_start_case: bool = False
     buckets: frozenset[str] | None = None
+
+
+@dataclass(frozen=True)
+class _LeetspeakStemRule:
+    regex: re.Pattern[str]
+    replacement: str
 
 
 @dataclass(frozen=True)
@@ -81,6 +127,40 @@ def _compile_rule(entry: dict[str, Any]) -> _CompiledRule:
         sentence_start_case=sentence_start_case,
         buckets=buckets,
     )
+
+
+def _compile_leetspeak_stem(entry: dict[str, Any]) -> _LeetspeakStemRule:
+    pattern = str(entry["pattern"])
+    replacement = str(entry["replacement"])
+    regex = re.compile(
+        rf"(?<!\w)({re.escape(pattern)})(?:-?(nya|ku|mu)|(l))?(?!\w)",
+        re.IGNORECASE,
+    )
+    return _LeetspeakStemRule(regex=regex, replacement=replacement)
+
+
+def _apply_leetspeak_stems(
+    text: str,
+    rules: Sequence[_LeetspeakStemRule],
+) -> str:
+    out = text
+    for rule in rules:
+        rep = rule.replacement
+
+        def repl(match: re.Match[str], base: str = rep) -> str:
+            full = match.group(0)
+            stem = match.group(1)
+            suffix = match.group(2) or match.group(3) or ""
+            if full.isupper():
+                return f"{base}{suffix}".upper()
+            if stem.isupper():
+                return f"{base.upper()}{suffix.lower()}"
+            if stem and stem[0].isupper():
+                return f"{base[0].upper()}{base[1:]}{suffix.lower()}"
+            return f"{base.lower()}{suffix.lower()}"
+
+        out = rule.regex.sub(repl, out)
+    return out
 
 
 def _is_match_at_sentence_start(span: str, start: int, span_starts_sentence: bool) -> bool:
@@ -169,6 +249,73 @@ def _apply_possessive_clitics(text: str, clitics: _PossessiveClitics) -> str:
     return _sub(clitics.second_person_re, "mu", out)
 
 
+def _apply_stutter_pronouns(
+    text: str,
+    *,
+    span_starts_sentence: bool,
+    source_all_caps: bool | None,
+) -> str:
+    def repl(match: re.Match[str]) -> str:
+        matched = match.group(0)
+        pronoun = match.group(2).lower()
+        target = "a-aku" if pronoun == "saya" else "k-kamu"
+        if _keep_upper_sentence_pronoun(
+            text,
+            match.start(),
+            match.end(),
+            matched,
+            source_all_caps,
+        ):
+            return target.upper()
+        if _is_match_at_sentence_start(text, match.start(), span_starts_sentence):
+            return target[0].upper() + target[1:]
+        return target
+
+    return _STUTTER_PRONOUN_RE.sub(repl, text)
+
+
+def _fix_source_tag_kanan(
+    text: str,
+    *,
+    register: RegisterKind,
+    source_all_caps: bool | None,
+) -> str:
+    rep = ", bukan?" if register == "formal" else ", kan?"
+
+    def repl(match: re.Match[str]) -> str:
+        if _keep_upper_sentence_pronoun(
+            text,
+            match.start(),
+            match.end(),
+            match.group(0),
+            source_all_caps,
+        ):
+            return rep.upper()
+        return rep
+
+    return _ID_TAG_KANAN_RE.sub(repl, text)
+
+
+def _fix_misused_deity_nya(text: str, whitelist: frozenset[str]) -> str:
+    def repl(match: re.Match[str]) -> str:
+        stem = match.group(1)
+        if stem.lower() in whitelist:
+            return match.group(0)
+        return f"{stem}nya"
+
+    return _MISUSED_DEITY_NYA_RE.sub(repl, text)
+
+
+def _fix_double_nya(text: str) -> str:
+    def repl(match: re.Match[str]) -> str:
+        base = f"{match.group(1)}{match.group(2)}"
+        if base.lower().endswith(_DOUBLE_NYA_SAFE_STEMS):
+            return match.group(0)
+        return base
+
+    return _DOUBLE_NYA_RE.sub(repl, text)
+
+
 def _apply_compiled_rules(
     text: str,
     rules: Sequence[_CompiledRule],
@@ -249,6 +396,56 @@ def _capitalize_leading_word(text: str) -> str:
     return text
 
 
+def _strip_leading_prose_openers(text: str) -> tuple[int, str]:
+    stripped = text.lstrip(_PROSE_OPENERS_STRIP)
+    return len(text) - len(stripped), stripped
+
+
+def _is_non_capitalizable_prose_start(rem: str) -> bool:
+    return bool(_URL_START_RE.match(rem) or _QUANTITY_PREFIX_RE.match(rem))
+
+
+def _source_body_starts_upper(source_text: str | None, *, bucket: UnitBucket) -> bool:
+    if not source_text:
+        return False
+    work = source_text.lstrip(" \t")
+    namebox_match = _LEADING_NAMEBOX_PREFIX_RE.match(work)
+    if namebox_match is not None:
+        work = work[len(namebox_match.group(0)) :]
+    if bucket == "DIALOGUE":
+        sp_prefix, _ = extract_inline_speaker_prefix(work)
+        if sp_prefix:
+            work = work[len(sp_prefix) :]
+    for tok in tokenize_mv_escapes(work):
+        if tok.kind != "TEXT":
+            if (
+                (tok.kind == "ESCAPE_YANFLY" and _LEADING_NAMEBOX_RE.match(tok.raw))
+                or _ICON_ESCAPE_PREFIX_RE.match(tok.raw)
+                or tok.kind not in _PRINTING_ESCAPE_KINDS
+            ):
+                continue
+            return False
+        _, rem = _strip_leading_prose_openers(tok.raw)
+        if not rem:
+            continue
+        if _is_non_capitalizable_prose_start(rem):
+            return False
+        return rem[0].isalpha() and rem[0].isupper()
+    return False
+
+
+def _capitalize_leading_prose_alpha(text: str) -> tuple[str, bool]:
+    """Capitalize first non-opener alpha if safe; return (updated, resolved)."""
+    lead_len, rem = _strip_leading_prose_openers(text)
+    if not rem:
+        return text, False
+    if _is_non_capitalizable_prose_start(rem) or not rem[0].isalpha():
+        return text, True
+    if rem[0].islower():
+        return f"{text[:lead_len]}{rem[0].upper()}{rem[1:]}", True
+    return text, True
+
+
 class PostEditor:
     """Applies register pronouns, RPG calque fixes, and punctuation polish safely."""
 
@@ -278,6 +475,9 @@ class PostEditor:
         self._forbidden_replacements: tuple[_CompiledRule, ...] = tuple(
             _compile_rule(item) for item in fw_raw.get("replacements", []) or []
         )
+        self._leetspeak_stems: tuple[_LeetspeakStemRule, ...] = tuple(
+            _compile_leetspeak_stem(item) for item in fw_raw.get("mt_leetspeak_stems", []) or []
+        )
         self._decade_fix_enabled: bool = bool(fw_raw.get("decade_fix", False))
 
         self.default_register: RegisterKind = default_register or raw.get(
@@ -292,6 +492,13 @@ class PostEditor:
         self.capitalize_after_color: bool = bool(
             raw.get("capitalize_after_color_at_sentence_start", True)
         )
+        raw_deity = raw.get("deity_nya_whitelist")
+        if raw_deity is not None:
+            self.deity_nya_whitelist: frozenset[str] = frozenset(
+                str(w).strip().lower() for w in raw_deity if str(w).strip()
+            )
+        else:
+            self.deity_nya_whitelist = DEFAULT_DEITY_NYA_WHITELIST
 
         self._possessive_clitics = _compile_possessive_clitics(raw.get("possessive_clitics"))
         casual_dialogue = tuple(
@@ -356,9 +563,16 @@ class PostEditor:
             return text
 
         source_all_caps = _is_source_all_caps(source_text)
+        bucket_key = bucket.strip().upper()
         register = self.resolve_register(speaker, speaker_style)
         reg_rules = self._register_rules.get(register, ())
         bucket_rules = self._bucket_calques.get(bucket, ())
+        fix_tag_kanan = (
+            bucket_key in _SOURCE_TAG_KANAN_BUCKETS
+            and source_text is not None
+            and bool(_SRC_TAG_RIGHT_RE.search(source_text))
+            and not bool(_SRC_LEFT_RIGHT_RE.search(source_text))
+        )
 
         sorted_terms = tuple(
             sorted(
@@ -370,18 +584,31 @@ class PostEditor:
                 key=lambda t: (-len(t), t),
             )
         )
-        tokens = tokenize_mv_escapes(text)
+        out: list[str] = []
+        work_text = text
+        nb_match = _LEADING_NAMEBOX_PREFIX_RE.match(work_text)
+        if nb_match is not None:
+            out.append(nb_match.group(0))
+            work_text = work_text[len(nb_match.group(0)) :]
+        if bucket_key == "DIALOGUE":
+            sp_prefix, _ = extract_inline_speaker_prefix(work_text)
+            if sp_prefix:
+                out.append(sp_prefix)
+                work_text = work_text[len(sp_prefix) :]
+
+        tokens = tokenize_mv_escapes(work_text)
         items = split_text_with_terms(tokens, sorted_terms)
 
-        out: list[str] = []
         at_sentence_start = True
         cap_next_text = False
+        cap_unit_start = _source_body_starts_upper(source_text, bucket=bucket)
         for is_term, payload in items:
             if is_term:
                 assert isinstance(payload, str)
                 out.append(payload)
                 at_sentence_start = False
                 cap_next_text = False
+                cap_unit_start = False
                 continue
 
             assert isinstance(payload, EscapeToken)
@@ -398,6 +625,8 @@ class PostEditor:
                 out.append(payload.raw)
                 if payload.kind == "ESCAPE_YANFLY" and _LEADING_NAMEBOX_RE.match(payload.raw):
                     continue
+                if _ICON_ESCAPE_PREFIX_RE.match(payload.raw):
+                    continue
                 if (
                     self.capitalize_after_color
                     and payload.kind == "ESCAPE_COLOR"
@@ -409,9 +638,18 @@ class PostEditor:
                 if payload.kind in _PRINTING_ESCAPE_KINDS:
                     at_sentence_start = False
                     cap_next_text = False
+                    cap_unit_start = False
                 continue
 
             span = _ELLIPSIS_BEFORE_WORD_RE.sub(r"\1 ", payload.raw)
+            if self._leetspeak_stems:
+                span = _apply_leetspeak_stems(span, self._leetspeak_stems)
+            if register == "santai" and bucket_key in _STUTTER_PRONOUN_BUCKETS:
+                span = _apply_stutter_pronouns(
+                    span,
+                    span_starts_sentence=at_sentence_start,
+                    source_all_caps=source_all_caps,
+                )
             span = _apply_compiled_rules(
                 span,
                 reg_rules,
@@ -436,12 +674,14 @@ class PostEditor:
                 self._global_calques,
                 bucket=bucket,
                 span_starts_sentence=at_sentence_start,
+                source_all_caps=source_all_caps,
             )
             span = _apply_compiled_rules(
                 span,
                 bucket_rules,
                 bucket=bucket,
                 span_starts_sentence=at_sentence_start,
+                source_all_caps=source_all_caps,
             )
             span = _apply_compiled_rules(
                 span,
@@ -458,16 +698,28 @@ class PostEditor:
             if (
                 self._possessive_clitics is not None
                 and register in self._possessive_clitics.registers
-                and bucket.strip().upper() in self._possessive_clitics.buckets
+                and bucket_key in self._possessive_clitics.buckets
             ):
                 span = _apply_possessive_clitics(span, self._possessive_clitics)
+            span = _fix_misused_deity_nya(span, self.deity_nya_whitelist)
+            span = _fix_double_nya(span)
             if self._decade_fix_enabled:
                 span = _DECADE_FIX_RE.sub(lambda m: f"tahun {m.group(1)}an", span)
             span = _cleanup_punctuation(span, preserve_leading_indent=(not out))
+            if fix_tag_kanan:
+                span = _fix_source_tag_kanan(
+                    span,
+                    register=register,
+                    source_all_caps=source_all_caps,
+                )
 
             if self.capitalize_after_color and cap_next_text and span.strip():
                 span = _capitalize_leading_word(span)
                 cap_next_text = False
+            if cap_unit_start and span.strip():
+                span, resolved = _capitalize_leading_prose_alpha(span)
+                if resolved:
+                    cap_unit_start = False
 
             stripped = span.strip()
             if stripped:

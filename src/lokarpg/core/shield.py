@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import html
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 
 from lokarpg.core.models import (
     DatabaseTerms,
@@ -27,7 +27,7 @@ SHIELD_TERM_TABLES: tuple[str, ...] = (
 )
 
 STAT_ACRONYMS: frozenset[str] = frozenset(
-    {"HP", "MP", "TP", "EXP", "ATK", "DEF", "MAT", "MDF", "AGI", "LUK"}
+    {"HP", "MP", "TP", "SP", "EXP", "ATK", "DEF", "MAT", "MDF", "AGI", "LUK"}
 )
 
 COMMON_ENGLISH_TERMS: frozenset[str] = frozenset(
@@ -175,7 +175,447 @@ _DUMMY_NAMES: tuple[str, ...] = (
     "Bruno",
     "Victor",
     "Elena",
+    "Marcus",
+    "Nadia",
+    "Felix",
+    "Diana",
+    "Lucas",
+    "Sonia",
+    "Dante",
+    "Hana",
+    "Rafael",
+    "Camila",
+    "Simon",
+    "Tessa",
+    "Jonas",
+    "Freya",
+    "Tomas",
+    "Lina",
 )
+
+_JS_COND_STRONG_RE = re.compile(
+    r"(?:\b[svap]\s*\[|\$game|\$data|\bthis\.|[=<>!&|\[\]\(\).]|^\s*(?:true|false|\d+)\s*$)"
+)
+_JS_COND_GLUED_RE = re.compile(r"(?:\b[svap]\s*\[|\$game|\$data|\bthis\.|[=<>!&|])")
+_ID_COLLISION_DUMMY_NAMES: frozenset[str] = frozenset({"Maya"})
+
+_INLINE_SPEAKER_BLOCKLIST: frozenset[str] = frozenset(
+    {
+        "note",
+        "tip",
+        "hint",
+        "warning",
+        "system",
+        "quest",
+        "effect",
+        "status",
+        "location",
+        "chapter",
+        "item",
+        "skill",
+        "result",
+        "error",
+        "ps",
+        "nb",
+        "info",
+        "notice",
+        "objective",
+        "target",
+        "reward",
+        "cost",
+        "time",
+        "date",
+        "type",
+        "class",
+        "level",
+        "rank",
+        "mode",
+        "rule",
+        "rules",
+        "summary",
+        "update",
+        "log",
+        "help",
+        "option",
+        "plan",
+        "part",
+        "section",
+        "stage",
+        "phase",
+        "step",
+        "case",
+        "slot",
+        "page",
+        "floor",
+        "zone",
+        "act",
+        "scene",
+        "tier",
+        "grade",
+        "volume",
+        "episode",
+        "area",
+        "sector",
+    }
+)
+
+_COLOR_OR_STYLE_ESC_PAT = (
+    r"(?:\\(?:c|C)\[(?:\d+|#[0-9A-Fa-f]{3}(?:[0-9A-Fa-f]{3})?)\]|\\(?:fb|fi|fr))"
+)
+_TITLE_WORD_PAT = r"[A-Z][a-z]+(?:[-'][A-Za-z][a-z]*)*\.?"
+_INLINE_SPEAKER_LABEL_PAT = (
+    rf"(?:{_TITLE_WORD_PAT}(?:[ ]{_TITLE_WORD_PAT}){{0,2}}"
+    rf"(?:[ ](?:[A-Z]|\d{{1,2}}))?|\?{{2,}}|\\[nN]\[\d+\])"
+)
+_INLINE_SPEAKER_PREFIX_RE = re.compile(
+    rf"^(?:{_COLOR_OR_STYLE_ESC_PAT})*(?:\\\$)?"
+    rf"(?P<label>{_INLINE_SPEAKER_LABEL_PAT})"
+    rf"(?:{_COLOR_OR_STYLE_ESC_PAT})*"
+    rf":(?![/0-9)D3PO:(])"
+    rf"(?:(?:{_COLOR_OR_STYLE_ESC_PAT})*[ \t]+|[ \t]+(?:{_COLOR_OR_STYLE_ESC_PAT})*)"
+)
+
+_MULTI_ROMAN_RE = re.compile(
+    r"(?<!\w)(?:XX|XIX|XVIII|XVII|XVI|XV|XIV|XIII|XII|XI|IX|VIII|VII|VI|IV|III|II)(?!\w)"
+)
+_TITLE_SINGLE_VX_RE = re.compile(r"\b[A-Z][a-z]{1,20} ([VX])(?![A-Za-z'’])")
+_TITLE_TRAILING_I_RE = re.compile(r"\b([A-Z][a-z]{1,20}) (I)(?=\s*(?:$|[)\].,:;!?/+(—–-]))")
+_TITLE_MID_I_RE = re.compile(
+    r"\b((?:[A-Z][a-z]{1,20}[ ])*)([A-Z][a-z]{1,20}) (I)(?=[ ]+(?:->|→|([A-Za-z]+)))"
+)
+_ROMAN_LEVEL_SKILL_NOUNS: frozenset[str] = frozenset(
+    {
+        "tier",
+        "rank",
+        "grade",
+        "stage",
+        "phase",
+        "level",
+        "lvl",
+        "mark",
+        "mk",
+        "type",
+        "class",
+        "part",
+        "act",
+        "chapter",
+        "volume",
+        "vol",
+        "episode",
+        "ep",
+        "skill",
+        "spell",
+        "cure",
+        "heal",
+        "aid",
+        "potion",
+        "tonic",
+        "elixir",
+        "slash",
+        "strike",
+        "blast",
+        "bolt",
+        "guard",
+        "ward",
+        "aura",
+        "shield",
+        "sword",
+        "armor",
+        "helm",
+        "ring",
+        "orb",
+        "rune",
+        "seal",
+        "crest",
+        "form",
+        "mode",
+        "stance",
+        "step",
+        "trial",
+        "floor",
+        "zone",
+        "area",
+        "sector",
+        "talent",
+        "trait",
+        "perk",
+        "mastery",
+        "blessing",
+        "curse",
+        "charm",
+        "scroll",
+        "tome",
+        "manual",
+        "badge",
+        "medal",
+        "emblem",
+        "sigil",
+        "nova",
+        "flare",
+        "spark",
+        "wave",
+        "storm",
+        "surge",
+        "arcana",
+    }
+)
+_ROMAN_I_NON_PRONOUN_FOLLOWERS: frozenset[str] = frozenset(
+    {
+        "has",
+        "is",
+        "was",
+        "costs",
+        "gives",
+        "restores",
+        "deals",
+        "unlocks",
+        "increases",
+        "reduces",
+        "upgrades",
+        "grants",
+        "heals",
+        "boosts",
+        "recovers",
+        "inflicts",
+        "consumes",
+        "requires",
+        "adds",
+        "provides",
+        "raises",
+        "lowers",
+        "extends",
+        "doubles",
+        "halves",
+        "lasts",
+        "takes",
+        "turns",
+        "becomes",
+        "starts",
+        "ends",
+        "to",
+        "from",
+        "at",
+        "vs",
+    }
+)
+_PRONOUN_I_FIRST_PERSON_VERBS: frozenset[str] = frozenset(
+    {
+        "am",
+        "saw",
+        "see",
+        "think",
+        "thought",
+        "know",
+        "knew",
+        "need",
+        "want",
+        "swear",
+        "swore",
+        "promise",
+        "can",
+        "could",
+        "will",
+        "would",
+        "shall",
+        "should",
+        "may",
+        "might",
+        "must",
+        "have",
+        "had",
+        "do",
+        "did",
+        "believe",
+        "hope",
+        "wish",
+        "guess",
+        "feel",
+        "felt",
+        "mean",
+        "meant",
+        "heard",
+        "found",
+        "said",
+        "told",
+        "asked",
+        "went",
+        "came",
+        "got",
+        "made",
+        "took",
+        "gave",
+        "kept",
+        "left",
+        "tried",
+        "don",
+        "didn",
+        "won",
+        "haven",
+        "hadn",
+        "couldn",
+        "wouldn",
+        "shouldn",
+        "just",
+        "still",
+        "never",
+        "always",
+        "really",
+        "also",
+        "only",
+        "even",
+        "already",
+    }
+)
+_PRONOUN_I_PRECEDERS: frozenset[str] = frozenset(
+    {
+        "today",
+        "yesterday",
+        "tonight",
+        "tomorrow",
+        "first",
+        "second",
+        "third",
+        "finally",
+        "officer",
+        "captain",
+        "sergeant",
+        "lieutenant",
+        "general",
+        "admiral",
+        "commander",
+        "chief",
+        "boss",
+        "sir",
+        "madam",
+        "lady",
+        "lord",
+        "king",
+        "queen",
+        "prince",
+        "princess",
+        "doctor",
+        "professor",
+        "brother",
+        "sister",
+        "father",
+        "mother",
+        "dad",
+        "mom",
+        "uncle",
+        "aunt",
+        "friend",
+        "partner",
+        "kid",
+        "boy",
+        "girl",
+        "man",
+        "woman",
+        "guy",
+        "guys",
+        "folks",
+        "everyone",
+        "everybody",
+        "someone",
+        "somebody",
+        "anyone",
+        "anybody",
+        "nobody",
+        "listen",
+        "excuse",
+        "pardon",
+        "alas",
+        "indeed",
+        "honestly",
+        "seriously",
+        "frankly",
+        "technically",
+        "basically",
+        "personally",
+        "supposedly",
+        "apparently",
+        "obviously",
+        "clearly",
+        "naturally",
+        "luckily",
+        "fortunately",
+        "unfortunately",
+        "surely",
+        "truly",
+        "am",
+        "are",
+        "was",
+        "were",
+        "do",
+        "did",
+        "does",
+        "can",
+        "could",
+        "will",
+        "would",
+        "shall",
+        "should",
+        "may",
+        "might",
+        "must",
+        "have",
+        "has",
+        "had",
+        "if",
+        "when",
+        "where",
+        "why",
+        "how",
+        "what",
+        "who",
+        "that",
+        "and",
+        "but",
+        "or",
+        "so",
+        "as",
+        "yes",
+        "no",
+        "hey",
+        "oh",
+        "ah",
+        "well",
+        "now",
+        "then",
+        "here",
+        "there",
+        "wait",
+        "sorry",
+        "please",
+        "maybe",
+        "look",
+        "see",
+        "think",
+        "know",
+        "guess",
+        "wish",
+        "hope",
+        "believe",
+        "swear",
+        "promise",
+        "because",
+        "since",
+        "while",
+        "until",
+        "before",
+        "after",
+        "though",
+        "although",
+        "unless",
+        "not",
+        "actually",
+        "perhaps",
+        "still",
+        "really",
+        "only",
+        "even",
+    }
+)
+_TRAILING_POSSESSIVE_APOS_RE = re.compile(r"^['’](?![A-Za-z])")
 
 _BRACKET_PREFIX_RE = re.compile(
     r"\\(c|v|n|p|i|w|fs|px|py|oc|ow|af|pf|ii|iw|ia|is|it|ni|nw|na|ns|nt|nc|ac|an|pc|pn|ta)\[",
@@ -230,13 +670,947 @@ _SENTENCE_SPLIT_RE = re.compile(
     re.IGNORECASE,
 )
 _HONORIFIC_PROPER_NOUN_RE = re.compile(
-    r"\b(?:(?:Mr|Mrs|Ms|Dr|Prof)\.|Sir)\s+([A-Z][a-zA-Z'-]{1,}(?:\s+[A-Z][a-zA-Z'-]{1,})?)"
+    r"\b(?:(?:Mr|Mrs|Ms|Dr|Prof)\.|Doctor|Sir)\s+"
+    r"([A-Z][a-zA-Z'-]{1,}(?:\s+[A-Z][a-zA-Z'-]{1,})?)"
+)
+_HONORIFIC_PROPER_NOUN_CI_RE = re.compile(
+    r"\b(?:(?:Mr|Mrs|Ms|Dr|Prof)\.|Doctor|Sir)\s+([A-Za-z][A-Za-z'-]{1,})",
+    re.IGNORECASE,
+)
+_SINGLE_TITLE_NAME_RE = re.compile(r"^[A-Z][a-z]{2,}$")
+_COMMON_NON_NAME_WORDS: frozenset[str] = frozenset(
+    {
+        "about",
+        "adventurer",
+        "alchemist",
+        "am",
+        "an",
+        "and",
+        "apothecary",
+        "are",
+        "artificer",
+        "as",
+        "at",
+        "bard",
+        "be",
+        "beggar",
+        "blacksmith",
+        "brewer",
+        "brigand",
+        "butcher",
+        "by",
+        "carpenter",
+        "champion",
+        "chronicler",
+        "colonel",
+        "commoner",
+        "do",
+        "druid",
+        "enchanter",
+        "fisher",
+        "fisherman",
+        "fortuneteller",
+        "gladiator",
+        "go",
+        "grandma",
+        "grandpa",
+        "guardian",
+        "he",
+        "hermit",
+        "if",
+        "in",
+        "innkeeper",
+        "inventor",
+        "is",
+        "it",
+        "jester",
+        "keeper",
+        "librarian",
+        "lumberjack",
+        "marshal",
+        "me",
+        "mercenary",
+        "miner",
+        "monarch",
+        "my",
+        "necromancer",
+        "no",
+        "of",
+        "oh",
+        "on",
+        "or",
+        "oracle",
+        "outlaw",
+        "peasant",
+        "pharmacist",
+        "pilgrim",
+        "ranger",
+        "rebel",
+        "referee",
+        "scribe",
+        "sentinel",
+        "shepherd",
+        "sheriff",
+        "shopkeep",
+        "smith",
+        "so",
+        "sorcerer",
+        "sorceress",
+        "squire",
+        "steward",
+        "tailor",
+        "tanner",
+        "tavernkeeper",
+        "tinker",
+        "to",
+        "trainer",
+        "traveler",
+        "traveller",
+        "treasurer",
+        "up",
+        "us",
+        "vagabond",
+        "vagrant",
+        "vs",
+        "wanderer",
+        "warlock",
+        "warlord",
+        "warrior",
+        "was",
+        "watchman",
+        "we",
+        "weaver",
+        "woodsman",
+        "above",
+        "across",
+        "actor",
+        "actress",
+        "advisor",
+        "after",
+        "again",
+        "against",
+        "agent",
+        "all",
+        "almost",
+        "alone",
+        "along",
+        "already",
+        "also",
+        "although",
+        "always",
+        "ambassador",
+        "among",
+        "announcer",
+        "another",
+        "answer",
+        "any",
+        "anybody",
+        "anyone",
+        "anything",
+        "anyway",
+        "archer",
+        "around",
+        "artist",
+        "ask",
+        "assassin",
+        "assistant",
+        "attack",
+        "august",
+        "aunt",
+        "away",
+        "baby",
+        "back",
+        "bad",
+        "baker",
+        "band",
+        "bandit",
+        "bar",
+        "barmaid",
+        "baron",
+        "bartender",
+        "base",
+        "beat",
+        "because",
+        "been",
+        "before",
+        "begin",
+        "behind",
+        "below",
+        "beside",
+        "best",
+        "better",
+        "between",
+        "beyond",
+        "big",
+        "bill",
+        "bishop",
+        "black",
+        "blue",
+        "bold",
+        "boss",
+        "both",
+        "boy",
+        "brave",
+        "break",
+        "broker",
+        "brother",
+        "brown",
+        "burn",
+        "busy",
+        "butler",
+        "buy",
+        "call",
+        "calm",
+        "camp",
+        "can",
+        "captain",
+        "care",
+        "case",
+        "cash",
+        "cashier",
+        "catch",
+        "cause",
+        "chance",
+        "chancellor",
+        "chase",
+        "check",
+        "chef",
+        "chief",
+        "child",
+        "children",
+        "choice",
+        "citizen",
+        "class",
+        "clear",
+        "cleric",
+        "clerk",
+        "client",
+        "close",
+        "cold",
+        "come",
+        "commander",
+        "constable",
+        "cook",
+        "cool",
+        "cop",
+        "could",
+        "counselor",
+        "count",
+        "countess",
+        "courier",
+        "court",
+        "cousin",
+        "crew",
+        "crime",
+        "crowd",
+        "cry",
+        "culprit",
+        "cure",
+        "customer",
+        "dad",
+        "dancer",
+        "danger",
+        "dark",
+        "dash",
+        "dawn",
+        "dead",
+        "deal",
+        "dealer",
+        "dear",
+        "deep",
+        "defend",
+        "detective",
+        "die",
+        "director",
+        "doctor",
+        "does",
+        "doing",
+        "done",
+        "doubt",
+        "down",
+        "dragon",
+        "drive",
+        "driver",
+        "drop",
+        "duke",
+        "duchess",
+        "during",
+        "dusk",
+        "dwarf",
+        "each",
+        "early",
+        "east",
+        "easy",
+        "eat",
+        "elder",
+        "elf",
+        "else",
+        "employee",
+        "empty",
+        "end",
+        "enemy",
+        "engineer",
+        "enough",
+        "enter",
+        "envoy",
+        "escape",
+        "even",
+        "evening",
+        "every",
+        "everybody",
+        "everyone",
+        "everything",
+        "evil",
+        "excuse",
+        "exit",
+        "extra",
+        "face",
+        "fact",
+        "faith",
+        "fake",
+        "fall",
+        "false",
+        "family",
+        "famous",
+        "far",
+        "farmer",
+        "fast",
+        "father",
+        "favor",
+        "fear",
+        "feel",
+        "few",
+        "fight",
+        "final",
+        "finally",
+        "find",
+        "fine",
+        "finish",
+        "first",
+        "fix",
+        "flee",
+        "fly",
+        "folk",
+        "folks",
+        "follow",
+        "food",
+        "fool",
+        "for",
+        "force",
+        "forget",
+        "forgive",
+        "form",
+        "former",
+        "forward",
+        "found",
+        "free",
+        "fresh",
+        "friend",
+        "from",
+        "front",
+        "full",
+        "fun",
+        "funny",
+        "future",
+        "game",
+        "gang",
+        "gangster",
+        "gate",
+        "general",
+        "gentleman",
+        "get",
+        "ghost",
+        "giant",
+        "girl",
+        "give",
+        "glad",
+        "glory",
+        "goblin",
+        "going",
+        "good",
+        "governor",
+        "grab",
+        "grace",
+        "grand",
+        "great",
+        "green",
+        "groan",
+        "group",
+        "guard",
+        "guards",
+        "guess",
+        "guest",
+        "guide",
+        "guilt",
+        "guy",
+        "guys",
+        "had",
+        "half",
+        "halt",
+        "happy",
+        "hard",
+        "has",
+        "hate",
+        "have",
+        "heal",
+        "healer",
+        "health",
+        "hear",
+        "hello",
+        "help",
+        "her",
+        "here",
+        "hero",
+        "heroine",
+        "hers",
+        "hey",
+        "hide",
+        "high",
+        "him",
+        "his",
+        "hit",
+        "hold",
+        "hole",
+        "home",
+        "honest",
+        "honor",
+        "hope",
+        "host",
+        "hostess",
+        "hot",
+        "hour",
+        "how",
+        "however",
+        "hug",
+        "huh",
+        "human",
+        "hunter",
+        "hurry",
+        "hurt",
+        "husband",
+        "idea",
+        "idle",
+        "inside",
+        "inspector",
+        "intern",
+        "into",
+        "issue",
+        "item",
+        "jail",
+        "jailer",
+        "job",
+        "join",
+        "journalist",
+        "joy",
+        "judge",
+        "jump",
+        "just",
+        "keep",
+        "kick",
+        "kid",
+        "kids",
+        "kill",
+        "kind",
+        "king",
+        "kiss",
+        "knight",
+        "know",
+        "lady",
+        "late",
+        "later",
+        "laugh",
+        "law",
+        "lawyer",
+        "lead",
+        "leader",
+        "learn",
+        "leave",
+        "left",
+        "legislator",
+        "less",
+        "let",
+        "letter",
+        "lie",
+        "lieutenant",
+        "like",
+        "line",
+        "listen",
+        "little",
+        "live",
+        "load",
+        "local",
+        "lock",
+        "logic",
+        "long",
+        "look",
+        "lord",
+        "lose",
+        "lost",
+        "lot",
+        "loud",
+        "love",
+        "lover",
+        "low",
+        "luck",
+        "mad",
+        "madam",
+        "made",
+        "mage",
+        "magic",
+        "maid",
+        "main",
+        "make",
+        "man",
+        "manager",
+        "many",
+        "march",
+        "mark",
+        "market",
+        "master",
+        "match",
+        "matter",
+        "may",
+        "maybe",
+        "mayor",
+        "mean",
+        "meaning",
+        "mechanic",
+        "member",
+        "men",
+        "merchant",
+        "mercy",
+        "messenger",
+        "middle",
+        "midnight",
+        "might",
+        "mind",
+        "mine",
+        "minister",
+        "minute",
+        "miss",
+        "mission",
+        "moan",
+        "mode",
+        "mole",
+        "mom",
+        "moment",
+        "money",
+        "monk",
+        "monster",
+        "month",
+        "more",
+        "morning",
+        "most",
+        "mother",
+        "move",
+        "much",
+        "murder",
+        "must",
+        "name",
+        "narrator",
+        "near",
+        "need",
+        "neighbor",
+        "neighbour",
+        "neither",
+        "never",
+        "new",
+        "next",
+        "nice",
+        "night",
+        "ninja",
+        "noble",
+        "nobody",
+        "noise",
+        "none",
+        "noon",
+        "nope",
+        "normal",
+        "north",
+        "not",
+        "nothing",
+        "notice",
+        "now",
+        "nurse",
+        "object",
+        "offer",
+        "officer",
+        "often",
+        "okay",
+        "old",
+        "once",
+        "one",
+        "only",
+        "onto",
+        "open",
+        "option",
+        "orc",
+        "order",
+        "other",
+        "our",
+        "ours",
+        "out",
+        "outside",
+        "over",
+        "own",
+        "owner",
+        "pack",
+        "page",
+        "pain",
+        "pair",
+        "paladin",
+        "pant",
+        "pardon",
+        "parent",
+        "part",
+        "partner",
+        "pass",
+        "passenger",
+        "past",
+        "path",
+        "patient",
+        "patron",
+        "pay",
+        "peace",
+        "pedestrian",
+        "peddler",
+        "people",
+        "perhaps",
+        "person",
+        "phase",
+        "photographer",
+        "pick",
+        "piece",
+        "pirate",
+        "place",
+        "plan",
+        "play",
+        "player",
+        "please",
+        "pleasure",
+        "point",
+        "police",
+        "poor",
+        "power",
+        "present",
+        "price",
+        "pride",
+        "priest",
+        "prince",
+        "princess",
+        "prison",
+        "prisoner",
+        "prize",
+        "problem",
+        "professor",
+        "proof",
+        "proud",
+        "public",
+        "pull",
+        "punch",
+        "purpose",
+        "push",
+        "put",
+        "quest",
+        "quick",
+        "quiet",
+        "quit",
+        "rank",
+        "rare",
+        "rate",
+        "rather",
+        "read",
+        "ready",
+        "real",
+        "really",
+        "reason",
+        "receptionist",
+        "recruit",
+        "red",
+        "rent",
+        "report",
+        "reporter",
+        "request",
+        "researcher",
+        "resident",
+        "rest",
+        "result",
+        "return",
+        "reward",
+        "rich",
+        "ride",
+        "right",
+        "risk",
+        "robbery",
+        "rogue",
+        "room",
+        "round",
+        "rule",
+        "run",
+        "rush",
+        "sad",
+        "safe",
+        "said",
+        "sailor",
+        "same",
+        "samurai",
+        "save",
+        "say",
+        "scholar",
+        "scientist",
+        "score",
+        "scout",
+        "scream",
+        "search",
+        "second",
+        "secret",
+        "section",
+        "see",
+        "seek",
+        "sell",
+        "senator",
+        "send",
+        "sense",
+        "sergeant",
+        "serious",
+        "servant",
+        "set",
+        "several",
+        "shadow",
+        "shake",
+        "shall",
+        "shame",
+        "share",
+        "she",
+        "shield",
+        "shop",
+        "shopkeeper",
+        "short",
+        "should",
+        "shout",
+        "show",
+        "shut",
+        "side",
+        "sigh",
+        "sign",
+        "silence",
+        "silent",
+        "simple",
+        "since",
+        "singer",
+        "sir",
+        "sister",
+        "sit",
+        "skeleton",
+        "skill",
+        "slap",
+        "sleep",
+        "slime",
+        "slow",
+        "small",
+        "smile",
+        "smoke",
+        "soft",
+        "soldier",
+        "some",
+        "somebody",
+        "someone",
+        "something",
+        "sometimes",
+        "soon",
+        "sorry",
+        "sort",
+        "soul",
+        "sound",
+        "south",
+        "speak",
+        "spectator",
+        "spell",
+        "spirit",
+        "sport",
+        "spot",
+        "spouse",
+        "spy",
+        "staff",
+        "stage",
+        "stand",
+        "start",
+        "state",
+        "status",
+        "stay",
+        "step",
+        "still",
+        "stop",
+        "store",
+        "story",
+        "strange",
+        "stranger",
+        "street",
+        "strong",
+        "student",
+        "stuff",
+        "style",
+        "such",
+        "suit",
+        "sure",
+        "suspect",
+        "swim",
+        "system",
+        "take",
+        "talent",
+        "talk",
+        "tall",
+        "target",
+        "task",
+        "tax",
+        "teacher",
+        "team",
+        "technician",
+        "tell",
+        "test",
+        "than",
+        "thank",
+        "thanks",
+        "that",
+        "the",
+        "theft",
+        "their",
+        "theirs",
+        "them",
+        "then",
+        "there",
+        "these",
+        "they",
+        "thief",
+        "thing",
+        "think",
+        "third",
+        "this",
+        "those",
+        "though",
+        "thought",
+        "through",
+        "throw",
+        "thug",
+        "thus",
+        "till",
+        "time",
+        "tip",
+        "title",
+        "today",
+        "together",
+        "told",
+        "tomorrow",
+        "too",
+        "tool",
+        "top",
+        "total",
+        "touch",
+        "town",
+        "trade",
+        "train",
+        "trap",
+        "trial",
+        "trick",
+        "trouble",
+        "true",
+        "truly",
+        "trust",
+        "truth",
+        "try",
+        "turn",
+        "twice",
+        "two",
+        "type",
+        "uncle",
+        "under",
+        "unit",
+        "unknown",
+        "unless",
+        "until",
+        "upon",
+        "use",
+        "usual",
+        "vampire",
+        "vendor",
+        "very",
+        "veteran",
+        "victim",
+        "villager",
+        "visitor",
+        "voice",
+        "wait",
+        "waiter",
+        "waitress",
+        "wake",
+        "walk",
+        "want",
+        "war",
+        "warden",
+        "warm",
+        "watch",
+        "way",
+        "weak",
+        "weapon",
+        "wear",
+        "week",
+        "welcome",
+        "well",
+        "were",
+        "west",
+        "what",
+        "whatever",
+        "when",
+        "where",
+        "which",
+        "while",
+        "whisper",
+        "white",
+        "who",
+        "whoever",
+        "whom",
+        "whose",
+        "why",
+        "wide",
+        "wife",
+        "wild",
+        "will",
+        "win",
+        "wink",
+        "wise",
+        "wish",
+        "witch",
+        "with",
+        "within",
+        "without",
+        "witness",
+        "wizard",
+        "woman",
+        "women",
+        "word",
+        "work",
+        "worker",
+        "world",
+        "worse",
+        "worst",
+        "would",
+        "write",
+        "wrong",
+        "year",
+        "yes",
+        "yesterday",
+        "yet",
+        "you",
+        "young",
+        "your",
+        "yours",
+        "zombie",
+    }
 )
 _STUTTER_RE = re.compile(r"\b([A-Za-z])(?:-\1)+([A-Za-z]*)\b", re.IGNORECASE)
 _ACRONYM_SPLIT_RE = re.compile(
     r"(\b(?:" + "|".join(sorted(STAT_ACRONYMS, key=len, reverse=True)) + r")\b)"
 )
-_FIRST_WORD_RE = re.compile(r"\b([A-Za-z][A-Za-z']*)\b")
 _HYPHEN_WORD_RE = re.compile(r"\b([A-Za-z][A-Za-z']*(?:-[A-Za-z']+)*)\b")
 _HTML_BOLD_RE = re.compile(
     r"<\s*(b|i|strong)\s+id\s*=\s*['\"]?(\d+)['\"]?\s*>(.*?)<\s*/\s*\1\s*>",
@@ -373,8 +1747,58 @@ def _match_escape_at(text: str, pos: int) -> EscapeToken | None:
     return None
 
 
+def _skip_js_quote(text: str, pos: int) -> int:
+    """Skip a JS quoted string literal starting at `pos`, returning index after closing quote."""
+    quote = text[pos]
+    pos += 1
+    length = len(text)
+    while pos < length:
+        if text[pos] == "\\":
+            pos += 2
+        elif text[pos] == quote:
+            return pos + 1
+        else:
+            pos += 1
+    return length
+
+
+def _scan_balanced_paren(text: str, open_paren_pos: int) -> int | None:
+    """Return exclusive end index after matching `)` for `(`, or None if unbalanced."""
+    if open_paren_pos < 0 or open_paren_pos >= len(text) or text[open_paren_pos] != "(":
+        return None
+    scan = open_paren_pos + 1
+    depth = 1
+    length = len(text)
+    while scan < length and depth > 0:
+        ch = text[scan]
+        if ch in ("'", '"', "`"):
+            scan = _skip_js_quote(text, scan)
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        scan += 1
+    return scan if depth == 0 else None
+
+
+def match_choice_directive_at(text: str, pos: int) -> tuple[str, int] | None:
+    """Match a case-sensitive MPP_ChoiceEX `if(...)`/`en(...)` directive at `pos`."""
+    if not text.startswith(("if(", "en("), pos):
+        return None
+    end_pos = _scan_balanced_paren(text, pos + 2)
+    if end_pos is None:
+        return None
+    inner = text[pos + 3 : end_pos - 1]
+    glued_left = pos > 0 and text[pos - 1].isalnum()
+    cond_re = _JS_COND_GLUED_RE if glued_left else _JS_COND_STRONG_RE
+    if not cond_re.search(inner):
+        return None
+    return text[pos:end_pos], end_pos
+
+
 def tokenize_mv_escapes(text: str) -> tuple[EscapeToken, ...]:
-    """Tokenize MV core, nested, printf, and Yanfly escape codes deterministically."""
+    """Tokenize MV core, nested, printf, choice-cond, and Yanfly escape codes."""
     tokens: list[EscapeToken] = []
     text_buf: list[str] = []
     pos = 0
@@ -389,6 +1813,16 @@ def tokenize_mv_escapes(text: str) -> tuple[EscapeToken, ...]:
                     text_buf.clear()
                 tokens.append(matched)
                 pos += len(matched.raw)
+                continue
+        elif text.startswith(("if(", "en("), pos):
+            cond_hit = match_choice_directive_at(text, pos)
+            if cond_hit is not None:
+                raw, end_pos = cond_hit
+                if text_buf:
+                    tokens.append(EscapeToken(kind="TEXT", raw="".join(text_buf)))
+                    text_buf.clear()
+                tokens.append(EscapeToken(kind="ESCAPE_CHOICE_COND", raw=raw, code_key=raw))
+                pos = end_pos
                 continue
         text_buf.append(text[pos])
         pos += 1
@@ -531,7 +1965,7 @@ def _restore_stutters(text: str, markers: tuple[StutterMarker, ...]) -> str:
         for t_idx, tok in enumerate(sent_tokens):
             if tok.kind != "TEXT":
                 continue
-            for m in _FIRST_WORD_RE.finditer(tok.raw):
+            for m in _HYPHEN_WORD_RE.finditer(tok.raw):
                 word_positions.append((t_idx, m.start(), m.end(), m.group(1)))
 
         if not word_positions:
@@ -576,7 +2010,62 @@ def _restore_stutters(text: str, markers: tuple[StutterMarker, ...]) -> str:
     return "".join(rebuilt)
 
 
-def normalize_for_translation(text: str) -> NormalizationState:
+restore_stutters = _restore_stutters
+
+
+def extract_inline_speaker_prefix(text: str) -> tuple[str, str]:
+    """Extract MV inline speaker prefix (`Name: `, `\\c[1]Name:\\c[0] `, `???: `, `\\n[1]: `)."""
+    match = _INLINE_SPEAKER_PREFIX_RE.match(text)
+    if match is None:
+        return "", ""
+    rest = text[match.end() :]
+    if not rest.strip():
+        return "", ""
+
+    label = match.group("label").strip()
+    if not label.startswith("?") and not label.startswith("\\"):
+        norm_label = label.lower().replace(".", "")
+        raw_words = [w.rstrip(".") for w in label.split()]
+        words = [w.lower() for w in raw_words]
+        has_single_suffix = len(raw_words) >= 2 and (
+            raw_words[-1].isdigit() or (len(raw_words[-1]) == 1 and raw_words[-1].isupper())
+        )
+        base_words = words[:-1] if has_single_suffix else words
+        if (
+            norm_label in _INLINE_SPEAKER_BLOCKLIST
+            or (words and all(w in _INLINE_SPEAKER_BLOCKLIST for w in words))
+            or (base_words and all(w in _INLINE_SPEAKER_BLOCKLIST for w in base_words))
+        ):
+            return "", ""
+
+    return match.group(0), label
+
+
+def strip_inline_speaker_for_check(
+    text: str,
+    *,
+    expected_prefix: str = "",
+) -> tuple[str, str]:
+    """Strip inline speaker prefix, including trailing-colon stubs when expected."""
+    sp_prefix, _ = extract_inline_speaker_prefix(text)
+    if sp_prefix:
+        return sp_prefix, text[len(sp_prefix) :]
+    if expected_prefix:
+        stripped_exp = expected_prefix.rstrip()
+        if text == stripped_exp or text.startswith(expected_prefix):
+            return stripped_exp, text[len(stripped_exp) :].lstrip()
+        if text.rstrip().endswith(":"):
+            stub_prefix, _ = extract_inline_speaker_prefix(f"{text} x")
+            if stub_prefix:
+                return text, ""
+    return "", text
+
+
+def normalize_for_translation(
+    text: str,
+    *,
+    bucket: UnitBucket = "DIALOGUE",
+) -> NormalizationState:
     """Filter non-translatable noise and strip outer metadata, ALL CAPS, and stutters."""
     tokens = tokenize_mv_escapes(text)
     plain = "".join(t.raw for t in tokens if t.kind == "TEXT")
@@ -599,6 +2088,20 @@ def normalize_for_translation(text: str) -> NormalizationState:
     if namebox_match is not None:
         leading_namebox = namebox_match.group(0)
         work = work[len(leading_namebox) :]
+
+    leading_speaker_prefix = ""
+    if bucket == "DIALOGUE":
+        raw_sp_prefix, _ = extract_inline_speaker_prefix(work)
+        if raw_sp_prefix:
+            leading_speaker_prefix = raw_sp_prefix
+            work = work[len(leading_speaker_prefix) :]
+            rem_plain = "".join(t.raw for t in tokenize_mv_escapes(work) if t.kind == "TEXT")
+            if not re.search(r"[A-Za-z]", rem_plain):
+                return NormalizationState(
+                    original_text=text,
+                    normalized_body="",
+                    skip_translation=True,
+                )
 
     trailing_caret = ""
     work_tokens = tokenize_mv_escapes(work)
@@ -632,6 +2135,7 @@ def normalize_for_translation(text: str) -> NormalizationState:
         leading_spaces=leading_spaces,
         trailing_spaces=trailing_spaces,
         leading_namebox=leading_namebox,
+        leading_speaker_prefix=leading_speaker_prefix,
         leading_ornaments=leading_ornaments,
         trailing_ornaments=trailing_ornaments,
         trailing_caret=trailing_caret,
@@ -640,12 +2144,18 @@ def normalize_for_translation(text: str) -> NormalizationState:
     )
 
 
-def restore_normalization(translated_body: str, state: NormalizationState) -> str:
-    """Re-apply stutters, ALL CAPS casing, ornaments, namebox, caret, and outer spaces."""
+def restore_normalization(
+    translated_body: str,
+    state: NormalizationState,
+    *,
+    postedit_fn: Callable[[str], str] | None = None,
+) -> str:
+    """Re-apply postedit, stutters, ALL CAPS, ornaments, speaker, namebox, caret, and spaces."""
     if state.skip_translation:
         return state.original_text
 
-    body = _restore_stutters(translated_body, state.stutters)
+    body = postedit_fn(translated_body) if postedit_fn is not None else translated_body
+    body = _restore_stutters(body, state.stutters)
     if state.was_all_caps:
         tokens = tokenize_mv_escapes(body)
         body = "".join(t.raw.upper() if t.kind == "TEXT" else t.raw for t in tokens)
@@ -653,6 +2163,7 @@ def restore_normalization(translated_body: str, state: NormalizationState) -> st
     return (
         f"{state.leading_spaces}"
         f"{state.leading_namebox}"
+        f"{state.leading_speaker_prefix}"
         f"{state.leading_ornaments}"
         f"{body}"
         f"{state.trailing_ornaments}"
@@ -688,7 +2199,10 @@ def collect_actor_shield_terms(database: DatabaseTerms) -> tuple[str, ...]:
 
 def _protect_honorific_proper_nouns(
     items: Sequence[tuple[bool, EscapeToken | str]],
+    *,
+    case_insensitive: bool = False,
 ) -> list[tuple[bool, EscapeToken | str]]:
+    pattern = _HONORIFIC_PROPER_NOUN_CI_RE if case_insensitive else _HONORIFIC_PROPER_NOUN_RE
     out: list[tuple[bool, EscapeToken | str]] = []
     for is_term, payload in items:
         if is_term:
@@ -699,14 +2213,186 @@ def _protect_honorific_proper_nouns(
             out.append((is_term, payload))
             continue
         last = 0
-        for match in _HONORIFIC_PROPER_NOUN_RE.finditer(payload.raw):
+        for match in pattern.finditer(payload.raw):
+            captured = match.group(1)
+            if case_insensitive:
+                low = captured.lower()
+                if (
+                    low in _COMMON_NON_NAME_WORDS
+                    or low in _INLINE_SPEAKER_BLOCKLIST
+                    or is_common_english_term(captured)
+                ):
+                    continue
             tail_start, tail_end = match.span(1)
             if tail_start > last:
                 out.append((False, EscapeToken(kind="TEXT", raw=payload.raw[last:tail_start])))
-            out.append((True, match.group(1)))
+            out.append((True, captured))
             last = tail_end
         if last < len(payload.raw):
             out.append((False, EscapeToken(kind="TEXT", raw=payload.raw[last:])))
+    return out
+
+
+def protect_inline_entities(
+    items: Sequence[tuple[bool, EscapeToken | str]],
+    *,
+    case_insensitive: bool = False,
+) -> list[tuple[bool, EscapeToken | str]]:
+    """Apply honorific proper-noun and Roman-numeral protection to tokenized items."""
+    protected = _protect_honorific_proper_nouns(items, case_insensitive=case_insensitive)
+    if not case_insensitive:
+        protected = _protect_roman_numerals(protected)
+    return protected
+
+
+def collect_safe_speaker_names(
+    units: Sequence[object],
+    *,
+    exclude_terms: Iterable[str] = (),
+    min_count: int = 2,
+) -> tuple[str, ...]:
+    """Harvest unambiguous single-word Title-Case NPC names appearing >=2x as dialogue speakers."""
+    excluded_lower = {t.strip().lower() for t in exclude_terms if t and t.strip()}
+    counts: dict[str, int] = {}
+    for unit in units:
+        if getattr(unit, "bucket", None) != "DIALOGUE":
+            continue
+        if getattr(unit, "protected_logic", False) or getattr(unit, "unsupported", False):
+            continue
+        speaker = str(getattr(unit, "speaker", "") or "").strip()
+        if not speaker or speaker == "NARRATOR" or speaker.startswith("face:"):
+            src = str(getattr(unit, "source_text", "") or "")
+            _, inline_label = extract_inline_speaker_prefix(src)
+            speaker = inline_label.strip()
+        if not _SINGLE_TITLE_NAME_RE.fullmatch(speaker):
+            continue
+        low = speaker.lower()
+        if (
+            low in excluded_lower
+            or low in _COMMON_NON_NAME_WORDS
+            or low in _INLINE_SPEAKER_BLOCKLIST
+            or is_common_english_term(speaker)
+        ):
+            continue
+        counts[speaker] = counts.get(speaker, 0) + 1
+    safe = [name for name, cnt in counts.items() if cnt >= min_count]
+    return tuple(sorted(safe, key=lambda n: (-len(n), n)))
+
+
+def _protect_roman_numerals(
+    items: Sequence[tuple[bool, EscapeToken | str]],
+) -> list[tuple[bool, EscapeToken | str]]:
+    """Protect uppercase Roman numerals (II..XX, Title-Case V/X, safe I) from MT drift."""
+    has_other_roman_series = False
+    for idx, (is_term, payload) in enumerate(items):
+        if is_term:
+            assert isinstance(payload, str)
+            if _MULTI_ROMAN_RE.search(payload) or _TITLE_SINGLE_VX_RE.search(payload):
+                has_other_roman_series = True
+                break
+            continue
+        assert isinstance(payload, EscapeToken)
+        if payload.kind != "TEXT":
+            continue
+        if _MULTI_ROMAN_RE.search(payload.raw) or _TITLE_SINGLE_VX_RE.search(payload.raw):
+            has_other_roman_series = True
+            break
+        if idx > 0 and items[idx - 1][0] and re.match(r"^ ([VX])(?![A-Za-z'’])", payload.raw):
+            has_other_roman_series = True
+            break
+
+    out: list[tuple[bool, EscapeToken | str]] = []
+    for idx, (is_term, payload) in enumerate(items):
+        if is_term:
+            out.append((is_term, payload))
+            continue
+        assert isinstance(payload, EscapeToken)
+        if payload.kind != "TEXT":
+            out.append((is_term, payload))
+            continue
+
+        raw = payload.raw
+        spans: list[tuple[int, int]] = []
+
+        for m in _MULTI_ROMAN_RE.finditer(raw):
+            spans.append((m.start(), m.end()))
+        for m in _TITLE_SINGLE_VX_RE.finditer(raw):
+            spans.append((m.start(1), m.end(1)))
+        for m in _TITLE_TRAILING_I_RE.finditer(raw):
+            if m.group(1).lower() not in _PRONOUN_I_PRECEDERS:
+                spans.append((m.start(2), m.end(2)))
+        for m in _TITLE_MID_I_RE.finditer(raw):
+            prev_word_lower = m.group(2).lower()
+            if prev_word_lower in _PRONOUN_I_PRECEDERS:
+                continue
+            follower_word = (m.group(4) or "").lower()
+            is_symbol_follower = not follower_word
+            safe_series = has_other_roman_series and (
+                is_symbol_follower or follower_word not in _PRONOUN_I_FIRST_PERSON_VERBS
+            )
+            has_qualified_preceder = bool(m.group(1)) or (
+                prev_word_lower in _ROMAN_LEVEL_SKILL_NOUNS
+            )
+            has_non_pronoun_follower = is_symbol_follower or (
+                follower_word in _ROMAN_I_NON_PRONOUN_FOLLOWERS
+            )
+            if safe_series or (has_qualified_preceder and has_non_pronoun_follower):
+                spans.append((m.start(3), m.end(3)))
+
+        # Handle Title-Case term immediately preceding ` I` / ` V` / ` X` (e.g. protected skill).
+        if idx > 0 and items[idx - 1][0]:
+            prev_term = items[idx - 1][1]
+            assert isinstance(prev_term, str)
+            prev_word_m = re.search(r"\b([A-Z][a-z]{1,20})$", prev_term)
+            if prev_word_m is not None:
+                prev_word_lower = prev_word_m.group(1).lower()
+                vx_m = re.match(r"^ ([VX])(?![A-Za-z'’])", raw)
+                if vx_m is not None:
+                    spans.append((vx_m.start(1), vx_m.end(1)))
+                elif prev_word_lower not in _PRONOUN_I_PRECEDERS:
+                    i_m = re.match(r"^ (I)(?=\s*(?:$|[)\].,:;!?/+(—–-]))", raw)
+                    if i_m is not None:
+                        spans.append((i_m.start(1), i_m.end(1)))
+                    else:
+                        mid_i_m = re.match(r"^ (I)(?=[ ]+(?:->|→|([A-Za-z]+)))", raw)
+                        if mid_i_m is not None:
+                            follower_word = (mid_i_m.group(2) or "").lower()
+                            is_symbol_follower = not follower_word
+                            safe_series = has_other_roman_series and (
+                                is_symbol_follower
+                                or follower_word not in _PRONOUN_I_FIRST_PERSON_VERBS
+                            )
+                            non_pronoun_follower = is_symbol_follower or (
+                                follower_word in _ROMAN_I_NON_PRONOUN_FOLLOWERS
+                                and (
+                                    follower_word != "was"
+                                    or " " in prev_term.strip()
+                                    or prev_word_lower in _ROMAN_LEVEL_SKILL_NOUNS
+                                )
+                            )
+                            if safe_series or non_pronoun_follower:
+                                spans.append((mid_i_m.start(1), mid_i_m.end(1)))
+
+        if not spans:
+            out.append((False, payload))
+            continue
+
+        spans.sort(key=lambda s: (s[0], -(s[1] - s[0])))
+        merged: list[tuple[int, int]] = []
+        for start, end in spans:
+            if merged and start < merged[-1][1]:
+                continue
+            merged.append((start, end))
+
+        last = 0
+        for start, end in merged:
+            if start > last:
+                out.append((False, EscapeToken(kind="TEXT", raw=raw[last:start])))
+            out.append((True, raw[start:end]))
+            last = end
+        if last < len(raw):
+            out.append((False, EscapeToken(kind="TEXT", raw=raw[last:])))
+
     return out
 
 
@@ -800,10 +2486,82 @@ def _item_starts_with_space(item: tuple[bool, EscapeToken | str]) -> bool:
     return payload.kind == "TEXT" and bool(payload.raw) and payload.raw[0].isspace()
 
 
+def _is_dummy_maskable_item(item: tuple[bool, EscapeToken | str]) -> str | None:
+    """Return original string if item should be masked with a dummy proper noun."""
+    is_term, payload = item
+    if is_term:
+        assert isinstance(payload, str)
+        return payload
+    assert isinstance(payload, EscapeToken)
+    if payload.kind != "TEXT" and payload.code_key.startswith(("\\n[", "\\p[")):
+        return payload.raw
+    return None
+
+
+def _collect_trailing_possessive_targets(
+    items: Sequence[tuple[bool, EscapeToken | str]],
+) -> set[str]:
+    """Identify dummy-maskable originals followed immediately by trailing possessive `'`."""
+    targets: set[str] = set()
+    for idx, item in enumerate(items):
+        orig = _is_dummy_maskable_item(item)
+        if orig is None or idx + 1 >= len(items):
+            continue
+        nxt_is_term, nxt_payload = items[idx + 1]
+        if (
+            not nxt_is_term
+            and isinstance(nxt_payload, EscapeToken)
+            and nxt_payload.kind == "TEXT"
+            and _TRAILING_POSSESSIVE_APOS_RE.match(nxt_payload.raw) is not None
+        ):
+            targets.add(orig)
+    return targets
+
+
+class _DummyNameAllocator:
+    """Allocate deduplicated, collision-free neutral dummy names for proper nouns & actors."""
+
+    def __init__(self, source_text: str) -> None:
+        self._available: list[str] = [
+            cand
+            for cand in _DUMMY_NAMES
+            if re.search(rf"\b{re.escape(cand)}\b", source_text, re.IGNORECASE) is None
+        ]
+        self._used: set[str] = set()
+        self._orig_to_dummy: dict[str, str] = {}
+        self.name_map: dict[str, str] = {}
+
+    def alloc(self, original: str, *, prefer_s_ending: bool = False) -> str | None:
+        existing = self._orig_to_dummy.get(original)
+        if existing is not None:
+            return existing
+
+        chosen: str | None = None
+        if prefer_s_ending:
+            for cand in self._available:
+                if cand not in self._used and cand.endswith("s"):
+                    chosen = cand
+                    break
+        if chosen is None:
+            for cand in self._available:
+                if cand not in self._used:
+                    chosen = cand
+                    break
+        if chosen is None:
+            return None
+
+        self._used.add(chosen)
+        self._orig_to_dummy[original] = chosen
+        self.name_map[chosen] = original
+        return chosen
+
+
 def _mask_free_html(
     items: Sequence[tuple[bool, EscapeToken | str]],
+    source_text: str,
 ) -> tuple[
     str,
+    dict[str, str],
     dict[str, str],
     dict[str, tuple[str, str, bool, bool]],
     dict[str, tuple[bool, bool]],
@@ -816,7 +2574,20 @@ def _mask_free_html(
     pair_outer_spacing: dict[str, tuple[bool, bool]] = {}
     close_indices: dict[int, tuple[str, str]] = {}
     open_stack: list[tuple[str, str]] = []
+    allocator = _DummyNameAllocator(source_text)
+    possessive_targets = _collect_trailing_possessive_targets(items)
     out: list[str] = []
+
+    def emit_void(idx: int, raw_val: str) -> None:
+        nonlocal next_id
+        tag_id = str(next_id)
+        next_id += 1
+        inline_map[tag_id] = raw_val
+        void_spacing[tag_id] = (
+            _item_ends_with_space(items[idx - 1]) if idx > 0 else False,
+            _item_starts_with_space(items[idx + 1]) if idx + 1 < len(items) else False,
+        )
+        out.append(f'<x id="{tag_id}"/>')
 
     for idx, (is_term, payload) in enumerate(items):
         if idx in close_indices:
@@ -826,19 +2597,27 @@ def _mask_free_html(
 
         if is_term:
             assert isinstance(payload, str)
-            tag_id = str(next_id)
-            next_id += 1
-            inline_map[tag_id] = payload
-            void_spacing[tag_id] = (
-                _item_ends_with_space(items[idx - 1]) if idx > 0 else False,
-                _item_starts_with_space(items[idx + 1]) if idx + 1 < len(items) else False,
-            )
-            out.append(f'<x id="{tag_id}"/>')
+            dummy = allocator.alloc(payload, prefer_s_ending=payload in possessive_targets)
+            if dummy is not None:
+                out.append(dummy)
+            else:
+                emit_void(idx, payload)
             continue
 
         assert isinstance(payload, EscapeToken)
         if payload.kind == "TEXT":
             out.append(payload.raw)
+            continue
+
+        if payload.code_key.startswith(("\\n[", "\\p[")):
+            dummy = allocator.alloc(
+                payload.raw,
+                prefer_s_ending=payload.raw in possessive_targets,
+            )
+            if dummy is not None:
+                out.append(dummy)
+            else:
+                emit_void(idx, payload.raw)
             continue
 
         close_idx: int | None = None
@@ -874,45 +2653,50 @@ def _mask_free_html(
             out.append(f'<{html_tag} id="{tag_id}">')
             continue
 
-        tag_id = str(next_id)
-        next_id += 1
-        inline_map[tag_id] = payload.raw
-        void_spacing[tag_id] = (
-            _item_ends_with_space(items[idx - 1]) if idx > 0 else False,
-            _item_starts_with_space(items[idx + 1]) if idx + 1 < len(items) else False,
-        )
-        out.append(f'<x id="{tag_id}"/>')
+        emit_void(idx, payload.raw)
 
-    return "".join(out), inline_map, pair_map, void_spacing, pair_outer_spacing
+    return (
+        "".join(out),
+        inline_map,
+        allocator.name_map,
+        pair_map,
+        void_spacing,
+        pair_outer_spacing,
+    )
 
 
 def _text_token_ends_alnum(item: tuple[bool, EscapeToken | str]) -> bool:
     is_term, payload = item
     if is_term:
-        return False
+        return True
     assert isinstance(payload, EscapeToken)
-    return payload.kind == "TEXT" and bool(payload.raw) and payload.raw[-1].isalnum()
+    if payload.kind == "TEXT":
+        return bool(payload.raw) and payload.raw[-1].isalnum()
+    return payload.code_key.startswith(("\\n[", "\\p[", "\\v[")) or payload.kind == "ESCAPE_PRINTF"
 
 
 def _text_token_starts_alnum(item: tuple[bool, EscapeToken | str]) -> bool:
     is_term, payload = item
     if is_term:
-        return False
+        return True
     assert isinstance(payload, EscapeToken)
-    return payload.kind == "TEXT" and bool(payload.raw) and payload.raw[0].isalnum()
+    if payload.kind == "TEXT":
+        return bool(payload.raw) and payload.raw[0].isalnum()
+    return payload.code_key.startswith(("\\n[", "\\p[", "\\v[")) or payload.kind == "ESCAPE_PRINTF"
 
 
 def _mask_free_plain(
     items: Sequence[tuple[bool, EscapeToken | str]],
     source_text: str,
-) -> tuple[str, dict[str, str], dict[str, tuple[bool, bool]]]:
+) -> tuple[str, dict[str, str], dict[str, str], dict[str, tuple[bool, bool]]]:
     inline_map: dict[str, str] = {}
     void_spacing: dict[str, tuple[bool, bool]] = {}
     used_tokens: set[str] = set()
     source_lower = source_text.lower()
-    name_idx = 0
     num_val = 7391
     opaque_idx = 0
+    allocator = _DummyNameAllocator(source_text)
+    possessive_targets = _collect_trailing_possessive_targets(items)
     out: list[str] = []
 
     def next_opaque() -> str:
@@ -923,19 +2707,6 @@ def _mask_free_plain(
             if cand.lower() not in source_lower and cand not in used_tokens:
                 used_tokens.add(cand)
                 return cand
-
-    def next_dummy_name() -> str:
-        nonlocal name_idx
-        while name_idx < len(_DUMMY_NAMES):
-            cand = _DUMMY_NAMES[name_idx]
-            name_idx += 1
-            if (
-                not re.search(rf"\b{re.escape(cand)}\b", source_text, re.IGNORECASE)
-                and cand not in used_tokens
-            ):
-                used_tokens.add(cand)
-                return cand
-        return next_opaque()
 
     def next_sentinel_num() -> str:
         nonlocal num_val
@@ -961,7 +2732,11 @@ def _mask_free_plain(
     for idx, (is_term, payload) in enumerate(items):
         if is_term:
             assert isinstance(payload, str)
-            emit_opaque(idx, payload)
+            dummy = allocator.alloc(payload, prefer_s_ending=payload in possessive_targets)
+            if dummy is not None:
+                out.append(dummy)
+            else:
+                emit_opaque(idx, payload)
             continue
 
         assert isinstance(payload, EscapeToken)
@@ -971,9 +2746,14 @@ def _mask_free_plain(
 
         lower = payload.code_key
         if lower.startswith(("\\n[", "\\p[")):
-            tok = next_dummy_name()
-            inline_map[tok] = payload.raw
-            out.append(tok)
+            dummy = allocator.alloc(
+                payload.raw,
+                prefer_s_ending=payload.raw in possessive_targets,
+            )
+            if dummy is not None:
+                out.append(dummy)
+            else:
+                emit_opaque(idx, payload.raw)
         elif lower.startswith("\\v[") or payload.kind == "ESCAPE_PRINTF":
             tok = next_sentinel_num()
             inline_map[tok] = payload.raw
@@ -981,7 +2761,7 @@ def _mask_free_plain(
         else:
             emit_opaque(idx, payload.raw)
 
-    return "".join(out), inline_map, void_spacing
+    return "".join(out), inline_map, allocator.name_map, void_spacing
 
 
 def _ai_tag_prefix(tok: EscapeToken) -> str:
@@ -1049,10 +2829,11 @@ def shield_text(
     protected_terms: Iterable[str] = (),
     normalize: bool = True,
     ignore_case: bool | None = None,
+    bucket: UnitBucket = "DIALOGUE",
 ) -> ShieldedPayload:
     """Normalize and mask MV escape codes and optional database terms."""
     if normalize:
-        state = normalize_for_translation(text)
+        state = normalize_for_translation(text, bucket=bucket)
     else:
         state = NormalizationState(original_text=text, normalized_body=text)
     if state.skip_translation:
@@ -1076,16 +2857,22 @@ def shield_text(
     tokens = tokenize_mv_escapes(state.normalized_body)
     case_insensitive = state.was_all_caps if ignore_case is None else ignore_case
     items = split_text_with_terms(tokens, sorted_terms, ignore_case=case_insensitive)
-    if mode in ("free_html", "free_plain") and not case_insensitive:
-        items = _protect_honorific_proper_nouns(items)
+    if mode in ("free_html", "free_plain"):
+        items = protect_inline_entities(items, case_insensitive=case_insensitive)
 
+    name_map: dict[str, str] = {}
     pair_map: dict[str, tuple[str, str, bool, bool]] = {}
     void_spacing: dict[str, tuple[bool, bool]] = {}
     pair_outer_spacing: dict[str, tuple[bool, bool]] = {}
     if mode == "free_html":
-        masked, inline_map, pair_map, void_spacing, pair_outer_spacing = _mask_free_html(items)
+        masked, inline_map, name_map, pair_map, void_spacing, pair_outer_spacing = _mask_free_html(
+            items, state.normalized_body
+        )
     elif mode == "free_plain":
-        masked, inline_map, void_spacing = _mask_free_plain(items, state.normalized_body)
+        masked, inline_map, name_map, void_spacing = _mask_free_plain(
+            items,
+            state.normalized_body,
+        )
     elif mode == "ai":
         masked, inline_map = _mask_ai(items, state.normalized_body)
     else:
@@ -1097,6 +2884,7 @@ def shield_text(
         skip_translation=False,
         normalization=state,
         inline_map=inline_map,
+        name_map=name_map,
         pair_map=pair_map,
         void_spacing=void_spacing,
         pair_outer_spacing=pair_outer_spacing,
@@ -1195,6 +2983,22 @@ def _is_tight_prefix_escape(orig: str) -> bool:
     return lower.startswith(_TIGHT_PREFIX_CODES)
 
 
+def _needs_void_word_guard_before(prev_txt: str, orig: str) -> bool:
+    if not prev_txt or not orig or _is_tight_prefix_escape(orig):
+        return False
+    if not prev_txt[-1].isalnum():
+        return False
+    return orig[0].isalnum() or orig.lower().startswith(("\\n[", "\\p["))
+
+
+def _needs_void_word_guard_after(next_part: str, orig: str) -> bool:
+    if not next_part or not orig or _is_tight_prefix_escape(orig):
+        return False
+    if not next_part[0].isalnum():
+        return False
+    return orig[-1].isalnum() or orig.lower().startswith(("\\n[", "\\p["))
+
+
 def _restore_void_tags_with_spacing(
     body: str,
     inline_map: dict[str, str],
@@ -1226,15 +3030,45 @@ def _restore_void_tags_with_spacing(
             rebuilt.append(part)
             continue
         had_before, had_after = void_spacing.get(tag_id, (False, False))
-        if _needs_leading_space("".join(rebuilt), had_before):
+        prev_txt = "".join(rebuilt)
+        if _needs_leading_space(prev_txt, had_before) or _needs_void_word_guard_before(
+            prev_txt, orig
+        ):
             rebuilt.append(" ")
         rebuilt.append(orig)
         next_part = parts[idx + 1] if idx + 1 < len(parts) else ""
-        if _needs_trailing_space(next_part, had_after):
+        if _needs_trailing_space(next_part, had_after) or _needs_void_word_guard_after(
+            next_part, orig
+        ):
             rebuilt.append(" ")
         elif not had_after and _is_tight_prefix_escape(orig):
             strip_next_leading_space = True
     return "".join(rebuilt)
+
+
+def _restore_name_map(body: str, name_map: Mapping[str, str]) -> str:
+    """Restore dummy proper-noun placeholders in one single regex pass without chaining."""
+    if not name_map:
+        return body
+    keys = sorted(name_map.keys(), key=len, reverse=True)
+    exact_lookup = {k: name_map[k] for k in keys}
+    ci_lookup: dict[str, str] = {}
+    for k in keys:
+        if k in _ID_COLLISION_DUMMY_NAMES and re.search(rf"\b{re.escape(k)}\b", body) is not None:
+            continue
+        ci_lookup[k.lower()] = name_map[k]
+    pat = re.compile(r"\b(?:" + "|".join(re.escape(k) for k in keys) + r")\b", re.IGNORECASE)
+
+    def _replace(m: re.Match[str]) -> str:
+        tok = m.group(0)
+        if tok in exact_lookup:
+            return exact_lookup[tok]
+        lower = tok.lower()
+        if lower in ci_lookup:
+            return ci_lookup[lower]
+        return tok
+
+    return pat.sub(_replace, body)
 
 
 def unshield_text(
@@ -1260,15 +3094,16 @@ def unshield_text(
             payload.inline_map,
             payload.void_spacing,
         )
+        body = _restore_name_map(body, payload.name_map)
     elif payload.mode == "free_plain":
         # Restore ZXC and sentinel digits before dummy names so adjacent tokens get word bounds.
         opaque_items = [(k, v) for k, v in payload.inline_map.items() if k.startswith("ZXC")]
         digit_items = [(k, v) for k, v in payload.inline_map.items() if k.isdigit()]
-        name_items = [
-            (k, v)
+        legacy_name_map = {
+            k: v
             for k, v in payload.inline_map.items()
             if not k.startswith("ZXC") and not k.isdigit()
-        ]
+        }
 
         for placeholder, original in sorted(opaque_items, key=lambda kv: -len(kv[0])):
             suffix = placeholder[3:]
@@ -1285,13 +3120,8 @@ def unshield_text(
             pat = re.compile(rf"(?<!\d){re.escape(placeholder)}(?!\d)")
             body = pat.sub(lambda _m, rep=original: rep, body)
 
-        for placeholder, original in sorted(name_items, key=lambda kv: -len(kv[0])):
-            exact_pat = re.compile(rf"\b{re.escape(placeholder)}\b")
-            updated, count = exact_pat.subn(lambda _m, rep=original: rep, body)
-            if count == 0:
-                ci_pat = re.compile(rf"\b{re.escape(placeholder)}\b", re.IGNORECASE)
-                updated = ci_pat.sub(lambda _m, rep=original: rep, body)
-            body = updated
+        merged_name_map = {**legacy_name_map, **payload.name_map}
+        body = _restore_name_map(body, merged_name_map)
     elif payload.mode == "ai":
         lookup = {k.upper(): v for k, v in payload.inline_map.items()}
         body = _AI_TAG_RE.sub(

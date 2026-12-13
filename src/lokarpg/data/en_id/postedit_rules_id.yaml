@@ -176,9 +176,11 @@ registers:
     - pattern: "Saya"
       replacement: "Aku"
       sentence_start_case: true
+      buckets: ["DIALOGUE", "CHOICE", "SCROLL"]
     - pattern: "Anda"
       replacement: "Kamu"
       sentence_start_case: true
+      buckets: ["DIALOGUE", "CHOICE", "SCROLL"]
     - pattern: ", bukan?"
       replacement: ", kan?"
       buckets: ["DIALOGUE", "CHOICE"]
@@ -231,6 +233,60 @@ calques:
       buckets: ["DIALOGUE", "CHOICE"]
     - pattern: "kue keju"
       replacement: "cheesecake"
+      preserve_initial_case: true
+    - pattern: "SPnya tidak cukup"
+      replacement: "Tidak cukup SP"
+      sentence_start_case: true
+    - pattern: "SP-nya tidak cukup"
+      replacement: "Tidak cukup SP"
+      sentence_start_case: true
+    - pattern: "MPnya tidak cukup"
+      replacement: "Tidak cukup MP"
+      sentence_start_case: true
+    - pattern: "MP-nya tidak cukup"
+      replacement: "Tidak cukup MP"
+      sentence_start_case: true
+    - pattern: "TPnya tidak cukup"
+      replacement: "Tidak cukup TP"
+      sentence_start_case: true
+    - pattern: "TP-nya tidak cukup"
+      replacement: "Tidak cukup TP"
+      sentence_start_case: true
+    - pattern: "HPnya tidak cukup"
+      replacement: "Tidak cukup HP"
+      sentence_start_case: true
+    - pattern: "HP-nya tidak cukup"
+      replacement: "Tidak cukup HP"
+      sentence_start_case: true
+    - pattern: "khawatir tentang dia"
+      replacement: "khawatir tentangnya"
+      preserve_initial_case: true
+    - pattern: "khawatir tentang kamu"
+      replacement: "khawatir tentangmu"
+      preserve_initial_case: true
+    - pattern: "khawatir tentang aku"
+      replacement: "khawatir tentangku"
+      preserve_initial_case: true
+    - pattern: "lemme go"
+      replacement: "lepaskan aku"
+      preserve_initial_case: true
+    - pattern: "yang terentang"
+      replacement: "yang meregang"
+      preserve_initial_case: true
+    - pattern: "terasa terentang"
+      replacement: "terasa meregang"
+      preserve_initial_case: true
+    - pattern: "terentang lebar"
+      replacement: "meregang lebar"
+      preserve_initial_case: true
+    - pattern: "mulai terentang"
+      replacement: "mulai meregang"
+      preserve_initial_case: true
+    - pattern: "terentang sampai"
+      replacement: "meregang sampai"
+      preserve_initial_case: true
+    - pattern: "keterampilan mengunci"
+      replacement: "keterampilan membobol kunci"
       preserve_initial_case: true
   by_bucket:
     BATTLE_LOG:

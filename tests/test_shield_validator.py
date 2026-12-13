@@ -12,10 +12,14 @@ from lokarpg.core.models import (
     ValidationResult,
 )
 from lokarpg.core.shield import (
+    STAT_ACRONYMS,
     collect_shield_terms,
+    extract_inline_speaker_prefix,
     make_dedup_key,
+    match_choice_directive_at,
     normalize_for_translation,
     restore_normalization,
+    restore_stutters,
     shield_text,
     tokenize_mv_escapes,
     unshield_text,
@@ -131,14 +135,14 @@ def test_shield_free_html_handles_paired_unpaired_colors_dm_flip_and_entities() 
     assert isinstance(payload, ShieldedPayload)
 
     pair_id = next(iter(payload.pair_map))
-    term_id = next(k for k, v in payload.inline_map.items() if v == "Fire Sword")
+    term_dummy = next(k for k, v in payload.name_map.items() if v == "Fire Sword")
     printf_id = next(k for k, v in payload.inline_map.items() if v == "%1")
     ice_color_id = next(k for k, v in payload.inline_map.items() if v == r"\C[1]")
-    assert f'<b id="{pair_id}"><x id="{term_id}"/></b>' in payload.masked_text
+    assert f'<b id="{pair_id}">{term_dummy}</b>' in payload.masked_text
 
     # Simulate GT Indonesian DM flip, tag spacing, dropped self-closing slash, and HTML entities.
     gt_out = (
-        f'<b id="{pair_id}"> <x id="{term_id}"/> </b> dan '
+        f'<b id="{pair_id}"> {term_dummy} </b> dan '
         f'<x id="{ice_color_id}">Es milik <x id="{printf_id}"> &amp; &quot;api&quot;'
     )
     restored = unshield_text(gt_out, payload)
@@ -156,7 +160,10 @@ def test_shield_free_plain_avoids_collisions_and_protects_db_terms_not_stats() -
     payload = shield_text(src, mode="free_plain", protected_terms=db_terms)
     assert "Alex" in payload.masked_text
     # \N[2] must not pick "Alex" because "Alex" already appears literally in source.
+    assert payload.name_map.get("Maya") == r"\N[2]"
+    assert payload.name_map.get("Kevin") == "Red Potion"
     assert "Maya" in payload.masked_text
+    assert "Kevin" in payload.masked_text
     # \V[1] must avoid "7391" collision.
     assert "7392" in payload.masked_text
     assert "HP" in payload.masked_text
@@ -164,10 +171,10 @@ def test_shield_free_plain_avoids_collisions_and_protects_db_terms_not_stats() -
     assert "Red Potion" not in payload.masked_text
 
     # Simulate fuzzy case/space corruption by free MT.
-    fuzzy_gt = "Alex memberi maya zxc 00, BUKAN HP atau attack, dengan 7392 zxc01 dan 7391 emas."
+    fuzzy_gt = "Alex memberi maya kevin, BUKAN HP atau attack, dengan 7392 zxc 00 dan 7391 emas."
     restored = unshield_text(fuzzy_gt, payload)
     assert restored == (
-        r"Alex memberi \N[2] Red Potion, BUKAN HP atau attack, dengan \V[1] \G dan 7391 emas."
+        r"Alex memberi \N[2] Red Potion, BUKAN HP atau attack, dengan \V[1]\G dan 7391 emas."
     )
 
 
@@ -388,13 +395,13 @@ def test_yanfly_namebox_protection_and_free_html_void_spacing() -> None:
     assert payload.normalization.leading_namebox == r"\n<Raka>"
     assert "Raka" not in payload.masked_text
 
-    # Simulate Google dropping whitespace around <x id="..."/> void tags.
-    n1_id = next(k for k, v in payload.inline_map.items() if v == r"\N[1]")
+    # Simulate Google dropping whitespace around paired tags while preserving dummy names.
+    n1_dummy = next(k for k, v in payload.name_map.items() if v == r"\N[1]")
     c2_id = next(iter(payload.pair_map))
-    n2_id = next(k for k, v in payload.inline_map.items() if v == r"\N[2]")
+    n2_dummy = next(k for k, v in payload.name_map.items() if v == r"\N[2]")
     gt_html = (
-        f'Berhenti,<x id="{n1_id}"/>! Apakah kamu membawa'
-        f'<b id="{c2_id}">Ramuan Merah</b>itu<x id="{n2_id}"/>diminta?'
+        f"Berhenti, {n1_dummy}! Apakah kamu membawa"
+        f'<b id="{c2_id}">Ramuan Merah</b>itu {n2_dummy} diminta?'
     )
     restored = unshield_text(gt_html, payload)
     assert restored == (
@@ -402,6 +409,15 @@ def test_yanfly_namebox_protection_and_free_html_void_spacing() -> None:
         r"itu \N[2] diminta?"
     )
     assert validate_translation(src, restored).valid is True
+
+    # Void tag spacing restoration for non-dummy escapes like \V[1].
+    var_src = r"You need \V[1] coins to pass."
+    var_payload = shield_text(var_src, mode="free_html")
+    v1_id = next(k for k, v in var_payload.inline_map.items() if v == r"\V[1]")
+    assert (
+        unshield_text(f'Kamu butuh<x id="{v1_id}"/>koin untuk lewat.', var_payload)
+        == r"Kamu butuh \V[1] koin untuk lewat."
+    )
 
     # Mid-line / alternate Yanfly nameboxes stay shielded in free_html and required by validator.
     mid_src = r"\nc<Lina>Look! \nr<Alden>Watch out!"
@@ -449,3 +465,407 @@ def test_yanfly_italic_bold_font_and_position_escapes_shielded_and_validated() -
 
     assert validate_translation(r"\fiSecret\fr", r"Rahasia").valid is False
     assert validate_translation(r"\fiSecret\fr", r"\fiRahasia\fr").valid is True
+
+
+def test_cluster1_choice_cond_tokenization_and_layer1_validation() -> None:
+    """Tokenize glued/trailing/leading MPP_ChoiceEX directives and validate in Layer 1."""
+    assert match_choice_directive_at("Staffif(s[483])", 5) == ("if(s[483])", 15)
+    assert match_choice_directive_at("Enter en(s[1])", 6) == ("en(s[1])", 14)
+    assert match_choice_directive_at('if(fn("a)") && v[2] >= 1)Go', 0) == (
+        'if(fn("a)") && v[2] >= 1)',
+        25,
+    )
+    assert match_choice_directive_at("If(s[1])", 0) is None
+    assert match_choice_directive_at("EN(s[1])", 0) is None
+    assert match_choice_directive_at("open(s)", 2) is None
+    assert match_choice_directive_at("green(s)", 3) is None
+    assert match_choice_directive_at("motif(s)", 3) is None
+    assert match_choice_directive_at("if()", 0) is None
+
+    glued_tokens = tokenize_mv_escapes("Staffif(s[483])")
+    assert [(t.kind, t.raw, t.code_key) for t in glued_tokens] == [
+        ("TEXT", "Staff", ""),
+        ("ESCAPE_CHOICE_COND", "if(s[483])", "if(s[483])"),
+    ]
+
+    # Case-sensitive code_key preserves JS identifier case.
+    js_tokens = tokenize_mv_escapes("if($gameSwitches.value(2))Open")
+    assert js_tokens[0].kind == "ESCAPE_CHOICE_COND"
+    assert js_tokens[0].code_key == "if($gameSwitches.value(2))"
+
+    # False-positive English words (including glued mid-word numbers/dots) stay plain TEXT.
+    for benign in ("open(s)", "green(s)", "motif(s)", "Open(1)", "Green(2)", "Token(10)"):
+        toks = tokenize_mv_escapes(benign)
+        assert len(toks) == 1 and toks[0].kind == "TEXT", benign
+    dotted = tokenize_mv_escapes("written(see Ch. 1)")
+    assert len(dotted) == 1 and dotted[0].kind == "TEXT"
+
+    # Layer 1 validation accepts intact directives and rejects translated/corrupted ones.
+    assert validate_translation("Staffif(s[483])", "Stafif(s[483])", bucket="CHOICE").valid is True
+    bad = validate_translation("Staffif(s[483])", "Stafjika(s[483])", bucket="CHOICE")
+    assert bad.valid is False
+    assert any(issue.layer == 1 for issue in bad.issues)
+
+    case_drift = validate_translation(
+        "if($gameSwitches.value(2))Open",
+        "if($gameswitches.value(2))Buka",
+        bucket="CHOICE",
+    )
+    assert case_drift.valid is False
+    assert any(issue.layer == 1 for issue in case_drift.issues)
+
+
+def test_cluster2_dummy_masking_possessives_dedup_collision_pool_and_guard() -> None:
+    """Verify dummy proper-noun masking, s-possessives, dedup, exhaustion, and space guard."""
+    # Possessive 's and direct object in free_html.
+    poss_payload = shield_text(
+        "Alden's lantern guides Valen.",
+        mode="free_html",
+        protected_terms=("Alden", "Valen"),
+    )
+    alden_dummy = next(k for k, v in poss_payload.name_map.items() if v == "Alden")
+    valen_dummy = next(k for k, v in poss_payload.name_map.items() if v == "Valen")
+    assert f"{alden_dummy}'s lantern guides {valen_dummy}." == poss_payload.masked_text
+    assert (
+        unshield_text(f"Lentera milik {alden_dummy} memandu {valen_dummy}.", poss_payload)
+        == "Lentera milik Alden memandu Valen."
+    )
+
+    # Trailing possessive apostrophe (s') prefers an s-ending dummy name (Marcus/Lucas/Jonas/Tomas).
+    s_poss = shield_text(
+        "James' lantern belongs to James.",
+        mode="free_html",
+        protected_terms=("James",),
+    )
+    assert len(s_poss.name_map) == 1
+    james_dummy = next(iter(s_poss.name_map))
+    assert james_dummy in {"Marcus", "Lucas", "Jonas", "Tomas"}
+    assert s_poss.masked_text == f"{james_dummy}' lantern belongs to {james_dummy}."
+    assert unshield_text(s_poss.masked_text, s_poss) == "James' lantern belongs to James."
+
+    # Deduplication within a single unit (both terms and \N[id]).
+    dedup_payload = shield_text(
+        r"Alden told \N[1] that Alden trusts \N[1].",
+        mode="free_plain",
+        protected_terms=("Alden",),
+    )
+    assert len(dedup_payload.name_map) == 2
+    assert unshield_text(dedup_payload.masked_text, dedup_payload) == (
+        r"Alden told \N[1] that Alden trusts \N[1]."
+    )
+
+    # Collision avoidance with dummy names already present in source (case-insensitive).
+    coll_payload = shield_text(
+        "Alex and maya met Valen.",
+        mode="free_html",
+        protected_terms=("Valen",),
+    )
+    assert "Alex" not in coll_payload.name_map
+    assert "Maya" not in coll_payload.name_map
+    assert coll_payload.name_map == {"Kevin": "Valen"}
+    assert unshield_text("Alex dan maya bertemu kevin.", coll_payload) == (
+        "Alex dan maya bertemu Valen."
+    )
+
+    # Single-pass restoration prevents chained substitution even if original contains a dummy name.
+    chain_payload = ShieldedPayload(
+        mode="free_html",
+        masked_text="Alex met maya.",
+        normalization=normalize_for_translation("Maya met Elena."),
+        name_map={"Alex": "Maya", "Maya": "Elena"},
+    )
+    assert unshield_text("Alex bertemu maya.", chain_payload) == "Maya bertemu Elena."
+
+    # Mixed-case deduplicated dummies restore all variants while keeping Indonesian "dunia maya".
+    mixed_case_payload = shield_text(
+        "Alden told Alden to go.",
+        mode="free_html",
+        protected_terms=("Alden",),
+    )
+    assert unshield_text("Alex menyuruh alex pergi.", mixed_case_payload) == (
+        "Alden menyuruh Alden pergi."
+    )
+    maya_guard_payload = ShieldedPayload(
+        mode="free_html",
+        masked_text="Maya enters the virtual world.",
+        normalization=normalize_for_translation("Alden enters the virtual world."),
+        name_map={"Maya": "Alden"},
+    )
+    assert unshield_text("Maya masuk ke dunia maya.", maya_guard_payload) == (
+        "Alden masuk ke dunia maya."
+    )
+    assert unshield_text("Dia melihat maya di sana.", maya_guard_payload) == (
+        "Dia melihat Alden di sana."
+    )
+
+    # Pool exhaustion (>24 distinct terms) falls back to <x id="N"/> (free_html) / ZXCxx (plain).
+    many_terms = tuple(f"Relic{i:02d}" for i in range(26))
+    many_src = " ".join(many_terms)
+    html_exhaust = shield_text(many_src, mode="free_html", protected_terms=many_terms)
+    assert len(html_exhaust.name_map) == 24
+    assert len(html_exhaust.inline_map) == 2
+    assert unshield_text(html_exhaust.masked_text, html_exhaust) == many_src
+
+    # Word-boundary space guard prevents glued fallback void tags like Relic24tangan.
+    fallback_id = next(k for k, v in html_exhaust.inline_map.items() if v == "Relic24")
+    glued_out = unshield_text(f'<x id="{fallback_id}"/>tangan', html_exhaust)
+    assert glued_out == "Relic24 tangan"
+    glued_before = unshield_text(f'tangan<x id="{fallback_id}"/>', html_exhaust)
+    assert glued_before == "tangan Relic24"
+
+    plain_exhaust = shield_text(many_src, mode="free_plain", protected_terms=many_terms)
+    assert len(plain_exhaust.name_map) == 24
+    assert any(k.startswith("ZXC") for k in plain_exhaust.inline_map)
+    assert unshield_text(plain_exhaust.masked_text, plain_exhaust) == many_src
+
+
+def test_cluster3_sp_inline_speaker_stutter_sync_and_roman_numerals() -> None:
+    """Verify SP acronym, inline MV speaker prefix, postedit/stutter sync, and Roman numerals."""
+    assert "SP" in STAT_ACRONYMS
+    sp_caps = normalize_for_translation("RESTORE SP NOW!")
+    assert sp_caps.was_all_caps is True
+    assert sp_caps.normalized_body == "Restore SP now!"
+
+    # Inline MV speaker extraction: valid prefixes.
+    assert extract_inline_speaker_prefix("Aldric: Hold the line!") == ("Aldric: ", "Aldric")
+    assert extract_inline_speaker_prefix("Lady Elena: Follow me.") == (
+        "Lady Elena: ",
+        "Lady Elena",
+    )
+    assert extract_inline_speaker_prefix(r"\c[1]Aldric:\c[0] Stand back!") == (
+        r"\c[1]Aldric:\c[0] ",
+        "Aldric",
+    )
+    assert extract_inline_speaker_prefix("???: Who goes there?") == ("???: ", "???")
+    assert extract_inline_speaker_prefix(r"\n[1]: Let's move out.") == (r"\n[1]: ", r"\n[1]")
+
+    # Inline MV speaker extraction: rejected non-speaker labels, URLs, timestamps, emoticons.
+    for rejected in (
+        "Note: Press Shift to run.",
+        "Tip: Save often.",
+        "Warning: Danger ahead.",
+        "System: Progress saved.",
+        "Quest: Find the compass.",
+        "Help: Open the journal.",
+        "Http://example.com/guide",
+        "10:30 meeting starts.",
+        "Aldric:) Hello!",
+        "Aldric:D Great!",
+        "Aldric:3 Cute!",
+        "Aldric:P Oops!",
+        "Aldric:O Whoa!",
+        "Aldric: ",
+    ):
+        assert extract_inline_speaker_prefix(rejected) == ("", ""), rejected
+
+    # Normalization strips inline speaker ONLY for DIALOGUE bucket.
+    dlg_state = normalize_for_translation(r"\c[1]Aldric:\c[0] ...W-wait!", bucket="DIALOGUE")
+    assert dlg_state.leading_speaker_prefix == r"\c[1]Aldric:\c[0] "
+    assert dlg_state.leading_ornaments == "..."
+    assert dlg_state.normalized_body == "Wait!"
+    assert restore_normalization("Tunggu!", dlg_state) == r"\c[1]Aldric:\c[0] ...T-tunggu!"
+
+    ui_state = normalize_for_translation("Aldric: Ready", bucket="UI_MENU")
+    assert ui_state.leading_speaker_prefix == ""
+    assert ui_state.normalized_body == "Aldric: Ready"
+
+    # postedit_fn runs BEFORE stutter restoration and ALL-CAPS uppercasing.
+    caps_stutter = normalize_for_translation("Aldric: H-HURRY, W-WAIT!", bucket="DIALOGUE")
+    restored_caps = restore_normalization(
+        "Cepat, tunggu!",
+        caps_stutter,
+        postedit_fn=lambda s: s.replace("Cepat", "Terburu-buru"),
+    )
+    assert restored_caps == "Aldric: T-TERBURU-BURU, T-TUNGGU!"
+
+    # Reduplicated Indonesian hyphenated words stay intact as one word token during stutter sync.
+    redup_state = normalize_for_translation("H-hurry, w-wait!")
+    assert restore_stutters("Terburu-buru, tunggu!", redup_state.stutters) == (
+        "T-terburu-buru, t-tunggu!"
+    )
+
+    # Roman numeral protection: II..X and Title-Case trailing I, without touching pronoun I.
+    for roman_src, expected_roman in (
+        ("First Aid I", "I"),
+        ("Potion I", "I"),
+        ("Skill I", "I"),
+        ("Fireball II", "II"),
+        ("Cure III", "III"),
+        ("Chapter IV: Dawn", "IV"),
+        ("Rank V", "V"),
+        ("Shield VI", "VI"),
+        ("Blade IX", "IX"),
+        ("Mark X", "X"),
+    ):
+        r_payload = shield_text(roman_src, mode="free_html", bucket="UI_MENU")
+        assert expected_roman in r_payload.name_map.values(), roman_src
+        assert unshield_text(r_payload.masked_text, r_payload) == roman_src
+
+    for pronoun_src in (
+        "I'm ready to leave.",
+        "I am going north.",
+        "I was there yesterday.",
+        "I can help you.",
+        "I will protect the village.",
+        "I have the lantern.",
+        "I think we should rest.",
+        "Am I too late?",
+        "Can I join the party?",
+        "Wait, I found the key!",
+        "Not I!",
+        "Actually I...",
+        "Perhaps I.",
+        "Only I!",
+        "Even I!",
+    ):
+        p_payload = shield_text(pronoun_src, mode="free_html")
+        assert "I" not in p_payload.name_map.values(), pronoun_src
+        assert "I" in p_payload.masked_text, pronoun_src
+
+
+def test_shield_mid_sentence_roman_i_and_suffixed_speaker_labels() -> None:
+    """Mid-sentence Roman I is protected only when syntactically safe, plus suffixed speakers."""
+    # Positive mid-sentence Roman I cases.
+    for roman_src, expected_values in (
+        ("First Aid I has been upgraded to First Aid II!", {"I", "II"}),
+        ("Cure I restores 50 HP.", {"I"}),
+        ("Tier I unlocks at Lv 5", {"I"}),
+        ("Arcana I -> Arcana II", {"I", "II"}),
+        ("Skill I vs Skill II", {"I", "II"}),
+    ):
+        payload = shield_text(roman_src, mode="free_html", bucket="UI_MENU")
+        assert expected_values <= set(payload.name_map.values()), roman_src
+        assert unshield_text(payload.masked_text, payload) == roman_src
+
+    # Negative pronoun I cases (must NEVER be locked as Roman numeral I).
+    for pronoun_src in (
+        "Today I saw a bird.",
+        "Yesterday I visited the guild.",
+        "Wait I can explain.",
+        "First I need to rest.",
+        "Officer I swear I saw it.",
+        "Actually I have the map.",
+        "Today I saw Chapter II.",
+    ):
+        payload = shield_text(pronoun_src, mode="free_html")
+        assert "I" not in payload.name_map.values(), pronoun_src
+        assert "I" in payload.masked_text, pronoun_src
+
+    # Protected DB non-actor term + Roman I vs Actor name + pronoun I.
+    db_skill = shield_text(
+        "Slash I deals heavy damage.",
+        mode="free_html",
+        protected_terms=("Slash",),
+    )
+    assert "I" in db_skill.name_map.values()
+
+    actor_pronoun = shield_text(
+        "Aldric I think saw the guard.",
+        mode="free_html",
+        protected_terms=("Aldric",),
+    )
+    assert "I" not in actor_pronoun.name_map.values()
+
+    # Suffixed speaker labels accepted.
+    for raw, exp_prefix, exp_label in (
+        ("Guard A: Hold right there.", "Guard A: ", "Guard A"),
+        ("Man B: What happened here?", "Man B: ", "Man B"),
+        ("Woman A: Look out!", "Woman A: ", "Woman A"),
+        ("Bathing Customer A: Warm water!", "Bathing Customer A: ", "Bathing Customer A"),
+        ("Customer 1: Table for two.", "Customer 1: ", "Customer 1"),
+        (r"\c[1]Guard A:\c[0] Stand back!", r"\c[1]Guard A:\c[0] ", "Guard A"),
+    ):
+        assert extract_inline_speaker_prefix(raw) == (exp_prefix, exp_label), raw
+
+    # Single-letter/digit or blocklisted suffixed system labels rejected.
+    for rejected in (
+        "A: First option",
+        "I: Introduction",
+        "1: Choice one",
+        "Note A: Check logs.",
+        "Item B: Healing herb.",
+        "Rank S: Rare drop.",
+        "Option A: Continue.",
+        "Type B: Standard.",
+        "Class A: Knight.",
+        "Plan B: Retreat.",
+        "Part 1: Prologue.",
+        "Section A: Controls.",
+    ):
+        assert extract_inline_speaker_prefix(rejected) == ("", ""), rejected
+
+
+def test_validator_rejects_empty_translation_body_but_allows_nonalpha_units() -> None:
+    """validate_translation rejects empty/punctuation-only bodies while allowing noise units."""
+    for src, dst in (
+        ("I see.", "..."),
+        ("I see.", "   "),
+        ("Logan: Hello there.", "Logan: ..."),
+        ("Legislator Carter: Wait.", "Legislator Carter: "),
+        (r"\n<Logan>Wait a second.", r"\n<Logan>..."),
+        (r"I have \N[1] coins.", r"\N[1]"),
+        (r"\c[1]Wait!\c[0]", r"\c[1]...\c[0]"),
+    ):
+        res = validate_translation(src, dst, bucket="DIALOGUE")
+        assert res.valid is False, (src, dst)
+        assert any(iss.code == "empty_translation_body" for iss in res.issues), (src, dst, res)
+
+    for src, dst in (
+        ("...", "..."),
+        (r"\N[1]!!!", r"\N[1]!!!"),
+        ("123", "123"),
+        ("Logan: ...", "Logan: ..."),
+        ("300G", "300G"),
+        ("Logan: Hello.", "Logan: Halo."),
+    ):
+        res = validate_translation(src, dst, bucket="DIALOGUE")
+        assert res.valid is True, (src, dst, res)
+
+
+def test_shield_doctor_allcaps_honorific_and_dollar_speaker_prefix() -> None:
+    """Doctor honorifics, ALL-CAPS honorific lines, and \\$ speaker prefixes are protected."""
+    doc_payload = shield_text("Ask Doctor Sage about the ledger.", mode="free_html")
+    assert "Sage" not in doc_payload.masked_text
+    assert "Sage" in doc_payload.name_map.values()
+    assert "Doctor" in doc_payload.masked_text
+    dummy_sage = next(k for k, v in doc_payload.name_map.items() if v == "Sage")
+    assert (
+        unshield_text(f"Tanya Dokter {dummy_sage} tentang buku besar itu.", doc_payload)
+        == "Tanya Dokter Sage tentang buku besar itu."
+    )
+
+    # Normal lowercase verb after Doctor must NOT be locked.
+    doc_verb = shield_text("Doctor said the clinic is closed.", mode="free_html")
+    assert "said" not in doc_verb.name_map.values()
+
+    # ALL-CAPS honorifics must still lock the surname/name while guarding common words.
+    caps_dr = shield_text("ASK DR. VANCE!", mode="free_html")
+    assert "Vance" in caps_dr.name_map.values()
+    assert "Vance" not in caps_dr.masked_text
+    dummy_v = next(k for k, v in caps_dr.name_map.items() if v == "Vance")
+    assert unshield_text(f"Tanya dr. {dummy_v}!", caps_dr) == "TANYA DR. VANCE!"
+
+    caps_doc = shield_text("CALL DOCTOR SAGE!", mode="free_html")
+    assert any(v.lower() == "sage" for v in caps_doc.name_map.values())
+    assert "sage" not in caps_doc.masked_text.lower()
+    dummy_cs = next(k for k, v in caps_doc.name_map.items() if v.lower() == "sage")
+    assert unshield_text(f"Panggil dokter {dummy_cs}!", caps_doc) == "PANGGIL DOKTER SAGE!"
+
+    caps_common = shield_text("DR. PLEASE HELP!", mode="free_html")
+    assert "please" not in {v.lower() for v in caps_common.name_map.values()}
+    caps_stops = shield_text("MR. AND MRS. VANCE! DOCTOR IS HERE!", mode="free_html")
+    locked_lower = {v.lower() for v in caps_stops.name_map.values()}
+    assert "and" not in locked_lower
+    assert "is" not in locked_lower
+    assert "vance" in locked_lower
+
+    # Optional \$ escape directly before inline speaker label (still bounded to 1-3 words).
+    assert extract_inline_speaker_prefix(r"\$Street Doctor: Stay calm.") == (
+        r"\$Street Doctor: ",
+        "Street Doctor",
+    )
+    assert extract_inline_speaker_prefix(r"\c[1]\$Street Doctor:\c[0] Wait.") == (
+        r"\c[1]\$Street Doctor:\c[0] ",
+        "Street Doctor",
+    )
+    assert extract_inline_speaker_prefix(r"\$Too Many Capitalized Words Here: Hi.") == ("", "")

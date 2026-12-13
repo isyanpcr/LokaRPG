@@ -80,15 +80,12 @@ def test_shield_sentence_split_honorifics_common_terms_and_actors(tmp_path: Path
     assert "Heroism" not in html_payload.masked_text
     assert "Bright" not in html_payload.masked_text
     assert "Alden" not in html_payload.masked_text
-    assert set(html_payload.inline_map.values()) == {"Heroism", "Bright", "Alden"}
+    assert set(html_payload.name_map.values()) == {"Heroism", "Bright", "Alden"}
 
-    hero_id = next(k for k, v in html_payload.inline_map.items() if v == "Heroism")
-    bright_id = next(k for k, v in html_payload.inline_map.items() if v == "Bright")
-    alden_id = next(k for k, v in html_payload.inline_map.items() if v == "Alden")
-    mt_html = (
-        f'Tuan <x id="{hero_id}"/> bertemu Nyonya <x id="{bright_id}"/> '
-        f'dan Tuan <x id="{alden_id}"/>.'
-    )
+    hero_dummy = next(k for k, v in html_payload.name_map.items() if v == "Heroism")
+    bright_dummy = next(k for k, v in html_payload.name_map.items() if v == "Bright")
+    alden_dummy = next(k for k, v in html_payload.name_map.items() if v == "Alden")
+    mt_html = f"Tuan {hero_dummy} bertemu Nyonya {bright_dummy} dan Tuan {alden_dummy}."
     assert unshield_text(mt_html, html_payload) == (
         "Tuan Heroism bertemu Nyonya Bright dan Tuan Alden."
     )
@@ -96,13 +93,16 @@ def test_shield_sentence_split_honorifics_common_terms_and_actors(tmp_path: Path
     plain_payload = shield_text("Dr. Light arrived.", mode="free_plain")
     assert "Dr." in plain_payload.masked_text
     assert "Light" not in plain_payload.masked_text
+    assert "Light" in plain_payload.name_map.values()
     assert unshield_text(plain_payload.masked_text, plain_payload) == "Dr. Light arrived."
 
-    # AI mode and ALL-CAPS lines must NOT run honorific proper noun locking.
+    # AI mode must NOT run honorific proper noun locking, while ALL-CAPS free mode preserves it.
     ai_payload = shield_text("Mr. Heroism is here.", mode="ai")
     assert "Heroism" in ai_payload.masked_text
     caps_payload = shield_text("MR. HEROISM IS HERE!", mode="free_html")
     assert not caps_payload.inline_map
+    assert "Heroism" in caps_payload.name_map.values()
+    assert unshield_text(caps_payload.masked_text, caps_payload) == "MR. HEROISM IS HERE!"
 
     # 3. Expanded COMMON_ENGLISH_TERMS and collect_actor_shield_terms.
     for role_word in ("hero", "guard", "king", "queen", "knight", "witch", "boss", "doctor"):

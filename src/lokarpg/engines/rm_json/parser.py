@@ -24,7 +24,14 @@ from lokarpg.core.models import (
     TextSegment,
     TextUnit,
 )
-from lokarpg.core.shield import tokenize_mv_escapes
+from lokarpg.core.shield import (
+    _JS_COND_STRONG_RE,
+    _scan_balanced_paren,
+    _skip_js_quote,
+    extract_inline_speaker_prefix,
+    match_choice_directive_at,
+    tokenize_mv_escapes,
+)
 from lokarpg.core.validator import validate_translation
 from lokarpg.engines.rm_json.inspector import (
     has_image_menu_plugin,
@@ -47,22 +54,8 @@ _UNKNOWN_CHOICE_CALL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\(")
 _SHORT_SCROLL_LIMIT = 30
 
 
-def _skip_js_quote(text: str, pos: int) -> int:
-    quote = text[pos]
-    pos += 1
-    length = len(text)
-    while pos < length:
-        if text[pos] == "\\":
-            pos += 2
-        elif text[pos] == quote:
-            return pos + 1
-        else:
-            pos += 1
-    return length
-
-
-def parse_mpp_choice_prefix(raw_choice: str) -> tuple[str, str, bool]:
-    """Strip leading chained MPP_ChoiceEX `if(...)`/`en(...)` directives cleanly."""
+def parse_mpp_choice_affixes(raw_choice: str) -> tuple[str, str, str, bool]:
+    """Separate leading chained and trailing/glued MPP_ChoiceEX `if(...)`/`en(...)` affixes."""
     pos = 0
     length = len(raw_choice)
 
@@ -71,27 +64,65 @@ def parse_mpp_choice_prefix(raw_choice: str) -> tuple[str, str, bool]:
         while ws_pos < length and raw_choice[ws_pos].isspace():
             ws_pos += 1
 
-        if not (raw_choice.startswith("if(", ws_pos) or raw_choice.startswith("en(", ws_pos)):
+        if not raw_choice.startswith(("if(", "en("), ws_pos):
             break
 
-        scan = ws_pos + 3
-        depth = 1
-        while scan < length and depth > 0:
-            ch = raw_choice[scan]
-            if ch in ("'", '"', "`"):
-                scan = _skip_js_quote(raw_choice, scan)
-                continue
-            if ch == "(":
-                depth += 1
-            elif ch == ")":
-                depth -= 1
+        end_pos = _scan_balanced_paren(raw_choice, ws_pos + 2)
+        if end_pos is None:
+            return "", raw_choice, "", False
+        pos = end_pos
+
+    prefix = raw_choice[:pos]
+    remainder = raw_choice[pos:]
+    rem_len = len(remainder)
+
+    scan = 0
+    while scan < rem_len:
+        if not remainder.startswith(("if(", "en("), scan):
             scan += 1
+            continue
 
-        if depth != 0:
-            return "", raw_choice, False
-        pos = scan
+        hit = match_choice_directive_at(remainder, scan)
+        if hit is None:
+            if _scan_balanced_paren(remainder, scan + 2) is None and _JS_COND_STRONG_RE.search(
+                remainder[scan + 3 :]
+            ):
+                return "", raw_choice, "", False
+            scan += 1
+            continue
 
-    return raw_choice[:pos], raw_choice[pos:], True
+        _, cur = hit
+        while True:
+            ws = cur
+            while ws < rem_len and remainder[ws].isspace():
+                ws += 1
+            if ws == rem_len:
+                suffix_start = scan
+                while suffix_start > 0 and remainder[suffix_start - 1].isspace():
+                    suffix_start -= 1
+                return prefix, remainder[:suffix_start], remainder[suffix_start:], True
+            if remainder.startswith(("if(", "en("), ws):
+                nxt = match_choice_directive_at(remainder, ws)
+                if nxt is not None:
+                    cur = nxt[1]
+                    continue
+                if _scan_balanced_paren(remainder, ws + 2) is None and _JS_COND_STRONG_RE.search(
+                    remainder[ws + 3 :]
+                ):
+                    return "", raw_choice, "", False
+            break
+
+        scan = cur
+
+    return prefix, remainder, "", True
+
+
+def parse_mpp_choice_prefix(raw_choice: str) -> tuple[str, str, bool]:
+    """Backward-compatible wrapper returning `(prefix, rest, balanced)` for leading directives."""
+    prefix, visible, suffix, balanced = parse_mpp_choice_affixes(raw_choice)
+    if not balanced:
+        return "", raw_choice, False
+    return prefix, f"{visible}{suffix}", True
 
 
 def _is_unknown_choice_directive(text: str) -> bool:
@@ -129,22 +160,29 @@ def _is_unknown_choice_directive(text: str) -> bool:
 def _parse_choice_text(
     raw_choice: str,
     mpp_active: bool,
-) -> tuple[str, str, bool, str | None]:
-    trimmed = raw_choice.lstrip()
-    if trimmed.startswith(("if(", "en(")):
+) -> tuple[str, str, str, bool, str | None]:
+    prefix, visible, suffix, balanced = parse_mpp_choice_affixes(raw_choice)
+    if not balanced:
         if not mpp_active:
-            return "", raw_choice, True, "choice_condition_without_mpp_choice_ex"
-        prefix, visible, balanced = parse_mpp_choice_prefix(raw_choice)
-        if not balanced:
-            return "", raw_choice, True, "unbalanced_mpp_choice_condition"
+            return "", raw_choice, "", True, "choice_condition_without_mpp_choice_ex"
+        return "", raw_choice, "", True, "unbalanced_mpp_choice_condition"
+
+    if prefix or suffix:
+        if not mpp_active:
+            return "", raw_choice, "", True, "choice_condition_without_mpp_choice_ex"
         if _is_unknown_choice_directive(visible):
-            return "", raw_choice, True, "unknown_choice_plugin_pattern"
-        return prefix, visible, False, None
+            return "", raw_choice, "", True, "unknown_choice_plugin_pattern"
+        return prefix, visible, suffix, False, None
+
+    if not mpp_active and any(
+        tok.kind == "ESCAPE_CHOICE_COND" for tok in tokenize_mv_escapes(raw_choice)
+    ):
+        return "", raw_choice, "", True, "choice_condition_without_mpp_choice_ex"
 
     if _is_unknown_choice_directive(raw_choice):
-        return "", raw_choice, True, "unknown_choice_plugin_pattern"
+        return "", raw_choice, "", True, "unknown_choice_plugin_pattern"
 
-    return "", raw_choice, False, None
+    return "", raw_choice, "", False, None
 
 
 def _is_protected_text(text: str, protected_literals: frozenset[str]) -> bool:
@@ -215,6 +253,18 @@ def _resolve_speaker(
             actor_name = profile.database.actor_names_by_face.get(face_key)
             if actor_name:
                 return actor_name
+
+    first_non_empty = next((line.strip() for line in raw_lines if line.strip()), "")
+    if first_non_empty:
+        _, inline_speaker = extract_inline_speaker_prefix(first_non_empty)
+        if inline_speaker:
+            resolved_inline = _canonicalize_mz_speaker_name(
+                inline_speaker,
+                profile.database.actor_names_by_id,
+            )
+            return resolved_inline or inline_speaker
+
+    if face_name and face_index is not None:
         return f"face:{face_name}_{face_index}"
 
     return "NARRATOR"
@@ -510,7 +560,7 @@ def _extract_command_list(
             items: list[ChoiceItem] = []
             for c_idx, raw_choice in enumerate(raw_choices):
                 raw_str = raw_choice if isinstance(raw_choice, str) else ""
-                prefix, visible, unsupported, reason = _parse_choice_text(
+                prefix, visible, suffix, unsupported, reason = _parse_choice_text(
                     raw_str,
                     mpp_active=profile.plugins.mpp_choice_ex,
                 )
@@ -521,6 +571,7 @@ def _extract_command_list(
                         index=c_idx,
                         raw_text=raw_str,
                         prefix=prefix,
+                        suffix=suffix,
                         visible_text=visible,
                         branch_indices=tuple(branches_by_choice.get(c_idx, ())),
                         unit_id=unit_id,
@@ -540,6 +591,7 @@ def _extract_command_list(
                         unsupported_reason=reason,
                         location=f"{loc_prefix}.list[{idx}].choices[{c_idx}]",
                         choice_prefix=prefix,
+                        choice_suffix=suffix,
                         choice_index=c_idx,
                     )
                 )
@@ -924,7 +976,7 @@ def inject_project(
 
     def ensure_loaded(file_name: str) -> Any:
         if file_name not in loaded_files:
-            loaded_files[file_name] = copy.deepcopy(read_mv_json(src_dir / file_name))
+            loaded_files[file_name] = read_mv_json(src_dir / file_name)
         return loaded_files[file_name]
 
     for entry in parsed.display_names:
@@ -952,7 +1004,7 @@ def inject_project(
             raw = translations[item.unit_id]
             if not isinstance(raw, str):
                 raise TypeError(f"Choice translation must be str: {item.unit_id}")
-            final_text = f"{item.prefix}{raw}"
+            final_text = f"{item.prefix}{raw}{item.suffix}"
             cmd_102["parameters"][0][item.index] = final_text
             for branch_idx in item.branch_indices:
                 cmd_list[branch_idx]["parameters"][1] = final_text
