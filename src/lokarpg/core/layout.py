@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import math
 import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -9,6 +11,7 @@ from typing import Any
 
 from lokarpg.core.models import (
     DialogueBlock,
+    EncryptedOrCorruptDataError,
     EscapeToken,
     LayoutConfig,
     LayoutPlan,
@@ -20,6 +23,10 @@ from lokarpg.core.models import (
 )
 from lokarpg.core.shield import _LEADING_NAMEBOX_RE, tokenize_mv_escapes
 from lokarpg.engines.base import get_engine_spec
+from lokarpg.engines.rm_json.inspector import (
+    _check_json_nesting_depth,
+    _reject_non_standard_json_constant,
+)
 
 _DEFAULT_BOX_WIDTH = 816
 _DEFAULT_PADDING = 36
@@ -118,6 +125,25 @@ def _eval_layout_expr(raw: str, symbols: Mapping[str, int]) -> int | None:
     return None if expect_operand else total
 
 
+def _eval_single_int_param(
+    raw: Any,
+    symbols: Mapping[str, int],
+    min_positive: int | None,
+) -> int | None:
+    if isinstance(raw, bool):
+        return None
+    parsed: int | None = None
+    if isinstance(raw, (int, float)) and math.isfinite(raw):
+        parsed = int(raw)
+    elif isinstance(raw, str) and raw.strip():
+        parsed = _eval_layout_expr(raw.strip(), symbols)
+    if parsed is None:
+        return None
+    if min_positive is not None and parsed < min_positive:
+        return None
+    return parsed
+
+
 def _parse_int_param(
     params: Mapping[str, Any],
     keys: Sequence[str],
@@ -130,19 +156,9 @@ def _parse_int_param(
     for key in keys:
         if key not in params:
             continue
-        raw = params[key]
-        if isinstance(raw, bool):
-            continue
-        parsed: int | None = None
-        if isinstance(raw, (int, float)):
-            parsed = int(raw)
-        elif isinstance(raw, str) and raw.strip():
-            parsed = _eval_layout_expr(raw.strip(), sym_map)
-        if parsed is None:
-            continue
-        if min_positive is not None and parsed < min_positive:
-            continue
-        return parsed
+        parsed = _eval_single_int_param(params[key], sym_map, min_positive)
+        if parsed is not None:
+            return parsed
     return default
 
 
@@ -153,12 +169,82 @@ def _parse_bool_param(params: Mapping[str, Any], keys: Sequence[str], default: b
         raw = params[key]
         if isinstance(raw, bool):
             return raw
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            return bool(raw)
         if isinstance(raw, str):
             low = raw.strip().lower()
-            if low == "true":
+            if low in ("true", "1", "yes", "return true", "return true;"):
                 return True
-            if low == "false":
+            if low in ("false", "0", "no", "return false", "return false;"):
                 return False
+    return default
+
+
+def _parse_visumz_struct(raw: Any) -> dict[str, Any]:
+    """Safely parse a VisuMZ JSON-encoded plugin struct parameter into a dict."""
+    if isinstance(raw, Mapping):
+        return dict(raw)
+    if not isinstance(raw, str):
+        return {}
+    stripped = raw.strip()
+    if not stripped.startswith("{"):
+        return {}
+    try:
+        _check_json_nesting_depth(stripped, path="plugins.js")
+        decoded = json.loads(stripped, parse_constant=_reject_non_standard_json_constant)
+    except (
+        json.JSONDecodeError,
+        TypeError,
+        ValueError,
+        RecursionError,
+        EncryptedOrCorruptDataError,
+    ):
+        return {}
+    return dict(decoded) if isinstance(decoded, dict) else {}
+
+
+def _collect_visumz_param_sources(
+    params: Mapping[str, Any],
+    struct_keys: Sequence[str],
+) -> list[Mapping[str, Any]]:
+    sources: list[Mapping[str, Any]] = []
+    for key in struct_keys:
+        if key in params:
+            parsed = _parse_visumz_struct(params[key])
+            if parsed:
+                sources.append(parsed)
+    sources.append(params)
+    return sources
+
+
+def _parse_int_from_sources(
+    sources: Sequence[Mapping[str, Any]],
+    keys: Sequence[str],
+    default: int,
+    *,
+    symbols: Mapping[str, int] | None = None,
+    min_positive: int | None = None,
+) -> int:
+    sym_map = symbols or {}
+    for src in sources:
+        for key in keys:
+            if key not in src:
+                continue
+            parsed = _eval_single_int_param(src[key], sym_map, min_positive)
+            if parsed is not None:
+                return parsed
+    return default
+
+
+def _parse_bool_from_sources(
+    sources: Sequence[Mapping[str, Any]],
+    keys: Sequence[str],
+    default: bool,
+) -> bool:
+    for src in sources:
+        for key in keys:
+            if key in src:
+                return _parse_bool_param(src, (key,), default)
     return default
 
 
@@ -177,6 +263,7 @@ def resolve_layout_config(
     default_rows = _DEFAULT_ROWS
     face_indent = _DEFAULT_FACE_INDENT
     yep_word_wrap = False
+    visumz_word_wrap = False
 
     if plugins.yep_core_engine:
         yep_core = params_map.get("YEP_CoreEngine", {})
@@ -220,6 +307,118 @@ def resolve_layout_config(
         galv_busts = params_map.get("GALV_MessageBusts", {})
         face_indent = _parse_int_param(galv_busts, ("Text X Offset",), face_indent, min_positive=0)
 
+    if plugins.visumz_core_engine:
+        visu_core = params_map.get("VisuMZ_0_CoreEngine", {})
+        core_sources = _collect_visumz_param_sources(
+            visu_core,
+            ("Resolution:struct", "Resolution", "Screen:struct", "Screen", "Window:struct"),
+        )
+        screen_w = _parse_int_from_sources(
+            core_sources,
+            ("ScreenWidth:num", "ScreenWidth", "Screen Width"),
+            box_width,
+            symbols={"Graphics.width": box_width},
+            min_positive=1,
+        )
+        box_width = _parse_int_from_sources(
+            core_sources,
+            (
+                "UIAreaWidth:num",
+                "UIAreaWidth",
+                "UI Area Width",
+                "BoxWidth:num",
+                "BoxWidth",
+                "Box Width",
+            ),
+            screen_w,
+            symbols={"Graphics.width": screen_w, "Graphics.boxWidth": screen_w},
+            min_positive=1,
+        )
+        font_sources = _collect_visumz_param_sources(
+            visu_core,
+            ("Font:struct", "Font", "General:struct", "General"),
+        )
+        font_size = _parse_int_from_sources(
+            font_sources,
+            ("FontSize:num", "FontSize", "Font Size", "DefaultFontSize:num", "DefaultFontSize"),
+            font_size,
+            min_positive=1,
+        )
+
+    if plugins.visumz_message_core:
+        visu_msg = params_map.get("VisuMZ_1_MessageCore", {})
+        ww_sources = _collect_visumz_param_sources(
+            visu_msg,
+            ("WordWrap:struct", "WordWrap", "Word Wrap"),
+        )
+        visumz_word_wrap = _parse_bool_from_sources(
+            ww_sources,
+            (
+                "EnableWordWrap:eval",
+                "EnableWordWrap",
+                "Enable Word Wrap",
+                "WordWrap:eval",
+                "Word Wrapping",
+                "Enabled:eval",
+                "Enabled",
+            ),
+            visumz_word_wrap,
+        )
+        msg_sources = _collect_visumz_param_sources(
+            visu_msg,
+            ("MessageWindow:struct", "MessageWindow", "Window:struct", "Window", "General:struct"),
+        )
+        box_width = _parse_int_from_sources(
+            msg_sources,
+            (
+                "MessageWidth:num",
+                "MessageWidth",
+                "Message Width",
+                "DefaultWidth:num",
+                "DefaultWidth",
+                "Default Width",
+                "BoxWidth:num",
+                "BoxWidth",
+            ),
+            box_width,
+            symbols={"Graphics.boxWidth": box_width, "Graphics.width": box_width},
+            min_positive=1,
+        )
+        default_rows = _parse_int_from_sources(
+            msg_sources,
+            (
+                "MessageRows:num",
+                "MessageRows",
+                "Message Rows",
+                "DefaultRows:num",
+                "DefaultRows",
+                "Default Rows",
+                "VisibleRows:num",
+                "VisibleRows",
+            ),
+            default_rows,
+            min_positive=1,
+        )
+        msg_font_sources = _collect_visumz_param_sources(
+            visu_msg,
+            ("Font:struct", "Font", "MessageWindow:struct", "MessageWindow"),
+        )
+        font_size = _parse_int_from_sources(
+            msg_font_sources,
+            ("FontSize:num", "FontSize", "Font Size", "DefaultFontSize:num", "DefaultFontSize"),
+            font_size,
+            min_positive=1,
+        )
+
+    if plugins.galv_message_busts_mz:
+        galv_busts_mz = params_map.get("GALV_MessageBustsMZ", {})
+        face_indent = _parse_int_param(
+            galv_busts_mz,
+            ("Text X Offset", "textXOffset", "TextXOffset"),
+            face_indent,
+            min_positive=0,
+        )
+
     box_width = max(240, box_width)
     default_rows = max(1, default_rows)
     font_size = max(_MIN_FONT_SIZE, min(_MAX_FONT_SIZE, font_size))
@@ -245,6 +444,7 @@ def resolve_layout_config(
         face_indent=face_indent,
         choice_max_width=choice_max_width,
         yep_word_wrap=yep_word_wrap,
+        visumz_word_wrap=visumz_word_wrap,
         mog_active=bool(plugins.mog_plugins),
     )
 
@@ -253,7 +453,7 @@ def has_dynamic_face_code(text: str) -> bool:
     """Return True if text contains Yanfly dynamic face commands `\\af[n]` or `\\pf[n]`."""
     return any(
         tok.kind in ("ESCAPE_YANFLY", "ESCAPE_NESTED")
-        and tok.code_key.startswith(("\\af[", "\\pf["))
+        and tok.code_key.startswith(("\\af[", "\\pf[", "\\actorface[", "\\partyface["))
         for tok in tokenize_mv_escapes(text)
     )
 
@@ -267,6 +467,29 @@ def has_pixel_positioning(text: str) -> bool:
     )
 
 
+def has_visumz_alignment_tag(text: str) -> bool:
+    """Return True if text contains VisuMZ alignment tags (`<left>`, `<center>`, `<right>`)."""
+    return any(
+        tok.kind == "ESCAPE_YANFLY"
+        and tok.code_key in ("<left>", "</left>", "<center>", "</center>", "<right>", "</right>")
+        for tok in tokenize_mv_escapes(text)
+    )
+
+
+def has_visumz_layout_control(text: str) -> bool:
+    """Return True if text contains VisuMZ window-sizing, positioning, or `<Next Page>` tags."""
+    return any(
+        tok.kind == "ESCAPE_YANFLY"
+        and (
+            tok.code_key == "<next page>"
+            or tok.code_key.startswith(
+                ("<auto", "<position:", "<coordinates:", "<dimensions:", "<offset:")
+            )
+        )
+        for tok in tokenize_mv_escapes(text)
+    )
+
+
 def _clamp_font_size(size: int) -> int:
     return max(_MIN_FONT_SIZE, min(_MAX_FONT_SIZE, size))
 
@@ -275,7 +498,7 @@ def _step_font_size(tok: EscapeToken, active_size: int, box_base_size: int) -> i
     if tok.kind == "ESCAPE_SIZE":
         return _clamp_font_size(active_size + (12 if tok.raw == "\\{" else -12))
     if tok.kind == "ESCAPE_YANFLY":
-        if tok.code_key == "\\fr":
+        if tok.code_key in ("\\fr", "\\resetfont"):
             return _clamp_font_size(box_base_size)
         if tok.code_key.startswith("\\fs[") and tok.code_key.endswith("]"):
             arg = tok.code_key[4:-1]
@@ -404,7 +627,11 @@ class TextWidthMeasurer:
             flush_plain()
             lower = tok.code_key
             next_size = _step_font_size(tok, active_size, box_base)
-            if next_size != active_size or tok.kind == "ESCAPE_SIZE" or lower == "\\fr":
+            if (
+                next_size != active_size
+                or tok.kind == "ESCAPE_SIZE"
+                or lower in ("\\fr", "\\resetfont")
+            ):
                 active_size = next_size
                 continue
             if lower.startswith("\\fs["):
@@ -570,15 +797,16 @@ def wrap_text_to_lines(
     max_width: float,
     measurer: TextWidthMeasurer,
     word_wrap_mode: bool = False,
+    disable_hard_wrap: bool = False,
     initial_font_size: int | None = None,
 ) -> tuple[list[str], int]:
-    """Wrap one paragraph for Path A (YEP WordWrap) or Path B (Vanilla hard-wrap)."""
+    """Wrap one paragraph for Path A (WordWrap) or Path B (Vanilla hard-wrap)."""
     base_size = _clamp_font_size(measurer.config.font_size)
     cur_size = _clamp_font_size(base_size if initial_font_size is None else initial_font_size)
     if not text:
         return [], cur_size
 
-    if word_wrap_mode or "<wordwrap>" in text.lower():
+    if disable_hard_wrap or word_wrap_mode or "<wordwrap>" in text.lower():
         end_size = _advance_font_size(text, cur_size, base_size)
         return [text], end_size
 
@@ -590,15 +818,23 @@ def wrap_text_to_lines(
     )
 
 
-def _split_by_br_tokens(text: str) -> list[str]:
-    """Split a paragraph at `<br>` escape tokens while keeping inline text intact."""
+def _split_by_br_tokens_with_seps(text: str) -> tuple[list[str], list[str]]:
+    """Split a paragraph at `<br>` or `<line break>` tokens, returning `(chunks, seps)`."""
     segments: list[list[str]] = [[]]
+    seps: list[str] = []
     for tok in tokenize_mv_escapes(text):
-        if tok.kind == "ESCAPE_YANFLY" and tok.code_key == "<br>":
+        if tok.kind == "ESCAPE_YANFLY" and tok.code_key in ("<br>", "<line break>"):
             segments.append([])
+            seps.append(tok.raw)
         else:
             segments[-1].append(tok.raw)
-    return ["".join(parts) for parts in segments]
+    return ["".join(parts) for parts in segments], seps
+
+
+def _split_by_br_tokens(text: str) -> list[str]:
+    """Split a paragraph at `<br>` or `<line break>` escape tokens cleanly."""
+    chunks, _ = _split_by_br_tokens_with_seps(text)
+    return chunks
 
 
 def _simulate_wordwrap_visual_lines(
@@ -608,11 +844,11 @@ def _simulate_wordwrap_visual_lines(
     measurer: TextWidthMeasurer,
     font_size: int,
 ) -> tuple[list[str], int]:
-    """Simulate visual rows of a Path A line (splitting `<br>` then soft-wrapping)."""
+    """Simulate visual rows of a Path A line (splitting `<br>`/`<line break>` then soft-wrap)."""
     if line == "":
         return [""], font_size
 
-    br_chunks = _split_by_br_tokens(line)
+    br_chunks, seps = _split_by_br_tokens_with_seps(line)
     out_rows: list[str] = []
     cur_size = font_size
     for idx, chunk in enumerate(br_chunks):
@@ -625,9 +861,9 @@ def _simulate_wordwrap_visual_lines(
         if not wrapped:
             wrapped = [""]
         if idx < len(br_chunks) - 1:
-            # Mark end of explicit <br> break so joining back restores <br>.
+            # Mark end of explicit <br>/<line break> so joining back restores the exact tag.
             out_rows.extend(wrapped[:-1])
-            out_rows.append(f"{wrapped[-1]}<br>")
+            out_rows.append(f"{wrapped[-1]}{seps[idx]}")
         else:
             out_rows.extend(wrapped)
     return out_rows, cur_size
@@ -649,15 +885,23 @@ def _estimate_wordwrap_rows(
     return len(rows)
 
 
+def _strip_trailing_line_break_sep(text: str) -> str:
+    low = text.lower()
+    for suffix in ("<br>", "<line break>"):
+        if low.endswith(suffix):
+            return text[: -len(suffix)]
+    return text
+
+
 def _join_wordwrap_page_rows(rows: Sequence[str], *, prepend_wordwrap: bool) -> str:
     """Reassemble simulated visual rows belonging to the same paragraph onto one 401 line."""
     parts: list[str] = []
     for idx, row in enumerate(rows):
-        if idx == 0 or parts[-1].endswith("<br>"):
+        if idx == 0 or parts[-1].lower().endswith(("<br>", "<line break>")):
             parts.append(row)
         elif row:
             parts.append(f" {row}")
-    joined = "".join(parts).removesuffix("<br>")
+    joined = _strip_trailing_line_break_sep("".join(parts))
     if prepend_wordwrap and "<wordwrap>" not in joined.lower():
         joined = f"<WordWrap>{joined}"
     return joined
@@ -673,7 +917,16 @@ def _extract_leading_namebox(lines: Sequence[str]) -> str:
             if m is not None:
                 return m.group(0)
             tokens = tokenize_mv_escapes(scan)
-            if tokens and tokens[0].kind == "ESCAPE_COLOR":
+            if tokens and (
+                tokens[0].kind == "ESCAPE_COLOR"
+                or (
+                    tokens[0].kind == "ESCAPE_YANFLY"
+                    and (
+                        tokens[0].code_key.startswith("\\hexcolor<")
+                        or tokens[0].code_key in ("<left>", "<center>", "<right>")
+                    )
+                )
+            ):
                 scan = scan[len(tokens[0].raw) :].lstrip()
                 continue
             return ""
@@ -701,7 +954,11 @@ def _strip_boundary_pause(line: str) -> str:
         last = tokens[-1]
         is_blank_text = last.kind == "TEXT" and not last.raw.strip()
         is_style_tail = last.kind in ("ESCAPE_COLOR", "ESCAPE_SIZE") or (
-            last.kind == "ESCAPE_YANFLY" and last.code_key == "\\fr"
+            last.kind == "ESCAPE_YANFLY"
+            and (
+                last.code_key in ("\\fr", "\\resetfont", "\\resetcolor")
+                or last.code_key.startswith("\\hexcolor<")
+            )
         )
         if is_blank_text or is_style_tail:
             trailing_keep.append(tokens.pop())
@@ -892,6 +1149,13 @@ def paginate_dialogue_lines(
                         active_color = None
                         size_steps = 0
                         explicit_fs = None
+                    elif tok.code_key == "\\resetfont":
+                        size_steps = 0
+                        explicit_fs = None
+                    elif tok.code_key == "\\resetcolor":
+                        active_color = None
+                    elif tok.code_key.startswith("\\hexcolor<"):
+                        active_color = tok.raw
                     elif tok.code_key.startswith("\\fs[") and tok.code_key.endswith("]"):
                         explicit_fs = tok.raw
                         size_steps = 0
@@ -1032,7 +1296,9 @@ def apply_layout(
             has_dynamic_face_code(full_text)
         )
         max_w = config.effective_width(has_face=has_face)
-        word_wrap_active = config.yep_word_wrap or "<wordwrap>" in full_text.lower()
+        word_wrap_active = config.auto_word_wrap or "<wordwrap>" in full_text.lower()
+        has_alignment = has_visumz_alignment_tag(full_text)
+        has_layout_ctrl = has_visumz_layout_control(full_text)
 
         combined_lines: list[str] = []
         active_font = config.font_size
@@ -1056,10 +1322,15 @@ def apply_layout(
                 max_width=max_w,
                 measurer=measurer,
                 word_wrap_mode=word_wrap_active,
+                disable_hard_wrap=(has_alignment or has_layout_ctrl),
                 initial_font_size=active_font,
             )
             normalized[seg.unit_id] = "\n".join(wrapped)
-            combined_lines.extend(wrapped)
+            if word_wrap_active:
+                combined_lines.extend(wrapped)
+            else:
+                for wrapped_line in wrapped:
+                    combined_lines.extend(wrapped_line.split("\n"))
 
         if not block_has_translated_seg:
             continue
@@ -1068,6 +1339,8 @@ def apply_layout(
         disabled_reason: str | None = None
         if has_pixel_positioning(full_text):
             disabled_reason = "absolute pixel positioning (\\px/\\py)"
+        elif has_layout_ctrl:
+            disabled_reason = "VisuMZ layout/page control tag"
         elif scene_key in parsed.logic_scan.index_sensitive_locations:
             disabled_reason = "script call references this._index"
 
@@ -1138,11 +1411,15 @@ def apply_layout(
                 scroll_lines.extend(seg.original_lines)
                 continue
             scroll_has_translated = True
+            seg_text = normalized[seg.unit_id]
             wrapped, active_font = wrap_text_to_lines(
-                normalized[seg.unit_id],
+                seg_text,
                 max_width=scroll_width,
                 measurer=measurer,
                 word_wrap_mode=False,
+                disable_hard_wrap=(
+                    has_visumz_alignment_tag(seg_text) or has_visumz_layout_control(seg_text)
+                ),
                 initial_font_size=active_font,
             )
             normalized[seg.unit_id] = "\n".join(wrapped)

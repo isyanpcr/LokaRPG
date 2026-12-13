@@ -322,7 +322,7 @@ def _scan_command_list(
                     counts,
                     source_kind="plugin_command",
                     file_name=file_name,
-                    max_depth=8,
+                    max_depth=16,
                 )
             idx += 1
             continue

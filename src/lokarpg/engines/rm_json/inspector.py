@@ -49,6 +49,13 @@ _KNOWN_PLUGIN_FLAGS: dict[str, str] = {
     "GALV_MessageBusts": "galv_message_busts",
     "MPP_ChoiceEX": "mpp_choice_ex",
     "HIME_LargeChoices": "hime_large_choices",
+    "VisuMZ_0_CoreEngine": "visumz_core_engine",
+    "VisuMZ_1_MessageCore": "visumz_message_core",
+    "GALV_MessageBustsMZ": "galv_message_busts_mz",
+    "FOSSIL": "fossil_active",
+    "FOSSIL_Post": "fossil_active",
+    "DKTools_Localization": "dktools_localization",
+    "CGMZ_MenuCommandWindow": "cgmz_menu_command_window",
 }
 
 _CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
@@ -90,6 +97,7 @@ _IMAGE_MENU_MOG_PLUGINS_CF: frozenset[str] = frozenset(
         "mog_sceneequip",
         "mog_sceneshop",
         "mog_battlecommands",
+        "mog_titlepicturecom",
     }
 )
 
@@ -474,6 +482,8 @@ def parse_plugins_js(app_root: Path) -> PluginFlags:
             "invalid_plugins_js",
             f"Could not find `$plugins = [...]` assignment in {plugins_path}",
         )
+
+    _check_json_nesting_depth(text[array_start:], path=plugins_path)
 
     try:
         decoder = json.JSONDecoder(parse_constant=_reject_non_standard_json_constant)

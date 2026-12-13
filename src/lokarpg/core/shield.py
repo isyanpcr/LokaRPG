@@ -186,6 +186,39 @@ _BRACKET_HEX_ARG_RE = re.compile(r"#[0-9A-Fa-f]{3}(?:[0-9A-Fa-f]{3})?\]")
 _YANFLY_ANGLE_RE = re.compile(r"\\(?:nd[cr]?|nt[cr]?|n[cr]?|fn)<[^>]+>", re.IGNORECASE)
 _YANFLY_FLAG_RE = re.compile(r"\\(?:fi|fb|fr)", re.IGNORECASE)
 _HTML_LAYOUT_RE = re.compile(r"</?WordWrap>|<br>", re.IGNORECASE)
+_VISUMZ_ANGLE_RE = re.compile(
+    r"\\(?:FontChange|HexColor|CenterPicture|ChangeFace|picture)<[^>\r\n]+>",
+    re.IGNORECASE,
+)
+_VISUMZ_STYLE_BRACKET_RE = re.compile(
+    r"\\(?:OutlineColor|OutlineWidth|ActorFace|PartyFace|FaceIndex|TextDelay|Wait|CommonEvent)"
+    r"\[[^\]\r\n]+\]",
+    re.IGNORECASE,
+)
+_VISUMZ_WORD_FLAG_RE = re.compile(
+    r"\\(?:ResetFont|ResetColor|NormalBG|DimBG|TransparentBG)(?!\w)",
+    re.IGNORECASE,
+)
+_VISUMZ_CORE_BRACKET_RE = re.compile(
+    r"\\(?:Class(?:Name)?|Skill(?:Name)?|Item(?:Name|Quantity)?|Weapon(?:Name|Quantity)?"
+    r"|Armor(?:Name|Quantity)?|State(?:Name)?|Enemy(?:Name)?|Troop(?:Name)?)\[[^\]\r\n]+\]",
+    re.IGNORECASE,
+)
+_VISUMZ_CORE_WORD_RE = re.compile(r"\\LastGainObj(?:Name)?(?!\w)", re.IGNORECASE)
+_LOCALIZE_BRACE_RE = re.compile(
+    r"\\(?:translate|tl|localize|locale|loc)\{[^\}\r\n]+\}",
+    re.IGNORECASE,
+)
+_VISUMZ_ANGLE_TAG_RE = re.compile(
+    r"<(?:"
+    r"/?(?:b|i|Help|RNG|left|center|right|Caps|Upper|Lower|Alt|Chaos|ColorLock)"
+    r"|line break|Next Page|Show|Hide|Enable|Disable"
+    r"|(?:Auto|Shuffle)[^>\r\n]*"
+    r"|(?:Position|Coordinates|Dimensions|Offset|Choice Width|Choice Indent|BgColor):[^>\r\n]+"
+    r"|(?:BgImg|FgImg)[^>\r\n]*:[^>\r\n]+"
+    r")>",
+    re.IGNORECASE,
+)
 _PRINTF_RE = re.compile(r"%\d+")
 _LEADING_NAMEBOX_RE = re.compile(r"^(?:\\(?:nd[cr]?|nt[cr]?|n[cr]?)<[^>]+>)", re.IGNORECASE)
 _LEADING_ORNAMENTS_RE = re.compile(r"^((?:\.\.\.|…|[~♪])(?:\s*(?:\.\.\.|…|[~♪]))*\s*)")
@@ -276,6 +309,18 @@ def _match_escape_at(text: str, pos: int) -> EscapeToken | None:
         if text.startswith("\\\\", pos):
             return EscapeToken(kind="ESCAPE_LITERAL", raw="\\\\", code_key="\\\\")
 
+        for core_re in (_VISUMZ_CORE_BRACKET_RE, _VISUMZ_CORE_WORD_RE, _LOCALIZE_BRACE_RE):
+            core_hit = core_re.match(text, pos)
+            if core_hit is not None:
+                raw = core_hit.group(0)
+                return EscapeToken(kind="ESCAPE_CORE", raw=raw, code_key=raw.lower())
+
+        for yanfly_re in (_VISUMZ_ANGLE_RE, _VISUMZ_STYLE_BRACKET_RE, _VISUMZ_WORD_FLAG_RE):
+            yanfly_hit = yanfly_re.match(text, pos)
+            if yanfly_hit is not None:
+                raw = yanfly_hit.group(0)
+                return EscapeToken(kind="ESCAPE_YANFLY", raw=raw, code_key=raw.lower())
+
         angle_match = _YANFLY_ANGLE_RE.match(text, pos)
         if angle_match is not None:
             raw = angle_match.group(0)
@@ -311,10 +356,11 @@ def _match_escape_at(text: str, pos: int) -> EscapeToken | None:
         return None
 
     if ch == "<":
-        html_match = _HTML_LAYOUT_RE.match(text, pos)
-        if html_match is not None:
-            raw = html_match.group(0)
-            return EscapeToken(kind="ESCAPE_YANFLY", raw=raw, code_key=raw.lower())
+        for tag_re in (_HTML_LAYOUT_RE, _VISUMZ_ANGLE_TAG_RE):
+            html_match = tag_re.match(text, pos)
+            if html_match is not None:
+                raw = html_match.group(0)
+                return EscapeToken(kind="ESCAPE_YANFLY", raw=raw, code_key=raw.lower())
         return None
 
     if ch == "%":
@@ -1137,6 +1183,8 @@ _TIGHT_PREFIX_CODES: tuple[str, ...] = (
     "\\fs[",
     "\\{",
     "\\}",
+    "<b>",
+    "<i>",
 )
 
 

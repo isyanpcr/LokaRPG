@@ -52,6 +52,12 @@ class PluginFlags(BaseModel):
     galv_message_busts: bool = False
     mpp_choice_ex: bool = False
     hime_large_choices: bool = False
+    visumz_core_engine: bool = False
+    visumz_message_core: bool = False
+    galv_message_busts_mz: bool = False
+    fossil_active: bool = False
+    dktools_localization: bool = False
+    cgmz_menu_command_window: bool = False
     mog_plugins: tuple[str, ...] = ()
     active_plugins: tuple[str, ...] = ()
     plugin_params: dict[str, dict[str, Any]] = Field(default_factory=dict)
@@ -725,7 +731,13 @@ class LayoutConfig(BaseModel):
     face_indent: int = 168
     choice_max_width: float = 744.0
     yep_word_wrap: bool = False
+    visumz_word_wrap: bool = False
     mog_active: bool = False
+
+    @property
+    def auto_word_wrap(self) -> bool:
+        """Return True if either YEP_MessageCore or VisuMZ_1_MessageCore word wrap is active."""
+        return self.yep_word_wrap or self.visumz_word_wrap
 
     def effective_width(self, *, has_face: bool = False) -> float:
         """Return safe pixel text width accounting for padding, margin, and optional face."""
