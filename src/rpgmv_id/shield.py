@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import html
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 
 from rpgmv_id.models import (
     DatabaseTerms,
@@ -121,6 +121,34 @@ COMMON_ENGLISH_TERMS: frozenset[str] = frozenset(
         "water",
         "wind",
         "world",
+        "angel",
+        "boss",
+        "boy",
+        "cat",
+        "dad",
+        "demon",
+        "doctor",
+        "dog",
+        "father",
+        "ghost",
+        "girl",
+        "guard",
+        "hero",
+        "king",
+        "knight",
+        "mage",
+        "man",
+        "mom",
+        "mother",
+        "player",
+        "prince",
+        "princess",
+        "queen",
+        "soldier",
+        "stranger",
+        "thief",
+        "witch",
+        "woman",
     }
 )
 
@@ -150,10 +178,11 @@ _DUMMY_NAMES: tuple[str, ...] = (
 )
 
 _BRACKET_PREFIX_RE = re.compile(
-    r"\\(c|v|n|p|i|w|fs|px|py|oc|ow|af|pf)\[",
+    r"\\(c|v|n|p|i|w|fs|px|py|oc|ow|af|pf|ii|iw|ia|is|it|ni|nw|na|ns|nt|nc|ac|an|pc|pn|ta)\[",
     re.IGNORECASE,
 )
 _BRACKET_NUM_ARG_RE = re.compile(r"[-+]?\d+\]")
+_BRACKET_HEX_ARG_RE = re.compile(r"#[0-9A-Fa-f]{3}(?:[0-9A-Fa-f]{3})?\]")
 _YANFLY_ANGLE_RE = re.compile(r"\\(?:nd[cr]?|nt[cr]?|n[cr]?|fn)<[^>]+>", re.IGNORECASE)
 _YANFLY_FLAG_RE = re.compile(r"\\(?:fi|fb|fr)", re.IGNORECASE)
 _HTML_LAYOUT_RE = re.compile(r"</?WordWrap>|<br>", re.IGNORECASE)
@@ -161,7 +190,15 @@ _PRINTF_RE = re.compile(r"%\d+")
 _LEADING_NAMEBOX_RE = re.compile(r"^(?:\\(?:nd[cr]?|nt[cr]?|n[cr]?)<[^>]+>)", re.IGNORECASE)
 _LEADING_ORNAMENTS_RE = re.compile(r"^((?:\.\.\.|…|[~♪])(?:\s*(?:\.\.\.|…|[~♪]))*\s*)")
 _TRAILING_ORNAMENTS_RE = re.compile(r"(\s*(?:\.\.\.|…|[~♪])(?:\s*(?:\.\.\.|…|[~♪]))*)$")
-_SENTENCE_SPLIT_RE = re.compile(r"([.!?…]+(?:\s+|$))")
+_SENTENCE_SPLIT_RE = re.compile(
+    r"((?:(?<!\bMr)(?<!\bMs)(?<!\bDr)(?<!\bJr)(?<!\bSr)(?<!\bSt)"
+    r"(?<!\bMrs)(?<!\bProf)\.(?!\.)"
+    r"|[.!?…]{2,}|[!?…]+)(?:\s+|$))",
+    re.IGNORECASE,
+)
+_HONORIFIC_PROPER_NOUN_RE = re.compile(
+    r"\b(?:(?:Mr|Mrs|Ms|Dr|Prof)\.|Sir)\s+([A-Z][a-zA-Z'-]{1,}(?:\s+[A-Z][a-zA-Z'-]{1,})?)"
+)
 _STUTTER_RE = re.compile(r"\b([A-Za-z])(?:-\1)+([A-Za-z]*)\b", re.IGNORECASE)
 _ACRONYM_SPLIT_RE = re.compile(
     r"(\b(?:" + "|".join(sorted(STAT_ACRONYMS, key=len, reverse=True)) + r")\b)"
@@ -169,11 +206,11 @@ _ACRONYM_SPLIT_RE = re.compile(
 _FIRST_WORD_RE = re.compile(r"\b([A-Za-z][A-Za-z']*)\b")
 _HYPHEN_WORD_RE = re.compile(r"\b([A-Za-z][A-Za-z']*(?:-[A-Za-z']+)*)\b")
 _HTML_BOLD_RE = re.compile(
-    r"<\s*b\s+id\s*=\s*['\"]?(\d+)['\"]?\s*>(.*?)<\s*/\s*b\s*>",
+    r"<\s*(b|i|strong)\s+id\s*=\s*['\"]?(\d+)['\"]?\s*>(.*?)<\s*/\s*\1\s*>",
     re.IGNORECASE | re.DOTALL,
 )
 _HTML_BOLD_SPLIT_RE = re.compile(
-    r"(<\s*b\s+id\s*=\s*['\"]?\d+['\"]?\s*>.*?<\s*/\s*b\s*>)",
+    r"(<\s*(b|i|strong)\s+id\s*=\s*['\"]?\d+['\"]?\s*>.*?<\s*/\s*\2\s*>)",
     re.IGNORECASE | re.DOTALL,
 )
 _HTML_VOID_RE = re.compile(r"<\s*x\s+id\s*=\s*['\"]?(\d+)['\"]?\s*/?\s*>", re.IGNORECASE)
@@ -210,10 +247,17 @@ def _match_bracket_code(
         return prefix, text[pos:end_pos], end_pos
 
     num_match = _BRACKET_NUM_ARG_RE.match(text, arg_pos)
-    if num_match is None:
-        return None
-    end_pos = num_match.end()
-    return prefix, text[pos:end_pos], end_pos
+    if num_match is not None:
+        end_pos = num_match.end()
+        return prefix, text[pos:end_pos], end_pos
+
+    if prefix in ("c", "oc"):
+        hex_match = _BRACKET_HEX_ARG_RE.match(text, arg_pos)
+        if hex_match is not None:
+            end_pos = hex_match.end()
+            return prefix, text[pos:end_pos], end_pos
+
+    return None
 
 
 def _classify_bracket_kind(prefix: str, raw: str) -> EscapeTokenKind:
@@ -586,6 +630,40 @@ def collect_shield_terms(database: DatabaseTerms) -> tuple[str, ...]:
     return tuple(sorted(terms, key=lambda t: (-len(t), t)))
 
 
+def collect_actor_shield_terms(database: DatabaseTerms) -> tuple[str, ...]:
+    """Collect non-generic Actor names from database sorted longest-first."""
+    terms: set[str] = set()
+    for term in database.terms_by_table.get("Actors", ()):
+        cleaned = term.strip()
+        if cleaned and cleaned.upper() not in STAT_ACRONYMS and not is_common_english_term(cleaned):
+            terms.add(cleaned)
+    return tuple(sorted(terms, key=lambda t: (-len(t), t)))
+
+
+def _protect_honorific_proper_nouns(
+    items: Sequence[tuple[bool, EscapeToken | str]],
+) -> list[tuple[bool, EscapeToken | str]]:
+    out: list[tuple[bool, EscapeToken | str]] = []
+    for is_term, payload in items:
+        if is_term:
+            out.append((is_term, payload))
+            continue
+        assert isinstance(payload, EscapeToken)
+        if payload.kind != "TEXT":
+            out.append((is_term, payload))
+            continue
+        last = 0
+        for match in _HONORIFIC_PROPER_NOUN_RE.finditer(payload.raw):
+            tail_start, tail_end = match.span(1)
+            if tail_start > last:
+                out.append((False, EscapeToken(kind="TEXT", raw=payload.raw[last:tail_start])))
+            out.append((True, match.group(1)))
+            last = tail_end
+        if last < len(payload.raw):
+            out.append((False, EscapeToken(kind="TEXT", raw=payload.raw[last:])))
+    return out
+
+
 def split_text_with_terms(
     tokens: Sequence[EscapeToken],
     terms: Sequence[str],
@@ -622,9 +700,12 @@ def split_text_with_terms(
 def _find_matching_color_reset(
     items: Sequence[tuple[bool, EscapeToken | str]],
     open_idx: int,
+    close_indices: Mapping[int, tuple[str, str]] | None = None,
 ) -> int | None:
-    r"""Find matching `\C[0]` only if no intervening color change precedes it."""
+    r"""Find matching `\C[0]` only if no intervening color change or outer close precedes it."""
     for j in range(open_idx + 1, len(items)):
+        if close_indices and j in close_indices:
+            return None
         is_term, payload = items[j]
         if is_term:
             continue
@@ -633,6 +714,27 @@ def _find_matching_color_reset(
             if payload.code_key == "\\c[0]":
                 return j
             return None
+    return None
+
+
+def _find_matching_style_reset(
+    items: Sequence[tuple[bool, EscapeToken | str]],
+    open_idx: int,
+    close_indices: Mapping[int, tuple[str, str]],
+) -> int | None:
+    r"""Find matching `\fr` for `\fi`/`\fb` without intervening styles or crossing tags."""
+    for j in range(open_idx + 1, len(items)):
+        if j in close_indices:
+            return None
+        is_term, payload = items[j]
+        if is_term:
+            continue
+        assert isinstance(payload, EscapeToken)
+        if payload.kind == "ESCAPE_YANFLY":
+            if payload.code_key == "\\fr":
+                return j
+            if payload.code_key in ("\\fi", "\\fb"):
+                return None
     return None
 
 
@@ -666,14 +768,14 @@ def _mask_free_html(
     pair_map: dict[str, tuple[str, str, bool, bool]] = {}
     void_spacing: dict[str, tuple[bool, bool]] = {}
     pair_outer_spacing: dict[str, tuple[bool, bool]] = {}
-    close_indices: dict[int, str] = {}
-    open_stack: list[str] = []
+    close_indices: dict[int, tuple[str, str]] = {}
+    open_stack: list[tuple[str, str]] = []
     out: list[str] = []
 
     for idx, (is_term, payload) in enumerate(items):
         if idx in close_indices:
-            open_stack.pop()
-            out.append("</b>")
+            _, html_tag = open_stack.pop()
+            out.append(f"</{html_tag}>")
             continue
 
         if is_term:
@@ -693,31 +795,38 @@ def _mask_free_html(
             out.append(payload.raw)
             continue
 
+        close_idx: int | None = None
+        html_tag: str | None = None
         if payload.kind == "ESCAPE_COLOR" and payload.code_key != "\\c[0]":
-            close_idx = _find_matching_color_reset(items, idx)
-            if close_idx is not None:
-                close_tok = items[close_idx][1]
-                assert isinstance(close_tok, EscapeToken)
-                tag_id = str(next_id)
-                next_id += 1
-                inner_parts = [
-                    it[1].raw if isinstance(it[1], EscapeToken) else it[1]
-                    for it in items[idx + 1 : close_idx]
-                ]
-                inner_joined = "".join(inner_parts)
-                had_lead = inner_joined.startswith(" ")
-                had_trail = inner_joined.endswith(" ")
-                pair_map[tag_id] = (payload.raw, close_tok.raw, had_lead, had_trail)
-                pair_outer_spacing[tag_id] = (
-                    _item_ends_with_space(items[idx - 1]) if idx > 0 else False,
-                    _item_starts_with_space(items[close_idx + 1])
-                    if close_idx + 1 < len(items)
-                    else False,
-                )
-                close_indices[close_idx] = tag_id
-                open_stack.append(tag_id)
-                out.append(f'<b id="{tag_id}">')
-                continue
+            close_idx = _find_matching_color_reset(items, idx, close_indices)
+            html_tag = "b"
+        elif payload.kind == "ESCAPE_YANFLY" and payload.code_key in ("\\fi", "\\fb"):
+            close_idx = _find_matching_style_reset(items, idx, close_indices)
+            html_tag = "i" if payload.code_key == "\\fi" else "strong"
+
+        if close_idx is not None and html_tag is not None:
+            close_tok = items[close_idx][1]
+            assert isinstance(close_tok, EscapeToken)
+            tag_id = str(next_id)
+            next_id += 1
+            inner_parts = [
+                it[1].raw if isinstance(it[1], EscapeToken) else it[1]
+                for it in items[idx + 1 : close_idx]
+            ]
+            inner_joined = "".join(inner_parts)
+            had_lead = inner_joined.startswith(" ")
+            had_trail = inner_joined.endswith(" ")
+            pair_map[tag_id] = (payload.raw, close_tok.raw, had_lead, had_trail)
+            pair_outer_spacing[tag_id] = (
+                _item_ends_with_space(items[idx - 1]) if idx > 0 else False,
+                _item_starts_with_space(items[close_idx + 1])
+                if close_idx + 1 < len(items)
+                else False,
+            )
+            close_indices[close_idx] = (tag_id, html_tag)
+            open_stack.append((tag_id, html_tag))
+            out.append(f'<{html_tag} id="{tag_id}">')
+            continue
 
         tag_id = str(next_id)
         next_id += 1
@@ -731,11 +840,28 @@ def _mask_free_html(
     return "".join(out), inline_map, pair_map, void_spacing, pair_outer_spacing
 
 
+def _text_token_ends_alnum(item: tuple[bool, EscapeToken | str]) -> bool:
+    is_term, payload = item
+    if is_term:
+        return False
+    assert isinstance(payload, EscapeToken)
+    return payload.kind == "TEXT" and bool(payload.raw) and payload.raw[-1].isalnum()
+
+
+def _text_token_starts_alnum(item: tuple[bool, EscapeToken | str]) -> bool:
+    is_term, payload = item
+    if is_term:
+        return False
+    assert isinstance(payload, EscapeToken)
+    return payload.kind == "TEXT" and bool(payload.raw) and payload.raw[0].isalnum()
+
+
 def _mask_free_plain(
     items: Sequence[tuple[bool, EscapeToken | str]],
     source_text: str,
-) -> tuple[str, dict[str, str]]:
+) -> tuple[str, dict[str, str], dict[str, tuple[bool, bool]]]:
     inline_map: dict[str, str] = {}
+    void_spacing: dict[str, tuple[bool, bool]] = {}
     used_tokens: set[str] = set()
     source_lower = source_text.lower()
     name_idx = 0
@@ -774,12 +900,22 @@ def _mask_free_plain(
         used_tokens.add(cand)
         return cand
 
-    for is_term, payload in items:
+    def emit_opaque(idx: int, raw_value: str) -> None:
+        tok = next_opaque()
+        inline_map[tok] = raw_value
+        pad_before = _text_token_ends_alnum(items[idx - 1]) if idx > 0 else False
+        pad_after = _text_token_starts_alnum(items[idx + 1]) if idx + 1 < len(items) else False
+        void_spacing[tok] = (pad_before, pad_after)
+        if pad_before:
+            out.append(" ")
+        out.append(tok)
+        if pad_after:
+            out.append(" ")
+
+    for idx, (is_term, payload) in enumerate(items):
         if is_term:
             assert isinstance(payload, str)
-            tok = next_opaque()
-            inline_map[tok] = payload
-            out.append(tok)
+            emit_opaque(idx, payload)
             continue
 
         assert isinstance(payload, EscapeToken)
@@ -790,14 +926,16 @@ def _mask_free_plain(
         lower = payload.code_key
         if lower.startswith(("\\n[", "\\p[")):
             tok = next_dummy_name()
+            inline_map[tok] = payload.raw
+            out.append(tok)
         elif lower.startswith("\\v[") or payload.kind == "ESCAPE_PRINTF":
             tok = next_sentinel_num()
+            inline_map[tok] = payload.raw
+            out.append(tok)
         else:
-            tok = next_opaque()
-        inline_map[tok] = payload.raw
-        out.append(tok)
+            emit_opaque(idx, payload.raw)
 
-    return "".join(out), inline_map
+    return "".join(out), inline_map, void_spacing
 
 
 def _ai_tag_prefix(tok: EscapeToken) -> str:
@@ -892,6 +1030,8 @@ def shield_text(
     tokens = tokenize_mv_escapes(state.normalized_body)
     case_insensitive = state.was_all_caps if ignore_case is None else ignore_case
     items = split_text_with_terms(tokens, sorted_terms, ignore_case=case_insensitive)
+    if mode in ("free_html", "free_plain") and not case_insensitive:
+        items = _protect_honorific_proper_nouns(items)
 
     pair_map: dict[str, tuple[str, str, bool, bool]] = {}
     void_spacing: dict[str, tuple[bool, bool]] = {}
@@ -899,7 +1039,7 @@ def shield_text(
     if mode == "free_html":
         masked, inline_map, pair_map, void_spacing, pair_outer_spacing = _mask_free_html(items)
     elif mode == "free_plain":
-        masked, inline_map = _mask_free_plain(items, state.normalized_body)
+        masked, inline_map, void_spacing = _mask_free_plain(items, state.normalized_body)
     elif mode == "ai":
         masked, inline_map = _mask_ai(items, state.normalized_body)
     else:
@@ -930,13 +1070,24 @@ def _needs_trailing_space(next_part: str, had_after: bool) -> bool:
     return had_after and bool(next_part) and not next_part[0].isspace() and next_part[0].isalnum()
 
 
+def _split_html_paired_tags(body: str) -> list[str]:
+    parts: list[str] = []
+    last = 0
+    for match in _HTML_BOLD_RE.finditer(body):
+        parts.append(body[last : match.start()])
+        parts.append(match.group(0))
+        last = match.end()
+    parts.append(body[last:])
+    return parts
+
+
 def _restore_bold_tags_with_spacing(
     body: str,
     pair_map: dict[str, tuple[str, str, bool, bool]],
     pair_outer_spacing: dict[str, tuple[bool, bool]],
 ) -> str:
     while _HTML_BOLD_RE.search(body):
-        parts = _HTML_BOLD_SPLIT_RE.split(body)
+        parts = _split_html_paired_tags(body)
         if len(parts) == 1:
             break
         rebuilt: list[str] = []
@@ -950,7 +1101,7 @@ def _restore_bold_tags_with_spacing(
                 rebuilt.append(part)
                 continue
             changed = True
-            tag_id, inner = m.group(1), m.group(2)
+            tag_id, inner = m.group(2), m.group(3)
             entry = pair_map.get(tag_id)
             if entry is None:
                 rebuilt.append(inner)
@@ -974,6 +1125,28 @@ def _restore_bold_tags_with_spacing(
     return body
 
 
+_TIGHT_PREFIX_CODES: tuple[str, ...] = (
+    "\\c[",
+    "\\i[",
+    "\\ii[",
+    "\\iw[",
+    "\\ia[",
+    "\\is[",
+    "\\fi",
+    "\\fb",
+    "\\fs[",
+    "\\{",
+    "\\}",
+)
+
+
+def _is_tight_prefix_escape(orig: str) -> bool:
+    lower = orig.lower()
+    if lower == "\\c[0]":
+        return False
+    return lower.startswith(_TIGHT_PREFIX_CODES)
+
+
 def _restore_void_tags_with_spacing(
     body: str,
     inline_map: dict[str, str],
@@ -984,8 +1157,15 @@ def _restore_void_tags_with_spacing(
         return body
 
     rebuilt: list[str] = []
+    strip_next_leading_space = False
     for idx, part in enumerate(parts):
         if idx % 2 == 0:
+            if strip_next_leading_space:
+                strip_next_leading_space = False
+                if part.startswith(" "):
+                    stripped = part.lstrip(" ")
+                    if stripped and not stripped.startswith(("\n", "\r")):
+                        part = stripped
             rebuilt.append(part)
             continue
         id_match = _HTML_VOID_RE.fullmatch(part)
@@ -1004,6 +1184,8 @@ def _restore_void_tags_with_spacing(
         next_part = parts[idx + 1] if idx + 1 < len(parts) else ""
         if _needs_trailing_space(next_part, had_after):
             rebuilt.append(" ")
+        elif not had_after and _is_tight_prefix_escape(orig):
+            strip_next_leading_space = True
     return "".join(rebuilt)
 
 
@@ -1042,7 +1224,13 @@ def unshield_text(
 
         for placeholder, original in sorted(opaque_items, key=lambda kv: -len(kv[0])):
             suffix = placeholder[3:]
-            pat = re.compile(rf"ZXC\s*{re.escape(suffix)}(?!\d)", re.IGNORECASE)
+            pad_before, pad_after = payload.void_spacing.get(placeholder, (False, False))
+            lead_ws = r"[ \t]?" if pad_before else ""
+            trail_ws = r"[ \t]?" if pad_after else ""
+            pat = re.compile(
+                rf"{lead_ws}ZXC\s*{re.escape(suffix)}(?!\d){trail_ws}",
+                re.IGNORECASE,
+            )
             body = pat.sub(lambda _m, rep=original: rep, body)
 
         for placeholder, original in sorted(digit_items, key=lambda kv: -len(kv[0])):

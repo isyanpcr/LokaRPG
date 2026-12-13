@@ -30,8 +30,14 @@ _ELLIPSIS_BEFORE_WORD_RE = re.compile(r"(\.{3}|…)(?=[A-Za-z0-9])")
 _SPACE_BEFORE_PERIOD_RE = re.compile(r"[ \t]+(\.)(?!\.)")
 _MULTI_SPACE_RE = re.compile(r" {2,}")
 _SENTENCE_END_RE = re.compile(r"[.!?…][\"')\]”’]*$")
-_LEADING_OPENERS_RE = re.compile(r'^[ \t"\'(\[]*$')
+_LEADING_OPENERS_RE = re.compile(r'^[ \t"\'(\[“‘]*$')
 _AFTER_SENTENCE_END_RE = re.compile(r'(?:[.!?…]["\')\]]*[ \t]+|\n[ \t]*)["\'(\[]*$')
+_CURVED_QUOTE_TRANS = str.maketrans({"“": '"', "”": '"', "‘": "'", "’": "'"})
+_LOWERCASE_PRONOUN_RE = re.compile(r"(?<!\w)(?:aku|kamu)(?!\w)")
+_ACRONYM_RE = re.compile(r"\b(?:" + "|".join(sorted(STAT_ACRONYMS, key=len, reverse=True)) + r")\b")
+_PRINTING_ESCAPE_KINDS: frozenset[str] = frozenset(
+    {"ESCAPE_CORE", "ESCAPE_NESTED", "ESCAPE_PRINTF", "ESCAPE_LITERAL"}
+)
 
 
 @dataclass(frozen=True)
@@ -84,7 +90,49 @@ def _is_match_at_sentence_start(span: str, start: int, span_starts_sentence: boo
     prefix = span[:start]
     if span_starts_sentence and _LEADING_OPENERS_RE.match(prefix):
         return True
-    return bool(_AFTER_SENTENCE_END_RE.search(prefix))
+    normalized_prefix = prefix.translate(_CURVED_QUOTE_TRANS)
+    return bool(_AFTER_SENTENCE_END_RE.search(normalized_prefix))
+
+
+def _is_source_all_caps(source_text: str | None) -> bool | None:
+    if source_text is None:
+        return None
+    tokens = tokenize_mv_escapes(source_text)
+    plain = "".join(t.raw for t in tokens if t.kind == "TEXT")
+    stripped = _ACRONYM_RE.sub("", plain)
+    upper_count = sum(1 for ch in stripped if ch.isupper())
+    lower_count = sum(1 for ch in stripped if ch.islower())
+    return upper_count > 1 and lower_count == 0
+
+
+def _local_sentence_window(src: str, start: int, end: int) -> tuple[str, str]:
+    sent_seps = {".", "!", "?", "…", "\n"}
+    left_idx = start
+    while left_idx > 0 and src[left_idx - 1] not in sent_seps:
+        left_idx -= 1
+    right_idx = end
+    length = len(src)
+    while right_idx < length and src[right_idx] not in sent_seps:
+        right_idx += 1
+    return src[left_idx:start], src[end:right_idx]
+
+
+def _keep_upper_sentence_pronoun(
+    src: str,
+    start: int,
+    end: int,
+    matched: str,
+    source_all_caps: bool | None,
+) -> bool:
+    if not (matched.isupper() and len(matched) > 1):
+        return False
+    left_ctx, right_ctx = _local_sentence_window(src, start, end)
+    other_chars = left_ctx + right_ctx
+    if any(ch.islower() for ch in other_chars):
+        return False
+    if any(ch.isalpha() for ch in other_chars):
+        return True
+    return source_all_caps is not False
 
 
 def _compile_possessive_clitics(cfg: Any) -> _PossessiveClitics | None:
@@ -130,6 +178,7 @@ def _apply_compiled_rules(
     *,
     bucket: str,
     span_starts_sentence: bool = True,
+    source_all_caps: bool | None = None,
 ) -> str:
     bucket_key = bucket.strip().upper()
     out = text
@@ -144,7 +193,13 @@ def _apply_compiled_rules(
                 src: str = out,
             ) -> str:
                 matched = match.group(0)
-                if matched.isupper() and len(matched) > 1:
+                if _keep_upper_sentence_pronoun(
+                    src,
+                    match.start(),
+                    match.end(),
+                    matched,
+                    source_all_caps,
+                ):
                     return rep.upper()
                 if _is_match_at_sentence_start(src, match.start(), span_starts_sentence):
                     return rep[0].upper() + rep[1:]
@@ -167,13 +222,24 @@ def _apply_compiled_rules(
     return out
 
 
-def _cleanup_punctuation(text: str) -> str:
+def _cleanup_punctuation(text: str, *, preserve_leading_indent: bool = True) -> str:
     out = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", text)
     out = _SPACE_BEFORE_ELLIPSIS_RE.sub(r"\1", out)
     out = _ELLIPSIS_BEFORE_WORD_RE.sub(r"\1 ", out)
     out = _SPACE_BEFORE_PERIOD_RE.sub(r"\1", out)
+    if not preserve_leading_indent:
+        return _MULTI_SPACE_RE.sub(" ", out)
     lead_len = len(out) - len(out.lstrip(" \t"))
     return out[:lead_len] + _MULTI_SPACE_RE.sub(" ", out[lead_len:])
+
+
+def _is_zero_width_prefix_code(token_raw: str) -> bool:
+    lower = token_raw.lower()
+    if lower.startswith("\\c["):
+        return lower != "\\c[0]"
+    if lower in ("\\fi", "\\fb", "\\{"):
+        return True
+    return lower.startswith("\\fs[")
 
 
 def _capitalize_leading_word(text: str) -> str:
@@ -286,11 +352,13 @@ class PostEditor:
         speaker: str = "NARRATOR",
         speaker_style: str | None = None,
         protected_terms: Sequence[str] = (),
+        source_text: str | None = None,
     ) -> str:
         """Post-edit unprotected text spans without altering MV escape codes or DB terms."""
         if not text:
             return text
 
+        source_all_caps = _is_source_all_caps(source_text)
         register = self.resolve_register(speaker, speaker_style)
         reg_rules = self._register_rules.get(register, ())
         bucket_rules = self._bucket_calques.get(bucket, ())
@@ -341,17 +409,31 @@ class PostEditor:
                 ):
                     cap_next_text = True
                     continue
-                at_sentence_start = False
-                cap_next_text = False
+                if payload.kind in _PRINTING_ESCAPE_KINDS:
+                    at_sentence_start = False
+                    cap_next_text = False
                 continue
 
-            span = payload.raw
+            span = _ELLIPSIS_BEFORE_WORD_RE.sub(r"\1 ", payload.raw)
             span = _apply_compiled_rules(
                 span,
                 reg_rules,
                 bucket=bucket,
                 span_starts_sentence=at_sentence_start,
+                source_all_caps=source_all_caps,
             )
+
+            def _cap_pronoun(
+                match: re.Match[str],
+                src_span: str = span,
+                starts_sent: bool = at_sentence_start,
+            ) -> str:
+                if _is_match_at_sentence_start(src_span, match.start(), starts_sent):
+                    word = match.group(0)
+                    return word[0].upper() + word[1:]
+                return match.group(0)
+
+            span = _LOWERCASE_PRONOUN_RE.sub(_cap_pronoun, span)
             span = _apply_compiled_rules(
                 span,
                 self._global_calques,
@@ -384,7 +466,7 @@ class PostEditor:
                 span = _apply_possessive_clitics(span, self._possessive_clitics)
             if self._decade_fix_enabled:
                 span = _DECADE_FIX_RE.sub(lambda m: f"tahun {m.group(1)}an", span)
-            span = _cleanup_punctuation(span)
+            span = _cleanup_punctuation(span, preserve_leading_indent=(not out))
 
             if self.capitalize_after_color and cap_next_text and span.strip():
                 span = _capitalize_leading_word(span)
@@ -393,6 +475,13 @@ class PostEditor:
             stripped = span.strip()
             if stripped:
                 at_sentence_start = bool(_SENTENCE_END_RE.search(stripped))
+            if (
+                span.startswith(" ")
+                and len(out) >= 2
+                and _is_zero_width_prefix_code(out[-1])
+                and out[-2].endswith((" ", "\t"))
+            ):
+                span = span.lstrip(" ")
             out.append(span)
 
         return "".join(out)
@@ -406,6 +495,7 @@ def postedit_indonesian(
     speaker_style: str | None = None,
     protected_terms: Sequence[str] = (),
     rules_path: Path | None = None,
+    source_text: str | None = None,
 ) -> str:
     """Convenience wrapper for single-call deterministic Indonesian post-editing."""
     return PostEditor(rules_path=rules_path).postedit(
@@ -414,4 +504,5 @@ def postedit_indonesian(
         speaker=speaker,
         speaker_style=speaker_style,
         protected_terms=protected_terms,
+        source_text=source_text,
     )

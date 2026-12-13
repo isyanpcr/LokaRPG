@@ -438,6 +438,7 @@ class FreeGoogleTranslator:
             speaker=item.speaker,
             speaker_style=item.speaker_style,
             protected_terms=item.protected_terms,
+            source_text=item.source_text,
         )
 
     async def _try_tier3_per_segment(

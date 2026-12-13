@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import copy
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from rpgmv_id.inspector import read_mv_json, write_mv_json
+from rpgmv_id.inspector import (
+    has_image_menu_plugin,
+    is_asset_bound_command,
+    read_mv_json,
+    write_mv_json,
+)
 from rpgmv_id.logic_scanner import scan_project_logic
 from rpgmv_id.models import (
     ChoiceGroup,
@@ -545,6 +550,11 @@ def extract_project(
         display_name = map_data.get("displayName")
         if isinstance(display_name, str) and display_name.strip():
             unit_id = f"{map_stem}:displayName"
+            norm_display = display_name.strip().casefold()
+            is_asset_bound_display = (
+                norm_display in profile.asset_bound_ui_stems
+                or norm_display in profile.asset_bound_picture_stems
+            )
             display_names.append(
                 MapDisplayNameEntry(
                     unit_id=unit_id,
@@ -559,7 +569,9 @@ def extract_project(
                     bucket="UI_MENU",
                     source_text=display_name,
                     speaker="NARRATOR",
-                    protected_logic=_is_protected_text(display_name, protected),
+                    protected_logic=(
+                        _is_protected_text(display_name, protected) or is_asset_bound_display
+                    ),
                     location="displayName",
                 )
             )
@@ -660,11 +672,50 @@ def extract_project(
     )
 
 
+def resolve_system_command_protection(
+    profile: ProjectProfile,
+    system_path: Path | None = None,
+) -> tuple[tuple[str, ...], bool]:
+    """Compute asset-bound protected System.json commands and fail-safe skip flag."""
+    skip_all_commands = (not profile.has_img_dir) and has_image_menu_plugin(profile.plugins)
+    if skip_all_commands or (
+        not profile.asset_bound_ui_stems and not profile.asset_bound_picture_stems
+    ):
+        return (), skip_all_commands
+
+    target_path = system_path or (profile.data_dir / "System.json")
+    system_data = read_mv_json(target_path)
+    if not isinstance(system_data, dict):
+        raise EncryptedOrCorruptDataError(
+            "invalid_system_json",
+            f"Expected JSON object in {target_path}",
+        )
+
+    terms = system_data.get("terms")
+    commands = terms.get("commands") if isinstance(terms, dict) else None
+    if not isinstance(commands, list):
+        return (), skip_all_commands
+
+    protected_commands = tuple(
+        cmd
+        for cmd in commands
+        if isinstance(cmd, str)
+        and is_asset_bound_command(
+            cmd,
+            profile.asset_bound_ui_stems,
+            profile.asset_bound_picture_stems,
+        )
+    )
+    return protected_commands, skip_all_commands
+
+
 def translate_system_json(
     system_path: Path,
     *,
     output_path: Path | None = None,
     system_dict_path: Path | None = None,
+    protected_commands: Collection[str] = (),
+    skip_all_commands: bool = False,
 ) -> SystemTranslationReport:
     """Apply 0-token exact-match Indonesian translations to System.json terms."""
     dict_file = system_dict_path or DEFAULT_SYSTEM_DICT_PATH
@@ -687,12 +738,14 @@ def translate_system_json(
 
     cmd_map: dict[str, str] = dictionary.get("commands", {})
     msg_map: dict[str, dict[str, str]] = dictionary.get("messages", {})
+    protected_cmd_set = {c.strip().casefold() for c in protected_commands}
 
     messages_translated = 0
     messages_skipped_custom = 0
     commands_translated = 0
     commands_skipped_custom = 0
     commands_null_preserved = 0
+    commands_skipped_asset_bound = 0
     changed = False
 
     commands = terms.get("commands")
@@ -702,6 +755,9 @@ def translate_system_json(
                 commands_null_preserved += 1
                 continue
             if not isinstance(val, str):
+                continue
+            if skip_all_commands or val.strip().casefold() in protected_cmd_set:
+                commands_skipped_asset_bound += 1
                 continue
             if val in cmd_map and isinstance(cmd_map[val], str):
                 commands[idx] = cmd_map[val]
@@ -737,6 +793,7 @@ def translate_system_json(
         commands_translated=commands_translated,
         commands_skipped_custom=commands_skipped_custom,
         commands_null_preserved=commands_null_preserved,
+        commands_skipped_asset_bound=commands_skipped_asset_bound,
     )
 
 
@@ -890,10 +947,17 @@ def inject_project(
         write_mv_json(dst_dir / file_name, loaded_files[file_name])
 
     if translate_system:
+        sys_path = src_dir / "System.json"
+        protected_commands, skip_all_commands = resolve_system_command_protection(
+            parsed.profile,
+            sys_path,
+        )
         return translate_system_json(
-            src_dir / "System.json",
+            sys_path,
             output_path=dst_dir / "System.json",
             system_dict_path=system_dict_path,
+            protected_commands=protected_commands,
+            skip_all_commands=skip_all_commands,
         )
 
     return None

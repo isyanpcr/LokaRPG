@@ -164,6 +164,15 @@ registers:
     - pattern: "diri Anda"
       replacement: "dirimu"
       preserve_initial_case: true
+    - pattern: "milik saya"
+      replacement: "milikku"
+      preserve_initial_case: true
+    - pattern: "punya saya"
+      replacement: "milikku"
+      preserve_initial_case: true
+    - pattern: "diri saya"
+      replacement: "diriku"
+      preserve_initial_case: true
     - pattern: "Saya"
       replacement: "Aku"
       sentence_start_case: true

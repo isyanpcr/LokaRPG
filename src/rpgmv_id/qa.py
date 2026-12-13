@@ -19,7 +19,7 @@ from rpgmv_id.models import (
     QAReport,
     TextUnit,
 )
-from rpgmv_id.shield import tokenize_mv_escapes
+from rpgmv_id.shield import is_common_english_term, tokenize_mv_escapes
 
 DEFAULT_FORBIDDEN_WORDS_PATH = Path(__file__).resolve().parent / "data" / "forbidden_words_id.yaml"
 
@@ -382,7 +382,7 @@ def _collect_protected_phrases(
         for term, entry in style_profile.glossary.items():
             if entry.mode == "keep":
                 cleaned = term.strip()
-                if cleaned:
+                if cleaned and (entry.category == "Actors" or not is_common_english_term(cleaned)):
                     phrases.setdefault(cleaned, cleaned)
     return tuple(sorted(phrases.values(), key=len, reverse=True))
 
@@ -573,6 +573,8 @@ def check_unit_qa(
     if style_profile is not None:
         for term, entry in style_profile.glossary.items():
             if entry.mode == "keep":
+                if entry.category != "Actors" and is_common_english_term(term):
+                    continue
                 if not _keep_term_in_source(term, plain_src):
                     continue
                 if not _keep_term_in_target(term, plain_dst):

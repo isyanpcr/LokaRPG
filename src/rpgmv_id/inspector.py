@@ -8,6 +8,7 @@ import re
 import tempfile
 from pathlib import Path
 from typing import Any, NoReturn
+from urllib.parse import unquote
 
 from rpgmv_id.models import (
     DatabaseTerms,
@@ -50,6 +51,39 @@ _GAMEFONT_FAMILY_RE = re.compile(
 )
 _CSS_URL_RE = re.compile(r"""url\(\s*['"]?([^'")]+?)['"]?\s*\)""", re.IGNORECASE)
 _URI_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
+_IMG_EXTENSIONS: frozenset[str] = frozenset({".png", ".webp", ".rpgmvp", ".png_"})
+_TIER1_UI_DIRS: frozenset[str] = frozenset(
+    {"menus", "menu", "system", "titles1", "titles2", "battlecommands", "hud", "ui"}
+)
+_TIER2_PICTURE_DIRS: frozenset[str] = frozenset({"pictures"})
+_IGNORED_IMG_DIRS: frozenset[str] = frozenset(
+    {
+        "characters",
+        "faces",
+        "tilesets",
+        "enemies",
+        "sv_enemies",
+        "sv_actors",
+        "animations",
+        "battlebacks1",
+        "battlebacks2",
+        "parallaxes",
+    }
+)
+_UI_PREFIX = r"(?:cmd|command|com|btn|button|menu|tab|icon)"
+_UI_SUFFIX = (
+    r"(?:hover|select(?:ed)?|active|on|off|disabled|press(?:ed)?|over|down|normal|focus|\d+)"
+)
+_IMAGE_MENU_MOG_PLUGINS_CF: frozenset[str] = frozenset(
+    {
+        "mog_scenemenu",
+        "mog_sceneitem",
+        "mog_sceneskill",
+        "mog_sceneequip",
+        "mog_sceneshop",
+        "mog_battlecommands",
+    }
+)
 
 
 def _reject_non_standard_json_constant(value: str) -> NoReturn:
@@ -152,6 +186,23 @@ def resolve_mv_layout(project_root: Path) -> tuple[Path, Path]:
     for app_root, data_dir in candidates:
         if data_dir.is_dir():
             return app_root, data_dir
+
+    if (root / "System.json").is_file():
+        if root.name.casefold() == "data" and root.parent != root:
+            parent = root.parent
+            mz_core = parent / "js" / "rmmz_core.js"
+            if mz_core.is_file():
+                raise NotMVProjectError(
+                    "mz_detected",
+                    f"RPG Maker MZ project is not supported (detected {mz_core}).",
+                )
+            has_runtime_sibling = any(
+                entry.name.casefold() in {"js", "img", "fonts", "index.html"}
+                for entry in parent.iterdir()
+            )
+            if parent.name.casefold() == "www" or has_runtime_sibling:
+                return parent, root
+        return root, root
 
     for exe_path in sorted(root.glob("*.exe")):
         if exe_path.is_file() and exe_path.stat().st_size > ENIGMA_EXE_THRESHOLD_BYTES:
@@ -415,9 +466,93 @@ def load_database_terms(data_dir: Path) -> DatabaseTerms:
     )
 
 
+def scan_img_asset_stems(app_root: Path) -> tuple[bool, frozenset[str], frozenset[str]]:
+    """Scan MV img/ subdirectories into Tier-1 UI stems and Tier-2 picture stems."""
+    img_dir: Path | None = None
+    if app_root.is_dir():
+        candidates = sorted(
+            (e for e in app_root.iterdir() if e.is_dir() and e.name.casefold() == "img"),
+            key=lambda p: (p.name != "img", p.name),
+        )
+        if candidates:
+            img_dir = candidates[0]
+    if img_dir is None:
+        return False, frozenset(), frozenset()
+
+    ui_stems: set[str] = set()
+    picture_stems: set[str] = set()
+    for subdir in img_dir.iterdir():
+        if not subdir.is_dir():
+            continue
+        dir_key = subdir.name.casefold()
+        if dir_key in _IGNORED_IMG_DIRS:
+            continue
+        if dir_key in _TIER1_UI_DIRS:
+            target = ui_stems
+        elif dir_key in _TIER2_PICTURE_DIRS:
+            target = picture_stems
+        else:
+            continue
+
+        for asset_path in subdir.rglob("*"):
+            if not asset_path.is_file():
+                continue
+            if asset_path.suffix.casefold() not in _IMG_EXTENSIONS:
+                continue
+            stem = unquote(asset_path.stem).strip().casefold()
+            if stem:
+                target.add(stem)
+
+    return True, frozenset(ui_stems), frozenset(picture_stems)
+
+
+def is_asset_bound_command(
+    command: str,
+    ui_stems: frozenset[str],
+    picture_stems: frozenset[str],
+) -> bool:
+    """Return True if a System command matches an exact asset stem or strict UI affix."""
+    cmd = command.strip().casefold()
+    if not cmd:
+        return False
+    if cmd in ui_stems or cmd in picture_stems:
+        return True
+    if not ui_stems:
+        return False
+    pattern = re.compile(
+        rf"^(?:{_UI_PREFIX}[_\- ])?{re.escape(cmd)}(?:[_\- ]{_UI_SUFFIX})?$",
+        re.IGNORECASE,
+    )
+    return any(pattern.match(stem) is not None for stem in ui_stems)
+
+
+def _value_refs_img_menus(value: Any) -> bool:
+    if isinstance(value, str):
+        return "img/menus" in value.replace("\\", "/").casefold()
+    if isinstance(value, dict):
+        return any(_value_refs_img_menus(v) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_value_refs_img_menus(item) for item in value)
+    return False
+
+
+def has_image_menu_plugin(plugins: PluginFlags) -> bool:
+    """Return True when active plugins indicate image-based custom menus."""
+    if any(name.casefold() in _IMAGE_MENU_MOG_PLUGINS_CF for name in plugins.mog_plugins):
+        return True
+    return _value_refs_img_menus(plugins.plugin_params)
+
+
 def inspect_project(project_root: Path) -> ProjectProfile:
     """Run preflight validation and build a read-only RPG Maker MV project profile."""
     app_root, data_dir = resolve_mv_layout(project_root)
+    effective_root = project_root.resolve()
+    if effective_root == data_dir and app_root != data_dir:
+        effective_root = (
+            app_root.parent
+            if app_root.name.casefold() == "www" and app_root.parent != app_root
+            else app_root
+        )
 
     system_data = read_mv_json(data_dir / "System.json")
     if not isinstance(system_data, dict):
@@ -429,9 +564,10 @@ def inspect_project(project_root: Path) -> ProjectProfile:
     raw_title = system_data.get("gameTitle")
     raw_locale = system_data.get("locale")
     raw_currency = system_data.get("currencyUnit")
+    has_img_dir, ui_stems, picture_stems = scan_img_asset_stems(app_root)
 
     return ProjectProfile(
-        project_root=project_root.resolve(),
+        project_root=effective_root,
         app_root=app_root,
         data_dir=data_dir,
         game_title=raw_title if isinstance(raw_title, str) else "",
@@ -443,4 +579,7 @@ def inspect_project(project_root: Path) -> ProjectProfile:
         font=parse_gamefont_css(app_root),
         database=load_database_terms(data_dir),
         data_files=tuple(sorted(p.name for p in data_dir.glob("*.json") if p.is_file())),
+        asset_bound_ui_stems=ui_stems,
+        asset_bound_picture_stems=picture_stems,
+        has_img_dir=has_img_dir,
     )

@@ -8,7 +8,7 @@ import logging
 import os
 import tempfile
 import zipfile
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -37,6 +37,7 @@ from rpgmv_id.models import (
     UnitBucket,
 )
 from rpgmv_id.parser import extract_project, inject_project
+from rpgmv_id.shield import tokenize_mv_escapes
 from rpgmv_id.validator import validate_batch, validate_translation, verify_structure_invariant
 
 logger = logging.getLogger(__name__)
@@ -139,6 +140,113 @@ def _verify_event_file_invariants(orig_path: Path, patched_path: Path, file_name
             )
 
 
+def _strict_values_equal(orig_val: Any, patched_val: Any) -> bool:
+    if type(orig_val) is not type(patched_val):
+        return False
+    if isinstance(orig_val, dict):
+        if set(orig_val.keys()) != set(patched_val.keys()):
+            return False
+        return all(_strict_values_equal(orig_val[k], patched_val[k]) for k in orig_val)
+    if isinstance(orig_val, list):
+        if len(orig_val) != len(patched_val):
+            return False
+        return all(
+            _strict_values_equal(o_item, p_item)
+            for o_item, p_item in zip(orig_val, patched_val, strict=True)
+        )
+    return bool(orig_val == patched_val)
+
+
+def _system_message_placeholders(text: str) -> Counter[str]:
+    return Counter(
+        tok.code_key
+        for tok in tokenize_mv_escapes(text)
+        if tok.kind == "ESCAPE_PRINTF" or tok.code_key == "\\g"
+    )
+
+
+def _verify_system_json_invariants(orig_path: Path, patched_path: Path) -> None:
+    orig = read_mv_json(orig_path)
+    patched = read_mv_json(patched_path)
+    if not isinstance(orig, dict) or not isinstance(patched, dict):
+        raise OutputBuildError("System.json must remain a JSON object")
+
+    if set(orig.keys()) != set(patched.keys()):
+        raise OutputBuildError("Top-level keys changed in System.json")
+
+    for key, orig_val in orig.items():
+        if key != "terms" and not _strict_values_equal(orig_val, patched[key]):
+            raise OutputBuildError(f"Non-terms field changed in System.json: {key}")
+
+    if "terms" not in orig:
+        return
+
+    orig_terms = orig["terms"]
+    patched_terms = patched["terms"]
+    if orig_terms is None and patched_terms is None:
+        return
+    if not isinstance(orig_terms, dict) or not isinstance(patched_terms, dict):
+        raise OutputBuildError("System.json 'terms' must remain a JSON object")
+    if set(orig_terms.keys()) != set(patched_terms.keys()):
+        raise OutputBuildError("Keys changed inside System.json 'terms'")
+
+    for field in orig_terms:
+        if field in ("commands", "messages"):
+            continue
+        if not _strict_values_equal(orig_terms[field], patched_terms[field]):
+            raise OutputBuildError(f"System.json 'terms.{field}' changed")
+
+    if "commands" in orig_terms:
+        orig_commands = orig_terms["commands"]
+        patched_commands = patched_terms["commands"]
+        if orig_commands is None:
+            if patched_commands is not None:
+                raise OutputBuildError("System.json 'terms.commands' changed from null")
+        else:
+            if not isinstance(orig_commands, list) or not isinstance(patched_commands, list):
+                raise OutputBuildError("System.json 'terms.commands' must remain an array")
+            if len(orig_commands) != len(patched_commands):
+                raise OutputBuildError(
+                    f"System.json 'terms.commands' length changed: "
+                    f"{len(orig_commands)} != {len(patched_commands)}"
+                )
+            for idx, (o_cmd, p_cmd) in enumerate(zip(orig_commands, patched_commands, strict=True)):
+                if o_cmd is None and p_cmd is not None:
+                    raise OutputBuildError(
+                        f"System.json 'terms.commands[{idx}]' null slot was overwritten"
+                    )
+                if o_cmd is not None and p_cmd is None:
+                    raise OutputBuildError(f"System.json 'terms.commands[{idx}]' became null")
+
+    if "messages" in orig_terms:
+        orig_msgs = orig_terms["messages"]
+        patched_msgs = patched_terms["messages"]
+        if orig_msgs is None:
+            if patched_msgs is not None:
+                raise OutputBuildError("System.json 'terms.messages' changed from null")
+        else:
+            if not isinstance(orig_msgs, dict) or not isinstance(patched_msgs, dict):
+                raise OutputBuildError("System.json 'terms.messages' must remain a JSON object")
+            if set(orig_msgs.keys()) != set(patched_msgs.keys()):
+                raise OutputBuildError("Keys changed inside System.json 'terms.messages'")
+            for msg_key, o_val in orig_msgs.items():
+                p_val = patched_msgs[msg_key]
+                if type(o_val) is not type(p_val):
+                    raise OutputBuildError(
+                        f"Type changed for System.json 'terms.messages.{msg_key}'"
+                    )
+                if isinstance(o_val, str):
+                    expected = _system_message_placeholders(o_val)
+                    actual = _system_message_placeholders(p_val)
+                    if expected != actual:
+                        raise OutputBuildError(
+                            f"Placeholder mismatch in System.json 'terms.messages.{msg_key}': "
+                            f"expected {dict(expected)}, got {dict(actual)}"
+                        )
+                elif not _strict_values_equal(o_val, p_val):
+                    raise OutputBuildError(f"System.json 'terms.messages.{msg_key}' changed")
+
+
 def _cara_pasang_text(game_title: str, rel_prefix: str) -> str:
     title = game_title or "RPG Maker MV"
     return (
@@ -176,7 +284,12 @@ def build_patch_zip(
         force_fallback_font=force_fallback_font,
     )
     src_data_dir = parsed.profile.data_dir
-    rel_prefix = src_data_dir.relative_to(parsed.profile.project_root).as_posix()
+    try:
+        rel_prefix = src_data_dir.relative_to(parsed.profile.project_root).as_posix()
+    except ValueError:
+        rel_prefix = "data"
+    if rel_prefix in ("", "."):
+        rel_prefix = "data"
 
     with tempfile.TemporaryDirectory() as tmp_dir_str:
         staging_dir = Path(tmp_dir_str)
@@ -206,6 +319,8 @@ def build_patch_zip(
 
             if staged_file.name != "System.json":
                 _verify_event_file_invariants(orig_file, staged_file, staged_file.name)
+            else:
+                _verify_system_json_invariants(orig_file, staged_file)
 
             archive_path = f"{rel_prefix}/{staged_file.name}"
             staged_payloads.append((archive_path, patched_bytes))

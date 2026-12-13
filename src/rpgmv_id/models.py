@@ -93,6 +93,9 @@ class ProjectProfile(BaseModel):
     font: FontInfo
     database: DatabaseTerms
     data_files: tuple[str, ...] = ()
+    asset_bound_ui_stems: frozenset[str] = Field(default_factory=frozenset)
+    asset_bound_picture_stems: frozenset[str] = Field(default_factory=frozenset)
+    has_img_dir: bool = False
 
 
 LogicSourceKind = Literal[
@@ -268,6 +271,7 @@ class SystemTranslationReport(BaseModel):
     commands_translated: int = 0
     commands_skipped_custom: int = 0
     commands_null_preserved: int = 0
+    commands_skipped_asset_bound: int = 0
 
 
 class ParsedProject(BaseModel):
@@ -630,7 +634,19 @@ class GameStyleProfile(BaseModel):
         loaded = yaml.safe_load(raw_yaml)
         if not isinstance(loaded, dict):
             raise TypeError("Expected mapping at root of GameStyleProfile YAML")
-        return cls.model_validate(loaded)
+        profile = cls.model_validate(loaded)
+        from rpgmv_id.shield import is_common_english_term
+
+        filtered = {
+            term: entry
+            for term, entry in profile.glossary.items()
+            if not (
+                entry.mode == "keep" and entry.category != "Actors" and is_common_english_term(term)
+            )
+        }
+        if len(filtered) != len(profile.glossary):
+            return profile.model_copy(update={"glossary": filtered})
+        return profile
 
     def to_json(self) -> str:
         """Serialize the style profile into formatted JSON."""

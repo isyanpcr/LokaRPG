@@ -133,6 +133,9 @@
   }
 
   function resetJobProgressUi() {
+    byId("live-stage-title").textContent = "Sedang Menerjemahkan";
+    byId("live-stage-desc").textContent =
+      "Berjalan di latar belakang. Anda aman menyegarkan halaman atau membuka tab lain.";
     byId("job-progress").value = 0;
     byId("live-progress-pct").textContent = "0%";
     byId("live-status-label").textContent = "Menunggu...";
@@ -146,7 +149,9 @@
     byId("status-connection").textContent = "Siap";
     byId("btn-job-pause").classList.remove("hidden");
     byId("btn-job-resume").classList.add("hidden");
-    byId("btn-job-cancel").disabled = false;
+    const cancelBtn = byId("btn-job-cancel");
+    cancelBtn.classList.remove("hidden");
+    cancelBtn.disabled = false;
   }
 
   const bc =
@@ -384,9 +389,26 @@
 
     const isPaused = snap.status === "paused";
     const isTerminal = ["completed", "cancelled", "failed"].includes(snap.status);
+    const stageTitles = {
+      completed: "Terjemahan Selesai",
+      cancelled: "Terjemahan Dibatalkan",
+      failed: "Terjemahan Gagal",
+    };
+    const stageDescs = {
+      completed: "Proses penerjemahan selesai. Lanjutkan ke tahap Unduh untuk mengambil patch.",
+      cancelled: "Penerjemahan dihentikan sebelum selesai.",
+      failed: "Terjadi kendala saat menerjemahkan. Periksa pesan peringatan di atas.",
+      paused: "Penerjemahan dijeda. Klik Lanjutkan saat Anda siap meneruskan.",
+    };
+    byId("live-stage-title").textContent = stageTitles[snap.status] || "Sedang Menerjemahkan";
+    byId("live-stage-desc").textContent =
+      stageDescs[snap.status] ||
+      "Berjalan di latar belakang. Anda aman menyegarkan halaman atau membuka tab lain.";
     byId("btn-job-pause").classList.toggle("hidden", isPaused || isTerminal);
     byId("btn-job-resume").classList.toggle("hidden", !isPaused);
-    byId("btn-job-cancel").disabled = isTerminal;
+    const cancelBtn = byId("btn-job-cancel");
+    cancelBtn.classList.toggle("hidden", isTerminal);
+    cancelBtn.disabled = isTerminal;
 
     if (snap.status === "failed" && snap.error) {
       showAlert(`Penerjemahan gagal: ${snap.error}`);
@@ -410,6 +432,16 @@
       byId("cov-quarantined").textContent = String(cov.quarantined_count);
       byId("cov-mapinfos").textContent = cov.mapinfos_untouched ? "Ya (Utuh)" : "Dimodifikasi";
       byId("cov-logic").textContent = String(cov.untouched_logic_total);
+      const assetNote = byId("cov-asset-note");
+      const assetSkipped =
+        (cov.system_report && cov.system_report.commands_skipped_asset_bound) || 0;
+      if (assetSkipped > 0) {
+        assetNote.textContent = `${assetSkipped} perintah menu otomatis dikunci karena terikat aset gambar UI.`;
+        assetNote.classList.remove("hidden");
+      } else {
+        assetNote.textContent = "";
+        assetNote.classList.add("hidden");
+      }
 
       const qaBody = byId("tbody-qa-flagged");
       qaBody.replaceChildren();

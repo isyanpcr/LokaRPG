@@ -10,6 +10,7 @@ import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal, Self
 
 import httpx
@@ -28,16 +29,21 @@ from rpgmv_id.models import (
     GlossaryTerm,
     NormalizationState,
     ParsedProject,
+    QAIssue,
     RefusedSegment,
     ShieldedPayload,
+    TextUnit,
     TranslatedItemResult,
     TranslationItem,
     ValidationIssue,
 )
+from rpgmv_id.qa import check_unit_qa
 from rpgmv_id.shield import (
     STAT_ACRONYMS,
+    collect_actor_shield_terms,
     collect_shield_terms,
     is_common_english_term,
+    make_dedup_key,
     normalize_for_translation,
     restore_normalization,
     shield_text,
@@ -61,12 +67,38 @@ from rpgmv_id.translators.base import (
     DailyQuotaExhaustedError,
     TranslationBackendError,
 )
+from rpgmv_id.translators.free_google import ShortPhraseDict
 from rpgmv_id.translators.postedit_id import _cleanup_punctuation
 from rpgmv_id.validator import validate_translation
 
 _BR_TAG_RE = re.compile(r"<BR>", re.IGNORECASE)
 _FORMFEED_YANFLY_RE = re.compile(r"\x0c([ibr])", re.IGNORECASE)
 _BACKSPACE_YANFLY_RE = re.compile(r"\x08([ibr]?)", re.IGNORECASE)
+_QA_RETRY_CODES: frozenset[str] = frozenset(
+    {
+        "qa_untranslated_exact",
+        "qa_still_english",
+        "qa_forbidden_word",
+        "qa_forbidden_format",
+        "qa_lost_number",
+        "qa_glossary_mismatch",
+        "qa_repetition",
+    }
+)
+
+
+def _format_retry_feedback(
+    is_refusal: bool,
+    fail_reason: str | None,
+    fail_issues: Sequence[ValidationIssue],
+) -> tuple[str, ...]:
+    if is_refusal:
+        return ()
+    if fail_issues:
+        return tuple(f"[{iss.code}] {iss.message}" for iss in fail_issues)
+    if fail_reason:
+        return (f"Previous attempt failed ({fail_reason}). Return a valid translation.",)
+    return ()
 
 
 def _recover_malformed_json_escapes(text: str) -> str:
@@ -225,11 +257,24 @@ def translation_items_from_parsed(
     """Convert extracted ParsedProject units into TranslationItems with scene metadata."""
     db = database or parsed.profile.database
     all_terms = collect_shield_terms(db)
+    actor_terms = collect_actor_shield_terms(db)
     term_patterns: list[tuple[str, re.Pattern[str]]] = []
     for term in all_terms:
         left = r"(?<!\w)" if term[0].isalnum() or term[0] == "_" else ""
         right = r"(?!\w)" if term[-1].isalnum() or term[-1] == "_" else ""
         term_patterns.append((term, re.compile(f"{left}{re.escape(term)}{right}", re.IGNORECASE)))
+
+    actor_patterns: list[tuple[str, re.Pattern[str], re.Pattern[str]]] = []
+    for term in actor_terms:
+        left = r"(?<!\w)" if term[0].isalnum() or term[0] == "_" else ""
+        right = r"(?!\w)" if term[-1].isalnum() or term[-1] == "_" else ""
+        actor_patterns.append(
+            (
+                term,
+                re.compile(f"{left}{re.escape(term)}{right}"),
+                re.compile(f"{left}{re.escape(term.upper())}{right}"),
+            )
+        )
 
     event_by_unit: dict[str, str] = {}
     for block in parsed.dialogue_blocks:
@@ -254,9 +299,16 @@ def translation_items_from_parsed(
     for unit in parsed.units:
         if unit.protected_logic or unit.unsupported:
             continue
-        matched_terms = tuple(
+        matched_set = {
             term for term, pat in term_patterns if pat.search(unit.source_text) is not None
-        )
+        }
+        is_upper_src = unit.source_text.isupper()
+        for term, exact_pat, upper_pat in actor_patterns:
+            if exact_pat.search(unit.source_text) is not None or (
+                is_upper_src and upper_pat.search(unit.source_text) is not None
+            ):
+                matched_set.add(term)
+        matched_terms = tuple(sorted(matched_set, key=lambda t: (-len(t), t)))
         event_id = event_by_unit.get(unit.unit_id) or _infer_event_id_from_unit(
             unit.unit_id,
             unit.location,
@@ -416,6 +468,9 @@ class AITranslator:
         max_singleton_retries: int = 2,
         prompt_ver: str = "v1",
         register: Literal["santai", "netral", "formal"] | None = None,
+        use_short_phrases: bool = True,
+        short_phrases_path: Path | None = None,
+        qa_retry_enabled: bool = False,
     ) -> None:
         self.config = config
         self.provider_name = config.provider
@@ -439,6 +494,9 @@ class AITranslator:
         self.max_singleton_retries = max(0, max_singleton_retries)
         self.prompt_ver = prompt_ver
         self.register = register
+        self.use_short_phrases = use_short_phrases
+        self.short_phrases = ShortPhraseDict(short_phrases_path) if use_short_phrases else None
+        self.qa_retry_enabled = qa_retry_enabled
 
     async def __aenter__(self) -> Self:
         return self
@@ -557,6 +615,7 @@ class AITranslator:
         fmt: Literal["json_schema", "jsonl", "plain_text"],
         prev_context: Sequence[str],
         next_context: Sequence[str],
+        retry_feedback: Sequence[str] = (),
     ) -> tuple[str, str]:
         tone_hint = (
             self.style_profile.genre_and_tone
@@ -621,6 +680,8 @@ class AITranslator:
                         f"{guidance['self']}/{guidance['other']} "
                         f"({guidance['tone']}; tier={guidance['casualness_tier']}{shift_info})"
                     )
+            if retry_feedback:
+                parts.append("Fix previous errors: " + "; ".join(retry_feedback))
             return system_prompt, "\n".join(parts)
 
         if fmt == "json_schema":
@@ -676,6 +737,10 @@ class AITranslator:
             sections.append("<prev_context>\n" + "\n".join(prev_context) + "\n</prev_context>")
         if next_context:
             sections.append("<next_context>\n" + "\n".join(next_context) + "\n</next_context>")
+        if retry_feedback:
+            sections.append(
+                "<retry_feedback>\n" + "\n".join(retry_feedback) + "\n</retry_feedback>"
+            )
 
         sections.append(
             "TARGET ITEMS TO TRANSLATE:\n"
@@ -759,6 +824,8 @@ class AITranslator:
         refused_by_unit: dict[str, RefusedSegment],
         stats: dict[str, int],
         singleton_attempt: int = 0,
+        retry_feedback: Sequence[str] = (),
+        qa_fallback: TranslatedItemResult | None = None,
     ) -> None:
         if not sub_prepared:
             return
@@ -783,6 +850,7 @@ class AITranslator:
             fmt=fmt,
             prev_context=prev_context,
             next_context=next_context,
+            retry_feedback=retry_feedback,
         )
 
         schema = _TRANSLATION_BATCH_SCHEMA if fmt == "json_schema" else None
@@ -810,6 +878,11 @@ class AITranslator:
             transport_status = exc.status_code
 
         if transport_error is not None:
+            if qa_fallback is not None:
+                prep = sub_prepared[0]
+                results_by_unit[prep.item.unit_id] = qa_fallback
+                await self._commit_valid_results(writer, [(prep.item, qa_fallback)])
+                return
             # Split only on 413 Payload Too Large; never amplify rate limits or auth/5xx errors.
             if transport_status == 413 and len(sub_prepared) > 1:
                 mid = len(sub_prepared) // 2
@@ -853,6 +926,9 @@ class AITranslator:
             )
 
         accepted_for_cache: list[tuple[TranslationItem, TranslatedItemResult]] = []
+        qa_retry_candidates: list[
+            tuple[_PreparedItem, TranslatedItemResult, tuple[QAIssue, ...]]
+        ] = []
         failed_entries: list[
             tuple[_PreparedItem, bool, str | None, str, tuple[ValidationIssue, ...]]
         ] = []
@@ -894,11 +970,62 @@ class AITranslator:
                 origin="ai_cerdas",
             )
             results_by_unit[prep.item.unit_id] = ok_res
+            if (
+                self.qa_retry_enabled
+                and qa_fallback is None
+                and singleton_attempt == 0
+                and prep.item.bucket in ("DIALOGUE", "SCROLL")
+            ):
+                qa_unit = TextUnit(
+                    unit_id=prep.item.unit_id,
+                    file_name=prep.item.file_name or "Map001.json",
+                    bucket=prep.item.bucket,
+                    source_text=prep.item.source_text,
+                    speaker=prep.item.speaker,
+                    location=prep.item.event_id or "dialogue",
+                )
+                qa_issues = check_unit_qa(
+                    qa_unit,
+                    candidate,
+                    style_profile=self.style_profile,
+                    protected_terms=prep.item.protected_terms,
+                    force_no_lingua=True,
+                )
+                actionable_qa = tuple(qi for qi in qa_issues if qi.code in _QA_RETRY_CODES)
+                if actionable_qa:
+                    qa_retry_candidates.append((prep, ok_res, actionable_qa))
+                    continue
             accepted_for_cache.append((prep.item, ok_res))
 
         await self._commit_valid_results(writer, accepted_for_cache)
 
+        for prep, fallback_res, actionable_qa in qa_retry_candidates:
+            if self._client.circuit_breaker.state == "open":
+                await self._commit_valid_results(writer, [(prep.item, fallback_res)])
+                continue
+            stats["retries"] = stats.get("retries", 0) + 1
+            qa_feedback = tuple(f"[{qi.code}] {qi.detail}" for qi in actionable_qa)
+            await self._execute_subbatch(
+                [prep],
+                fmt=fmt,
+                prev_context=(),
+                next_context=(),
+                writer=writer,
+                results_by_unit=results_by_unit,
+                refused_by_unit=refused_by_unit,
+                stats=stats,
+                singleton_attempt=0,
+                retry_feedback=qa_feedback,
+                qa_fallback=fallback_res,
+            )
+
         if not failed_entries:
+            return
+
+        if qa_fallback is not None:
+            prep = sub_prepared[0]
+            results_by_unit[prep.item.unit_id] = qa_fallback
+            await self._commit_valid_results(writer, [(prep.item, qa_fallback)])
             return
 
         # Downgrade to jsonl only when strict schema text was returned unparseable, not on refusal.
@@ -912,6 +1039,8 @@ class AITranslator:
             # Reset sliding-window context cleanly and binary-split remaining failed subset.
             failed_preps = [entry[0] for entry in failed_entries]
             if len(failed_preps) == 1:
+                _, is_refusal, fail_reason, _fail_detail, fail_issues = failed_entries[0]
+                feedback = _format_retry_feedback(is_refusal, fail_reason, fail_issues)
                 await self._execute_subbatch(
                     failed_preps,
                     fmt=retry_fmt,
@@ -922,6 +1051,7 @@ class AITranslator:
                     refused_by_unit=refused_by_unit,
                     stats=stats,
                     singleton_attempt=0,
+                    retry_feedback=feedback,
                 )
                 return
 
@@ -956,6 +1086,7 @@ class AITranslator:
             and self._client.circuit_breaker.state != "open"
         ):
             stats["retries"] = stats.get("retries", 0) + 1
+            feedback = _format_retry_feedback(is_refusal, fail_reason, fail_issues)
             await self._execute_subbatch(
                 [prep],
                 fmt=retry_fmt,
@@ -966,6 +1097,7 @@ class AITranslator:
                 refused_by_unit=refused_by_unit,
                 stats=stats,
                 singleton_attempt=singleton_attempt + 1,
+                retry_feedback=feedback,
             )
             return
 
@@ -985,6 +1117,8 @@ class AITranslator:
         """Translate items using cache lookup, scene sliding window, and safe recovery."""
         stats: dict[str, int] = {
             "cache_hits": 0,
+            "short_phrase_hits": 0,
+            "dedup_hits": 0,
             "api_calls": 0,
             "retries": 0,
             "quarantined": 0,
@@ -1012,6 +1146,11 @@ class AITranslator:
             batch_cached = self.cache.get_translations_batch([k for _, _, _, k in non_noise])
 
         tm_memo: dict[tuple[str, str], CacheEntry | None] = {}
+        short_phrase_accepted: list[tuple[TranslationItem, TranslatedItemResult]] = []
+        dedup_groups: dict[
+            tuple[tuple[str, str, str], str, tuple[str, ...]],
+            list[tuple[int, TranslationItem]],
+        ] = {}
         pending_indices: list[int] = []
         for idx, item, state, cache_key in non_noise:
             if self.cache is not None:
@@ -1033,8 +1172,51 @@ class AITranslator:
                     )
                     continue
 
-            prepared_by_index[idx] = _PreparedItem(index=idx, item=item, state=state)
-            pending_indices.append(idx)
+            if self.short_phrases is not None and item.bucket in (
+                "UI_MENU",
+                "CHOICE",
+                "BATTLE_LOG",
+            ):
+                static_hit = self.short_phrases.lookup(state.normalized_body, item.bucket)
+                if static_hit is not None:
+                    restored = restore_normalization(static_hit, state)
+                    if validate_translation(
+                        item.source_text,
+                        restored,
+                        bucket=item.bucket,
+                    ).valid:
+                        sp_res = TranslatedItemResult(
+                            unit_id=item.unit_id,
+                            source_text=item.source_text,
+                            translated_text=restored,
+                            origin="ai_cerdas",
+                            qa_flags=("short_phrase_dict",),
+                        )
+                        stats["short_phrase_hits"] += 1
+                        results_by_unit[item.unit_id] = sp_res
+                        short_phrase_accepted.append((item, sp_res))
+                        continue
+
+            eff_terms = _effective_protected_terms(
+                item,
+                self.style_profile,
+                state.normalized_body,
+            )
+            dedup_key = (
+                make_dedup_key(
+                    item.bucket,
+                    self._effective_speaker_id(item),
+                    state.normalized_body,
+                    speaker_style=item.speaker_style,
+                ),
+                item.source_text,
+                tuple(sorted(eff_terms)),
+            )
+            group = dedup_groups.setdefault(dedup_key, [])
+            group.append((idx, item))
+            if len(group) == 1:
+                prepared_by_index[idx] = _PreparedItem(index=idx, item=item, state=state)
+                pending_indices.append(idx)
 
         fmt = _effective_output_format(self.config)
         eff_max_items = 1 if fmt == "plain_text" else self.max_batch_items
@@ -1048,7 +1230,7 @@ class AITranslator:
 
         async with AsyncExitStack() as stack:
             writer: AsyncCacheWriter | None = None
-            if self.cache is not None and scene_batches:
+            if self.cache is not None and (scene_batches or short_phrase_accepted):
                 writer = await stack.enter_async_context(self.cache.async_writer())
 
             async def run_batch(batch: _SceneBatch) -> None:
@@ -1067,6 +1249,40 @@ class AITranslator:
 
             if scene_batches:
                 await asyncio.gather(*(run_batch(b) for b in scene_batches))
+
+            for group in dedup_groups.values():
+                if len(group) <= 1:
+                    continue
+                _, rep_item = group[0]
+                rep_res = results_by_unit[rep_item.unit_id]
+                rep_refused = refused_by_unit.get(rep_item.unit_id)
+                for _, sib_item in group[1:]:
+                    stats["dedup_hits"] += 1
+                    results_by_unit[sib_item.unit_id] = TranslatedItemResult(
+                        unit_id=sib_item.unit_id,
+                        source_text=sib_item.source_text,
+                        translated_text=rep_res.translated_text,
+                        origin=rep_res.origin,
+                        qa_flags=rep_res.qa_flags,
+                        quarantined=rep_res.quarantined,
+                        issues=rep_res.issues,
+                        from_cache=rep_res.from_cache,
+                    )
+                    if rep_res.quarantined:
+                        stats["quarantined"] += 1
+                        if rep_refused is not None:
+                            stats["refused"] += 1
+                            refused_by_unit[sib_item.unit_id] = RefusedSegment(
+                                unit_id=sib_item.unit_id,
+                                file_name=sib_item.file_name,
+                                speaker=sib_item.speaker,
+                                reason=rep_refused.reason,
+                                detail=rep_refused.detail,
+                                source_text=sib_item.source_text,
+                            )
+
+            if short_phrase_accepted:
+                await self._commit_valid_results(writer, short_phrase_accepted)
 
         ordered = tuple(results_by_unit[item.unit_id] for item in items)
         ordered_refused = tuple(

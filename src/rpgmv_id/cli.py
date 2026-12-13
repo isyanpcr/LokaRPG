@@ -46,7 +46,11 @@ from rpgmv_id.models import (
     SystemTranslationReport,
     UnitProgressRecord,
 )
-from rpgmv_id.parser import extract_project, translate_system_json
+from rpgmv_id.parser import (
+    extract_project,
+    resolve_system_command_protection,
+    translate_system_json,
+)
 from rpgmv_id.qa import run_qa
 from rpgmv_id.shield import normalize_for_translation
 from rpgmv_id.translators.ai_client import (
@@ -89,7 +93,7 @@ def build_ascii_banner(version: str | None = None) -> str:
 
 
 def _has_banner_suppressor(raw_args: Sequence[str]) -> bool:
-    return any(tok in ("-q", "--quiet", "--json") for tok in raw_args)
+    return any(tok in ("-q", "--quiet", "--json", "-V", "--version") for tok in raw_args)
 
 
 def _should_show_banner(
@@ -433,10 +437,17 @@ def _cmd_export(args: argparse.Namespace) -> int:
 
     if report_out is not None:
         if sys_report is None:
+            sys_path = project_profile.data_dir / "System.json"
+            protected_commands, skip_all_commands = resolve_system_command_protection(
+                project_profile,
+                sys_path,
+            )
             with tempfile.TemporaryDirectory() as tmp_dir_str:
                 sys_report = translate_system_json(
-                    project_profile,
+                    sys_path,
                     output_path=Path(tmp_dir_str) / "System.json",
+                    protected_commands=protected_commands,
+                    skip_all_commands=skip_all_commands,
                 )
         cov = build_coverage_report(
             parsed,
@@ -579,6 +590,12 @@ def build_parser() -> argparse.ArgumentParser:
         prog="lokarpg",
         description="RPG Maker MV EN->ID translation pipeline CLI",
         parents=[common_flags],
+    )
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"LokaRPG {__version__}",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
