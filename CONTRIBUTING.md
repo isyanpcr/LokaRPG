@@ -1,6 +1,6 @@
 # Contributing to LokaRPG
 
-Thank you for your interest in contributing to **LokaRPG** (`rpgmv_id`), an English-to-Indonesian localization tool for RPG Maker MV games.
+Thank you for your interest in contributing to **LokaRPG** (`rpgmv_id`), an English-to-Indonesian localization tool for RPG Maker MV and MZ games.
 
 ## 1. Welcome & Language
 
@@ -61,7 +61,7 @@ Examples: `fix(shield): preserve hex color codes in free_html`, `feat(cli): supp
 
 All contributions must adhere to these repository standards (see `AGENTS.md` for full details):
 
-- **RPG Maker MV Logic Integrity:** Changes to `shield.py`, `validator.py`, `logic_scanner.py`, `postedit_id.py`, and `parser.py` must preserve RPG Maker MV escape codes (`\C[n]`, `\N[n]`, `\V[n]`, `\fi`, `\fr`, etc.), nameboxes, dialogue choices, and `MapInfos`. Changes in `layout.py` must preserve 4-line RPG Maker MV dialogue wrapping.
+- **RPG Maker MV/MZ Logic Integrity:** Changes to `shield.py`, `validator.py`, `logic_scanner.py`, `postedit_id.py`, and `parser.py` must preserve RPG Maker MV/MZ escape codes (`\C[n]`, `\N[n]`, `\V[n]`, `\fi`, `\fr`, etc.), nameboxes, MZ `101[4]` `speakerName`, `357` plugin command protection, dialogue choices, and `MapInfos`. Changes in `layout.py` must preserve 4-line RPG Maker MV/MZ dialogue wrapping.
 - **Minimal Edit Scope & Regression Tests:** Keep edits scoped to the issue and always add unit tests under `tests/` for every bug fix or new feature. Keep line lengths `<= 100` characters (`pyproject.toml`).
 - **No Copyrighted Game Files or Commercial Titles:** Never commit or paste assets, scripts, dialogue, or commercial game titles. Always use 100% synthetic SFW fixtures (such as `"Aldric"`, `"Silverbrook Village"`, and `"Red Potion"`).
 - **100% SFW:** All examples, tests, issues, and PR descriptions must be strictly safe for work.

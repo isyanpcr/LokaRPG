@@ -106,7 +106,7 @@ def validate_local_mv_project_path(raw_path: str) -> Path:
 
     _, data_dir = resolve_mv_layout(resolved)
     if not (data_dir / "System.json").is_file():
-        raise ValueError(f"RPG Maker MV System.json not found in {data_dir}")
+        raise ValueError(f"RPG Maker MV/MZ System.json not found in {data_dir}")
     return resolved
 
 
@@ -321,9 +321,23 @@ class SecretRedactingFilter(logging.Filter):
         return True
 
 
+_WINDOWS_RESERVED_NAMES: frozenset[str] = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+
+
 def _validate_zip_member_path(raw_name: str) -> PurePosixPath | None:
-    if not raw_name or raw_name.endswith("/"):
+    if not raw_name:
         return None
+    if "\x00" in raw_name:
+        raise UnsafeArchiveError(f"Null byte not allowed in archive path: {raw_name!r}")
     if "\\" in raw_name or raw_name.startswith("/"):
         raise UnsafeArchiveError(f"Unsafe absolute or backslash path in archive: {raw_name!r}")
     if re.match(r"^[A-Za-z]:", raw_name):
@@ -331,6 +345,14 @@ def _validate_zip_member_path(raw_name: str) -> PurePosixPath | None:
     posix = PurePosixPath(raw_name)
     if not posix.parts or any(part in ("..", ".", "") for part in posix.parts):
         raise UnsafeArchiveError(f"Unsafe directory or traversal path in archive: {raw_name!r}")
+    for part in posix.parts:
+        stem = part.split(".", 1)[0].rstrip(" ").upper()
+        if stem in _WINDOWS_RESERVED_NAMES:
+            raise UnsafeArchiveError(
+                f"Windows reserved device name not allowed in archive: {raw_name!r}"
+            )
+    if raw_name.endswith("/"):
+        return None
     return posix
 
 
@@ -375,8 +397,7 @@ def safe_extract_zip(
 
         declared_total = 0
         validated: list[tuple[zipfile.ZipInfo, PurePosixPath]] = []
-        has_root_system_json = False
-        has_nested_data = False
+        seen_casefold: set[str] = set()
 
         for info in infos:
             mode = info.external_attr >> 16
@@ -385,18 +406,38 @@ def safe_extract_zip(
             posix = _validate_zip_member_path(info.filename)
             if posix is None:
                 continue
+            norm_key = posix.as_posix().casefold()
+            if norm_key in seen_casefold:
+                raise UnsafeArchiveError(
+                    f"Case-insensitive duplicate path collision in archive: {info.filename!r}"
+                )
+            seen_casefold.add(norm_key)
             declared_total += info.file_size
             if declared_total > max_uncompressed_bytes:
                 raise UnsafeArchiveError(
                     f"Archive exceeds max uncompressed size ({max_uncompressed_bytes} bytes)"
                 )
-            if len(posix.parts) == 1 and posix.name == "System.json":
-                has_root_system_json = True
-            if len(posix.parts) >= 2 and posix.parts[-2] == "data":
-                has_nested_data = True
             validated.append((info, posix))
 
-        # Flat ZIPs containing raw MV JSONs (e.g. Map001.json, System.json) nest under data/.
+        if validated:
+            top_dirs = {p.parts[0] for _, p in validated}
+            if (
+                len(top_dirs) == 1
+                and all(len(p.parts) >= 2 for _, p in validated)
+                and next(iter(top_dirs)).casefold() not in ("www", "data")
+                and any(
+                    p.parts[1:] in (("www", "data", "System.json"), ("data", "System.json"))
+                    for _, p in validated
+                )
+            ):
+                validated = [(info, PurePosixPath(*p.parts[1:])) for info, p in validated]
+
+        has_root_system_json = any(
+            len(p.parts) == 1 and p.name == "System.json" for _, p in validated
+        )
+        has_nested_data = any(len(p.parts) >= 2 and p.parts[-2] == "data" for _, p in validated)
+
+        # Flat ZIPs containing raw MV/MZ JSONs (e.g. Map001.json, System.json) nest under data/.
         target_base = (
             dest_resolved / "data"
             if has_root_system_json and not has_nested_data

@@ -24,6 +24,8 @@ from lokarpg.core.models import (
     TextSegment,
     TextUnit,
 )
+from lokarpg.core.shield import tokenize_mv_escapes
+from lokarpg.core.validator import validate_translation
 from lokarpg.engines.rm_json.inspector import (
     has_image_menu_plugin,
     is_asset_bound_command,
@@ -155,11 +157,44 @@ def _is_protected_text(text: str, protected_literals: frozenset[str]) -> bool:
     return bool(without_tag and without_tag in protected_literals)
 
 
+def _canonicalize_mz_speaker_name(
+    raw_speaker: str,
+    actor_names_by_id: Mapping[int, str],
+) -> str:
+    """Resolve `\\N[id]` references and strip visual escapes from MZ 101[4] speakerName."""
+    parts: list[str] = []
+    for tok in tokenize_mv_escapes(raw_speaker):
+        if tok.kind == "TEXT":
+            parts.append(tok.raw)
+        elif tok.kind == "ESCAPE_LITERAL":
+            parts.append("\\")
+        elif tok.kind == "ESCAPE_CORE" and tok.code_key.startswith("\\n["):
+            inner = tok.code_key[3:-1]
+            if inner.lstrip("+-").isdigit():
+                actor_name = actor_names_by_id.get(int(inner))
+                if actor_name:
+                    parts.append(actor_name)
+    return "".join(parts).strip()
+
+
 def _resolve_speaker(
     header_params: Sequence[Any],
     raw_lines: Sequence[str],
     profile: ProjectProfile,
 ) -> str:
+    if (
+        profile.engine == "mz"
+        and len(header_params) >= 5
+        and isinstance(header_params[4], str)
+        and header_params[4].strip()
+    ):
+        cleaned = _canonicalize_mz_speaker_name(
+            header_params[4],
+            profile.database.actor_names_by_id,
+        )
+        if cleaned:
+            return cleaned
+
     combined = "\n".join(raw_lines)
     tag_match = _SPEAKER_TAG_RE.search(combined)
     if tag_match:
@@ -372,6 +407,48 @@ def _extract_command_list(
             speaker = _resolve_speaker(params, raw_lines, profile)
             block_id = f"{loc_prefix}:cmd{idx}:101"
             cmd_loc_str = f"{loc_prefix}.list[{idx}]"
+            speaker_name_source: str | None = None
+            speaker_name_unit_id: str | None = None
+            speaker_unit: TextUnit | None = None
+            if (
+                profile.engine == "mz"
+                and len(params) >= 5
+                and isinstance(params[4], str)
+                and params[4].strip()
+            ):
+                raw_sp = params[4]
+                speaker_name_source = raw_sp
+                plain_sp = _canonicalize_mz_speaker_name(raw_sp, {})
+                has_alpha = bool(re.search(r"[A-Za-z]", plain_sp))
+                protected_terms_cf = {
+                    t.strip().casefold() for t in profile.database.protected_terms
+                }
+                actor_names_cf = {
+                    n.strip().casefold()
+                    for n in profile.database.actor_names_by_id.values()
+                    if n.strip()
+                }
+                is_protected_db = (
+                    raw_sp.strip().casefold() in protected_terms_cf
+                    or plain_sp.casefold() in protected_terms_cf
+                    or raw_sp.strip().casefold() in actor_names_cf
+                    or plain_sp.casefold() in actor_names_cf
+                )
+                is_protected_logic = _is_protected_text(raw_sp, protected_literals) or (
+                    bool(plain_sp) and _is_protected_text(plain_sp, protected_literals)
+                )
+                if has_alpha and not is_protected_db and not is_protected_logic:
+                    speaker_name_unit_id = f"{block_id}:speaker"
+                    speaker_unit = TextUnit(
+                        unit_id=speaker_name_unit_id,
+                        file_name=loc.file_name,
+                        bucket="UI_MENU",
+                        source_text=raw_sp,
+                        speaker=speaker,
+                        protected_logic=False,
+                        location=f"{loc_prefix}/101[{idx}].speaker",
+                    )
+
             segments, new_units = _group_dialogue_lines(
                 raw_lines=raw_lines,
                 block_id=block_id,
@@ -395,8 +472,12 @@ def _extract_command_list(
                     segments=tuple(segments),
                     paragraphs=tuple(seg.text for seg in segments if not seg.is_spacer),
                     unit_ids=tuple(u.unit_id for u in new_units),
+                    speaker_name_unit_id=speaker_name_unit_id,
+                    speaker_name_source=speaker_name_source,
                 )
             )
+            if speaker_unit is not None:
+                units_out.append(speaker_unit)
             units_out.extend(new_units)
             idx = end_idx
             continue
@@ -894,6 +975,25 @@ def inject_project(
     for block, line_code in slice_blocks:
         seg_unit_ids = [seg.unit_id for seg in block.segments if seg.unit_id is not None]
         has_eligible = any(uid in eligible_ids for uid in seg_unit_ids)
+        speaker_uid = block.speaker_name_unit_id if isinstance(block, DialogueBlock) else None
+        speaker_translation: str | None = None
+        if speaker_uid is not None and speaker_uid in eligible_ids:
+            cand_speaker = translations[speaker_uid]
+            if (
+                isinstance(cand_speaker, str)
+                and cand_speaker.strip()
+                and isinstance(block, DialogueBlock)
+                and len(block.header_parameters) == 5
+                and isinstance(block.header_parameters[4], str)
+                and validate_translation(
+                    block.speaker_name_source or block.header_parameters[4],
+                    cand_speaker,
+                    bucket="UI_MENU",
+                ).valid
+            ):
+                speaker_translation = cand_speaker
+
+        has_speaker_edit = speaker_translation is not None
         raw_pages = (
             [list(page) for page in paginated_blocks[block.block_id] if page]
             if has_eligible
@@ -903,14 +1003,30 @@ def inject_project(
             else None
         )
         pages = raw_pages if raw_pages else None
-        if pages is None and not has_eligible:
+        if pages is None and not has_eligible and not has_speaker_edit:
             continue
 
         data = ensure_loaded(block.location.file_name)
         cmd_list = _get_command_list(data, block.location)
+        if has_speaker_edit and isinstance(block, DialogueBlock):
+            orig_header = cmd_list[block.header_index]
+            orig_params = orig_header.get("parameters") if isinstance(orig_header, dict) else None
+            if (
+                isinstance(orig_params, list)
+                and len(orig_params) == 5
+                and isinstance(orig_params[4], str)
+            ):
+                orig_params[4] = speaker_translation
+
+        if pages is None and not has_eligible:
+            dirty_files.add(block.location.file_name)
+            continue
+
         new_commands: list[dict[str, Any]] = []
         if pages is not None and isinstance(block, DialogueBlock):
             header_params = copy.deepcopy(list(block.header_parameters))
+            if has_speaker_edit and len(header_params) == 5 and isinstance(header_params[4], str):
+                header_params[4] = speaker_translation
             for page_idx, page_lines in enumerate(pages):
                 if page_idx > 0:
                     new_commands.append(

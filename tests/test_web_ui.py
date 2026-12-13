@@ -70,7 +70,7 @@ async def test_web_ui_html_csp_static_assets_and_zero_external_cdns() -> None:
         html = root.text
         assert "<title>LokaRPG</title>" in html
         assert "<h1>LokaRPG</h1>" in html
-        assert "Lokalisasi RPG Maker MV (EN &rarr; ID)" in html
+        assert "Lokalisasi RPG Maker MV &amp; MZ (EN &rarr; ID)" in html
         assert f'<span class="version-label">v{lokarpg.__version__}</span>' in html
         assert f'<script nonce="{nonce}">window.__LOCAL_TOKEN__ = "ui-tok-123";</script>' in html
         assert "/static/styles.css" in html

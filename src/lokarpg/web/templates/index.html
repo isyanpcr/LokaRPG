@@ -23,7 +23,7 @@
         </span>
         <div>
           <h1>LokaRPG</h1>
-          <p class="subtitle">Lokalisasi RPG Maker MV (EN &rarr; ID)</p>
+          <p class="subtitle">Lokalisasi RPG Maker MV &amp; MZ (EN &rarr; ID)</p>
         </div>
       </div>
       <div class="topbar-meta">
@@ -50,7 +50,7 @@
         <section id="step-1" class="stage">
           <div class="stage-head">
             <h2>Pilih Folder Game</h2>
-            <p class="stage-desc">Arahkan ke folder instalasi RPG Maker MV yang berisi <code>www/data/</code> atau <code>data/</code>. Folder game asli tidak akan diubah.</p>
+            <p class="stage-desc">Arahkan ke folder instalasi RPG Maker MV (<code>www/data/</code>) atau RPG Maker MZ (<code>data/</code>). Folder game asli tidak akan diubah.</p>
           </div>
 
           <div class="hero-action">
@@ -67,7 +67,7 @@
           </div>
 
           <div class="input-group">
-            <input id="input-project-path" type="text" placeholder="Contoh: D:\Games\SilverbrookMV" aria-label="Path folder game manual" autocomplete="off" />
+            <input id="input-project-path" type="text" placeholder="Contoh: D:\Games\SilverbrookMV atau D:\Games\OakvaleMZ" aria-label="Path folder game manual" autocomplete="off" />
             <button id="btn-scan-path" type="button" class="btn btn-soft">Scan Folder</button>
           </div>
 
@@ -85,7 +85,10 @@
 
         <section id="step-2" class="stage hidden">
           <div class="stage-head">
-            <h2 id="scan-game-title">Ringkasan Proyek</h2>
+            <div class="band-head">
+              <h2 id="scan-game-title">Ringkasan Proyek</h2>
+              <span id="scan-engine-badge" class="status-tag">RPG Maker MV</span>
+            </div>
             <p class="stage-desc">Struktur <code id="scan-layout-kind">-</code> &middot; <code id="scan-data-dir">-</code></p>
           </div>
 
@@ -116,13 +119,15 @@
             </div>
           </div>
 
+          <p id="scan-engine-notes" class="quiet-note hidden"></p>
+
           <div class="meta-block">
             <span class="field-label">Plugin Aktif Terdeteksi</span>
             <div id="scan-plugins-list" class="chip-list"></div>
           </div>
 
           <p class="quiet-note">
-            Skrip dan kondisi berisiko (<code>355/655</code>, cabang bersyarat <code>111</code>, dan note) otomatis dilewati agar alur event tetap utuh. Teks dialog hanya dikirim ke layanan terjemahan pilihan Anda, atau tetap offline bila memakai <strong>Ollama Lokal</strong>.
+            Skrip dan kondisi berisiko (<code>355/655</code>, <code>357</code>, cabang bersyarat <code>111</code>, dan note) otomatis dilewati agar alur event tetap utuh. Teks dialog hanya dikirim ke layanan terjemahan pilihan Anda, atau tetap offline bila memakai <strong>Ollama Lokal</strong>.
           </p>
 
           <div class="primary-actions">
@@ -337,6 +342,7 @@
               Unduh patch-id.zip
             </button>
           </div>
+          <p id="install-guide-box" class="quiet-note">Panduan pasang: cadangkan folder data asli, lalu ekstrak patch-id.zip ke folder utama game.</p>
 
           <details id="secondary-exports" class="disclosure">
             <summary>Opsi ekspor &amp; sunting manual</summary>

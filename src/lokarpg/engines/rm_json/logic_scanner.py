@@ -210,6 +210,7 @@ def _scan_command_list(
     hits: list[LogicLiteralHit],
     counts: dict[str, int],
     index_sensitive: set[str],
+    mz_plugin_counts: list[int] | None = None,
 ) -> None:
     idx = 0
     length = len(cmd_list)
@@ -306,6 +307,26 @@ def _scan_command_list(
             idx += 1
             continue
 
+        elif code == 357:
+            if mz_plugin_counts is not None:
+                mz_plugin_counts[0] += 1
+            plugin_name = params[0] if params and isinstance(params[0], str) else ""
+            args_val = params[3] if len(params) >= 4 else None
+            if args_val is not None:
+                _scan_plugin_value(
+                    args_val,
+                    plugin_name or "mz_plugin",
+                    f"{prefix_loc}.list[{idx}].args",
+                    protected,
+                    hits,
+                    counts,
+                    source_kind="plugin_command",
+                    file_name=file_name,
+                    max_depth=8,
+                )
+            idx += 1
+            continue
+
         if code == 108:
             c_lines = [params[0]] if params and isinstance(params[0], str) else []
             end = idx + 1
@@ -347,14 +368,40 @@ def _scan_plugin_value(
     protected: set[str],
     hits: list[LogicLiteralHit],
     counts: dict[str, int],
+    *,
+    source_kind: LogicSourceKind = "plugin_param",
+    file_name: str = "plugins.js",
+    max_depth: int = 16,
 ) -> None:
+    if max_depth <= 0:
+        return
     if isinstance(value, dict):
         for k, v in value.items():
-            _scan_plugin_value(v, plugin_name, f"{param_path}.{k}", protected, hits, counts)
+            _scan_plugin_value(
+                v,
+                plugin_name,
+                f"{param_path}.{k}",
+                protected,
+                hits,
+                counts,
+                source_kind=source_kind,
+                file_name=file_name,
+                max_depth=max_depth - 1,
+            )
         return
     if isinstance(value, list):
         for idx, item in enumerate(value):
-            _scan_plugin_value(item, plugin_name, f"{param_path}[{idx}]", protected, hits, counts)
+            _scan_plugin_value(
+                item,
+                plugin_name,
+                f"{param_path}[{idx}]",
+                protected,
+                hits,
+                counts,
+                source_kind=source_kind,
+                file_name=file_name,
+                max_depth=max_depth - 1,
+            )
         return
     if not isinstance(value, str):
         return
@@ -366,18 +413,28 @@ def _scan_plugin_value(
     if stripped.startswith(("{", "[")):
         try:
             decoded = json.loads(stripped)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, ValueError, RecursionError):
             decoded = None
         if isinstance(decoded, (dict, list)):
-            _scan_plugin_value(decoded, plugin_name, param_path, protected, hits, counts)
+            _scan_plugin_value(
+                decoded,
+                plugin_name,
+                param_path,
+                protected,
+                hits,
+                counts,
+                source_kind=source_kind,
+                file_name=file_name,
+                max_depth=max_depth - 1,
+            )
             return
 
     quoted = extract_js_string_literals(stripped)
     if quoted:
         for lit in quoted:
-            _record_literal(lit, "plugins.js", "plugin_param", param_path, protected, hits, counts)
+            _record_literal(lit, file_name, source_kind, param_path, protected, hits, counts)
     elif _is_english_like(stripped):
-        _record_literal(stripped, "plugins.js", "plugin_param", param_path, protected, hits, counts)
+        _record_literal(stripped, file_name, source_kind, param_path, protected, hits, counts)
 
 
 def _scan_map_file(
@@ -386,6 +443,7 @@ def _scan_map_file(
     hits: list[LogicLiteralHit],
     counts: dict[str, int],
     index_sensitive: set[str],
+    mz_plugin_counts: list[int] | None = None,
 ) -> None:
     map_data = read_mv_json(map_path)
     if not isinstance(map_data, dict):
@@ -418,22 +476,31 @@ def _scan_map_file(
                     hits,
                     counts,
                     index_sensitive,
+                    mz_plugin_counts=mz_plugin_counts,
                 )
 
 
 def scan_project_logic(profile: ProjectProfile) -> LogicScanReport:
-    """Collect string literals from 111, 355/655, notes, and active js/plugins.js."""
+    """Collect string literals from 111, 355/655, 357, notes, and active js/plugins.js."""
     protected: set[str] = set()
     hits: list[LogicLiteralHit] = []
     counts: dict[str, int] = {}
     index_sensitive: set[str] = set()
+    mz_plugin_counts = [0]
     data_dir = profile.data_dir
 
     for path in sorted(data_dir.glob("*.json")):
         if not path.is_file():
             continue
         if _MAP_FILE_RE.fullmatch(path.name):
-            _scan_map_file(path, protected, hits, counts, index_sensitive)
+            _scan_map_file(
+                path,
+                protected,
+                hits,
+                counts,
+                index_sensitive,
+                mz_plugin_counts=mz_plugin_counts,
+            )
 
     common_path = data_dir / "CommonEvents.json"
     if common_path.is_file():
@@ -451,6 +518,7 @@ def scan_project_logic(profile: ProjectProfile) -> LogicScanReport:
                         hits,
                         counts,
                         index_sensitive,
+                        mz_plugin_counts=mz_plugin_counts,
                     )
 
     troops_path = data_dir / "Troops.json"
@@ -472,6 +540,7 @@ def scan_project_logic(profile: ProjectProfile) -> LogicScanReport:
                             hits,
                             counts,
                             index_sensitive,
+                            mz_plugin_counts=mz_plugin_counts,
                         )
 
     for table in _NOTE_TABLES:
@@ -525,4 +594,5 @@ def scan_project_logic(profile: ProjectProfile) -> LogicScanReport:
         untouched_english_like_counts=counts,
         untouched_english_like_total=sum(counts.values()),
         index_sensitive_locations=frozenset(index_sensitive),
+        mz_plugin_command_count=mz_plugin_counts[0],
     )

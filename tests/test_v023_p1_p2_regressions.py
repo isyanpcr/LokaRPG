@@ -21,7 +21,6 @@ from lokarpg.core.models import (
     FontInfo,
     GameStyleProfile,
     GlossaryTerm,
-    NotMVProjectError,
     ParsedProject,
     PluginFlags,
     ProjectProfile,
@@ -525,12 +524,13 @@ def test_layout_resolution_supports_three_folder_levels_and_loose_data_dir(tmp_p
         assert "www/data/Map001.json" in names
         assert not any(name.startswith("./") for name in names)
 
-    # Reject MZ if rmmz_core.js exists when scanning www/data directly.
+    # Detect MZ when rmmz_core.js exists while scanning www/data directly.
     mz_marker = www_dir / "js" / "rmmz_core.js"
     mz_marker.write_text("// mz", encoding="utf-8")
-    with pytest.raises(NotMVProjectError) as exc_info:
-        inspect_project(data_dir)
-    assert exc_info.value.code == "mz_detected"
+    mz_prof = inspect_project(data_dir)
+    assert mz_prof.engine == "mz"
+    assert mz_prof.engine_display_name == "RPG Maker MZ"
+    assert mz_prof.app_root == www_dir.resolve()
 
     # Loose data directory containing System.json + Map001.json directly.
     loose_dir = tmp_path / "loose_data_bundle"

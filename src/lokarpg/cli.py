@@ -88,7 +88,7 @@ _ASCII_BANNER_ART = (
 def build_ascii_banner(version: str | None = None) -> str:
     """Return a pure 7-bit ASCII banner (<= 72 columns) with the active version."""
     ver = version or __version__
-    tagline = f"  LokaRPG v{ver} - RPG Maker MV (EN -> ID) Localizer"
+    tagline = f"  LokaRPG v{ver} - RPG Maker MV/MZ (EN -> ID) Localizer"
     return f"{_ASCII_BANNER_ART}\n{tagline}\n"
 
 
@@ -142,6 +142,8 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     cost = estimate_translation_cost(items, provider=provider, model_id=model_id)
 
     summary = {
+        "engine": profile.engine,
+        "engine_display_name": profile.engine_display_name,
         "game_title": profile.game_title,
         "data_dir": str(profile.data_dir),
         "translatable_units": len(items),
@@ -157,7 +159,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(summary, ensure_ascii=False, indent=2))
     else:
-        print(f"Game: {profile.game_title} ({profile.data_dir})")
+        print(f"[{profile.engine_display_name}] Game: {profile.game_title} ({profile.data_dir})")
         print(
             f"Units: {len(items)} | Dialogues: {len(parsed.dialogue_blocks)} | "
             f"Choices: {len(parsed.choice_groups)} | Scrolls: {len(parsed.scroll_blocks)}"
@@ -412,7 +414,11 @@ def _cmd_export(args: argparse.Namespace) -> int:
         sys_data = manifest.get("system_report")
         if isinstance(sys_data, dict):
             sys_report = SystemTranslationReport.model_validate(sys_data)
-        print(f"Wrote patch ZIP: {zip_out}")
+        rel_prefix = manifest.get("data_prefix", "data")
+        print(
+            f"Wrote patch ZIP ({project_profile.engine_display_name}): {zip_out} "
+            f"(ekstrak ke folder utama game untuk menimpa {rel_prefix}/)"
+        )
 
     if args.delta:
         delta_path = Path(args.delta)
@@ -588,7 +594,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser = argparse.ArgumentParser(
         prog="lokarpg",
-        description="RPG Maker MV EN->ID translation pipeline CLI",
+        description="RPG Maker MV/MZ EN->ID translation pipeline CLI",
         parents=[common_flags],
     )
     parser.add_argument(
@@ -603,9 +609,9 @@ def build_parser() -> argparse.ArgumentParser:
         "scan",
         aliases=("inspect",),
         parents=[common_flags],
-        help="Inspect MV project and estimate translation cost",
+        help="Inspect MV/MZ project and estimate translation cost",
     )
-    p_scan.add_argument("game_dir", help="Path to unpacked RPG Maker MV project root")
+    p_scan.add_argument("game_dir", help="Path to unpacked RPG Maker MV/MZ project root")
     p_scan.add_argument(
         "--provider",
         choices=_PROVIDER_CHOICES,
@@ -619,7 +625,7 @@ def build_parser() -> argparse.ArgumentParser:
         parents=[common_flags],
         help="Translate extracted units into SQLite cache",
     )
-    p_tr.add_argument("game_dir", help="Path to unpacked RPG Maker MV project root")
+    p_tr.add_argument("game_dir", help="Path to unpacked RPG Maker MV/MZ project root")
     p_tr.add_argument("--mode", choices=("free", "ai"), required=True)
     p_tr.add_argument("--register", choices=("santai", "netral", "formal"), default=None)
     p_tr.add_argument(
@@ -637,7 +643,7 @@ def build_parser() -> argparse.ArgumentParser:
         parents=[common_flags],
         help="Run layout + QA and export patch ZIP/delta/XLSX/report",
     )
-    p_exp.add_argument("game_dir", help="Path to unpacked RPG Maker MV project root")
+    p_exp.add_argument("game_dir", help="Path to unpacked RPG Maker MV/MZ project root")
     p_exp.add_argument("--db", default=None)
     p_exp.add_argument("--profile", default=None)
     p_exp.add_argument("--zip", default=None)
@@ -653,7 +659,7 @@ def build_parser() -> argparse.ArgumentParser:
         parents=[common_flags],
         help="Import human-edited review XLSX into cache",
     )
-    p_imp.add_argument("game_dir", help="Path to unpacked RPG Maker MV project root")
+    p_imp.add_argument("game_dir", help="Path to unpacked RPG Maker MV/MZ project root")
     p_imp.add_argument("xlsx_path", help="Path to edited review .xlsx file")
     p_imp.add_argument("--db", default=None)
 
@@ -662,7 +668,7 @@ def build_parser() -> argparse.ArgumentParser:
         parents=[common_flags],
         help="Import edited MTool ManualTransFile.json",
     )
-    p_mtool.add_argument("game_dir", help="Path to unpacked RPG Maker MV project root")
+    p_mtool.add_argument("game_dir", help="Path to unpacked RPG Maker MV/MZ project root")
     p_mtool.add_argument("mtool_path", help="Path to ManualTransFile.json")
     p_mtool.add_argument("--db", default=None)
 
@@ -671,7 +677,7 @@ def build_parser() -> argparse.ArgumentParser:
         parents=[common_flags],
         help="Apply community delta JSON to build patch ZIP",
     )
-    p_delta.add_argument("game_dir", help="Path to unpacked RPG Maker MV project root")
+    p_delta.add_argument("game_dir", help="Path to unpacked RPG Maker MV/MZ project root")
     p_delta.add_argument("delta_path", help="Path to patch-delta.json")
     p_delta.add_argument("--out", required=True, help="Output patch-id.zip path")
     p_delta.add_argument("--font", default=None)

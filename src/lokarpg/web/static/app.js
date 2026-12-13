@@ -89,6 +89,7 @@
     scanId: null,
     jobId: null,
     jobStatus: null,
+    engine: "mv",
     freeRegister: "santai",
     mode: "free",
     persistMode: "session",
@@ -165,8 +166,15 @@
     if (keyMatch) {
       return `API key untuk provider '${keyMatch[1]}' belum diisi. Simpan API key terlebih dahulu di panel Kredensial.`;
     }
-    if (msg.includes("does not contain an RPG Maker MV data directory")) {
-      return "Folder game tidak memiliki data RPG Maker MV yang valid (www/data atau data).";
+    if (
+      msg.includes("does not contain an RPG Maker MV") ||
+      msg.includes("No RPG Maker MV/MZ data/ directory found") ||
+      msg.includes("RPG Maker MV/MZ System.json not found")
+    ) {
+      return "Folder game tidak memiliki data RPG Maker MV/MZ yang valid (www/data atau data).";
+    }
+    if (msg.includes("Ambiguous RPG Maker layout") || msg.includes("both www/data and data")) {
+      return "Folder memiliki www/data dan data sekaligus tanpa penanda engine yang jelas. Pilih salah satu folder proyek yang valid.";
     }
     if (msg.includes("Stage 1") && msg.toLowerCase().includes("translategemma")) {
       return "Model translategemma tidak didukung untuk Stage 1 Auto-Profiler. Gunakan Gemini, DeepSeek, Groq, qwen3, atau gemma4.";
@@ -244,6 +252,20 @@
     }
   }
 
+  function updateInstallGuide(engine) {
+    const guide = byId("install-guide-box");
+    if (!guide) {
+      return;
+    }
+    if (engine === "mz") {
+      guide.textContent =
+        "Panduan pasang (RPG Maker MZ): cadangkan folder data/ asli, lalu ekstrak patch-id.zip ke folder utama game (sejajar .exe) dan timpa folder data/.";
+    } else {
+      guide.textContent =
+        "Panduan pasang (RPG Maker MV): cadangkan folder www/data/ asli, lalu ekstrak patch-id.zip ke folder utama game dan timpa folder www/data/ (atau data/ untuk proyek datar).";
+    }
+  }
+
   function renderScanSummary(summary, options = {}) {
     const opts = options || {};
     if (!opts.preserveJob) {
@@ -257,7 +279,13 @@
       resetJobProgressUi();
     }
     state.scanId = summary.scan_id;
-    byId("scan-game-title").textContent = summary.game_title || "Proyek RPG Maker MV";
+    state.engine = summary.engine || "mv";
+    byId("scan-game-title").textContent = summary.game_title || "Proyek RPG Maker MV/MZ";
+    const engineBadge = byId("scan-engine-badge");
+    if (engineBadge) {
+      engineBadge.textContent =
+        summary.engine_display_name || (state.engine === "mz" ? "RPG Maker MZ" : "RPG Maker MV");
+    }
     byId("scan-layout-kind").textContent = summary.layout_kind || "data";
     byId("scan-data-dir").textContent = summary.data_dir || "-";
     byId("stat-total-units").textContent = String(summary.translatable_units);
@@ -267,22 +295,56 @@
     byId("stat-displaynames").textContent = String(summary.display_names_count);
     byId("stat-protected").textContent = String(summary.protected_logic_count);
 
+    const engineNotes = byId("scan-engine-notes");
+    if (engineNotes) {
+      const noteParts = [];
+      const speakerUnits = summary.speaker_name_units || 0;
+      const mzSkipped = summary.mz_plugin_commands_skipped || 0;
+      const encAssets = summary.encrypted_asset_count || 0;
+      if (state.engine === "mz" || speakerUnits > 0) {
+        noteParts.push(`speakerName 101[4]: ${speakerUnits} unit`);
+      }
+      if (state.engine === "mz" || mzSkipped > 0) {
+        noteParts.push(`plugin command 357 dilewati: ${mzSkipped}`);
+      }
+      if (state.engine === "mz" || encAssets > 0) {
+        const extLabel = state.engine === "mz" ? ".png_" : ".rpgmvp";
+        noteParts.push(`aset terenkripsi (${extLabel}): ${encAssets}`);
+      }
+      if (noteParts.length > 0) {
+        engineNotes.textContent = `Info Engine (${state.engine.toUpperCase()}): ${noteParts.join(" · ")}.`;
+        engineNotes.classList.remove("hidden");
+      } else {
+        engineNotes.textContent = "";
+        engineNotes.classList.add("hidden");
+      }
+    }
+
     const plugWrap = byId("scan-plugins-list");
     plugWrap.replaceChildren();
     const plugins = Array.isArray(summary.active_plugins) ? summary.active_plugins : [];
+    const maxPluginChips = 50;
     if (plugins.length === 0) {
       const empty = document.createElement("span");
       empty.className = "hint";
       empty.textContent = "Tidak ada plugin aktif terdeteksi.";
       plugWrap.appendChild(empty);
     } else {
-      plugins.forEach((name) => {
+      plugins.slice(0, maxPluginChips).forEach((name) => {
         const chip = document.createElement("span");
         chip.className = "chip";
         chip.textContent = name;
         plugWrap.appendChild(chip);
       });
+      if (plugins.length > maxPluginChips) {
+        const moreChip = document.createElement("span");
+        moreChip.className = "chip";
+        moreChip.textContent = `+${plugins.length - maxPluginChips} lainnya`;
+        plugWrap.appendChild(moreChip);
+      }
     }
+
+    updateInstallGuide(state.engine);
 
     byId("profile-yaml").value = summary.style_profile_yaml || "";
     const profDisclosure = byId("profiler-disclosure");
@@ -432,6 +494,7 @@
       byId("cov-quarantined").textContent = String(cov.quarantined_count);
       byId("cov-mapinfos").textContent = cov.mapinfos_untouched ? "Ya (Utuh)" : "Dimodifikasi";
       byId("cov-logic").textContent = String(cov.untouched_logic_total);
+      updateInstallGuide(cov.engine || state.engine || "mv");
       const assetNote = byId("cov-asset-note");
       const assetSkipped =
         (cov.system_report && cov.system_report.commands_skipped_asset_bound) || 0;
@@ -1034,7 +1097,7 @@
           );
         } else {
           showAlert(
-            "Tidak ada baris valid yang diimpor. Periksa isi kolom translation_id dan keutuhan kode escape MV."
+            "Tidak ada baris valid yang diimpor. Periksa isi kolom translation_id dan keutuhan kode escape MV/MZ."
           );
         }
       } catch (err) {

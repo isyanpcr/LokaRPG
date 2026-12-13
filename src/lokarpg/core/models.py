@@ -10,6 +10,8 @@ from typing import Any, Literal, Self
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from lokarpg.engines.base import EngineType
+
 
 def canonical_json_sha256(data: Any) -> str:
     """Compute deterministic SHA-256 hex digest of JSON-serializable metadata."""
@@ -96,6 +98,11 @@ class ProjectProfile(BaseModel):
     asset_bound_ui_stems: frozenset[str] = Field(default_factory=frozenset)
     asset_bound_picture_stems: frozenset[str] = Field(default_factory=frozenset)
     has_img_dir: bool = False
+    engine: EngineType = "mv"
+    engine_display_name: str = "RPG Maker MV"
+    encrypted_asset_count: int = 0
+    system_font_size: int | None = None
+    ui_area_width: int | None = None
 
 
 LogicSourceKind = Literal[
@@ -147,6 +154,7 @@ class LogicScanReport(BaseModel):
     untouched_english_like_counts: dict[str, int] = Field(default_factory=dict)
     untouched_english_like_total: int = 0
     index_sensitive_locations: frozenset[str] = Field(default_factory=frozenset)
+    mz_plugin_command_count: int = 0
 
 
 class CommandLocation(BaseModel):
@@ -207,6 +215,8 @@ class DialogueBlock(BaseModel):
     segments: tuple[TextSegment, ...]
     paragraphs: tuple[str, ...]
     unit_ids: tuple[str, ...]
+    speaker_name_unit_id: str | None = None
+    speaker_name_source: str | None = None
 
 
 class ChoiceItem(BaseModel):
@@ -820,6 +830,7 @@ class DeltaPatchFile(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     schema_version: int = 1
+    engine: EngineType = "mv"
     game_title: str = ""
     entries: tuple[DeltaPatchEntry, ...] = ()
 
@@ -841,6 +852,8 @@ class CoverageReport(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     game_title: str = ""
+    engine: EngineType = "mv"
+    engine_display_name: str = "RPG Maker MV"
     total_units: int = 0
     translated_units: int = 0
     translated_percent: float = 0.0
@@ -877,6 +890,8 @@ class WebScanSummary(BaseModel):
 
     scan_id: str
     game_title: str
+    engine: EngineType = "mv"
+    engine_display_name: str = "RPG Maker MV"
     project_root: str
     data_dir: str
     layout_kind: str = ""
@@ -887,6 +902,9 @@ class WebScanSummary(BaseModel):
     display_names_count: int = 0
     protected_logic_count: int = 0
     untouched_logic_total: int
+    speaker_name_units: int = 0
+    mz_plugin_commands_skipped: int = 0
+    encrypted_asset_count: int = 0
     active_plugins: tuple[str, ...] = ()
     provider: AIProviderKind
     model_id: str

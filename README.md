@@ -2,7 +2,7 @@
 
 # LokaRPG
 
-Penerjemah otomatis game RPG Maker ke Bahasa Indonesia yang natural, aman dari *crash*, dan anti-terpotong. Saat ini mendukung **RPG Maker MV (`EN → ID`)**, menuju **seluruh keluarga RPG Maker (`EN / JP / ZH → ID`)** di `v1.0`.
+Penerjemah otomatis game RPG Maker ke Bahasa Indonesia yang natural, aman dari *crash*, dan anti-terpotong. Saat ini mendukung **RPG Maker MV &amp; MZ (`EN → ID`)**, menuju **seluruh keluarga RPG Maker (`EN / JP / ZH → ID`)** di `v1.0`.
 
 <a href="https://pypi.org/project/lokarpg/"><img src="https://img.shields.io/pypi/v/lokarpg?color=16A34A&label=PyPI&logo=pypi&logoColor=white" alt="PyPI" /></a>
 <a href="https://github.com/isyanpcr/LokaRPG/actions/workflows/ci.yml"><img src="https://github.com/isyanpcr/LokaRPG/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
@@ -48,7 +48,20 @@ Atau jalankan langsung tanpa instalasi permanen dengan `uv`:
 uvx lokarpg web
 ```
 
-Setelah browser terbuka, pilih folder game RPG Maker MV Anda, tentukan **Mode Gratis** (`$0`) atau **Mode AI**, lalu jalankan penerjemahan hingga selesai untuk mengunduh `patch-id.zip`.
+Setelah browser terbuka, pilih folder game RPG Maker MV atau MZ Anda, tentukan **Mode Gratis** (`$0`) atau **Mode AI**, lalu jalankan penerjemahan hingga selesai untuk mengunduh `patch-id.zip`.
+
+### Matriks Dukungan Engine
+
+| Engine | Status | Prefix Patch | Catatan &amp; Batasan |
+|---|---|---|---|
+| **RPG Maker MV** | Didukung penuh (`EN → ID`) | `www/data/` (atau `data/`) | Mendukung 4-line wrap, `YEP_*`/`MOG_*`/`MPP_ChoiceEX`, `System.json`, dan `patch-delta.json`. |
+| **RPG Maker MZ** | Didukung (`Fase 1`, `EN → ID`) | `data/` | Mendukung font `System.json → advanced`, `101[4]` `speakerName`, `touchUI`/`autosave`. Aset `.png_` dipindai *read-only* dan plugin command `357`/`657` dilewati agar aman. |
+| **RPG Maker VX Ace / XP** | Direncanakan (`v1.0`) | - | Masuk roadmap keluarga RPG Maker lintas bahasa (`EN / JP / ZH → ID`). |
+
+> **Cara Pasang Patch:**
+> - **RPG Maker MV:** Ekstrak `patch-id.zip` ke folder utama game (sejajar folder `www/` atau file `.exe`) untuk menimpa `www/data/`.
+> - **RPG Maker MZ:** Ekstrak `patch-id.zip` ke folder utama game (sejajar folder `data/` dan file `.exe`) untuk menimpa `data/`.
+> - Selalu cadangkan folder data asli sebelum menimpa berkas patch.
 
 ### Opsi 2: Unduh Langsung Paket QuickStart Windows (Tanpa Git / Terminal)
 
@@ -106,8 +119,8 @@ Lihat metodologi uji, contoh keluaran `www/data/`, **Feature Comparison Matrix**
 
 ## Roadmap Menuju v1.0
 
-- [x] **`v0.2` (Saat ini):** RPG Maker MV (`EN → ID`), Mode Gratis & AI, Web UI lokal, Layout Engine 4 baris, QA Bahasa Indonesia, dan benchmark 5 alat.
-- [ ] **`v0.3-v0.5`:** Dukungan bahasa sumber **Jepang (`JP → ID`)** dan **Mandarin (`ZH → ID`)**, serta dukungan penuh **RPG Maker MZ**.
+- [x] **`v0.2` (Saat ini):** RPG Maker MV &amp; MZ (Fase 1) (`EN → ID`), Mode Gratis &amp; AI, Web UI lokal, Layout Engine 4 baris, QA Bahasa Indonesia, dan benchmark 5 alat.
+- [ ] **`v0.3-v0.5`:** Dukungan bahasa sumber **Jepang (`JP → ID`)** dan **Mandarin (`ZH → ID`)**, serta dukungan lanjutan **RPG Maker MZ**.
 - [ ] **`v1.0`:** Lokalisasi otomatis lintas **keluarga RPG Maker** (MV, MZ, VX Ace, XP, dan varian lainnya) untuk bahasa **Inggris, Jepang, dan Mandarin → Indonesia**.
 
 ## Developer

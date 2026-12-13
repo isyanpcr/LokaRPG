@@ -19,6 +19,7 @@ from lokarpg.core.models import (
     TextUnit,
 )
 from lokarpg.core.shield import _LEADING_NAMEBOX_RE, tokenize_mv_escapes
+from lokarpg.engines.base import get_engine_spec
 
 _DEFAULT_BOX_WIDTH = 816
 _DEFAULT_PADDING = 36
@@ -169,9 +170,10 @@ def resolve_layout_config(
     """Derive effective box geometry and plugin flags from active js/plugins.js settings."""
     plugins = profile.plugins
     params_map = plugins.plugin_params
+    spec = get_engine_spec(profile.engine)
 
-    box_width = _DEFAULT_BOX_WIDTH
-    font_size = _DEFAULT_FONT_SIZE
+    box_width = profile.ui_area_width or spec.default_box_width
+    font_size = profile.system_font_size or spec.default_font_size
     default_rows = _DEFAULT_ROWS
     face_indent = _DEFAULT_FACE_INDENT
     yep_word_wrap = False

@@ -280,6 +280,8 @@ def translation_items_from_parsed(
     for block in parsed.dialogue_blocks:
         loc = block.location
         scene_id = f"{loc.container_kind}:{loc.owner_id}:p{loc.page_index}"
+        if block.speaker_name_unit_id:
+            event_by_unit[block.speaker_name_unit_id] = scene_id
         for uid in block.unit_ids:
             event_by_unit[uid] = scene_id
     for group in parsed.choice_groups:

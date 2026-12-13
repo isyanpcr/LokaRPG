@@ -40,12 +40,24 @@ body:
     validations:
       required: true
 
+  - type: dropdown
+    id: engine
+    attributes:
+      label: "RPG Maker Engine"
+      description: "Which RPG Maker engine or project layout were you targeting?"
+      options:
+        - "RPG Maker MV"
+        - "RPG Maker MZ"
+        - "Other / Loose JSON folder"
+    validations:
+      required: true
+
   - type: input
     id: mv-plugins
     attributes:
-      label: "Active RPG Maker MV Plugins (Optional)"
+      label: "Active RPG Maker MV / MZ Plugins (Optional)"
       description: "Relevant plugins from js/plugins.js, if any"
-      placeholder: "e.g., MOG_SceneMenu, YEP_MessageCore"
+      placeholder: "e.g., MOG_SceneMenu, YEP_MessageCore, VisuMZ_1_MessageCore"
 
   - type: textarea
     id: what-happened

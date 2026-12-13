@@ -19,8 +19,14 @@ from lokarpg.core.models import (
     ProjectProfile,
 )
 from lokarpg.core.shield import is_common_english_term
+from lokarpg.engines.base import EngineType, get_engine_spec
 
 ENIGMA_EXE_THRESHOLD_BYTES = 50 * 1024 * 1024
+MAX_JSON_FILE_BYTES = 50 * 1024 * 1024
+_MZ_ADVANCED_KEYS: frozenset[str] = frozenset({"uiAreaWidth", "mainFontFilename", "screenWidth"})
+_MZ_EXCLUSIVE_SYSTEM_KEYS: frozenset[str] = frozenset(
+    {"battleSystem", "optAutosave", "itemCategories", "titleCommandWindow"}
+)
 
 DATABASE_TABLES: tuple[str, ...] = (
     "Actors",
@@ -91,11 +97,17 @@ def _reject_non_standard_json_constant(value: str) -> NoReturn:
 
 
 def read_mv_json(path: Path) -> Any:
-    """Read an MV JSON file with utf-8-sig decoding and strict error mapping."""
+    """Read an MV/MZ JSON file with utf-8-sig decoding, size cap, and strict error mapping."""
     if not path.is_file():
         raise EncryptedOrCorruptDataError(
             "missing_json_file",
             f"Required JSON file not found: {path}",
+        )
+
+    if path.stat().st_size > MAX_JSON_FILE_BYTES:
+        raise EncryptedOrCorruptDataError(
+            "json_too_large",
+            f"JSON file exceeds {MAX_JSON_FILE_BYTES} bytes limit: {path}",
         )
 
     raw_bytes = path.read_bytes()
@@ -109,6 +121,11 @@ def read_mv_json(path: Path) -> Any:
 
     try:
         return json.loads(text, parse_constant=_reject_non_standard_json_constant)
+    except RecursionError as exc:
+        raise EncryptedOrCorruptDataError(
+            "json_too_deep",
+            f"JSON nesting exceeds safe recursion depth in {path}",
+        ) from exc
     except (json.JSONDecodeError, ValueError) as exc:
         msg = exc.msg if isinstance(exc, json.JSONDecodeError) else str(exc)
         raise EncryptedOrCorruptDataError(
@@ -156,8 +173,62 @@ def assert_strict_json_equal(a: Any, b: Any, path: str = "$") -> None:
         raise AssertionError(f"Value mismatch at {path}: {a!r} != {b!r}")
 
 
-def resolve_mv_layout(project_root: Path) -> tuple[Path, Path]:
-    """Resolve `(app_root, data_dir)` for MV projects and reject unsupported engines."""
+def _ensure_within_base(path: Path, allowed_base: Path, label: str) -> Path:
+    resolved = path.resolve()
+    if not resolved.is_relative_to(allowed_base):
+        raise NotMVProjectError(
+            "symlink_escape",
+            f"{label} escapes allowed project directory via symlink: {path}",
+        )
+    return resolved
+
+
+def _detect_js_engine(app_root: Path, allowed_base: Path) -> EngineType | None:
+    mz_core = app_root / "js" / "rmmz_core.js"
+    mv_core = app_root / "js" / "rpg_core.js"
+    has_mz = False
+    has_mv = False
+
+    if mz_core.is_symlink() or mz_core.exists():
+        resolved_mz = _ensure_within_base(mz_core, allowed_base, "rmmz_core.js")
+        has_mz = resolved_mz.is_file()
+    if mv_core.is_symlink() or mv_core.exists():
+        resolved_mv = _ensure_within_base(mv_core, allowed_base, "rpg_core.js")
+        has_mv = resolved_mv.is_file()
+
+    if has_mz and has_mv:
+        raise NotMVProjectError(
+            "ambiguous_layout",
+            f"Both MV and MZ JS cores found under {app_root}",
+        )
+    if has_mz:
+        return "mz"
+    if has_mv:
+        return "mv"
+    return None
+
+
+def _is_mz_system_data(system_data: Any) -> bool:
+    if not isinstance(system_data, dict):
+        return False
+    advanced = system_data.get("advanced")
+    if isinstance(advanced, dict) and any(key in advanced for key in _MZ_ADVANCED_KEYS):
+        return True
+    return any(key in system_data for key in _MZ_EXCLUSIVE_SYSTEM_KEYS)
+
+
+def _detect_engine_from_system_json(system_path: Path) -> EngineType:
+    if not system_path.is_file():
+        return "mv"
+    try:
+        data = read_mv_json(system_path)
+    except EncryptedOrCorruptDataError:
+        return "mv"
+    return "mz" if _is_mz_system_data(data) else "mv"
+
+
+def resolve_project_layout(project_root: Path) -> tuple[EngineType, Path, Path]:
+    """Resolve `(engine, app_root, data_dir)` deterministically for MV and MZ projects."""
     root = project_root.resolve()
     if not root.is_dir():
         raise NotMVProjectError(
@@ -165,44 +236,86 @@ def resolve_mv_layout(project_root: Path) -> tuple[Path, Path]:
             f"Project path does not exist or is not a directory: {project_root}",
         )
 
+    www_app, www_data = root / "www", root / "www" / "data"
+    direct_app, direct_data = root, root / "data"
+    mac_app = root / "Contents" / "Resources" / "app.nw"
+    mac_data = mac_app / "data"
     candidates: tuple[tuple[Path, Path], ...] = (
-        (root / "www", root / "www" / "data"),
-        (root, root / "data"),
-        (
-            root / "Contents" / "Resources" / "app.nw",
-            root / "Contents" / "Resources" / "app.nw" / "data",
-        ),
+        (www_app, www_data),
+        (direct_app, direct_data),
+        (mac_app, mac_data),
     )
 
-    # Check MZ runtime marker before selecting data/ because MZ also places data/ at root.
-    for app_root, _ in candidates:
-        mz_core = app_root / "js" / "rmmz_core.js"
-        if mz_core.is_file():
+    for cand_app, cand_data in candidates:
+        if cand_app.is_symlink():
+            _ensure_within_base(cand_app, root, "app_root")
+        if cand_data.is_symlink():
+            _ensure_within_base(cand_data, root, "data_dir")
+        sys_cand = cand_data / "System.json"
+        if sys_cand.is_symlink():
+            _ensure_within_base(sys_cand, root, "System.json")
+
+    www_has_sys = (www_data / "System.json").is_file()
+    direct_has_sys = (direct_data / "System.json").is_file()
+    if www_has_sys and direct_has_sys:
+        resolved_www_app = _ensure_within_base(www_app, root, "app_root")
+        resolved_www_data = _ensure_within_base(www_data, root, "data_dir")
+        resolved_direct_app = _ensure_within_base(direct_app, root, "app_root")
+        resolved_direct_data = _ensure_within_base(direct_data, root, "data_dir")
+        _ensure_within_base(www_data / "System.json", root, "System.json")
+        _ensure_within_base(direct_data / "System.json", root, "System.json")
+
+        www_js = _detect_js_engine(resolved_www_app, root)
+        direct_js = _detect_js_engine(resolved_direct_app, root)
+        if (www_js is None and direct_js is None) or (www_js is not None and direct_js is not None):
             raise NotMVProjectError(
-                "mz_detected",
-                f"RPG Maker MZ project is not supported (detected {mz_core}).",
+                "ambiguous_layout",
+                f"Ambiguous RPG Maker layout in {root}: both www/data and data contain "
+                "System.json without disambiguating JS marker.",
             )
+        if direct_js is not None:
+            return direct_js, resolved_direct_app, resolved_direct_data
+        assert www_js is not None
+        return www_js, resolved_www_app, resolved_www_data
 
-    for app_root, data_dir in candidates:
-        if data_dir.is_dir():
-            return app_root, data_dir
+    chosen_pair: tuple[Path, Path] | None = None
+    for cand_app, cand_data in candidates:
+        if (cand_data / "System.json").is_file():
+            chosen_pair = (cand_app, cand_data)
+            break
+    if chosen_pair is None:
+        for cand_app, cand_data in candidates:
+            if cand_data.is_dir():
+                chosen_pair = (cand_app, cand_data)
+                break
 
-    if (root / "System.json").is_file():
+    if chosen_pair is not None:
+        cand_app, cand_data = chosen_pair
+        resolved_app = _ensure_within_base(cand_app, root, "app_root")
+        resolved_data = _ensure_within_base(cand_data, root, "data_dir")
+        sys_file = resolved_data / "System.json"
+        if sys_file.is_symlink() or sys_file.exists():
+            _ensure_within_base(sys_file, root, "System.json")
+        js_engine = _detect_js_engine(resolved_app, root)
+        engine = js_engine or _detect_engine_from_system_json(sys_file)
+        return engine, resolved_app, resolved_data
+
+    root_sys = root / "System.json"
+    if root_sys.is_symlink() or root_sys.is_file():
+        _ensure_within_base(root_sys, root, "System.json")
         if root.name.casefold() == "data" and root.parent != root:
-            parent = root.parent
-            mz_core = parent / "js" / "rmmz_core.js"
-            if mz_core.is_file():
-                raise NotMVProjectError(
-                    "mz_detected",
-                    f"RPG Maker MZ project is not supported (detected {mz_core}).",
+            parent_resolved = root.parent.resolve()
+            if root.is_relative_to(parent_resolved):
+                js_engine = _detect_js_engine(parent_resolved, parent_resolved)
+                if js_engine is not None:
+                    return js_engine, parent_resolved, root
+                is_valid_www = (
+                    root.parent.name.casefold() == "www"
+                    and (parent_resolved / "data").resolve() == root
                 )
-            has_runtime_sibling = any(
-                entry.name.casefold() in {"js", "img", "fonts", "index.html"}
-                for entry in parent.iterdir()
-            )
-            if parent.name.casefold() == "www" or has_runtime_sibling:
-                return parent, root
-        return root, root
+                if is_valid_www:
+                    return _detect_engine_from_system_json(root_sys), parent_resolved, root
+        return _detect_engine_from_system_json(root_sys), root, root
 
     for exe_path in sorted(root.glob("*.exe")):
         if exe_path.is_file() and exe_path.stat().st_size > ENIGMA_EXE_THRESHOLD_BYTES:
@@ -213,8 +326,14 @@ def resolve_mv_layout(project_root: Path) -> tuple[Path, Path]:
 
     raise NotMVProjectError(
         "missing_data_dir",
-        f"No RPG Maker MV data/ directory found under: {root}",
+        f"No RPG Maker MV/MZ data/ directory found under: {root}",
     )
+
+
+def resolve_mv_layout(project_root: Path) -> tuple[Path, Path]:
+    """Resolve `(app_root, data_dir)` for MV/MZ projects (backward-compatible wrapper)."""
+    _, app_root, data_dir = resolve_project_layout(project_root)
+    return app_root, data_dir
 
 
 def _is_js_ident_char(ch: str) -> bool:
@@ -290,6 +409,12 @@ def parse_plugins_js(app_root: Path) -> PluginFlags:
     if not plugins_path.is_file():
         return PluginFlags()
 
+    if plugins_path.stat().st_size > MAX_JSON_FILE_BYTES:
+        raise EncryptedOrCorruptDataError(
+            "plugins_js_too_large",
+            f"Plugin config exceeds {MAX_JSON_FILE_BYTES} bytes limit: {plugins_path}",
+        )
+
     try:
         text = plugins_path.read_bytes().decode("utf-8-sig", errors="strict")
     except UnicodeDecodeError as exc:
@@ -306,11 +431,18 @@ def parse_plugins_js(app_root: Path) -> PluginFlags:
         )
 
     try:
-        entries, _ = json.JSONDecoder().raw_decode(text, array_start)
-    except json.JSONDecodeError as exc:
+        decoder = json.JSONDecoder(parse_constant=_reject_non_standard_json_constant)
+        entries, _ = decoder.raw_decode(text, array_start)
+    except RecursionError as exc:
+        raise EncryptedOrCorruptDataError(
+            "json_too_deep",
+            f"Plugin config nesting exceeds safe recursion depth in {plugins_path}",
+        ) from exc
+    except (json.JSONDecodeError, ValueError) as exc:
+        msg = exc.msg if isinstance(exc, json.JSONDecodeError) else str(exc)
         raise EncryptedOrCorruptDataError(
             "invalid_plugins_js",
-            f"Malformed JSON array in {plugins_path}: {exc.msg}",
+            f"Malformed JSON array in {plugins_path}: {msg}",
         ) from exc
 
     if not isinstance(entries, list):
@@ -350,8 +482,9 @@ def parse_plugins_js(app_root: Path) -> PluginFlags:
 
 def parse_gamefont_css(app_root: Path) -> FontInfo:
     """Extract the GameFont filename and optional on-disk path from `fonts/gamefont.css`."""
+    resolved_app_root = app_root.resolve()
     css_path = (app_root / "fonts" / "gamefont.css").resolve()
-    if not css_path.is_file():
+    if not css_path.is_relative_to(resolved_app_root) or not css_path.is_file():
         return FontInfo()
 
     try:
@@ -379,7 +512,6 @@ def parse_gamefont_css(app_root: Path) -> FontInfo:
     if not clean_ref or _URI_SCHEME_RE.match(clean_ref) or clean_ref.startswith(("/", "\\")):
         return FontInfo(css_path=css_path)
 
-    resolved_app_root = app_root.resolve()
     candidate_path = (css_path.parent / clean_ref).resolve()
     if not candidate_path.is_relative_to(resolved_app_root):
         return FontInfo(css_path=css_path)
@@ -391,6 +523,42 @@ def parse_gamefont_css(app_root: Path) -> FontInfo:
         font_filename=font_filename,
         font_path=font_path,
     )
+
+
+def resolve_mz_font(app_root: Path, system_data: dict[str, Any]) -> FontInfo:
+    """Resolve sanitized MZ `advanced.mainFontFilename` or fall back to `gamefont.css`."""
+    advanced = system_data.get("advanced")
+    raw_name = advanced.get("mainFontFilename") if isinstance(advanced, dict) else None
+    if isinstance(raw_name, str) and raw_name.strip():
+        cleaned = raw_name.strip()
+        if (
+            "\x00" not in cleaned
+            and ".." not in cleaned
+            and "/" not in cleaned
+            and "\\" not in cleaned
+            and ":" not in cleaned
+        ):
+            safe_name = Path(cleaned).name
+            if safe_name == cleaned and safe_name not in (".", "..", ""):
+                resolved_app_root = app_root.resolve()
+                fonts_dir = app_root / "fonts"
+                resolved_fonts_dir = fonts_dir.resolve()
+                if resolved_fonts_dir.is_relative_to(resolved_app_root):
+                    candidate = (fonts_dir / safe_name).resolve()
+                    if candidate.is_relative_to(resolved_fonts_dir):
+                        css_candidate = (fonts_dir / "gamefont.css").resolve()
+                        css_path = (
+                            css_candidate
+                            if css_candidate.is_file()
+                            and css_candidate.is_relative_to(resolved_fonts_dir)
+                            else None
+                        )
+                        return FontInfo(
+                            css_path=css_path,
+                            font_filename=safe_name,
+                            font_path=candidate if candidate.is_file() else None,
+                        )
+    return parse_gamefont_css(app_root)
 
 
 def _record_actor_entry(
@@ -466,8 +634,13 @@ def load_database_terms(data_dir: Path) -> DatabaseTerms:
     )
 
 
-def scan_img_asset_stems(app_root: Path) -> tuple[bool, frozenset[str], frozenset[str]]:
-    """Scan MV img/ subdirectories into Tier-1 UI stems and Tier-2 picture stems."""
+def scan_img_assets(
+    app_root: Path,
+    *,
+    engine: EngineType = "mv",
+) -> tuple[bool, frozenset[str], frozenset[str], int]:
+    """Scan img/ subdirectories with symlink guards and count encrypted image assets."""
+    resolved_app_root = app_root.resolve()
     img_dir: Path | None = None
     if app_root.is_dir():
         candidates = sorted(
@@ -477,33 +650,56 @@ def scan_img_asset_stems(app_root: Path) -> tuple[bool, frozenset[str], frozense
         if candidates:
             img_dir = candidates[0]
     if img_dir is None:
-        return False, frozenset(), frozenset()
+        return False, frozenset(), frozenset(), 0
 
+    resolved_img_dir = img_dir.resolve()
+    if not resolved_img_dir.is_relative_to(resolved_app_root):
+        return False, frozenset(), frozenset(), 0
+
+    encrypted_exts = frozenset(get_engine_spec(engine).encrypted_img_exts)
+    encrypted_count = 0
     ui_stems: set[str] = set()
     picture_stems: set[str] = set()
-    for subdir in img_dir.iterdir():
-        if not subdir.is_dir():
+
+    for entry in img_dir.iterdir():
+        resolved_entry = entry.resolve()
+        if not resolved_entry.is_relative_to(resolved_img_dir):
             continue
-        dir_key = subdir.name.casefold()
-        if dir_key in _IGNORED_IMG_DIRS:
+        if entry.is_file():
+            if entry.suffix.casefold() in encrypted_exts:
+                encrypted_count += 1
             continue
-        if dir_key in _TIER1_UI_DIRS:
-            target = ui_stems
-        elif dir_key in _TIER2_PICTURE_DIRS:
-            target = picture_stems
-        else:
+        if not entry.is_dir():
             continue
 
-        for asset_path in subdir.rglob("*"):
+        dir_key = entry.name.casefold()
+        target: set[str] | None = None
+        if dir_key not in _IGNORED_IMG_DIRS:
+            if dir_key in _TIER1_UI_DIRS:
+                target = ui_stems
+            elif dir_key in _TIER2_PICTURE_DIRS:
+                target = picture_stems
+
+        for asset_path in entry.rglob("*"):
             if not asset_path.is_file():
                 continue
-            if asset_path.suffix.casefold() not in _IMG_EXTENSIONS:
+            if not asset_path.resolve().is_relative_to(resolved_img_dir):
                 continue
-            stem = unquote(asset_path.stem).strip().casefold()
-            if stem:
-                target.add(stem)
+            ext = asset_path.suffix.casefold()
+            if ext in encrypted_exts:
+                encrypted_count += 1
+            if target is not None and ext in _IMG_EXTENSIONS:
+                stem = unquote(asset_path.stem).strip().casefold()
+                if stem:
+                    target.add(stem)
 
-    return True, frozenset(ui_stems), frozenset(picture_stems)
+    return True, frozenset(ui_stems), frozenset(picture_stems), encrypted_count
+
+
+def scan_img_asset_stems(app_root: Path) -> tuple[bool, frozenset[str], frozenset[str]]:
+    """Scan MV/MZ img/ subdirectories into Tier-1 UI stems and Tier-2 picture stems."""
+    has_img, ui_stems, picture_stems, _ = scan_img_assets(app_root)
+    return has_img, ui_stems, picture_stems
 
 
 def is_asset_bound_command(
@@ -544,8 +740,9 @@ def has_image_menu_plugin(plugins: PluginFlags) -> bool:
 
 
 def inspect_project(project_root: Path) -> ProjectProfile:
-    """Run preflight validation and build a read-only RPG Maker MV project profile."""
-    app_root, data_dir = resolve_mv_layout(project_root)
+    """Run preflight validation and build a read-only RPG Maker MV/MZ project profile."""
+    engine, app_root, data_dir = resolve_project_layout(project_root)
+    spec = get_engine_spec(engine)
     effective_root = project_root.resolve()
     if effective_root == data_dir and app_root != data_dir:
         effective_root = (
@@ -564,7 +761,25 @@ def inspect_project(project_root: Path) -> ProjectProfile:
     raw_title = system_data.get("gameTitle")
     raw_locale = system_data.get("locale")
     raw_currency = system_data.get("currencyUnit")
-    has_img_dir, ui_stems, picture_stems = scan_img_asset_stems(app_root)
+    has_img_dir, ui_stems, picture_stems, encrypted_asset_count = scan_img_assets(
+        app_root,
+        engine=engine,
+    )
+
+    system_font_size: int | None = None
+    ui_area_width: int | None = None
+    if engine == "mz":
+        advanced = system_data.get("advanced")
+        if isinstance(advanced, dict):
+            raw_fs = advanced.get("fontSize")
+            if type(raw_fs) is int and raw_fs > 0:
+                system_font_size = raw_fs
+            raw_ui = advanced.get("uiAreaWidth")
+            if type(raw_ui) is int and raw_ui > 0:
+                ui_area_width = raw_ui
+        font_info = resolve_mz_font(app_root, system_data)
+    else:
+        font_info = parse_gamefont_css(app_root)
 
     return ProjectProfile(
         project_root=effective_root,
@@ -576,10 +791,15 @@ def inspect_project(project_root: Path) -> ProjectProfile:
             raw_currency if isinstance(raw_currency, str) and raw_currency != "" else None
         ),
         plugins=parse_plugins_js(app_root),
-        font=parse_gamefont_css(app_root),
+        font=font_info,
         database=load_database_terms(data_dir),
         data_files=tuple(sorted(p.name for p in data_dir.glob("*.json") if p.is_file())),
         asset_bound_ui_stems=ui_stems,
         asset_bound_picture_stems=picture_stems,
         has_img_dir=has_img_dir,
+        engine=engine,
+        engine_display_name=spec.display_name,
+        encrypted_asset_count=encrypted_asset_count,
+        system_font_size=system_font_size,
+        ui_area_width=ui_area_width,
     )

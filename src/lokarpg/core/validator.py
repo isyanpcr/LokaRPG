@@ -208,7 +208,11 @@ def _normalize_command_skeleton(
                 scan += 1
 
             has_401 = scan > idx + 1
-            frozen_params = _freeze_value(params_list)
+            speaker_shape = (
+                len(params_list),
+                type(params_list[4]).__name__ if len(params_list) >= 5 else None,
+            )
+            frozen_params = (_freeze_value(params_list[:4]), speaker_shape)
             token = (
                 "DIALOGUE_BLOCK" if has_401 else "FACE_ONLY_101",
                 indent,

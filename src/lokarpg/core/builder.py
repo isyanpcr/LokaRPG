@@ -42,6 +42,7 @@ from lokarpg.core.models import (
 )
 from lokarpg.core.shield import tokenize_mv_escapes
 from lokarpg.core.validator import validate_batch, validate_translation, verify_structure_invariant
+from lokarpg.engines.base import EngineType, get_engine_spec
 from lokarpg.engines.rm_json.inspector import inspect_project, read_mv_json
 from lokarpg.engines.rm_json.parser import extract_project, inject_project
 
@@ -179,6 +180,11 @@ def _verify_system_json_invariants(orig_path: Path, patched_path: Path) -> None:
     if set(orig.keys()) != set(patched.keys()):
         raise OutputBuildError("Top-level keys changed in System.json")
 
+    if not _strict_values_equal(orig.get("versionId"), patched.get("versionId")):
+        raise OutputBuildError("System.json 'versionId' changed")
+    if not _strict_values_equal(orig.get("encryptionKey"), patched.get("encryptionKey")):
+        raise OutputBuildError("System.json 'encryptionKey' changed")
+
     for key, orig_val in orig.items():
         if key != "terms" and not _strict_values_equal(orig_val, patched[key]):
             raise OutputBuildError(f"Non-terms field changed in System.json: {key}")
@@ -222,6 +228,8 @@ def _verify_system_json_invariants(orig_path: Path, patched_path: Path) -> None:
                     )
                 if o_cmd is not None and p_cmd is None:
                     raise OutputBuildError(f"System.json 'terms.commands[{idx}]' became null")
+                if type(o_cmd) is not type(p_cmd):
+                    raise OutputBuildError(f"Type changed for System.json 'terms.commands[{idx}]'")
 
     if "messages" in orig_terms:
         orig_msgs = orig_terms["messages"]
@@ -252,15 +260,28 @@ def _verify_system_json_invariants(orig_path: Path, patched_path: Path) -> None:
                     raise OutputBuildError(f"System.json 'terms.messages.{msg_key}' changed")
 
 
-def _cara_pasang_text(game_title: str, rel_prefix: str) -> str:
-    title = game_title or "RPG Maker MV"
+def _cara_pasang_text(
+    game_title: str,
+    rel_prefix: str,
+    *,
+    engine: EngineType = "mv",
+) -> str:
+    spec = get_engine_spec(engine)
+    title = game_title or spec.display_name
+    folder_hint = (
+        "folder utama game (folder yang langsung berisi 'data/' dan file .exe game)"
+        if engine == "mz"
+        else (
+            f"folder utama game (folder yang sejajar dengan '{rel_prefix.split('/')[0]}/' "
+            "atau file .exe game)"
+        )
+    )
     return (
-        f"CARA PASANG PATCH BAHASA INDONESIA - {title}\n"
+        f"CARA PASANG PATCH BAHASA INDONESIA - {title} ({spec.display_name})\n"
         f"{'=' * 56}\n\n"
         f"1. PENTING: Lakukan BACKUP (cadangkan) folder '{rel_prefix}/' asli\n"
         f"   di folder instalasi game Anda sebelum mengekstrak patch ini.\n"
-        f"2. Ekstrak seluruh isi file ZIP ini ke folder utama game\n"
-        f"   (folder yang sejajar dengan '{rel_prefix.split('/')[0]}/' atau file .exe game).\n"
+        f"2. Ekstrak seluruh isi file ZIP ini ke {folder_hint}.\n"
         f"3. Saat diminta konfirmasi menimpa (overwrite) file di '{rel_prefix}/',\n"
         f"   pilih 'Yes to All' / 'Replace'.\n"
         f"4. Jika ingin mengembalikan bahasa asli, hapus '{rel_prefix}/' yang sudah\n"
@@ -295,6 +316,8 @@ def build_patch_zip(
         rel_prefix = "data"
     if rel_prefix in ("", "."):
         rel_prefix = "data"
+    if parsed.profile.engine == "mz" and rel_prefix != "data":
+        raise OutputBuildError(f"RPG Maker MZ patch requires 'data' prefix, got {rel_prefix!r}")
 
     with tempfile.TemporaryDirectory() as tmp_dir_str:
         staging_dir = Path(tmp_dir_str)
@@ -341,7 +364,8 @@ def build_patch_zip(
 
     manifest: dict[str, Any] = {
         "schema_version": 1,
-        "engine": "RPG Maker MV",
+        "engine": parsed.profile.engine_display_name,
+        "engine_id": parsed.profile.engine,
         "game_title": parsed.profile.game_title,
         "data_prefix": rel_prefix,
         "created_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -354,7 +378,11 @@ def build_patch_zip(
     out_path = output_zip_path.resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     manifest_bytes = json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")
-    cara_bytes = _cara_pasang_text(parsed.profile.game_title, rel_prefix).encode("utf-8")
+    cara_bytes = _cara_pasang_text(
+        parsed.profile.game_title,
+        rel_prefix,
+        engine=parsed.profile.engine,
+    ).encode("utf-8")
 
     with tempfile.NamedTemporaryFile(
         dir=out_path.parent,
@@ -416,6 +444,7 @@ def export_delta_patch(
 
     delta = DeltaPatchFile(
         schema_version=1,
+        engine=parsed.profile.engine,
         game_title=parsed.profile.game_title,
         entries=tuple(entries),
     )
@@ -455,8 +484,13 @@ def apply_delta_patch(
 ) -> tuple[Path, dict[str, Any], int]:
     """Re-apply `patch-delta.json` to a target game dir with source_hash shift fallback."""
     profile = inspect_project(game_root)
-    parsed = extract_project(profile)
     delta = DeltaPatchFile.model_validate_json(delta_path.read_text(encoding="utf-8"))
+    if delta.engine != profile.engine:
+        raise OutputBuildError(
+            f"Delta patch engine ({delta.engine!r}) does not match target project "
+            f"engine ({profile.engine!r})"
+        )
+    parsed = extract_project(profile)
 
     exact_map: dict[tuple[str, str, str], DeltaPatchEntry] = {}
     file_hash_queues: dict[tuple[str, str], deque[DeltaPatchEntry]] = defaultdict(deque)
@@ -576,6 +610,8 @@ def build_coverage_report(
 
     return CoverageReport(
         game_title=parsed.profile.game_title,
+        engine=parsed.profile.engine,
+        engine_display_name=parsed.profile.engine_display_name,
         total_units=total,
         translated_units=translated_count,
         translated_percent=pct,

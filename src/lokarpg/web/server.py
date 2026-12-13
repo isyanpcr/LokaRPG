@@ -163,7 +163,7 @@ def _pick_folder_tkinter() -> str | None:
         try:
             root.withdraw()
             root.attributes("-topmost", True)
-            chosen = filedialog.askdirectory(title="Select RPG Maker MV Game Folder")
+            chosen = filedialog.askdirectory(title="Select RPG Maker MV / MZ Game Folder")
             return str(chosen) if chosen else None
         finally:
             root.destroy()
@@ -180,7 +180,7 @@ def create_app(
     keepalive_interval: float = 15.0,
     allow_sse_query_token: bool = True,
 ) -> FastAPI:
-    """Build the hardened local FastAPI application for `mv-id web`."""
+    """Build the hardened local FastAPI application for `lokarpg web` / `mv-id web`."""
     token = session_token or secrets.token_urlsafe(32)
     store = credential_store or (
         job_manager.credential_store if job_manager is not None else CredentialStore()

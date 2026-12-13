@@ -279,6 +279,9 @@ class JobManager:
         protected_count = sum(1 for u in parsed.units if u.protected_logic) + len(
             parsed.logic_scan.occurrences
         )
+        speaker_name_units = sum(
+            1 for b in parsed.dialogue_blocks if b.speaker_name_unit_id is not None
+        )
         self._workspaces[scan_id] = _WorkspaceEntry(
             scan_id=scan_id,
             project_root=profile.project_root,
@@ -293,6 +296,8 @@ class JobManager:
         summary = WebScanSummary(
             scan_id=scan_id,
             game_title=profile.game_title,
+            engine=profile.engine,
+            engine_display_name=profile.engine_display_name,
             project_root=str(profile.project_root),
             data_dir=str(profile.data_dir),
             layout_kind=layout_kind,
@@ -303,6 +308,9 @@ class JobManager:
             display_names_count=len(parsed.display_names),
             protected_logic_count=protected_count,
             untouched_logic_total=parsed.logic_scan.untouched_english_like_total,
+            speaker_name_units=speaker_name_units,
+            mz_plugin_commands_skipped=parsed.logic_scan.mz_plugin_command_count,
+            encrypted_asset_count=profile.encrypted_asset_count,
             active_plugins=profile.plugins.active_plugins,
             provider=provider,
             model_id=resolved_model,

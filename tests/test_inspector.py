@@ -132,24 +132,25 @@ def test_preflight_rejects_missing_or_non_directory_root(tmp_path: Path) -> None
 
 
 @pytest.mark.parametrize(
-    "js_rel",
+    ("app_rel", "js_rel"),
     [
-        "js/rmmz_core.js",
-        "www/js/rmmz_core.js",
-        "Contents/Resources/app.nw/js/rmmz_core.js",
+        ("", "js/rmmz_core.js"),
+        ("www", "www/js/rmmz_core.js"),
+        ("Contents/Resources/app.nw", "Contents/Resources/app.nw/js/rmmz_core.js"),
     ],
 )
-def test_preflight_rejects_rpg_maker_mz(tmp_path: Path, js_rel: str) -> None:
-    _create_mv_tree(tmp_path)
-    _create_mv_tree(tmp_path / "www")
-    _create_mv_tree(tmp_path / "Contents" / "Resources" / "app.nw")
+def test_preflight_detects_rpg_maker_mz(tmp_path: Path, app_rel: str, js_rel: str) -> None:
+    app_dir = tmp_path / app_rel if app_rel else tmp_path
+    _create_mv_tree(app_dir, title="MZ Quest")
     core_js = tmp_path / js_rel
     core_js.parent.mkdir(parents=True, exist_ok=True)
     core_js.write_text("// RMMZ core", encoding="utf-8")
 
-    with pytest.raises(NotMVProjectError, match="MZ") as exc_info:
-        inspect_project(tmp_path)
-    assert exc_info.value.code == "mz_detected"
+    profile = inspect_project(tmp_path)
+    assert profile.engine == "mz"
+    assert profile.engine_display_name == "RPG Maker MZ"
+    assert profile.app_root == app_dir.resolve()
+    assert profile.data_dir == (app_dir / "data").resolve()
 
 
 def test_preflight_rejects_enigma_virtual_box_without_data_dir(tmp_path: Path) -> None:

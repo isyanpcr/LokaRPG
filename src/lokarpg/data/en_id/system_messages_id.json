@@ -228,6 +228,14 @@
     "levelUp": {
       "en": "%1 is now %2 %3!",
       "id": "%1 kini menjadi %2 %3!"
+    },
+    "touchUI": {
+      "en": "Touch UI",
+      "id": "UI Sentuh"
+    },
+    "autosave": {
+      "en": "Autosave",
+      "id": "Simpan Otomatis"
     }
   }
 }
