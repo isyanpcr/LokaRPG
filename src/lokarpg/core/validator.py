@@ -6,7 +6,7 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from rpgmv_id.models import (
+from lokarpg.core.models import (
     EscapeToken,
     ParsedProject,
     QuarantinedUnit,
@@ -15,7 +15,7 @@ from rpgmv_id.models import (
     ValidationIssue,
     ValidationResult,
 )
-from rpgmv_id.shield import tokenize_mv_escapes
+from lokarpg.core.shield import tokenize_mv_escapes
 
 
 def _is_layer1_token(tok: EscapeToken) -> bool:

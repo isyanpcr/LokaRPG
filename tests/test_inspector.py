@@ -6,7 +6,13 @@ from typing import Any
 
 import pytest
 
-from rpgmv_id.inspector import (
+from lokarpg.core.models import (
+    EncryptedOrCorruptDataError,
+    FontInfo,
+    NotMVProjectError,
+    PluginFlags,
+)
+from lokarpg.engines.rm_json.inspector import (
     assert_strict_json_equal,
     inspect_project,
     load_database_terms,
@@ -15,12 +21,6 @@ from rpgmv_id.inspector import (
     read_mv_json,
     resolve_mv_layout,
     write_mv_json,
-)
-from rpgmv_id.models import (
-    EncryptedOrCorruptDataError,
-    FontInfo,
-    NotMVProjectError,
-    PluginFlags,
 )
 
 FIXTURE_ROOT = Path(__file__).parent / "fixtures" / "sample_mv_game"

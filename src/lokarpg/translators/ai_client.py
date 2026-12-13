@@ -17,8 +17,8 @@ from typing import Any, Literal, Self
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
-from rpgmv_id.models import AIProviderKind, CostEstimate, TranslationItem
-from rpgmv_id.translators.base import (
+from lokarpg.core.models import AIProviderKind, CostEstimate, TranslationItem
+from lokarpg.translators.base import (
     AsyncRateLimiter,
     CircuitBreaker,
     DailyQuotaExhaustedError,

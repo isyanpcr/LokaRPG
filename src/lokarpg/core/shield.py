@@ -6,7 +6,7 @@ import html
 import re
 from collections.abc import Iterable, Mapping, Sequence
 
-from rpgmv_id.models import (
+from lokarpg.core.models import (
     DatabaseTerms,
     EscapeToken,
     EscapeTokenKind,

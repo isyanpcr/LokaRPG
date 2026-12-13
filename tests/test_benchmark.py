@@ -7,10 +7,10 @@ import sys
 from pathlib import Path
 from types import ModuleType
 
-from rpgmv_id.models import TextUnit
-from rpgmv_id.parser import parse_mpp_choice_prefix
-from rpgmv_id.qa import check_unit_qa
-from rpgmv_id.validator import validate_translation
+from lokarpg.core.models import TextUnit
+from lokarpg.core.qa import check_unit_qa
+from lokarpg.core.validator import validate_translation
+from lokarpg.engines.rm_json.parser import parse_mpp_choice_prefix
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DATASET_PATH = REPO_ROOT / "benchmarks" / "dataset_en_id_mv.json"
@@ -172,8 +172,8 @@ def test_offline_benchmark_runner_and_cli_artifacts(tmp_path: Path) -> None:
 
 def test_mv_bench_game_fixture_and_real_tool_evaluator_offline(tmp_path: Path) -> None:
     """Verify mv_bench_game fixture & offline real-tool evaluator metrics and safety gates."""
-    from rpgmv_id.inspector import inspect_project
-    from rpgmv_id.parser import extract_project
+    from lokarpg.engines.rm_json.inspector import inspect_project
+    from lokarpg.engines.rm_json.parser import extract_project
 
     game_dir = REPO_ROOT / "benchmarks" / "mv_bench_game"
     assert (game_dir / "www" / "data" / "Map001.json").is_file()

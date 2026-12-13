@@ -9,10 +9,13 @@ from typing import Any
 
 import pytest
 
-from rpgmv_id.builder import OutputBuildError, _verify_system_json_invariants, build_patch_zip
-from rpgmv_id.cache import TranslationCache
-from rpgmv_id.cli import main as cli_main
-from rpgmv_id.inspector import (
+from lokarpg.cli import main as cli_main
+from lokarpg.core.builder import OutputBuildError, _verify_system_json_invariants, build_patch_zip
+from lokarpg.core.cache import TranslationCache
+from lokarpg.core.models import PluginFlags
+from lokarpg.core.shield import shield_text, tokenize_mv_escapes, unshield_text
+from lokarpg.core.validator import validate_translation
+from lokarpg.engines.rm_json.inspector import (
     has_image_menu_plugin,
     inspect_project,
     is_asset_bound_command,
@@ -20,11 +23,8 @@ from rpgmv_id.inspector import (
     scan_img_asset_stems,
     write_mv_json,
 )
-from rpgmv_id.models import PluginFlags
-from rpgmv_id.parser import extract_project, inject_project
-from rpgmv_id.shield import shield_text, tokenize_mv_escapes, unshield_text
-from rpgmv_id.translators.postedit_id import PostEditor
-from rpgmv_id.validator import validate_translation
+from lokarpg.engines.rm_json.parser import extract_project, inject_project
+from lokarpg.l10n.en_id.postedit import PostEditor
 
 
 def _base_system_data() -> dict[str, Any]:

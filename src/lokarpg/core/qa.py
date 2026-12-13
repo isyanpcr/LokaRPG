@@ -11,7 +11,8 @@ from typing import Any
 
 import yaml
 
-from rpgmv_id.models import (
+from lokarpg._paths import EN_ID_DATA_DIR
+from lokarpg.core.models import (
     GameStyleProfile,
     ParsedProject,
     QAFlagCode,
@@ -19,9 +20,9 @@ from rpgmv_id.models import (
     QAReport,
     TextUnit,
 )
-from rpgmv_id.shield import is_common_english_term, tokenize_mv_escapes
+from lokarpg.core.shield import is_common_english_term, tokenize_mv_escapes
 
-DEFAULT_FORBIDDEN_WORDS_PATH = Path(__file__).resolve().parent / "data" / "forbidden_words_id.yaml"
+DEFAULT_FORBIDDEN_WORDS_PATH = EN_ID_DATA_DIR / "forbidden_words_id.yaml"
 
 _ALPHA_RE = re.compile(r"[A-Za-z]")
 _WORD_RE = re.compile(r"[A-Za-z]+(?:-[A-Za-z]+)*")

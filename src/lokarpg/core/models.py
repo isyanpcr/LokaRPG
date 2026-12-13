@@ -635,7 +635,7 @@ class GameStyleProfile(BaseModel):
         if not isinstance(loaded, dict):
             raise TypeError("Expected mapping at root of GameStyleProfile YAML")
         profile = cls.model_validate(loaded)
-        from rpgmv_id.shield import is_common_english_term
+        from lokarpg.core.shield import is_common_english_term
 
         filtered = {
             term: entry

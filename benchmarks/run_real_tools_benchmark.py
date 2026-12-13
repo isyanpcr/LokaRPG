@@ -34,25 +34,25 @@ from benchmarks.run_benchmark import (
     _run_raw_google,
     compute_chrf,
 )
-from rpgmv_id.inspector import inspect_project
-from rpgmv_id.layout import (
+from lokarpg.core.layout import (
     _WIDTH_EPSILON,
     TextWidthMeasurer,
     _advance_font_size,
     apply_layout,
     resolve_layout_config,
 )
-from rpgmv_id.models import (
+from lokarpg.core.models import (
     LayoutConfig,
     TextUnit,
     TranslationItem,
 )
-from rpgmv_id.parser import extract_project, inject_project, parse_mpp_choice_prefix
-from rpgmv_id.qa import check_unit_qa
-from rpgmv_id.shield import tokenize_mv_escapes
-from rpgmv_id.translators.free_google import FreeGoogleTranslator
-from rpgmv_id.translators.postedit_id import PostEditor
-from rpgmv_id.validator import validate_translation, verify_structure_invariant
+from lokarpg.core.qa import check_unit_qa
+from lokarpg.core.shield import tokenize_mv_escapes
+from lokarpg.core.validator import validate_translation, verify_structure_invariant
+from lokarpg.engines.rm_json.inspector import inspect_project
+from lokarpg.engines.rm_json.parser import extract_project, inject_project, parse_mpp_choice_prefix
+from lokarpg.l10n.en_id.postedit import PostEditor
+from lokarpg.translators.free_google import FreeGoogleTranslator
 
 DEFAULT_DATASET_PATH = BENCHMARK_DIR / "dataset_en_id_mv.json"
 DEFAULT_MV_BENCH_GAME = BENCHMARK_DIR / "mv_bench_game"

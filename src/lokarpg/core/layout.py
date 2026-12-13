@@ -7,7 +7,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from rpgmv_id.models import (
+from lokarpg.core.models import (
     DialogueBlock,
     EscapeToken,
     LayoutConfig,
@@ -18,7 +18,7 @@ from rpgmv_id.models import (
     ProjectProfile,
     TextUnit,
 )
-from rpgmv_id.shield import _LEADING_NAMEBOX_RE, tokenize_mv_escapes
+from lokarpg.core.shield import _LEADING_NAMEBOX_RE, tokenize_mv_escapes
 
 _DEFAULT_BOX_WIDTH = 816
 _DEFAULT_PADDING = 36

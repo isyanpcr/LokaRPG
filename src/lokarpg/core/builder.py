@@ -17,10 +17,14 @@ from typing import Any, get_args
 import openpyxl
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 
-from rpgmv_id.cache import TranslationCache, assert_no_secrets, build_cache_key, hash_source_text
-from rpgmv_id.inspector import inspect_project, read_mv_json
-from rpgmv_id.layout import apply_layout
-from rpgmv_id.models import (
+from lokarpg.core.cache import (
+    TranslationCache,
+    assert_no_secrets,
+    build_cache_key,
+    hash_source_text,
+)
+from lokarpg.core.layout import apply_layout
+from lokarpg.core.models import (
     CacheEntry,
     CoverageQuarantinedItem,
     CoverageReport,
@@ -36,9 +40,10 @@ from rpgmv_id.models import (
     TextUnit,
     UnitBucket,
 )
-from rpgmv_id.parser import extract_project, inject_project
-from rpgmv_id.shield import tokenize_mv_escapes
-from rpgmv_id.validator import validate_batch, validate_translation, verify_structure_invariant
+from lokarpg.core.shield import tokenize_mv_escapes
+from lokarpg.core.validator import validate_batch, validate_translation, verify_structure_invariant
+from lokarpg.engines.rm_json.inspector import inspect_project, read_mv_json
+from lokarpg.engines.rm_json.parser import extract_project, inject_project
 
 logger = logging.getLogger(__name__)
 _VALID_BUCKETS: frozenset[str] = frozenset(get_args(UnitBucket))

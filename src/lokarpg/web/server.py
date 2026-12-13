@@ -13,7 +13,6 @@ import xml.etree.ElementTree as ET
 import zipfile
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
-from pathlib import Path
 from typing import Any, Literal
 
 import yaml
@@ -23,9 +22,10 @@ from openpyxl.utils.exceptions import InvalidFileException
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from rpgmv_id import __version__
-from rpgmv_id.builder import OutputBuildError
-from rpgmv_id.models import (
+from lokarpg import __version__
+from lokarpg._paths import WEB_STATIC_DIR, WEB_TEMPLATES_DIR
+from lokarpg.core.builder import OutputBuildError
+from lokarpg.core.models import (
     AIProviderKind,
     CostEstimate,
     CredentialStatus,
@@ -34,23 +34,23 @@ from rpgmv_id.models import (
     WebJobSummary,
     WebScanSummary,
 )
-from rpgmv_id.translators.ai_client import (
+from lokarpg.l10n.en_id.postedit import RegisterKind
+from lokarpg.translators.ai_client import (
     AIRefusalError,
     UnsupportedModelStageError,
     get_provider_catalog_payload,
     sanitize_error_text,
 )
-from rpgmv_id.translators.base import TranslationBackendError
-from rpgmv_id.translators.postedit_id import RegisterKind
-from rpgmv_id.translators.profiler import AIProfilerError
-from rpgmv_id.web.job_manager import (
+from lokarpg.translators.base import TranslationBackendError
+from lokarpg.translators.profiler import AIProfilerError
+from lokarpg.web.job_manager import (
     ArtifactKind,
     JobConflictError,
     JobManager,
     JobNotFoundError,
     ScanNotFoundError,
 )
-from rpgmv_id.web.security import (
+from lokarpg.web.security import (
     DEFAULT_WEB_PORT,
     MAX_XLSX_BYTES,
     MAX_ZIP_BYTES,
@@ -66,8 +66,8 @@ from rpgmv_id.web.security import (
 FolderPickerFn = Callable[[], Awaitable[str | None] | str | None]
 _PROVIDER_ADAPTER: TypeAdapter[AIProviderKind] = TypeAdapter(AIProviderKind)
 _TK_PICKER_LOCK = threading.Lock()
-_STATIC_DIR = Path(__file__).resolve().parent / "static"
-_TEMPLATE_PATH = Path(__file__).resolve().parent / "templates" / "index.html"
+_STATIC_DIR = WEB_STATIC_DIR
+_TEMPLATE_PATH = WEB_TEMPLATES_DIR / "index.html"
 _STATIC_MEDIA_TYPES: dict[str, str] = {
     ".css": "text/css; charset=utf-8",
     ".js": "application/javascript; charset=utf-8",

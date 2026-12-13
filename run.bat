@@ -36,7 +36,7 @@ if not exist ".venv\Scripts\python.exe" (
     )
 )
 
-".venv\Scripts\python.exe" -c "import rpgmv_id, fastapi, uvicorn, multipart, keyring, lingua, openpyxl, PIL, httpx, pydantic, yaml" >nul 2>&1
+".venv\Scripts\python.exe" -c "import lokarpg, fastapi, uvicorn, multipart, keyring, lingua, openpyxl, PIL, httpx, pydantic, yaml" >nul 2>&1
 if errorlevel 1 (
     echo Menginstal dependensi LokaRPG ...
     ".venv\Scripts\python.exe" -m pip install -e .
@@ -49,7 +49,7 @@ if errorlevel 1 (
 
 echo Menjalankan LokaRPG Web UI Lokal ...
 set "LOKARPG_NO_BANNER=1"
-".venv\Scripts\python.exe" -m rpgmv_id.cli web %*
+".venv\Scripts\python.exe" -m lokarpg.cli web %*
 if errorlevel 1 (
     echo [ERROR] Server berhenti dengan kesalahan.
     pause

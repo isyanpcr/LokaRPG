@@ -15,7 +15,7 @@ from typing import Any, Literal
 
 import httpx
 
-from rpgmv_id.builder import (
+from lokarpg.core.builder import (
     build_coverage_report,
     build_patch_zip,
     export_delta_patch,
@@ -24,10 +24,9 @@ from rpgmv_id.builder import (
     import_review_xlsx,
     resolve_cached_translations,
 )
-from rpgmv_id.cache import TranslationCache, build_cache_key, hash_source_text
-from rpgmv_id.inspector import inspect_project
-from rpgmv_id.layout import apply_layout
-from rpgmv_id.models import (
+from lokarpg.core.cache import TranslationCache, build_cache_key, hash_source_text
+from lokarpg.core.layout import apply_layout
+from lokarpg.core.models import (
     AIProviderKind,
     CostEstimate,
     GameStyleProfile,
@@ -43,21 +42,22 @@ from rpgmv_id.models import (
     WebQAFlaggedItem,
     WebScanSummary,
 )
-from rpgmv_id.parser import extract_project
-from rpgmv_id.qa import run_qa
-from rpgmv_id.shield import normalize_for_translation
-from rpgmv_id.translators.ai_client import (
+from lokarpg.core.qa import run_qa
+from lokarpg.core.shield import normalize_for_translation
+from lokarpg.engines.rm_json.inspector import inspect_project
+from lokarpg.engines.rm_json.parser import extract_project
+from lokarpg.l10n.en_id.postedit import PostEditor, RegisterKind
+from lokarpg.translators.ai_client import (
     DEFAULT_MODEL_BY_PROVIDER,
     AIProviderConfig,
     estimate_translation_cost,
     sanitize_error_text,
 )
-from rpgmv_id.translators.ai_translator import AITranslator, translation_items_from_parsed
-from rpgmv_id.translators.base import DailyQuotaExhaustedError
-from rpgmv_id.translators.free_google import FreeGoogleTranslator
-from rpgmv_id.translators.postedit_id import PostEditor, RegisterKind
-from rpgmv_id.translators.profiler import GameStyleProfiler
-from rpgmv_id.web.security import CredentialStore, safe_extract_zip
+from lokarpg.translators.ai_translator import AITranslator, translation_items_from_parsed
+from lokarpg.translators.base import DailyQuotaExhaustedError
+from lokarpg.translators.free_google import FreeGoogleTranslator
+from lokarpg.translators.profiler import GameStyleProfiler
+from lokarpg.web.security import CredentialStore, safe_extract_zip
 
 ArtifactKind = Literal["zip", "delta", "xlsx", "report", "mtool"]
 

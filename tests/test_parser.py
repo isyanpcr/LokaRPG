@@ -5,13 +5,7 @@ import shutil
 from pathlib import Path
 from typing import Any
 
-from rpgmv_id.inspector import (
-    assert_strict_json_equal,
-    inspect_project,
-    read_mv_json,
-)
-from rpgmv_id.logic_scanner import scan_project_logic
-from rpgmv_id.models import (
+from lokarpg.core.models import (
     ChoiceGroup,
     DialogueBlock,
     LogicScanReport,
@@ -19,7 +13,13 @@ from rpgmv_id.models import (
     ScrollBlock,
     TextUnit,
 )
-from rpgmv_id.parser import (
+from lokarpg.engines.rm_json.inspector import (
+    assert_strict_json_equal,
+    inspect_project,
+    read_mv_json,
+)
+from lokarpg.engines.rm_json.logic_scanner import scan_project_logic
+from lokarpg.engines.rm_json.parser import (
     extract_project,
     inject_project,
     parse_mpp_choice_prefix,

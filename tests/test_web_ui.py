@@ -11,16 +11,16 @@ from urllib.parse import parse_qs
 import httpx
 import pytest
 
-import rpgmv_id
-from rpgmv_id.models import GameStyleProfile
-from rpgmv_id.parser import DEFAULT_SYSTEM_DICT_PATH
-from rpgmv_id.translators.free_google import DEFAULT_SHORT_PHRASES_PATH
-from rpgmv_id.translators.postedit_id import (
+import lokarpg
+from lokarpg.core.models import GameStyleProfile
+from lokarpg.engines.rm_json.parser import DEFAULT_SYSTEM_DICT_PATH
+from lokarpg.l10n.en_id.postedit import (
     DEFAULT_FORBIDDEN_WORDS_PATH,
     DEFAULT_POSTEDIT_RULES_PATH,
 )
-from rpgmv_id.web.job_manager import JobManager
-from rpgmv_id.web.server import create_app
+from lokarpg.translators.free_google import DEFAULT_SHORT_PHRASES_PATH
+from lokarpg.web.job_manager import JobManager
+from lokarpg.web.server import create_app
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 FIXTURE_ROOT = REPO_ROOT / "tests" / "fixtures" / "sample_mv_game"
@@ -71,7 +71,7 @@ async def test_web_ui_html_csp_static_assets_and_zero_external_cdns() -> None:
         assert "<title>LokaRPG</title>" in html
         assert "<h1>LokaRPG</h1>" in html
         assert "Lokalisasi RPG Maker MV (EN &rarr; ID)" in html
-        assert f'<span class="version-label">v{rpgmv_id.__version__}</span>' in html
+        assert f'<span class="version-label">v{lokarpg.__version__}</span>' in html
         assert f'<script nonce="{nonce}">window.__LOCAL_TOKEN__ = "ui-tok-123";</script>' in html
         assert "/static/styles.css" in html
         assert "/static/app.js" in html
@@ -235,7 +235,7 @@ async def test_web_api_estimate_scan_breakdown_telemetry_and_summary(tmp_path: P
 
 
 def test_run_bat_packaging_version_and_indonesian_readme() -> None:
-    assert re.fullmatch(r"\d+\.\d+\.\d+", rpgmv_id.__version__)
+    assert re.fullmatch(r"\d+\.\d+\.\d+", lokarpg.__version__)
     with pytest.raises(TypeError):
         GameStyleProfile.from_yaml("- item\n")
 
@@ -246,22 +246,23 @@ def test_run_bat_packaging_version_and_indonesian_readme() -> None:
         DEFAULT_FORBIDDEN_WORDS_PATH,
     ):
         assert res_path.is_file()
-        assert "rpgmv_id" in res_path.parts
+        assert "lokarpg" in res_path.parts
 
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == rpgmv_id.__version__
+    assert pyproject["project"]["version"] == lokarpg.__version__
     scripts = pyproject["project"]["scripts"]
-    assert scripts["lokarpg"] == "rpgmv_id.cli:main"
-    assert scripts["mv-id"] == "rpgmv_id.cli:main"
+    assert scripts["lokarpg"] == "lokarpg.cli:main"
+    assert scripts["mv-id"] == "lokarpg.cli:main"
     urls = pyproject["project"]["urls"]
     assert urls["Homepage"] == "https://github.com/isyanpcr/LokaRPG"
     assert urls["Repository"] == "https://github.com/isyanpcr/LokaRPG"
     assert urls["Issues"] == "https://github.com/isyanpcr/LokaRPG/issues"
     pkg_data = pyproject["tool"]["setuptools"]["package-data"]
-    assert "rpgmv_id" in pkg_data
-    assert "data/*" in pkg_data["rpgmv_id"]
-    assert any("web/static" in pat for pat in pkg_data["rpgmv_id"])
-    assert "web/templates/*" in pkg_data["rpgmv_id"]
+    assert "lokarpg" in pkg_data
+    assert "data/*" in pkg_data["lokarpg"]
+    assert "data/**/*" in pkg_data["lokarpg"]
+    assert any("web/static" in pat for pat in pkg_data["lokarpg"])
+    assert "web/templates/*" in pkg_data["lokarpg"]
 
     license_txt = (REPO_ROOT / "LICENSE").read_text(encoding="utf-8")
     assert "MIT License" in license_txt
@@ -272,9 +273,9 @@ def test_run_bat_packaging_version_and_indonesian_readme() -> None:
     assert "sys.version_info >= (3, 11)" in run_bat
     assert "py -3" in run_bat
     assert ".venv\\Scripts\\python.exe" in run_bat
-    assert "import rpgmv_id, fastapi, uvicorn, multipart, keyring" in run_bat
+    assert "import lokarpg, fastapi, uvicorn, multipart, keyring" in run_bat
     assert "-m pip install -e ." in run_bat
-    assert "-m rpgmv_id.cli web" in run_bat
+    assert "-m lokarpg.cli web" in run_bat
 
     readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     for required_topic in (

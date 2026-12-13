@@ -29,8 +29,8 @@ Repository = "https://github.com/isyanpcr/LokaRPG"
 Issues = "https://github.com/isyanpcr/LokaRPG/issues"
 
 [project.scripts]
-lokarpg = "rpgmv_id.cli:main"
-mv-id = "rpgmv_id.cli:main"
+lokarpg = "lokarpg.cli:main"
+mv-id = "lokarpg.cli:main"
 
 [project.optional-dependencies]
 dev = [
@@ -50,4 +50,4 @@ target-version = "py311"
 where = ["src"]
 
 [tool.setuptools.package-data]
-rpgmv_id = ["data/*", "web/static/*", "web/static/**/*", "web/templates/*"]
+lokarpg = ["data/*", "data/**/*", "web/static/*", "web/static/**/*", "web/templates/*"]

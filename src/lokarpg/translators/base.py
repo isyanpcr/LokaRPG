@@ -8,7 +8,7 @@ import time
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Literal, Protocol, Self
 
-from rpgmv_id.models import BatchTranslationResult, TranslationItem
+from lokarpg.core.models import BatchTranslationResult, TranslationItem
 
 BreakerState = Literal["closed", "open", "half_open"]
 

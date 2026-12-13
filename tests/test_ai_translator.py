@@ -9,9 +9,13 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
-from rpgmv_id.cache import TranslationCache, assert_no_secrets, build_cache_key, hash_source_text
-from rpgmv_id.inspector import inspect_project
-from rpgmv_id.models import (
+from lokarpg.core.cache import (
+    TranslationCache,
+    assert_no_secrets,
+    build_cache_key,
+    hash_source_text,
+)
+from lokarpg.core.models import (
     BatchTranslationResult,
     CacheEntry,
     CacheSecurityError,
@@ -24,21 +28,22 @@ from rpgmv_id.models import (
     TextUnit,
     TranslationItem,
 )
-from rpgmv_id.parser import extract_project
-from rpgmv_id.translators.ai_client import (
+from lokarpg.engines.rm_json.inspector import inspect_project
+from lokarpg.engines.rm_json.parser import extract_project
+from lokarpg.translators.ai_client import (
     AIClient,
     AIProviderConfig,
     UnsupportedModelStageError,
     detect_textual_refusal,
     estimate_translation_cost,
 )
-from rpgmv_id.translators.ai_translator import (
+from lokarpg.translators.ai_translator import (
     AITranslator,
     filter_batch_glossary,
     translation_items_from_parsed,
 )
-from rpgmv_id.translators.base import CircuitBreaker, TranslationBackendError
-from rpgmv_id.translators.profiler import GameStyleProfiler, build_profiler_sample
+from lokarpg.translators.base import CircuitBreaker, TranslationBackendError
+from lokarpg.translators.profiler import GameStyleProfiler, build_profiler_sample
 
 FIXTURE_ROOT = Path(__file__).resolve().parent / "fixtures" / "sample_mv_game"
 
@@ -1689,7 +1694,7 @@ def test_profiler_3tier_casualness_backwards_compat_and_ai_pragmatic_prompts(
     tmp_path: Path,
 ) -> None:
     """Verify v0.2 3-tier character profiles, legacy YAML compat, and EN->ID AI prompt rules."""
-    from rpgmv_id.models import CharacterProfile
+    from lokarpg.core.models import CharacterProfile
 
     assert CharacterProfile is PronounRule
 
@@ -1823,7 +1828,7 @@ def test_profiler_3tier_casualness_backwards_compat_and_ai_pragmatic_prompts(
     assert "Max 2 archaic words" in sys_txt
 
     # OpenAI/OpenRouter strict JSON schema requires all object properties in required.
-    from rpgmv_id.translators.profiler import _PROFILER_SCHEMA
+    from lokarpg.translators.profiler import _PROFILER_SCHEMA
 
     def _assert_strict_object_schema(node: Any) -> None:
         if isinstance(node, dict):
@@ -1842,12 +1847,12 @@ def test_profiler_3tier_casualness_backwards_compat_and_ai_pragmatic_prompts(
 
 def test_ai_and_profiler_prompts_cover_universal_rulebook_pragmatics() -> None:
     """AI & Profiler prompts encode universal EN->ID pragmatics with zero NSFW/game leakage."""
-    from rpgmv_id.translators.ai_translator import _INDONESIAN_PRAGMATIC_RULES
-    from rpgmv_id.translators.postedit_id import (
+    from lokarpg.l10n.en_id.postedit import (
         DEFAULT_FORBIDDEN_WORDS_PATH,
         DEFAULT_POSTEDIT_RULES_PATH,
     )
-    from rpgmv_id.translators.profiler import _build_profiler_prompts
+    from lokarpg.translators.ai_translator import _INDONESIAN_PRAGMATIC_RULES
+    from lokarpg.translators.profiler import _build_profiler_prompts
 
     parsed = extract_project(inspect_project(FIXTURE_ROOT))
     prof_sys, _ = _build_profiler_prompts(parsed, [], {}, include_schema_shape=False)
@@ -1893,7 +1898,7 @@ def test_ai_and_profiler_prompts_cover_universal_rulebook_pragmatics() -> None:
 
 def test_ai_json_escape_recovery_fixes_formfeed_italic_bold_reset() -> None:
     """Recover single-backslash \\fi/\\fb/\\fr/\\b JSON artifacts without \\x0c corruption."""
-    from rpgmv_id.translators.ai_translator import _parse_batch_output
+    from lokarpg.translators.ai_translator import _parse_batch_output
 
     raw_json_with_single_slash = (
         '{"translations": [{"id": 0, "text": "Bisikan \\fiLina\\fb keras\\fr! \\brStop"}]}'
@@ -1936,9 +1941,9 @@ def test_common_item_nouns_star_and_candy_do_not_block_dialogue_translation(
     """Common single-word items like Star/Candy must not lock into protected_terms or keep."""
     import shutil
 
-    from rpgmv_id.inspector import read_mv_json, write_mv_json
-    from rpgmv_id.shield import collect_shield_terms
-    from rpgmv_id.translators.profiler import _parse_profiler_response
+    from lokarpg.core.shield import collect_shield_terms
+    from lokarpg.engines.rm_json.inspector import read_mv_json, write_mv_json
+    from lokarpg.translators.profiler import _parse_profiler_response
 
     game_root = tmp_path / "game_common_items"
     shutil.copytree(FIXTURE_ROOT, game_root)
@@ -2041,7 +2046,7 @@ def test_common_item_nouns_star_and_candy_do_not_block_dialogue_translation(
 
 def test_dec2026_presets_gemini3_param_omission_and_provider_flags() -> None:
     """Verify Dec 2026 presets, Gemini 3/4 temperature/top_p/top_k omission, and reasoning opts."""
-    from rpgmv_id.translators.ai_client import DEFAULT_MODEL_BY_PROVIDER, PROVIDER_MODEL_PRESETS
+    from lokarpg.translators.ai_client import DEFAULT_MODEL_BY_PROVIDER, PROVIDER_MODEL_PRESETS
 
     assert DEFAULT_MODEL_BY_PROVIDER["gemini"] == "gemini-3.5-flash-lite"
     assert DEFAULT_MODEL_BY_PROVIDER["mistral"] == "mistral-small-latest"
@@ -2168,7 +2173,7 @@ def test_dec2026_presets_gemini3_param_omission_and_provider_flags() -> None:
 
 
 def test_token_bucket_pacer_rpm_and_tpm_defaults_and_override() -> None:
-    from rpgmv_id.translators.base import TokenBucketPacer
+    from lokarpg.translators.base import TokenBucketPacer
 
     gem_cfg = AIProviderConfig(provider="gemini", model_id="gemini-3.5-flash-lite")
     assert gem_cfg.resolved_rpm_limit() == 12
@@ -2344,10 +2349,10 @@ def test_ai_429_rpd_per_day_pauses_job_and_preserves_cache_without_mass_quaranti
 ) -> None:
     import shutil
 
-    from rpgmv_id.translators.ai_client import DEFAULT_RATE_LIMITS_BY_PROVIDER
-    from rpgmv_id.translators.base import DailyQuotaExhaustedError
-    from rpgmv_id.web.job_manager import JobManager
-    from rpgmv_id.web.security import CredentialStore
+    from lokarpg.translators.ai_client import DEFAULT_RATE_LIMITS_BY_PROVIDER
+    from lokarpg.translators.base import DailyQuotaExhaustedError
+    from lokarpg.web.job_manager import JobManager
+    from lokarpg.web.security import CredentialStore
 
     monkeypatch.setitem(DEFAULT_RATE_LIMITS_BY_PROVIDER, "gemini", (60000, None))
 
@@ -2468,7 +2473,7 @@ def test_ai_429_rpd_per_day_pauses_job_and_preserves_cache_without_mass_quaranti
     assert final_snap.quarantined_units == 0
 
     # Verify subbatch 1's progress is already persisted in SQLite cache for resume.
-    from rpgmv_id.cache import TranslationCache
+    from lokarpg.core.cache import TranslationCache
 
     ws = jm._get_workspace(final_snap.scan_id)
     with TranslationCache(ws.db_path) as cache:
@@ -2585,9 +2590,9 @@ def test_ai_503_cooldown_wait_and_half_open_probe_recovery() -> None:
 
 
 def test_ws7_ai_prompts_register_consistency_letters_and_endearments() -> None:
-    from rpgmv_id.shield import normalize_for_translation, shield_text
-    from rpgmv_id.translators.ai_translator import _PreparedItem
-    from rpgmv_id.translators.profiler import _build_profiler_prompts
+    from lokarpg.core.shield import normalize_for_translation, shield_text
+    from lokarpg.translators.ai_translator import _PreparedItem
+    from lokarpg.translators.profiler import _build_profiler_prompts
 
     cfg = AIProviderConfig(
         provider="gemini",

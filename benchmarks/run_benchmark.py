@@ -16,14 +16,14 @@ from urllib.parse import parse_qs, urlencode
 
 import httpx
 
-from rpgmv_id.layout import (
+from lokarpg.core.layout import (
     _WIDTH_EPSILON,
     TextWidthMeasurer,
     _advance_font_size,
     apply_layout,
     resolve_layout_config,
 )
-from rpgmv_id.models import (
+from lokarpg.core.models import (
     ChoiceGroup,
     ChoiceItem,
     CommandLocation,
@@ -39,17 +39,17 @@ from rpgmv_id.models import (
     TextUnit,
     TranslationItem,
 )
-from rpgmv_id.parser import parse_mpp_choice_prefix
-from rpgmv_id.qa import check_unit_qa
-from rpgmv_id.shield import tokenize_mv_escapes
-from rpgmv_id.translators.free_google import (
+from lokarpg.core.qa import check_unit_qa
+from lokarpg.core.shield import tokenize_mv_escapes
+from lokarpg.core.validator import validate_translation
+from lokarpg.engines.rm_json.parser import parse_mpp_choice_prefix
+from lokarpg.l10n.en_id.postedit import PostEditor
+from lokarpg.translators.free_google import (
     CLIENTS5_URL,
     FreeGoogleTranslator,
     _chunk_by_char_budget,
     _decode_clients5_payload,
 )
-from rpgmv_id.translators.postedit_id import PostEditor
-from rpgmv_id.validator import validate_translation
 
 BENCHMARK_DIR = Path(__file__).resolve().parent
 DEFAULT_DATASET_PATH = BENCHMARK_DIR / "dataset_en_id_mv.json"

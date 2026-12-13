@@ -13,7 +13,7 @@ from typing import Any, Self
 
 import httpx
 
-from rpgmv_id.models import (
+from lokarpg.core.models import (
     DirectedPronounRule,
     GameStyleProfile,
     GlossaryConfidence,
@@ -23,13 +23,13 @@ from rpgmv_id.models import (
     PronounRule,
     TextUnit,
 )
-from rpgmv_id.shield import (
+from lokarpg.core.shield import (
     SHIELD_TERM_TABLES,
     STAT_ACRONYMS,
     is_common_english_term,
     normalize_for_translation,
 )
-from rpgmv_id.translators.ai_client import (
+from lokarpg.translators.ai_client import (
     AIClient,
     AIProviderConfig,
     AIRefusalError,

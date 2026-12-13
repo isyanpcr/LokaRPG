@@ -4,16 +4,14 @@ import copy
 from pathlib import Path
 from typing import Any
 
-from rpgmv_id.inspector import inspect_project
-from rpgmv_id.models import (
+from lokarpg.core.models import (
     EscapeToken,
     NormalizationState,
     ShieldedPayload,
     ValidationBatchReport,
     ValidationResult,
 )
-from rpgmv_id.parser import extract_project
-from rpgmv_id.shield import (
+from lokarpg.core.shield import (
     collect_shield_terms,
     make_dedup_key,
     normalize_for_translation,
@@ -22,11 +20,13 @@ from rpgmv_id.shield import (
     tokenize_mv_escapes,
     unshield_text,
 )
-from rpgmv_id.validator import (
+from lokarpg.core.validator import (
     validate_batch,
     validate_translation,
     verify_structure_invariant,
 )
+from lokarpg.engines.rm_json.inspector import inspect_project
+from lokarpg.engines.rm_json.parser import extract_project
 
 FIXTURE_ROOT = Path(__file__).resolve().parent / "fixtures" / "sample_mv_game"
 

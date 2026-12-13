@@ -11,7 +11,11 @@ import sys
 import tempfile
 from pathlib import Path
 
-from rpgmv_id.inspector import assert_strict_json_equal, read_mv_json, write_mv_json
+from lokarpg.engines.rm_json.inspector import (
+    assert_strict_json_equal,
+    read_mv_json,
+    write_mv_json,
+)
 
 
 def run_roundtrip(data_dir: Path) -> int:

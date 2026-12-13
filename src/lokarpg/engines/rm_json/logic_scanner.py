@@ -7,13 +7,13 @@ import re
 from pathlib import Path
 from typing import Any
 
-from rpgmv_id.inspector import DATABASE_TABLES, read_mv_json
-from rpgmv_id.models import (
+from lokarpg.core.models import (
     LogicLiteralHit,
     LogicScanReport,
     LogicSourceKind,
     ProjectProfile,
 )
+from lokarpg.engines.rm_json.inspector import DATABASE_TABLES, read_mv_json
 
 _MAP_FILE_RE = re.compile(r"^Map\d{3}\.json$")
 _NOTE_TABLES: tuple[str, ...] = (*DATABASE_TABLES, "Tilesets")

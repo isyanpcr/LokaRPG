@@ -15,13 +15,13 @@ from typing import Any, Literal, Self
 
 import httpx
 
-from rpgmv_id.cache import (
+from lokarpg.core.cache import (
     AsyncCacheWriter,
     TranslationCache,
     build_cache_key,
     hash_source_text,
 )
-from rpgmv_id.models import (
+from lokarpg.core.models import (
     BatchTranslationResult,
     CacheEntry,
     DatabaseTerms,
@@ -37,8 +37,8 @@ from rpgmv_id.models import (
     TranslationItem,
     ValidationIssue,
 )
-from rpgmv_id.qa import check_unit_qa
-from rpgmv_id.shield import (
+from lokarpg.core.qa import check_unit_qa
+from lokarpg.core.shield import (
     STAT_ACRONYMS,
     collect_actor_shield_terms,
     collect_shield_terms,
@@ -50,7 +50,9 @@ from rpgmv_id.shield import (
     tokenize_mv_escapes,
     unshield_text,
 )
-from rpgmv_id.translators.ai_client import (
+from lokarpg.core.validator import validate_translation
+from lokarpg.l10n.en_id.postedit import _cleanup_punctuation
+from lokarpg.translators.ai_client import (
     AIChatResult,
     AIClient,
     AIOutputFormat,
@@ -60,16 +62,14 @@ from rpgmv_id.translators.ai_client import (
     is_translategemma,
     strip_code_fences,
 )
-from rpgmv_id.translators.base import (
+from lokarpg.translators.base import (
     AsyncRateLimiter,
     CircuitBreaker,
     CircuitBreakerOpenError,
     DailyQuotaExhaustedError,
     TranslationBackendError,
 )
-from rpgmv_id.translators.free_google import ShortPhraseDict
-from rpgmv_id.translators.postedit_id import _cleanup_punctuation
-from rpgmv_id.validator import validate_translation
+from lokarpg.translators.free_google import ShortPhraseDict
 
 _BR_TAG_RE = re.compile(r"<BR>", re.IGNORECASE)
 _FORMFEED_YANFLY_RE = re.compile(r"\x0c([ibr])", re.IGNORECASE)

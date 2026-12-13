@@ -121,7 +121,7 @@ Suite pengujian berjalan 100% offline di Python `3.11`, `3.12`, dan `3.13`:
 pytest -v
 ruff check src tests scripts/spike_roundtrip.py benchmarks/
 ruff check --select E501 src tests scripts/spike_roundtrip.py benchmarks/
-node --check src/rpgmv_id/web/static/app.js
+node --check src/lokarpg/web/static/app.js
 python benchmarks/run_real_tools_benchmark.py --export-judge-pack
 ```
 

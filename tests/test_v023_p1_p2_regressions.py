@@ -12,12 +12,11 @@ from typing import Any
 import httpx
 import pytest
 
-from rpgmv_id import __version__
-from rpgmv_id.builder import build_patch_zip
-from rpgmv_id.cache import TranslationCache
-from rpgmv_id.cli import main as cli_main
-from rpgmv_id.inspector import inspect_project, write_mv_json
-from rpgmv_id.models import (
+from lokarpg import __version__
+from lokarpg.cli import main as cli_main
+from lokarpg.core.builder import build_patch_zip
+from lokarpg.core.cache import TranslationCache
+from lokarpg.core.models import (
     DatabaseTerms,
     FontInfo,
     GameStyleProfile,
@@ -29,9 +28,8 @@ from rpgmv_id.models import (
     TextUnit,
     TranslationItem,
 )
-from rpgmv_id.parser import extract_project
-from rpgmv_id.qa import check_unit_qa
-from rpgmv_id.shield import (
+from lokarpg.core.qa import check_unit_qa
+from lokarpg.core.shield import (
     _split_tokens_by_sentence,
     collect_actor_shield_terms,
     collect_shield_terms,
@@ -40,12 +38,14 @@ from rpgmv_id.shield import (
     tokenize_mv_escapes,
     unshield_text,
 )
-from rpgmv_id.translators.ai_client import AIProviderConfig
-from rpgmv_id.translators.ai_translator import AITranslator, translation_items_from_parsed
-from rpgmv_id.translators.free_google import DEFAULT_SHORT_PHRASES_PATH, ShortPhraseDict
-from rpgmv_id.translators.postedit_id import PostEditor, postedit_indonesian
-from rpgmv_id.web.security import validate_local_mv_project_path
-from rpgmv_id.web.server import create_app
+from lokarpg.engines.rm_json.inspector import inspect_project, write_mv_json
+from lokarpg.engines.rm_json.parser import extract_project
+from lokarpg.l10n.en_id.postedit import PostEditor, postedit_indonesian
+from lokarpg.translators.ai_client import AIProviderConfig
+from lokarpg.translators.ai_translator import AITranslator, translation_items_from_parsed
+from lokarpg.translators.free_google import DEFAULT_SHORT_PHRASES_PATH, ShortPhraseDict
+from lokarpg.web.security import validate_local_mv_project_path
+from lokarpg.web.server import create_app
 
 
 def _ai_json_resp(translations: list[dict[str, Any]]) -> httpx.Response:
@@ -131,7 +131,7 @@ def test_shield_sentence_split_honorifics_common_terms_and_actors(tmp_path: Path
         font=FontInfo(),
         database=db,
     )
-    from rpgmv_id.models import LogicScanReport
+    from lokarpg.core.models import LogicScanReport
 
     parsed = ParsedProject(
         profile=profile,

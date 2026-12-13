@@ -22,9 +22,9 @@ from pydantic import SecretStr
 from starlette.datastructures import Headers, MutableHeaders, QueryParams
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from rpgmv_id.inspector import resolve_mv_layout
-from rpgmv_id.models import AIProviderKind, CredentialSource, CredentialStatus
-from rpgmv_id.translators.ai_client import ENV_KEY_BY_PROVIDER, sanitize_error_text
+from lokarpg.core.models import AIProviderKind, CredentialSource, CredentialStatus
+from lokarpg.engines.rm_json.inspector import resolve_mv_layout
+from lokarpg.translators.ai_client import ENV_KEY_BY_PROVIDER, sanitize_error_text
 
 DEFAULT_WEB_HOST = "127.0.0.1"
 DEFAULT_WEB_PORT = 18470

@@ -15,7 +15,8 @@ from typing import Any, Self
 
 from pydantic import SecretStr
 
-from rpgmv_id.models import (
+from lokarpg._paths import EN_ID_DATA_DIR
+from lokarpg.core.models import (
     CacheEntry,
     CacheSecurityError,
     JobRecord,
@@ -24,9 +25,9 @@ from rpgmv_id.models import (
 )
 
 _SQLITE_MAX_PARAMS = 500
-_DEFAULT_POSTEDIT_RULES_PATH = Path(__file__).resolve().parent / "data" / "postedit_rules_id.yaml"
-_DEFAULT_FORBIDDEN_WORDS_PATH = Path(__file__).resolve().parent / "data" / "forbidden_words_id.yaml"
-_DEFAULT_SHORT_PHRASES_PATH = Path(__file__).resolve().parent / "data" / "short_phrases_id.json"
+_DEFAULT_POSTEDIT_RULES_PATH = EN_ID_DATA_DIR / "postedit_rules_id.yaml"
+_DEFAULT_FORBIDDEN_WORDS_PATH = EN_ID_DATA_DIR / "forbidden_words_id.yaml"
+_DEFAULT_SHORT_PHRASES_PATH = EN_ID_DATA_DIR / "short_phrases_id.json"
 
 _SECRET_EXACT_KEYS: frozenset[str] = frozenset(
     {

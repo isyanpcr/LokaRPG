@@ -16,8 +16,9 @@ from urllib.parse import urlencode
 
 import httpx
 
-from rpgmv_id.cache import TranslationCache, build_cache_key, hash_source_text
-from rpgmv_id.models import (
+from lokarpg._paths import EN_ID_DATA_DIR
+from lokarpg.core.cache import TranslationCache, build_cache_key, hash_source_text
+from lokarpg.core.models import (
     BatchTranslationResult,
     CacheEntry,
     NormalizationState,
@@ -27,7 +28,7 @@ from rpgmv_id.models import (
     UnitBucket,
     ValidationIssue,
 )
-from rpgmv_id.shield import (
+from lokarpg.core.shield import (
     STAT_ACRONYMS,
     make_dedup_key,
     normalize_for_translation,
@@ -37,16 +38,16 @@ from rpgmv_id.shield import (
     tokenize_mv_escapes,
     unshield_text,
 )
-from rpgmv_id.translators.base import (
+from lokarpg.core.validator import validate_translation
+from lokarpg.l10n.en_id.postedit import PostEditor
+from lokarpg.translators.base import (
     AsyncRateLimiter,
     CircuitBreaker,
     CircuitBreakerOpenError,
     TranslationBackendError,
 )
-from rpgmv_id.translators.postedit_id import PostEditor
-from rpgmv_id.validator import validate_translation
 
-DEFAULT_SHORT_PHRASES_PATH = Path(__file__).resolve().parents[1] / "data" / "short_phrases_id.json"
+DEFAULT_SHORT_PHRASES_PATH = EN_ID_DATA_DIR / "short_phrases_id.json"
 CLIENTS5_URL = "https://clients5.google.com/translate_a/t"
 GTX_URL = "https://translate.googleapis.com/translate_a/single"
 

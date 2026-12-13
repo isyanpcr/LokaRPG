@@ -9,7 +9,9 @@ import httpx
 import openpyxl
 import pytest
 
-from rpgmv_id.builder import (
+from lokarpg.cli import _resolve_cached_translations
+from lokarpg.cli import main as cli_main
+from lokarpg.core.builder import (
     apply_delta_patch,
     build_coverage_report,
     build_patch_zip,
@@ -19,11 +21,8 @@ from rpgmv_id.builder import (
     import_mtool_json,
     import_review_xlsx,
 )
-from rpgmv_id.cache import TranslationCache, build_cache_key, hash_source_text
-from rpgmv_id.cli import _resolve_cached_translations
-from rpgmv_id.cli import main as cli_main
-from rpgmv_id.inspector import inspect_project, read_mv_json, write_mv_json
-from rpgmv_id.models import (
+from lokarpg.core.cache import TranslationCache, build_cache_key, hash_source_text
+from lokarpg.core.models import (
     CacheEntry,
     DeltaPatchEntry,
     DeltaPatchFile,
@@ -31,9 +30,10 @@ from rpgmv_id.models import (
     GlossaryTerm,
     TextUnit,
 )
-from rpgmv_id.parser import extract_project
-from rpgmv_id.qa import audit_hapax_legomena, check_unit_qa, run_qa
-from rpgmv_id.validator import verify_structure_invariant
+from lokarpg.core.qa import audit_hapax_legomena, check_unit_qa, run_qa
+from lokarpg.core.validator import verify_structure_invariant
+from lokarpg.engines.rm_json.inspector import inspect_project, read_mv_json, write_mv_json
+from lokarpg.engines.rm_json.parser import extract_project
 
 FIXTURE_ROOT = Path(__file__).resolve().parent / "fixtures" / "sample_mv_game"
 
@@ -1110,15 +1110,15 @@ def test_cli_ascii_banner_tty_quiet_json_and_run_bat(
     import io
     import sys
 
-    import rpgmv_id
-    from rpgmv_id.cli import build_ascii_banner
+    import lokarpg
+    from lokarpg.cli import build_ascii_banner
 
     banner = build_ascii_banner()
     lines = banner.splitlines()
     assert len(lines) >= 5
     assert all(len(line) <= 72 for line in lines)
     assert all(ch == "\n" or (0x20 <= ord(ch) <= 0x7E) for ch in banner)
-    assert f"v{rpgmv_id.__version__}" in banner
+    assert f"v{lokarpg.__version__}" in banner
 
     game_root = _copy_fixture_game(tmp_path / "game")
 

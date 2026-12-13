@@ -8,19 +8,19 @@ from urllib.parse import parse_qs
 import httpx
 import pytest
 
-from rpgmv_id.cache import TranslationCache, build_cache_key, hash_source_text
-from rpgmv_id.models import (
+from lokarpg.core.cache import TranslationCache, build_cache_key, hash_source_text
+from lokarpg.core.models import (
     BatchTranslationResult,
     CacheEntry,
     TranslationItem,
 )
-from rpgmv_id.translators.base import (
+from lokarpg.l10n.en_id.postedit import PostEditor
+from lokarpg.translators.base import (
     AsyncRateLimiter,
     CircuitBreaker,
     CircuitBreakerOpenError,
 )
-from rpgmv_id.translators.free_google import FreeGoogleTranslator
-from rpgmv_id.translators.postedit_id import PostEditor
+from lokarpg.translators.free_google import FreeGoogleTranslator
 
 
 def _instant_clock_and_sleep() -> tuple[list[float], object, object]:
@@ -447,7 +447,7 @@ def test_free_google_integrates_with_translation_cache_and_human_edit(tmp_path: 
 
 
 def test_short_phrases_json_has_no_unreachable_trailing_ellipsis() -> None:
-    from rpgmv_id.translators.free_google import DEFAULT_SHORT_PHRASES_PATH
+    from lokarpg.translators.free_google import DEFAULT_SHORT_PHRASES_PATH
 
     data = json.loads(DEFAULT_SHORT_PHRASES_PATH.read_text(encoding="utf-8"))
     assert not any(key.endswith("...") for key in data["shared"])
@@ -1225,7 +1225,7 @@ def test_free_mode_cache_invalidates_when_postedit_or_short_phrases_change(
     tmp_path: Path,
 ) -> None:
     """Changing postedit rules or short phrases must bust stale Mode Gratis SQLite cache keys."""
-    from rpgmv_id.cache import compute_free_rules_fingerprint
+    from lokarpg.core.cache import compute_free_rules_fingerprint
 
     fp1 = compute_free_rules_fingerprint()
     assert len(fp1) == 64
@@ -1329,11 +1329,11 @@ def test_postedit_replaces_forbidden_tech_words_decades_and_busts_cache(
     tmp_path: Path,
 ) -> None:
     """v0.2 forbidden words/decades replace deterministically and bust Free SQLite cache."""
-    from rpgmv_id.cache import compute_free_rules_fingerprint
-    from rpgmv_id.translators.postedit_id import DEFAULT_FORBIDDEN_WORDS_PATH
+    from lokarpg.core.cache import compute_free_rules_fingerprint
+    from lokarpg.l10n.en_id.postedit import DEFAULT_FORBIDDEN_WORDS_PATH
 
     assert DEFAULT_FORBIDDEN_WORDS_PATH.is_file()
-    assert "rpgmv_id" in DEFAULT_FORBIDDEN_WORDS_PATH.parts
+    assert "lokarpg" in DEFAULT_FORBIDDEN_WORDS_PATH.parts
 
     editor = PostEditor()
     raw = (
@@ -1534,8 +1534,8 @@ def test_postedit_deep_indonesian_naturalization_from_rulebooks() -> None:
 def test_ws7_free_mode_calques_color_preposition_and_fingerprint_invalidation(
     tmp_path: Path,
 ) -> None:
-    from rpgmv_id.cache import compute_free_rules_fingerprint
-    from rpgmv_id.shield import shield_text, unshield_text
+    from lokarpg.core.cache import compute_free_rules_fingerprint
+    from lokarpg.core.shield import shield_text, unshield_text
 
     editor = PostEditor()
 
@@ -1591,7 +1591,7 @@ def test_ws7_free_mode_calques_color_preposition_and_fingerprint_invalidation(
         assert final == f"Hadiah {prep} \\C[3]Alden\\C[0]!"
 
     # 7. Fingerprint changes when postedit_rules_id.yaml changes (auto cache invalidation).
-    from rpgmv_id.translators.postedit_id import DEFAULT_POSTEDIT_RULES_PATH
+    from lokarpg.l10n.en_id.postedit import DEFAULT_POSTEDIT_RULES_PATH
 
     baseline_fp = compute_free_rules_fingerprint()
     modified_rules = tmp_path / "postedit_rules_id.yaml"

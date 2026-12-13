@@ -11,15 +11,12 @@ from typing import Any, Literal
 
 import yaml
 
-from rpgmv_id.models import EscapeToken, UnitBucket
-from rpgmv_id.shield import STAT_ACRONYMS, split_text_with_terms, tokenize_mv_escapes
+from lokarpg._paths import EN_ID_DATA_DIR
+from lokarpg.core.models import EscapeToken, UnitBucket
+from lokarpg.core.shield import STAT_ACRONYMS, split_text_with_terms, tokenize_mv_escapes
 
-DEFAULT_POSTEDIT_RULES_PATH = (
-    Path(__file__).resolve().parents[1] / "data" / "postedit_rules_id.yaml"
-)
-DEFAULT_FORBIDDEN_WORDS_PATH = (
-    Path(__file__).resolve().parents[1] / "data" / "forbidden_words_id.yaml"
-)
+DEFAULT_POSTEDIT_RULES_PATH = EN_ID_DATA_DIR / "postedit_rules_id.yaml"
+DEFAULT_FORBIDDEN_WORDS_PATH = EN_ID_DATA_DIR / "forbidden_words_id.yaml"
 _DECADE_FIX_RE = re.compile(r"(?:tahun[ \t]+)?\b(\d{2})-an\b", re.IGNORECASE)
 
 RegisterKind = Literal["santai", "netral", "formal"]

@@ -8,14 +8,8 @@ from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from rpgmv_id.inspector import (
-    has_image_menu_plugin,
-    is_asset_bound_command,
-    read_mv_json,
-    write_mv_json,
-)
-from rpgmv_id.logic_scanner import scan_project_logic
-from rpgmv_id.models import (
+from lokarpg._paths import EN_ID_DATA_DIR
+from lokarpg.core.models import (
     ChoiceGroup,
     ChoiceItem,
     CommandLocation,
@@ -30,8 +24,15 @@ from rpgmv_id.models import (
     TextSegment,
     TextUnit,
 )
+from lokarpg.engines.rm_json.inspector import (
+    has_image_menu_plugin,
+    is_asset_bound_command,
+    read_mv_json,
+    write_mv_json,
+)
+from lokarpg.engines.rm_json.logic_scanner import scan_project_logic
 
-DEFAULT_SYSTEM_DICT_PATH = Path(__file__).resolve().parent / "data" / "system_messages_id.json"
+DEFAULT_SYSTEM_DICT_PATH = EN_ID_DATA_DIR / "system_messages_id.json"
 
 _MAP_FILE_RE = re.compile(r"^Map\d{3}\.json$")
 _SPEAKER_TAG_RE = re.compile(r"\\n[cr]?<([^>]+)>", re.IGNORECASE)

@@ -1,7 +1,7 @@
 # AGENTS.md — Panduan Agen AI untuk LokaRPG
 
 ## Ringkasan Proyek
-LokaRPG (`src/rpgmv_id/`) adalah alat lokalisasi game RPG Maker MV (EN -> ID) berbasis Python >=3.11 dengan CLI (`argparse`) dan Web UI lokal (`FastAPI` + vanilla JS/HTML/CSS di `127.0.0.1:18470`).
+LokaRPG (`src/lokarpg/`) adalah alat lokalisasi game RPG Maker MV (EN -> ID) berbasis Python >=3.11 dengan CLI (`argparse`) dan Web UI lokal (`FastAPI` + vanilla JS/HTML/CSS di `127.0.0.1:18470`).
 
 ## Aturan Teknis Wajib
 1. **Jangan merusak logika game:** Semua perubahan di `shield.py`, `validator.py`, `logic_scanner.py`, dan `postedit_id.py` harus menjaga keutuhan escape code RPG Maker MV, namebox, pilihan dialog, dan `MapInfos`.
@@ -15,4 +15,4 @@ Jalankan seluruh perintah ini dan pastikan semuanya lulus tanpa error:
 - `pytest -v`
 - `ruff check .`
 - `ruff format --check .`
-- `node --check src/rpgmv_id/web/static/app.js`
+- `node --check src/lokarpg/web/static/app.js`

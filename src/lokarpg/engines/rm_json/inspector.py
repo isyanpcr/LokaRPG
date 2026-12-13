@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 from urllib.parse import unquote
 
-from rpgmv_id.models import (
+from lokarpg.core.models import (
     DatabaseTerms,
     EncryptedOrCorruptDataError,
     FontInfo,
@@ -18,7 +18,7 @@ from rpgmv_id.models import (
     PluginFlags,
     ProjectProfile,
 )
-from rpgmv_id.shield import is_common_english_term
+from lokarpg.core.shield import is_common_english_term
 
 ENIGMA_EXE_THRESHOLD_BYTES = 50 * 1024 * 1024
 

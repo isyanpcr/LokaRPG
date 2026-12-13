@@ -6,14 +6,14 @@ from pathlib import Path
 
 import pytest
 
-from rpgmv_id.cache import (
+from lokarpg.core.cache import (
     TranslationCache,
     assert_no_secrets,
     build_cache_key,
     hash_canonical_json,
     hash_source_text,
 )
-from rpgmv_id.models import (
+from lokarpg.core.models import (
     CacheEntry,
     CacheSecurityError,
     JobRecord,

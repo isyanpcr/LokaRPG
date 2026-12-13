@@ -4,8 +4,7 @@ import copy
 import json
 from pathlib import Path
 
-from rpgmv_id.inspector import inspect_project, read_mv_json, write_mv_json
-from rpgmv_id.layout import (
+from lokarpg.core.layout import (
     TextWidthMeasurer,
     apply_layout,
     has_dynamic_face_code,
@@ -15,10 +14,11 @@ from rpgmv_id.layout import (
     resolve_layout_config,
     wrap_text_to_lines,
 )
-from rpgmv_id.models import FontInfo, PluginFlags
-from rpgmv_id.parser import extract_project, inject_project
-from rpgmv_id.shield import tokenize_mv_escapes
-from rpgmv_id.validator import verify_structure_invariant
+from lokarpg.core.models import FontInfo, PluginFlags
+from lokarpg.core.shield import tokenize_mv_escapes
+from lokarpg.core.validator import verify_structure_invariant
+from lokarpg.engines.rm_json.inspector import inspect_project, read_mv_json, write_mv_json
+from lokarpg.engines.rm_json.parser import extract_project, inject_project
 
 FIXTURE_ROOT = Path(__file__).resolve().parent / "fixtures" / "sample_mv_game"
 
@@ -592,7 +592,7 @@ def test_font_fallback_line_overflow_guards_and_nested_pixel_pos_disable(tmp_pat
 
 
 def test_conservative_safety_margin_for_custom_and_fallback_fonts(tmp_path: Path) -> None:
-    from rpgmv_id.models import LayoutConfig
+    from lokarpg.core.models import LayoutConfig
 
     assert LayoutConfig().safety_margin == 0.85
 

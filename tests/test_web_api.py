@@ -13,18 +13,18 @@ import httpx
 import openpyxl
 import pytest
 
-from rpgmv_id.cli import main as cli_main
-from rpgmv_id.inspector import inspect_project, read_mv_json
-from rpgmv_id.validator import verify_structure_invariant
-from rpgmv_id.web.job_manager import JobManager
-from rpgmv_id.web.security import (
+from lokarpg.cli import main as cli_main
+from lokarpg.core.validator import verify_structure_invariant
+from lokarpg.engines.rm_json.inspector import inspect_project, read_mv_json
+from lokarpg.web.job_manager import JobManager
+from lokarpg.web.security import (
     CredentialStore,
     SecretRedactingFilter,
     UnsafeArchiveError,
     find_available_port,
     safe_extract_zip,
 )
-from rpgmv_id.web.server import create_app
+from lokarpg.web.server import create_app
 
 FIXTURE_ROOT = Path(__file__).resolve().parent / "fixtures" / "sample_mv_game"
 
@@ -308,7 +308,7 @@ def test_credential_store_precedence_headless_fallback_and_log_redaction(tmp_pat
 def test_favicon_route_returns_204() -> None:
     from fastapi.testclient import TestClient
 
-    from rpgmv_id.web.server import create_app
+    from lokarpg.web.server import create_app
 
     app = create_app(port=18470, session_token="tok-favicon-test")
     with TestClient(app, base_url="http://127.0.0.1:18470") as client:
@@ -675,7 +675,7 @@ async def test_web_ai_mode_validation_edges_and_sse_token_guards(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from rpgmv_id.translators.ai_client import DEFAULT_RATE_LIMITS_BY_PROVIDER
+    from lokarpg.translators.ai_client import DEFAULT_RATE_LIMITS_BY_PROVIDER
 
     monkeypatch.setitem(DEFAULT_RATE_LIMITS_BY_PROVIDER, "gemini", (60000, None))
     game_root = _copy_fixture_game(tmp_path / "game")
@@ -793,9 +793,9 @@ async def test_web_free_job_waits_cooldown_and_retries_after_rate_limit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify multi-chunk Free jobs wait out breaker cooldown and retry instead of aborting."""
-    import rpgmv_id.translators.free_google as free_google_mod
-    from rpgmv_id.translators.base import AsyncRateLimiter as RealLimiter
-    from rpgmv_id.translators.base import CircuitBreaker as RealBreaker
+    import lokarpg.translators.free_google as free_google_mod
+    from lokarpg.translators.base import AsyncRateLimiter as RealLimiter
+    from lokarpg.translators.base import CircuitBreaker as RealBreaker
 
     game_root = _copy_fixture_game(tmp_path / "multi_chunk_game")
     map2_commands = [
@@ -900,7 +900,7 @@ def test_windows_dpi_awareness_helper_priority_and_fallbacks(
     import sys
     from types import SimpleNamespace
 
-    from rpgmv_id.web.server import _enable_windows_dpi_awareness
+    from lokarpg.web.server import _enable_windows_dpi_awareness
 
     # Non-Windows host must exit cleanly without touching ctypes.windll.
     monkeypatch.setattr(sys, "platform", "linux")
@@ -961,8 +961,8 @@ def test_windows_dpi_awareness_helper_priority_and_fallbacks(
 async def test_path_injection_guards_and_workflow_permissions(tmp_path: Path) -> None:
     import yaml
 
-    from rpgmv_id.models import NotMVProjectError
-    from rpgmv_id.web.security import validate_local_mv_project_path
+    from lokarpg.core.models import NotMVProjectError
+    from lokarpg.web.security import validate_local_mv_project_path
 
     # 1. Helper accepts unpacked MV folders with spaces (both parent and www/) cleanly.
     spaced_parent = _copy_fixture_game(tmp_path / "Tes game")

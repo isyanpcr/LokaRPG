@@ -4,8 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from rpgmv_id.layout import TextWidthMeasurer, paginate_dialogue_lines, wrap_text_to_lines
-from rpgmv_id.models import DatabaseTerms, FontInfo, PluginFlags, ProjectProfile
+from lokarpg.core.layout import TextWidthMeasurer, paginate_dialogue_lines, wrap_text_to_lines
+from lokarpg.core.models import DatabaseTerms, FontInfo, PluginFlags, ProjectProfile
 
 
 @pytest.fixture

@@ -1,6 +1,7 @@
 """Translator backends, rate limiters, circuit breakers, AI clients, and post-editing."""
 
-from rpgmv_id.translators.ai_client import (
+from lokarpg.l10n.en_id.postedit import PostEditor, postedit_indonesian
+from lokarpg.translators.ai_client import (
     AIChatResult,
     AIClient,
     AIProviderConfig,
@@ -9,21 +10,20 @@ from rpgmv_id.translators.ai_client import (
     detect_textual_refusal,
     estimate_translation_cost,
 )
-from rpgmv_id.translators.ai_translator import (
+from lokarpg.translators.ai_translator import (
     AITranslator,
     filter_batch_glossary,
     translation_items_from_parsed,
 )
-from rpgmv_id.translators.base import (
+from lokarpg.translators.base import (
     AsyncRateLimiter,
     CircuitBreaker,
     CircuitBreakerOpenError,
     TranslationBackendError,
     TranslatorBackend,
 )
-from rpgmv_id.translators.free_google import FreeGoogleTranslator, ShortPhraseDict
-from rpgmv_id.translators.postedit_id import PostEditor, postedit_indonesian
-from rpgmv_id.translators.profiler import (
+from lokarpg.translators.free_google import FreeGoogleTranslator, ShortPhraseDict
+from lokarpg.translators.profiler import (
     AIProfilerError,
     GameStyleProfiler,
     build_profiler_sample,

@@ -1,24 +1,25 @@
-"""RPG Maker MV EN -> ID Auto-Translator."""
+"""Deprecated compatibility shim for ``lokarpg``."""
 
-import tomllib
-from importlib.metadata import PackageNotFoundError, version
-from pathlib import Path
+from __future__ import annotations
+
+import warnings
+from typing import Any
+
+import lokarpg
+from lokarpg import __version__
+
+warnings.warn("`rpgmv_id` is deprecated; use `lokarpg` instead", DeprecationWarning, stacklevel=2)
+
+__all__ = ["__version__"]
 
 
-def _resolve_version() -> str:
-    pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
-    if pyproject.is_file():
-        try:
-            data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
-            ver = data.get("project", {}).get("version")
-            if isinstance(ver, str) and ver.strip():
-                return ver.strip()
-        except (OSError, ValueError):
-            pass
+def __getattr__(name: str) -> Any:
+    warnings.warn(
+        "`rpgmv_id` is deprecated; use `lokarpg` instead",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     try:
-        return version("lokarpg")
-    except PackageNotFoundError:
-        return "0.0.0"
-
-
-__version__ = _resolve_version()
+        return getattr(lokarpg, name)
+    except AttributeError as exc:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from exc

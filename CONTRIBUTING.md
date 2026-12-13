@@ -41,7 +41,7 @@ pytest -v
 ruff check src tests scripts/spike_roundtrip.py benchmarks/
 ruff check --select E501 src tests scripts/spike_roundtrip.py benchmarks/
 ruff format --check .
-node --check src/rpgmv_id/web/static/app.js
+node --check src/lokarpg/web/static/app.js
 ```
 
 ## 4. Commit & PR Title Convention (Conventional Commits)
