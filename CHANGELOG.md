@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.2.3](https://github.com/isyanpcr/LokaRPG/compare/v0.2.2...v0.2.3) (2026-12-13)
+
+
+### Bug Fixes
+
+* guard asset-bound commands, improve free/AI quality, support 3-level layout scan, and add CLI --version ([462c348](https://github.com/isyanpcr/LokaRPG/commit/462c34812fca54f7334e0d458aa8f7aba0ac0754))
+
+
+### Documentation
+
+* add CONTRIBUTING.md, GitHub issue forms, and PR template ([205d3bc](https://github.com/isyanpcr/LokaRPG/commit/205d3bc2e086a58fc17fae5adc8e5eebe4c04997))
+
 ## [0.2.2](https://github.com/isyanpcr/LokaRPG/compare/v0.2.1...v0.2.2) (2026-12-12)
 
 
