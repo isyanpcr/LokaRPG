@@ -1583,7 +1583,7 @@ class AITranslator:
                 continue
 
             unshielded = unshield_text(decoded, payload, restore_norm=False)
-            # Only clean punctuation spacing; keep EYD V hyphenated clitics (HP-ku/HP-mu/mouse-mu) intact.
+            # Only clean punctuation spacing; keep EYD V clitics (HP-ku/HP-mu/mouse-mu) intact.
             cleaned_body = _cleanup_punctuation(unshielded)
             candidate = restore_normalization(cleaned_body, prep.state)
             validation = validate_translation(

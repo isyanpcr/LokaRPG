@@ -1853,7 +1853,9 @@ def run_v030_benchmark(
                         "url": "",
                         "commit": "text-only",
                         "status": "ok",
-                        "error": "Direct unshielded LLM baseline (no Shield, Glossary, Layout, or QA)",
+                        "error": (
+                            "Direct unshielded LLM baseline (no Shield, Glossary, Layout, or QA)"
+                        ),
                         "elapsed_sec": round(elapsed, 2),
                         "ai_requests": run_stats["ai_requests"],
                         "run_stats": run_stats,
