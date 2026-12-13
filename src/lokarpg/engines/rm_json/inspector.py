@@ -23,6 +23,8 @@ from lokarpg.engines.base import EngineType, get_engine_spec
 
 ENIGMA_EXE_THRESHOLD_BYTES = 50 * 1024 * 1024
 MAX_JSON_FILE_BYTES = 50 * 1024 * 1024
+MAX_JSON_NESTING_DEPTH = 128
+_JSON_STRUCT_RE = re.compile(r'["\[\]{}]')
 _MZ_ADVANCED_KEYS: frozenset[str] = frozenset({"uiAreaWidth", "mainFontFilename", "screenWidth"})
 _MZ_EXCLUSIVE_SYSTEM_KEYS: frozenset[str] = frozenset(
     {"battleSystem", "optAutosave", "itemCategories", "titleCommandWindow"}
@@ -96,6 +98,47 @@ def _reject_non_standard_json_constant(value: str) -> NoReturn:
     raise ValueError(f"Non-standard JSON constant {value!r} is not allowed")
 
 
+def _check_json_nesting_depth(
+    text: str,
+    max_depth: int = MAX_JSON_NESTING_DEPTH,
+    *,
+    path: Path | str = "<json>",
+) -> None:
+    """Reject deeply nested JSON structures iteratively before calling `json.loads`."""
+    if text.count("[") + text.count("{") <= max_depth:
+        return
+
+    depth = 0
+    in_string = False
+    str_start = 0
+    for match in _JSON_STRUCT_RE.finditer(text):
+        ch = match.group(0)
+        idx = match.start()
+        if in_string:
+            if ch == '"':
+                backslashes = 0
+                scan = idx - 1
+                while scan >= str_start and text[scan] == "\\":
+                    backslashes += 1
+                    scan -= 1
+                if backslashes % 2 == 0:
+                    in_string = False
+            continue
+
+        if ch == '"':
+            in_string = True
+            str_start = idx + 1
+        elif ch in ("[", "{"):
+            depth += 1
+            if depth > max_depth:
+                raise EncryptedOrCorruptDataError(
+                    "json_too_deep",
+                    f"JSON nesting exceeds {max_depth} levels in {path}",
+                )
+        elif depth > 0:
+            depth -= 1
+
+
 def read_mv_json(path: Path) -> Any:
     """Read an MV/MZ JSON file with utf-8-sig decoding, size cap, and strict error mapping."""
     if not path.is_file():
@@ -118,6 +161,8 @@ def read_mv_json(path: Path) -> Any:
             "non_utf8_json",
             f"JSON file is encrypted or not valid UTF-8: {path}",
         ) from exc
+
+    _check_json_nesting_depth(text, path=path)
 
     try:
         return json.loads(text, parse_constant=_reject_non_standard_json_constant)

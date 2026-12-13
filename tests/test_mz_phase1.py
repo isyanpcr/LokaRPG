@@ -28,6 +28,7 @@ from lokarpg.core.validator import verify_structure_invariant
 from lokarpg.engines.base import ENGINE_SPECS, get_engine_spec
 from lokarpg.engines.rm_json import inspector as inspector_mod
 from lokarpg.engines.rm_json.inspector import (
+    MAX_JSON_NESTING_DEPTH,
     inspect_project,
     parse_plugins_js,
     read_mv_json,
@@ -272,11 +273,18 @@ def test_mz_357_read_only_protection_and_recursion_guards(tmp_path: Path) -> Non
     finally:
         inspector_mod.MAX_JSON_FILE_BYTES = old_limit
 
+    deep_depth = MAX_JSON_NESTING_DEPTH + 12
     deep_file = tmp_path / "too_deep.json"
-    deep_file.write_text("[" * 6000 + "1" + "]" * 6000, encoding="utf-8")
+    deep_file.write_text("[" * deep_depth + "1" + "]" * deep_depth, encoding="utf-8")
     with pytest.raises(EncryptedOrCorruptDataError) as deep_exc:
         read_mv_json(deep_file)
     assert deep_exc.value.code == "json_too_deep"
+
+    # Brackets inside JSON strings (and escaped quotes/backslashes) must not trip depth guard.
+    quoted_text = "[" * 200 + ' \\" \\\\ ' + "]" * 200
+    quoted_file = tmp_path / "quoted_brackets.json"
+    write_mv_json(quoted_file, {"text": quoted_text})
+    assert read_mv_json(quoted_file) == {"text": quoted_text}
 
     nan_plugins_root = tmp_path / "nan_plug"
     (nan_plugins_root / "js").mkdir(parents=True)
