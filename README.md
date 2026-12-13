@@ -25,8 +25,8 @@ Penerjemah otomatis game RPG Maker ke Bahasa Indonesia yang natural, aman dari *
 - **Aman untuk event dan save game**, melindungi skrip, variabel, nama karakter, pilihan bercabang, serta struktur data game agar tidak rusak atau *crash*.
 - **Teks rapi dan anti-terpotong**, mengukur lebar font layar game secara nyata dan membagi dialog panjang otomatis menjadi maksimal 4 baris per kotak.
 - **Bahasa Indonesia yang mengalir**, mengubah terjemahan kaku seperti *Anda*, *gawai*, atau *studi saya* menjadi dialog natural lengkap dengan audit QA otomatis.
-- **Gratis `$0` atau Mode AI**, langsung berjalan tanpa API key lewat Mode Gratis, atau hubungkan Gemini, DeepSeek, Groq, OpenRouter, maupun `Ollama` lokal.
-- **Tinggal klik lewat Web UI lokal**, berjalan offline di browser komputer sendiri, dengan ekspor `patch-id.zip`, suntingan manual `review.xlsx`, dan `patch-delta.json` yang aman dibagikan ke komunitas.
+- **Gratis `$0` atau Mode AI**, langsung berjalan tanpa API key lewat Mode Gratis (butuh internet), atau hubungkan Gemini, DeepSeek, Groq, OpenRouter, maupun **Ollama** lokal untuk terjemahan 100% offline setelah model diunduh.
+- **Tinggal klik lewat Web UI lokal**, berjalan di browser komputer sendiri tanpa mengunggah file game ke server luar, dengan ekspor `patch-id.zip`, suntingan manual `review.xlsx`, dan `patch-delta.json` yang aman dibagikan ke komunitas.
 
 ## Contoh Dialog Sebelum & Sesudah (`EN → ID`)
 
@@ -38,6 +38,8 @@ Penerjemah otomatis game RPG Maker ke Bahasa Indonesia yang natural, aman dari *
 | `\C[4]Guard Captain:\C[0] Only \N[1] may pass this gate. Present \V[3] seals to unlock the eastern bridge.` | `\C[4]Kapten Pengawal:\C[0] Hanya \N[1] yang boleh melewati gerbang ini. Tunjukkan \V[3] segel untuk membuka jembatan timur.` |
 
 ## Cara Pakai
+
+> **Info Koneksi:** Instalasi dependensi awal (`pip install`, `uvx`, atau `run.bat`) serta penerjemahan **Mode Gratis** dan AI cloud membutuhkan koneksi internet aktif. Untuk terjemahan **100% offline** setelah mengunduh model, gunakan [Mode Offline (Ollama)](#mode-offline-ollama).
 
 ### Opsi 1: Instal Cepat lewat PyPI (Direkomendasikan)
 
@@ -96,28 +98,48 @@ lokarpg apply-delta "<game_v1_1>" out/patch-delta.json --out out/patch-v1_1.zip
 
 </details>
 
+### Mode Offline (Ollama)
+
+Untuk menerjemahkan **100% offline** tanpa API key dan tanpa koneksi internet saat proses terjemahan:
+
+1. **Pasang Ollama** dari https://ollama.com/download dan pastikan aplikasi Ollama sedang berjalan.
+2. **Unduh model sekali saat online** lewat terminal:
+   ```bash
+   ollama pull gemma4:12b
+   # atau model lebih ringan:
+   ollama pull qwen3:8b
+   ```
+3. **Pilih Ollama di LokaRPG:** pada Web UI buka **Mode AI**, atur provider ke **Ollama (Lokal Offline)**, lalu pilih model yang sudah diunduh (atau lewat CLI: `lokarpg translate "<game_dir>" --mode ai --provider ollama --model gemma4:12b`).
+
+- **Estimasi ruang penyimpanan:** sekitar `~1 GB` untuk instalasi standar LokaRPG, atau `~10-15 GB` jika menyertakan Ollama dan satu model lokal.
+
 ## Benchmark Nyata
 
-Uji *head-to-head* langsung pada lingkungan terisolasi (Python `3.13`) terhadap [`benchmarks/mv_bench_game/`](benchmarks/mv_bench_game/) (`80` baris dialog, menu, pilihan bercabang, dan jebakan skrip):
+Uji *head-to-head* langsung pada lingkungan terisolasi terhadap [`benchmarks/mv_bench_game/`](benchmarks/mv_bench_game/) (`80` baris dialog, menu, pilihan bercabang, dan jebakan skrip; model AI `gemini-3.5-flash-lite`):
 
 | Tool / Pipeline | Coverage | Logic & `MapInfos` | Escape & Namebox | Layout 4-Line | Forbidden Free | `chrF` | Status (`live`) |
 |---|---:|---:|---:|---:|---:|---:|---|
-| [**`LokaRPG` `v0.2.1` (Mode Gratis)**](https://github.com/isyanpcr/LokaRPG) | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **76.25** | Lolos *headless* (`3.61s`) |
+| [**`LokaRPG` `v0.3.0` (Mode Hybrid)**](https://github.com/isyanpcr/LokaRPG) | **100.0%** | **100.0%** | **100.0%** | **100.0%** | 96.2% | **80.17** | `gemini-3.5-flash-lite` (`26.83s`, `6` req AI) |
+| [**`LokaRPG` `v0.3.0` (Mode AI Penuh)**](https://github.com/isyanpcr/LokaRPG) | **100.0%** | **100.0%** | **100.0%** | **100.0%** | 97.5% | 79.39 | `gemini-3.5-flash-lite` (`21.46s`, `5` req AI) |
+| [**`LokaRPG` `v0.3.0` (Mode Gratis)**](https://github.com/isyanpcr/LokaRPG) | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **100.0%** | 76.50 | Lolos *headless* (`4.69s`, `0` req AI) |
+| Raw Gemini (tanpa LokaRPG) | 100.0% | N/A (`text-only`) | 100.0% | 27.5% | 95.0% | 76.98 | `gemini-3.5-flash-lite` (`8.13s`, `2` req AI) |
 | [huchukato/RPGM-Translator-Tool](https://github.com/huchukato/RPGM-Translator-Tool) | 100.0% | 98.6% | 92.5% | 30.0% | 96.2% | 72.24 | Venv terisolasi (`bing_turbo`, `53.30s`) |
 | [Lord0fTurk/RPGMLocalizer](https://github.com/Lord0fTurk/RPGMLocalizer) | 100.0% | 97.2% | 100.0% | 30.0% | 97.5% | 71.61 | Venv `PyQt6` *offscreen* (`136.69s`) |
 | Raw Google Translate (`clients5`) | 100.0% | N/A (`text-only`) | 100.0% | 30.0% | 97.5% | 68.47 | Baseline *string-only* (`1.99s`) |
 | [davide97l/rpgmaker-mv-translator](https://github.com/davide97l/rpgmaker-mv-translator) | 62.5% | 100.0% | 83.8% | 47.5% | 100.0% | 14.31 | Venv + `legacy-cgi` (`50.26s`) |
 
-Pada evaluasi **Blind LLM-as-a-Judge** (Gemini Web, 30 item diacak tanpa label), **`LokaRPG` `v0.2.1`** meraih skor **8.68/10** (**9 Menang / 18 Seri / 3 Kalah** melawan Raw Google Translate `8.28/10`).
+Pada evaluasi **Blind LLM-as-a-Judge 2 Juri** (Gemini Web & Claude, 30 item teracak x 2 juri = 60 penilaian, `seed=42`), **`LokaRPG` `v0.3.0` (Mode Hybrid)** meraih skor rata-rata tertinggi **9.22/10** (`22/60` menang) dan `chrF` tertinggi **80.17** sekaligus menjaga **100%** keamanan *Logic*, *Escape*, dan *Layout 4-Line*, sementara `Raw Gemini (tanpa LokaRPG)` hanya meraih `9.14/10` (`14/60` menang) dengan keamanan *Layout 4-Line* hanya **27.5%** (`N/A` *Logic*).
 
 <details>
-<summary>Rincian hasil Blind LLM-as-a-Judge & tautan laporan lengkap</summary>
+<summary>Rincian hasil Blind LLM-as-a-Judge 2 Juri & tautan laporan lengkap</summary>
 
-| System | Items Scored | Naturalness (`/10`) | Accuracy (`/10`) | RPG Tone (`/10`) | Overall (`/10`) | Wins / Ties / Losses |
+| System | Gemini Web (`/10`) | Menang (Gemini) | Claude (`/10`) | Menang (Claude) | Rata-rata (`/10`) | Total Menang (`60`) |
 |---|---:|---:|---:|---:|---:|---:|
-| **LokaRPG v0.2.1 (Mode Gratis)** | 30 | **7.93** | **9.03** | **9.07** | **8.68** | **9 / 18 / 3** |
-| Raw Google Translate (`clients5`) | 30 | 7.47 | 8.90 | 8.47 | 8.28 | 3 / 18 / 9 |
-| `huchukato/RPGM-Translator-Tool` | 5 | 1.00 | 1.00 | 1.00 | 1.00 | 0 / 0 / 5 |
+| **`LokaRPG v0.3.0 (Mode Hybrid)`** | **9.28** | **9W** | **9.16** | **13W** | **9.22/10** | **22/60** |
+| `Raw Gemini (tanpa LokaRPG)` | 9.26 | 8W | 9.02 | 6W | 9.14/10 | 14/60 |
+| `LokaRPG v0.3.0 (Mode AI Penuh)` | 9.16 | 7W | 8.72 | 7W | 8.94/10 | 14/60 |
+| `LokaRPG v0.3.0 (Mode Gratis)` | 8.96 | 6W | 8.79 | 4W | 8.88/10 | 10/60 |
+| `Raw Google Translate (clients5)` | 8.62 | 0W | 8.43 | 0W | 8.53/10 | 0/60 |
 
 Lihat metodologi uji, contoh keluaran `www/data/`, **Feature Comparison Matrix**, dan arsip skor di [`benchmarks/REPORT.md`](benchmarks/REPORT.md).
 
@@ -125,8 +147,9 @@ Lihat metodologi uji, contoh keluaran `www/data/`, **Feature Comparison Matrix**
 
 ## Roadmap Menuju v1.0
 
-- [x] **`v0.2` (Saat ini):** RPG Maker MV &amp; MZ (Fase 1) (`EN → ID`), Mode Gratis &amp; AI, Web UI lokal, Layout Engine 4 baris, QA Bahasa Indonesia, dan benchmark 5 alat.
-- [ ] **`v0.3-v0.5`:** Dukungan bahasa sumber **Jepang (`JP → ID`)** dan **Mandarin (`ZH → ID`)**, serta dukungan lanjutan **RPG Maker MZ**.
+- [x] **`v0.2`:** RPG Maker MV &amp; MZ (Fase 1) (`EN → ID`), Mode Gratis &amp; AI, Web UI lokal, Layout Engine 4 baris, QA Bahasa Indonesia, dan benchmark 5 alat.
+- [x] **`v0.3` (Saat ini):** Mode Hybrid, multi-provider AI (termasuk Ollama Offline), Pause/Resume &amp; lintas-mode, serta panel Live Telemetry Web UI.
+- [ ] **`v0.4-v0.5`:** Dukungan bahasa sumber **Jepang (`JP → ID`)** dan **Mandarin (`ZH → ID`)**, serta dukungan lanjutan **RPG Maker MZ**.
 - [ ] **`v1.0`:** Lokalisasi otomatis lintas **keluarga RPG Maker** (MV, MZ, VX Ace, XP, dan varian lainnya) untuk bahasa **Inggris, Jepang, dan Mandarin → Indonesia**.
 
 ## Developer

@@ -587,3 +587,62 @@ def test_secret_guardrail_blocks_credentials_and_allows_safe_config_and_prose(
     with TranslationCache(":memory:") as mem_cache:
         mem_cache.upsert_translations([_sample_entry()])
         assert mem_cache.get_translation(_sample_entry().cache_key) is not None
+
+
+def test_update_job_config_persists_canonical_json_and_blocks_secrets(tmp_path: Path) -> None:
+    import json
+
+    db_path = tmp_path / "update_cfg.db"
+    with TranslationCache(db_path) as cache:
+        cache.create_job(
+            job_id="job-cfg-1",
+            project_root=tmp_path / "game",
+            mode="ai_cerdas",
+            provider="gemini",
+            model_id="gemini-3.5-flash-lite",
+            config={"temperature": 0.2, "register": "profile"},
+            total_units=10,
+        )
+        before = cache.get_job("job-cfg-1")
+        assert before is not None
+
+        with pytest.raises(CacheSecurityError):
+            cache.update_job_config(
+                "job-cfg-1",
+                mode="ai_cerdas",
+                provider="deepseek",
+                model_id="deepseek-flash",
+                config={"api_key": "sk-secret-value-1234567890"},
+            )
+        with pytest.raises(CacheSecurityError):
+            cache.update_job_config(
+                "job-cfg-1",
+                mode="ai_cerdas",
+                provider="deepseek",
+                model_id="deepseek-flash",
+                config={"auth_token": "secret-tok"},
+            )
+
+        unchanged = cache.get_job("job-cfg-1")
+        assert unchanged is not None
+        assert unchanged.provider == "gemini"
+        assert unchanged.model_id == "gemini-3.5-flash-lite"
+
+        cache.update_job_config(
+            "job-cfg-1",
+            mode="hybrid",
+            provider="deepseek",
+            model_id="deepseek-flash",
+            config={"mode": "hybrid", "free_register": "santai", "max_tokens": 2048},
+        )
+        updated = cache.get_job("job-cfg-1")
+        assert updated is not None
+        assert updated.mode == "hybrid"
+        assert updated.provider == "deepseek"
+        assert updated.model_id == "deepseek-flash"
+        assert updated.config_json == json.dumps(
+            {"free_register": "santai", "max_tokens": 2048, "mode": "hybrid"},
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )

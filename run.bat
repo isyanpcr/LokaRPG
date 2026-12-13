@@ -7,7 +7,7 @@ echo ^| ^|    ___ ^| ^| ____ _^|  _ \^|  _ \ / ___^|
 echo ^| ^|   / _ \^| ^|/ / _` ^| ^|_) ^| ^|_) ^| ^|  _
 echo ^| ^|__^| (_) ^|   ^< (_^| ^|  _ ^<^|  __/^| ^|_^| ^|
 echo ^|_____\___/^|_^|\_\__,_^|_^| \_\_^|    \____^|
-echo   LokaRPG - RPG Maker MV (EN -^> ID) Localizer
+echo   LokaRPG - RPG Maker MV ^& MZ (EN -^> ID) Localizer
 echo.
 
 set "PY_CMD="
@@ -38,10 +38,10 @@ if not exist ".venv\Scripts\python.exe" (
 
 ".venv\Scripts\python.exe" -c "import lokarpg, fastapi, uvicorn, multipart, keyring, lingua, openpyxl, PIL, httpx, pydantic, yaml" >nul 2>&1
 if errorlevel 1 (
-    echo Menginstal dependensi LokaRPG ...
+    echo Menginstal dependensi LokaRPG pertama kali ^(membutuhkan koneksi internet^) ...
     ".venv\Scripts\python.exe" -m pip install -e .
     if errorlevel 1 (
-        echo [ERROR] Gagal menginstal dependensi proyek.
+        echo [ERROR] Gagal menginstal dependensi proyek. Periksa koneksi internet Anda lalu coba lagi.
         pause
         exit /b 1
     )

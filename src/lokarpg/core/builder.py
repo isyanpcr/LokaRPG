@@ -40,12 +40,19 @@ from lokarpg.core.models import (
     SystemTranslationReport,
     TextUnit,
     UnitBucket,
+    ValidationIssue,
 )
 from lokarpg.core.shield import tokenize_mv_escapes
-from lokarpg.core.validator import validate_batch, validate_translation, verify_structure_invariant
+from lokarpg.core.validator import _normalize_command_skeleton, validate_batch, validate_translation
 from lokarpg.engines.base import EngineType, get_engine_spec
 from lokarpg.engines.rm_json.inspector import inspect_project, read_mv_json
-from lokarpg.engines.rm_json.parser import extract_project, inject_project
+from lokarpg.engines.rm_json.parser import (
+    EventStructureSnapshot,
+    InjectedEventFile,
+    extract_project,
+    inject_project,
+    snapshot_event_structure,
+)
 
 logger = logging.getLogger(__name__)
 _VALID_BUCKETS: frozenset[str] = frozenset(get_args(UnitBucket))
@@ -65,86 +72,90 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _verify_event_file_invariants(orig_path: Path, patched_path: Path, file_name: str) -> None:
-    orig = read_mv_json(orig_path)
-    patched = read_mv_json(patched_path)
+def _verify_event_data_invariants(orig: Any, patched: Any, file_name: str) -> None:
+    if orig is None:
+        return
+    snapshot = (
+        orig
+        if isinstance(orig, EventStructureSnapshot)
+        else snapshot_event_structure(orig, file_name)
+    )
+    if snapshot is None:
+        return
 
-    cmd_pairs: list[tuple[str, list[Any], list[Any]]] = []
-    if file_name == "CommonEvents.json":
-        if isinstance(orig, list) and isinstance(patched, list):
-            if len(orig) != len(patched):
-                raise OutputBuildError(f"Array length changed in {file_name}")
-            for idx, (o_ev, p_ev) in enumerate(zip(orig, patched, strict=True)):
-                if (
-                    isinstance(o_ev, dict)
-                    and isinstance(p_ev, dict)
-                    and isinstance(o_ev.get("list"), list)
-                    and isinstance(p_ev.get("list"), list)
-                ):
-                    cmd_pairs.append((f"commonEvents[{idx}]", o_ev["list"], p_ev["list"]))
-    elif file_name == "Troops.json":
-        if isinstance(orig, list) and isinstance(patched, list):
-            if len(orig) != len(patched):
-                raise OutputBuildError(f"Array length changed in {file_name}")
-            for idx, (o_tr, p_tr) in enumerate(zip(orig, patched, strict=True)):
-                if (
-                    isinstance(o_tr, dict)
-                    and isinstance(p_tr, dict)
-                    and isinstance(o_tr.get("pages"), list)
-                    and isinstance(p_tr.get("pages"), list)
-                ):
-                    if len(o_tr["pages"]) != len(p_tr["pages"]):
-                        raise OutputBuildError(f"Page count changed in {file_name} troops[{idx}]")
-                    for p_idx, (o_pg, p_pg) in enumerate(
-                        zip(o_tr["pages"], p_tr["pages"], strict=True)
-                    ):
-                        if (
-                            isinstance(o_pg, dict)
-                            and isinstance(p_pg, dict)
-                            and isinstance(o_pg.get("list"), list)
-                            and isinstance(p_pg.get("list"), list)
-                        ):
-                            cmd_pairs.append(
-                                (f"troops[{idx}].pages[{p_idx}]", o_pg["list"], p_pg["list"])
-                            )
+    cmd_checks: list[tuple[str, tuple[int, ...], list[Any]]] = []
+    if snapshot.kind == "common_events":
+        if not isinstance(patched, list):
+            return
+        if snapshot.top_len != len(patched):
+            raise OutputBuildError(f"Array length changed in {file_name}")
+        for idx, p_ev in enumerate(patched):
+            key = (idx,)
+            if (
+                key in snapshot.command_skeletons
+                and isinstance(p_ev, dict)
+                and isinstance(p_ev.get("list"), list)
+            ):
+                cmd_checks.append((f"commonEvents[{idx}]", key, p_ev["list"]))
     else:
-        if (
-            isinstance(orig, dict)
-            and isinstance(patched, dict)
-            and isinstance(orig.get("events"), list)
-            and isinstance(patched.get("events"), list)
-        ):
-            if len(orig["events"]) != len(patched["events"]):
-                raise OutputBuildError(f"Event array length changed in {file_name}")
-            for idx, (o_ev, p_ev) in enumerate(zip(orig["events"], patched["events"], strict=True)):
-                if (
-                    isinstance(o_ev, dict)
-                    and isinstance(p_ev, dict)
-                    and isinstance(o_ev.get("pages"), list)
-                    and isinstance(p_ev.get("pages"), list)
-                ):
-                    if len(o_ev["pages"]) != len(p_ev["pages"]):
-                        raise OutputBuildError(f"Page count changed in {file_name} events[{idx}]")
-                    for p_idx, (o_pg, p_pg) in enumerate(
-                        zip(o_ev["pages"], p_ev["pages"], strict=True)
-                    ):
-                        if (
-                            isinstance(o_pg, dict)
-                            and isinstance(p_pg, dict)
-                            and isinstance(o_pg.get("list"), list)
-                            and isinstance(p_pg.get("list"), list)
-                        ):
-                            cmd_pairs.append(
-                                (f"events[{idx}].pages[{p_idx}]", o_pg["list"], p_pg["list"])
-                            )
+        if snapshot.kind == "troops":
+            if not isinstance(patched, list):
+                return
+            patched_items = patched
+            array_err = f"Array length changed in {file_name}"
+            prefix = "troops"
+        else:
+            if not isinstance(patched, dict) or not isinstance(patched.get("events"), list):
+                return
+            patched_items = patched["events"]
+            array_err = f"Event array length changed in {file_name}"
+            prefix = "events"
 
-    for label, o_list, p_list in cmd_pairs:
-        res = verify_structure_invariant(o_list, p_list)
-        if not res.valid:
-            first = res.issues[0]
+        if snapshot.top_len != len(patched_items):
+            raise OutputBuildError(array_err)
+        for idx, p_item in enumerate(patched_items):
+            if (
+                idx in snapshot.page_counts
+                and isinstance(p_item, dict)
+                and isinstance(p_item.get("pages"), list)
+            ):
+                if snapshot.page_counts[idx] != len(p_item["pages"]):
+                    raise OutputBuildError(f"Page count changed in {file_name} {prefix}[{idx}]")
+                for p_idx, p_pg in enumerate(p_item["pages"]):
+                    key = (idx, p_idx)
+                    if (
+                        key in snapshot.command_skeletons
+                        and isinstance(p_pg, dict)
+                        and isinstance(p_pg.get("list"), list)
+                    ):
+                        cmd_checks.append((f"{prefix}[{idx}].pages[{p_idx}]", key, p_pg["list"]))
+
+    for label, key, p_list in cmd_checks:
+        orig_skeleton, orig_issues = snapshot.command_skeletons[key]
+        issues = list(orig_issues)
+        patched_skeleton = _normalize_command_skeleton(p_list, issues, "patched")
+        if orig_skeleton != patched_skeleton:
+            issues.append(
+                ValidationIssue(
+                    layer="structure",
+                    code="command_skeleton_mismatch",
+                    message=(
+                        f"Command skeleton changed: orig len={len(orig_skeleton)}, "
+                        f"patched len={len(patched_skeleton)}"
+                    ),
+                )
+            )
+        if issues:
+            first = issues[0]
             raise OutputBuildError(
                 f"Structure check failed in {file_name} ({label}): {first.code} - {first.message}"
             )
+
+
+def _verify_event_file_invariants(orig_path: Path, patched_path: Path, file_name: str) -> None:
+    orig = read_mv_json(orig_path)
+    patched = read_mv_json(patched_path)
+    _verify_event_data_invariants(orig, patched, file_name)
 
 
 def _strict_values_equal(orig_val: Any, patched_val: Any) -> bool:
@@ -322,6 +333,7 @@ def build_patch_zip(
 
     with tempfile.TemporaryDirectory() as tmp_dir_str:
         staging_dir = Path(tmp_dir_str)
+        captured_events: dict[str, InjectedEventFile] = {}
         sys_report = inject_project(
             parsed,
             plan.translations,
@@ -329,34 +341,55 @@ def build_patch_zip(
             translate_system=translate_system,
             system_dict_path=system_dict_path,
             paginated_blocks=plan.paginated_blocks,
+            capture_injected=captured_events,
+            write_event_files=False,
         )
+
+        staged_files = {
+            staged_file.name: staged_file
+            for staged_file in staging_dir.glob("*.json")
+            if staged_file.is_file()
+        }
+        candidate_names = sorted(set(captured_events) | set(staged_files))
 
         file_records: list[dict[str, Any]] = []
         staged_payloads: list[tuple[str, bytes]] = []
-        for staged_file in sorted(staging_dir.glob("*.json")):
-            if not staged_file.is_file() or staged_file.name == "MapInfos.json":
+        for file_name in candidate_names:
+            if file_name == "MapInfos.json":
                 continue
-            orig_file = src_data_dir / staged_file.name
+            orig_file = src_data_dir / file_name
             if not orig_file.is_file():
                 continue
             orig_bytes = orig_file.read_bytes()
-            patched_bytes = staged_file.read_bytes()
+            captured = captured_events.pop(file_name, None)
+            patched_bytes = (
+                captured.patched_bytes
+                if captured is not None
+                else staged_files[file_name].read_bytes()
+            )
             orig_sha = _sha256_bytes(orig_bytes)
             patched_sha = _sha256_bytes(patched_bytes)
             if orig_sha == patched_sha:
                 continue
 
-            if staged_file.name != "System.json":
-                _verify_event_file_invariants(orig_file, staged_file, staged_file.name)
+            if file_name != "System.json":
+                if captured is not None:
+                    _verify_event_data_invariants(
+                        captured.orig_snapshot,
+                        captured.patched_data,
+                        file_name,
+                    )
+                else:
+                    _verify_event_file_invariants(orig_file, staged_files[file_name], file_name)
             else:
-                _verify_system_json_invariants(orig_file, staged_file)
+                _verify_system_json_invariants(orig_file, staged_files[file_name])
 
-            archive_path = f"{rel_prefix}/{staged_file.name}"
+            archive_path = f"{rel_prefix}/{file_name}"
             staged_payloads.append((archive_path, patched_bytes))
             file_records.append(
                 {
                     "archive_path": archive_path,
-                    "file_name": staged_file.name,
+                    "file_name": file_name,
                     "orig_sha256": orig_sha,
                     "patched_sha256": patched_sha,
                     "bytes_size": len(patched_bytes),
@@ -744,6 +777,7 @@ def import_review_xlsx(
     cache: TranslationCache,
     *,
     parsed: ParsedProject | None = None,
+    job_id: str | None = None,
     allow_overwrite_human: bool = True,
 ) -> int:
     """Import human translations from `.xlsx` into SQLite cache as `human_edit`."""
@@ -765,7 +799,9 @@ def import_review_xlsx(
             raise ValueError(f"Missing required XLSX columns in {xlsx_path}")
 
         prog_map = {}
-        if parsed is not None:
+        if job_id is not None:
+            prog_map = cache.get_unit_progress_map(job_id)
+        elif parsed is not None:
             latest_job = cache.get_latest_job_for_project(
                 parsed.profile.project_root,
                 prefer_completed=True,

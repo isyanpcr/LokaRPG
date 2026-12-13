@@ -309,7 +309,9 @@ def test_ai_translator_short_phrases_dedup_retry_feedback_and_qa_retry(tmp_path:
     first_res, second_res = asyncio.run(run_dedup())
     assert first_res.stats["short_phrase_hits"] == 3
     assert first_res.stats["dedup_hits"] == 1
-    assert len(api_requests) == 3  # d1 (d2 deduped), f1, f2 (different addressee!)
+    # Micro-maps pack together: d1 (d2 deduped), f1, and f2 (different addressee) in 1 batch.
+    assert len(api_requests) == 1
+    assert first_res.stats["api_calls"] == 1
     by_id = {r.unit_id: r for r in first_res.results}
     assert by_id["ui1"].translated_text == "Batal"
     assert by_id["ch1"].translated_text == "Ya"

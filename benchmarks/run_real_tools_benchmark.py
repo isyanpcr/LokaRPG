@@ -16,7 +16,10 @@ import time
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+
+import httpx
+from pydantic import SecretStr
 
 BENCHMARK_DIR = Path(__file__).resolve().parent
 REPO_ROOT = BENCHMARK_DIR.parent
@@ -27,13 +30,17 @@ from benchmarks.export_judge_pack import (
     decode_judge_scores,
     export_blind_judge_pack,
     format_decoded_judge_markdown,
+    load_raw_google_baseline_from_pack,
 )
 from benchmarks.run_benchmark import (
     _create_offline_transport,
     _format_md_code_cell,
+    _offline_translate_plain,
     _run_raw_google,
     compute_chrf,
 )
+from lokarpg import __version__ as _LOKARPG_VERSION
+from lokarpg.core.cache import TranslationCache, hash_source_text
 from lokarpg.core.layout import (
     _WIDTH_EPSILON,
     TextWidthMeasurer,
@@ -42,20 +49,51 @@ from lokarpg.core.layout import (
     resolve_layout_config,
 )
 from lokarpg.core.models import (
+    AIProviderKind,
     LayoutConfig,
     TextUnit,
+    TranslatedItemResult,
     TranslationItem,
+    TranslationMode,
 )
 from lokarpg.core.qa import check_unit_qa
-from lokarpg.core.shield import tokenize_mv_escapes
+from lokarpg.core.shield import normalize_for_translation, tokenize_mv_escapes
 from lokarpg.core.validator import validate_translation, verify_structure_invariant
 from lokarpg.engines.rm_json.inspector import inspect_project
 from lokarpg.engines.rm_json.parser import extract_project, inject_project, parse_mpp_choice_prefix
-from lokarpg.l10n.en_id.postedit import PostEditor
+from lokarpg.l10n.en_id.postedit import PostEditor, RegisterKind
+from lokarpg.translators.ai_client import (
+    DEFAULT_MODEL_BY_PROVIDER,
+    ENV_KEY_BY_PROVIDER,
+    AIClient,
+    AIProviderConfig,
+    build_token_bucket_pacer,
+    strip_code_fences,
+)
+from lokarpg.translators.ai_translator import (
+    AITranslator,
+    classify_hybrid_route,
+    translation_items_from_parsed,
+)
+from lokarpg.translators.base import BackendTelemetry
 from lokarpg.translators.free_google import FreeGoogleTranslator
+from lokarpg.translators.profiler import GameStyleProfiler
+from lokarpg.web.security import CredentialStore
 
 DEFAULT_DATASET_PATH = BENCHMARK_DIR / "dataset_en_id_mv.json"
 DEFAULT_MV_BENCH_GAME = BENCHMARK_DIR / "mv_bench_game"
+DEFAULT_V030_OUTPUT_DIR = BENCHMARK_DIR / "_tmp_v030"
+DEFAULT_V030_PROVIDER: AIProviderKind = "gemini"
+DEFAULT_V030_MODEL = DEFAULT_MODEL_BY_PROVIDER[DEFAULT_V030_PROVIDER]
+BenchmarkMode = Literal["free", "hybrid", "ai", "raw_ai"]
+_DEFAULT_V030_MODES: tuple[BenchmarkMode, ...] = ("free", "hybrid", "ai")
+_VALID_MODES: tuple[BenchmarkMode, ...] = ("free", "hybrid", "ai", "raw_ai")
+_V030_MODE_LABELS: dict[str, tuple[str, str]] = {
+    "free": ("lokarpg_v030_free", "**`LokaRPG` `v0.3.0` (Mode Gratis)**"),
+    "hybrid": ("lokarpg_v030_hybrid", "**`LokaRPG` `v0.3.0` (Mode Hybrid)**"),
+    "ai": ("lokarpg_v030_ai", "**`LokaRPG` `v0.3.0` (Mode AI Penuh)**"),
+    "raw_ai": ("raw_ai", "Raw Gemini (tanpa Shield/Layout/QA)"),
+}
 
 _SYSTEM_COMMAND_INDEX: dict[str, int] = {
     "Escape": 1,
@@ -1328,29 +1366,786 @@ def run_real_tools_benchmark(
     return payload
 
 
+class MissingBenchmarkAPIKeyError(RuntimeError):
+    """Raised when live hybrid/ai benchmark cannot find an API key."""
+
+
+def _resolve_benchmark_api_key(provider: AIProviderKind) -> SecretStr | None:
+    """Read API key from provider env vars (GEMINI_API_KEY first), falling back to keyring."""
+    if provider == "ollama":
+        return None
+    for env_name in ENV_KEY_BY_PROVIDER.get(provider, ()):
+        raw = os.environ.get(env_name, "").strip()
+        if raw:
+            return SecretStr(raw)
+    return CredentialStore().get_key(provider)
+
+
+def _parse_modes_arg(raw_modes: Sequence[str] | None) -> tuple[BenchmarkMode, ...]:
+    if not raw_modes:
+        return _DEFAULT_V030_MODES
+    picked: list[BenchmarkMode] = []
+    for token in raw_modes:
+        for part in token.split(","):
+            cleaned = part.strip().lower()
+            if not cleaned:
+                continue
+            if cleaned not in _VALID_MODES:
+                raise ValueError(
+                    f"Unknown mode {cleaned!r}; expected any of {', '.join(_VALID_MODES)}"
+                )
+            mode_val: BenchmarkMode = cleaned  # type: ignore[assignment]
+            if mode_val not in picked:
+                picked.append(mode_val)
+    if not picked:
+        raise ValueError("At least one mode (free, hybrid, ai, raw_ai) must be specified")
+    return tuple(picked)
+
+
+def _create_offline_benchmark_transport() -> httpx.MockTransport:
+    """Deterministic HTTP mock for --offline 3-mode smoke checks (no external network)."""
+    free_transport = _create_offline_transport()
+
+    async def _handle(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "clients5.google.com" in url or "translate.googleapis.com" in url:
+            return free_transport.handle_request(request)
+        body = json.loads(request.content.decode("utf-8"))
+        sys_text = body.get("systemInstruction", {}).get("parts", [{}])[0].get("text", "")
+        if "localization director" in sys_text:
+            prof_payload = {
+                "genre_and_tone": "Fantasi Netral",
+                "default_casualness_tier": "tier_2_santai_natural",
+                "genre_guard": "Natural Indonesian RPG dialogue",
+                "pronoun_entries": [],
+                "glossary_entries": [],
+            }
+            content_str = json.dumps(prof_payload)
+        else:
+            user_text = body.get("contents", [{}])[0].get("parts", [{}])[0].get("text", "")
+            rows = [
+                json.loads(line) for line in user_text.splitlines() if line.strip().startswith("{")
+            ]
+            trans = [
+                {
+                    "id": r["id"],
+                    "text": _offline_translate_plain(r["text"], corrupt_unshielded=False),
+                }
+                for r in rows
+            ]
+            content_str = json.dumps({"translations": trans})
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": content_str}]}}]},
+        )
+
+    return httpx.MockTransport(_handle)
+
+
+async def _run_lokarpg_v030_mode(
+    game_dir: Path,
+    *,
+    mode: TranslationMode,
+    cache_db_path: Path,
+    profile_path: Path,
+    provider: AIProviderKind,
+    model_id: str,
+    api_key: SecretStr | None,
+    register: RegisterKind | None,
+    offline: bool,
+) -> tuple[float, dict[str, Any]]:
+    """Execute one LokaRPG v0.3.0 mode against a clean game copy with isolated cache.db."""
+    t0 = time.perf_counter()
+    profile = inspect_project(game_dir)
+    parsed = extract_project(profile)
+    items = translation_items_from_parsed(parsed)
+    transport = _create_offline_benchmark_transport() if offline else None
+    ai_telemetry = BackendTelemetry()
+    free_register: RegisterKind = register or "santai"
+
+    stats: dict[str, Any] = {
+        "mode": mode,
+        "provider": "google_free" if mode == "free" else provider,
+        "model_id": "clients5+gtx" if mode == "free" else model_id,
+        "ai_requests": 0,
+        "rate_limit_429_count": 0,
+        "retry_count": 0,
+        "batch_retries": 0,
+        "free_units": 0,
+        "ai_units": 0,
+        "skipped_units": 0,
+        "quarantined_units": 0,
+    }
+
+    cache_db_path.parent.mkdir(parents=True, exist_ok=True)
+    with TranslationCache(cache_db_path) as cache:
+        results_by_unit: dict[str, TranslatedItemResult] = {}
+        if mode == "free":
+            stats["free_units"] = len(items)
+            async with FreeGoogleTranslator(
+                cache=cache,
+                transport=transport,
+                post_editor=PostEditor(default_register=free_register),
+                style_guide_hash=hash_source_text(f"register={free_register}"),
+                max_rate_limit_retries=3,
+                request_timeout=20.0,
+            ) as free_tr:
+                batch_res = await free_tr.translate_batch(items)
+                results_by_unit = {r.unit_id: r for r in batch_res.results}
+                stats["quarantined_units"] = sum(1 for r in batch_res.results if r.quarantined)
+        else:
+            ai_cfg = AIProviderConfig(
+                provider=provider,
+                model_id=model_id,
+                api_key=api_key,
+            )
+            shared_pacer = build_token_bucket_pacer(ai_cfg)
+            if mode == "hybrid":
+                free_sub: list[TranslationItem] = []
+                ai_sub: list[TranslationItem] = []
+                for it in items:
+                    if normalize_for_translation(it.source_text, bucket=it.bucket).skip_translation:
+                        stats["skipped_units"] += 1
+                        results_by_unit[it.unit_id] = TranslatedItemResult(
+                            unit_id=it.unit_id,
+                            source_text=it.source_text,
+                            translated_text=it.source_text,
+                            origin="draft_mt",
+                        )
+                    elif classify_hybrid_route(it) == "free":
+                        free_sub.append(it)
+                    else:
+                        ai_sub.append(it)
+                stats["free_units"] = len(free_sub)
+                stats["ai_units"] = len(ai_sub)
+            else:
+                ai_sub = list(items)
+                free_sub = []
+                stats["ai_units"] = len(ai_sub)
+
+            style_profile = None
+            if ai_sub:
+                async with AIClient(
+                    ai_cfg,
+                    transport=transport,
+                    pacer=shared_pacer,
+                    telemetry=ai_telemetry,
+                ) as prof_client:
+                    profiler = GameStyleProfiler(ai_cfg, client=prof_client)
+                    style_profile = await profiler.profile_project(parsed)
+                profile_path.parent.mkdir(parents=True, exist_ok=True)
+                style_profile.save_yaml(profile_path)
+
+            if free_sub:
+                async with FreeGoogleTranslator(
+                    cache=cache,
+                    transport=transport,
+                    post_editor=PostEditor(default_register=free_register),
+                    style_guide_hash=hash_source_text(f"register={free_register}"),
+                    max_rate_limit_retries=3,
+                    request_timeout=20.0,
+                ) as free_tr:
+                    free_res = await free_tr.translate_batch(free_sub)
+                    for r in free_res.results:
+                        results_by_unit[r.unit_id] = r
+                        if r.quarantined:
+                            stats["quarantined_units"] += 1
+
+            if ai_sub:
+                async with AITranslator(
+                    ai_cfg,
+                    style_profile=style_profile,
+                    cache=cache,
+                    transport=transport,
+                    pacer=shared_pacer,
+                    register=register,
+                    telemetry=ai_telemetry,
+                ) as ai_tr:
+                    ai_res = await ai_tr.translate_batch(ai_sub, context_items=items)
+                    stats["batch_retries"] = int(ai_res.stats.get("retries", 0))
+                    for r in ai_res.results:
+                        results_by_unit[r.unit_id] = r
+                        if r.quarantined:
+                            stats["quarantined_units"] += 1
+
+    stats["ai_requests"] = ai_telemetry.requests_count
+    stats["rate_limit_429_count"] = ai_telemetry.rate_limit_429_count
+    stats["retry_count"] = ai_telemetry.retry_count
+    translations = {
+        uid: r.translated_text
+        for uid, r in results_by_unit.items()
+        if not r.quarantined and r.translated_text
+    }
+    plan = apply_layout(parsed, translations)
+    inject_project(
+        parsed,
+        plan.translations,
+        output_data_dir=profile.data_dir,
+        translate_system=True,
+        paginated_blocks=plan.paginated_blocks,
+    )
+    return max(1e-6, time.perf_counter() - t0), stats
+
+
+_RAW_AI_BATCH_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "translations": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "text": {"type": "string"},
+                },
+                "required": ["id", "text"],
+                "additionalProperties": False,
+            },
+        }
+    },
+    "required": ["translations"],
+    "additionalProperties": False,
+}
+
+
+async def _run_raw_ai_v030_mode(
+    mv_bench_game: Path,
+    dataset: Sequence[dict[str, Any]],
+    *,
+    provider: AIProviderKind,
+    model_id: str,
+    api_key: SecretStr | None,
+    offline: bool,
+    batch_size: int = 40,
+) -> tuple[float, dict[str, Any], dict[str, Any], dict[str, str]]:
+    """Run direct unshielded LLM calls in 1-2 simple batches without LokaRPG pipelines."""
+    t0 = time.perf_counter()
+    transport = _create_offline_benchmark_transport() if offline else None
+    ai_cfg = AIProviderConfig(provider=provider, model_id=model_id, api_key=api_key)
+    ai_telemetry = BackendTelemetry()
+    system_prompt = (
+        "Translate the following English RPG Maker MV texts into natural Indonesian. "
+        'Return ONLY valid JSON matching {"translations": [{"id": "...", "text": "..."}]} '
+        "and keep each id verbatim."
+    )
+    use_schema = provider in ("gemini", "ollama", "openrouter")
+    schema = _RAW_AI_BATCH_SCHEMA if use_schema else None
+    outputs_map: dict[str, str] = {}
+
+    async with AIClient(ai_cfg, transport=transport, telemetry=ai_telemetry) as client:
+        for start in range(0, len(dataset), max(1, batch_size)):
+            chunk = dataset[start : start + max(1, batch_size)]
+            user_prompt = "\n".join(
+                json.dumps({"id": row["id"], "text": row["source_en"]}, ensure_ascii=False)
+                for row in chunk
+            )
+            res = await client.complete(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                stage="translator",
+                json_schema=schema,
+                schema_name="raw_ai_translations",
+            )
+            if not res.refused:
+                try:
+                    parsed_obj = json.loads(strip_code_fences(res.text))
+                    for item in parsed_obj.get("translations", []):
+                        if (
+                            isinstance(item, dict)
+                            and item.get("id")
+                            and isinstance(item.get("text"), str)
+                        ):
+                            outputs_map[str(item["id"])] = item["text"]
+                except (ValueError, TypeError, AttributeError):
+                    pass
+
+    for row in dataset:
+        outputs_map.setdefault(str(row["id"]), str(row["source_en"]))
+
+    metrics, eval_outs = evaluate_text_outputs(mv_bench_game, outputs_map, dataset)
+    elapsed = max(1e-6, time.perf_counter() - t0)
+    run_stats: dict[str, Any] = {
+        "mode": "raw_ai",
+        "provider": provider,
+        "model_id": model_id,
+        "ai_requests": ai_telemetry.requests_count,
+        "rate_limit_429_count": ai_telemetry.rate_limit_429_count,
+        "retry_count": ai_telemetry.retry_count,
+        "batch_retries": 0,
+        "free_units": 0,
+        "ai_units": len(dataset),
+        "skipped_units": 0,
+        "quarantined_units": 0,
+    }
+    return elapsed, run_stats, metrics, eval_outs
+
+
+def _load_stored_competitor_rows(results_path: Path) -> list[dict[str, Any]]:
+    if not results_path.is_file():
+        return []
+    try:
+        saved = json.loads(results_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    by_key = {
+        entry.get("key"): entry
+        for entry in saved.get("tools", [])
+        if isinstance(entry, dict) and entry.get("status") == "ok"
+    }
+    rows: list[dict[str, Any]] = []
+    if "raw_google" in by_key:
+        copied = dict(by_key["raw_google"])
+        copied["name"] = "Raw Google Translate (`clients5`, baseline tersimpan)"
+        copied["stored_baseline"] = True
+        copied["ai_requests"] = 0
+        rows.append(copied)
+    for key in ("huchukato", "lordofturk", "davide97l"):
+        if key in by_key:
+            copied = dict(by_key[key])
+            copied["name"] = f"{copied['name']} (baseline tersimpan)"
+            copied["stored_baseline"] = True
+            copied.setdefault("ai_requests", None)
+            rows.append(copied)
+    return rows
+
+
+def _format_v030_summary_table(tools: Sequence[dict[str, Any]]) -> list[str]:
+    lines = [
+        (
+            "| Tool / Pipeline | Coverage | Logic & `MapInfos` | Escape & Namebox | "
+            "Layout 4-Line | Forbidden Free | `chrF` | Waktu | Request AI |"
+        ),
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for entry in tools:
+        name = entry["name"]
+        if entry["status"] != "ok" or not entry.get("metrics"):
+            lines.append(f"| {name} | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A |")
+            continue
+        m = entry["metrics"]
+        logic_cell = (
+            f"{m['logic_safety_pct']:.1f}%"
+            if m["logic_safety_pct"] is not None
+            else "N/A (`text-only`)"
+        )
+        req_val = entry.get("ai_requests")
+        req_cell = str(req_val) if req_val is not None else "N/A"
+        elapsed_val = entry.get("elapsed_sec")
+        time_cell = f"{elapsed_val:.2f}s" if isinstance(elapsed_val, (int, float)) else "N/A"
+        lines.append(
+            f"| {name} | {m['coverage_pct']:.1f}% | {logic_cell} | "
+            f"{m['escape_preservation_pct']:.1f}% | {m['layout_safety_pct']:.1f}% | "
+            f"{m['forbidden_free_pct']:.1f}% | {m['chrf']:.2f} | {time_cell} | {req_cell} |"
+        )
+    return lines
+
+
+def _format_v030_report_md(payload: dict[str, Any]) -> str:
+    has_raw_ai = "raw_ai" in payload.get("modes", ()) or any(
+        s.get("raw_ai") for s in payload.get("samples", ())
+    )
+    sample_header = (
+        "| Kategori | Sumber (`EN`) | Mode Gratis | Mode Hybrid | Mode AI Penuh | Raw AI |"
+        if has_raw_ai
+        else "| Kategori | Sumber (`EN`) | Mode Gratis | Mode Hybrid | Mode AI Penuh |"
+    )
+    sample_sep = "|---|---|---|---|---|---|" if has_raw_ai else "|---|---|---|---|---|"
+    lines = [
+        f"# EN->ID Benchmark Report (`LokaRPG` v{payload['version']})",
+        "",
+        f"- **Generated (UTC)**: `{payload['generated_utc']}`",
+        f"- **Execution Mode**: `{payload['mode']}`",
+        f"- **Provider / Model**: `{payload['provider']}` / `{payload['model_id']}`",
+        f"- **Modes Evaluated**: `{', '.join(payload['modes'])}` (isolated `cache.db` per mode)",
+        (
+            f"- **Fixture Game**: `benchmarks/mv_bench_game/` "
+            f"(`{payload['total_items']}` curated lines)"
+        ),
+        "",
+        "## Objective Metrics Summary",
+        "",
+        *_format_v030_summary_table(payload["tools"]),
+        "",
+        "## Side-by-Side Output Samples",
+        "",
+        sample_header,
+        sample_sep,
+    ]
+    for sample in payload["samples"]:
+        row_line = (
+            f"| `{sample['category']}` | {_format_md_code_cell(sample['source_en'])} | "
+            f"{_format_md_code_cell(sample.get('lokarpg_v030_free', ''))} | "
+            f"{_format_md_code_cell(sample.get('lokarpg_v030_hybrid', ''))} | "
+            f"{_format_md_code_cell(sample.get('lokarpg_v030_ai', ''))} |"
+        )
+        if has_raw_ai:
+            row_line += f" {_format_md_code_cell(sample.get('raw_ai', ''))} |"
+        lines.append(row_line)
+    lines.extend(
+        [
+            "",
+            "## Blind LLM-as-a-Judge Pack",
+            "",
+            (f"- **Pack (`30` items, shuffled A/B/C/D)**: `{payload['judge_pack_path']}`"),
+            f"- **Decoding Key**: `{payload['judge_key_path']}`",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def run_v030_benchmark(
+    *,
+    modes: Sequence[BenchmarkMode] = _DEFAULT_V030_MODES,
+    provider: AIProviderKind = DEFAULT_V030_PROVIDER,
+    model_id: str | None = None,
+    register: RegisterKind | None = None,
+    dataset_path: Path = DEFAULT_DATASET_PATH,
+    mv_bench_game: Path = DEFAULT_MV_BENCH_GAME,
+    output_dir: Path | None = None,
+    offline: bool = False,
+    include_competitors: bool = False,
+    seed: int = 42,
+    judge_count: int = 30,
+) -> dict[str, Any]:
+    """Run LokaRPG v0.3.0 modes in isolation and export a 30-item blind judge pack."""
+    eff_model = model_id or DEFAULT_MODEL_BY_PROVIDER[provider]
+    needs_ai = any(m in ("hybrid", "ai", "raw_ai") for m in modes)
+    api_key: SecretStr | None = None
+    if needs_ai and not offline:
+        api_key = _resolve_benchmark_api_key(provider)
+        if provider != "ollama" and api_key is None:
+            env_hints = ", ".join(ENV_KEY_BY_PROVIDER.get(provider, ()))
+            raise MissingBenchmarkAPIKeyError(
+                f"API key untuk provider '{provider}' tidak ditemukan di environment variable "
+                f"({env_hints}) maupun keyring LokaRPG. "
+                "Set GEMINI_API_KEY terlebih dahulu atau jalankan '--modes free'."
+            )
+
+    dataset = json.loads(dataset_path.read_text(encoding="utf-8"))
+    target_dir = output_dir or DEFAULT_V030_OUTPUT_DIR
+    target_dir.mkdir(parents=True, exist_ok=True)
+    tmp_root = Path(tempfile.mkdtemp(prefix="lokarpg_v030_bench_"))
+
+    tools_results: list[dict[str, Any]] = []
+    tool_outputs: dict[str, dict[str, str]] = {}
+    pinned_ids: list[str] | None = None
+
+    try:
+        for mode in modes:
+            key_id, disp_name = _V030_MODE_LABELS[mode]
+            if mode == "raw_ai":
+                elapsed, run_stats, metrics, outs = asyncio.run(
+                    _run_raw_ai_v030_mode(
+                        mv_bench_game,
+                        dataset,
+                        provider=provider,
+                        model_id=eff_model,
+                        api_key=api_key,
+                        offline=offline,
+                    )
+                )
+                tool_outputs[key_id] = outs
+                tools_results.append(
+                    {
+                        "key": key_id,
+                        "name": disp_name,
+                        "url": "",
+                        "commit": "text-only",
+                        "status": "ok",
+                        "error": "Direct unshielded LLM baseline (no Shield, Glossary, Layout, or QA)",
+                        "elapsed_sec": round(elapsed, 2),
+                        "ai_requests": run_stats["ai_requests"],
+                        "run_stats": run_stats,
+                        "metrics": metrics,
+                    }
+                )
+                continue
+            work_game = tmp_root / f"game_{mode}"
+            work_cache = tmp_root / f"cache_{mode}"
+            shutil.copytree(mv_bench_game, work_game)
+            elapsed, run_stats = asyncio.run(
+                _run_lokarpg_v030_mode(
+                    work_game,
+                    mode=mode,
+                    cache_db_path=work_cache / "cache.db",
+                    profile_path=work_cache / "style_profile.yaml",
+                    provider=provider,
+                    model_id=eff_model,
+                    api_key=api_key,
+                    register=register,
+                    offline=offline,
+                )
+            )
+            metrics, outs = evaluate_game_folder(mv_bench_game, work_game, dataset)
+            tool_outputs[key_id] = outs
+            tools_results.append(
+                {
+                    "key": key_id,
+                    "name": disp_name,
+                    "url": "https://github.com/isyanpcr/LokaRPG",
+                    "commit": _LOKARPG_VERSION,
+                    "status": "ok",
+                    "error": "",
+                    "elapsed_sec": round(elapsed, 2),
+                    "ai_requests": run_stats["ai_requests"],
+                    "run_stats": run_stats,
+                    "metrics": metrics,
+                }
+            )
+
+        if include_competitors:
+            raw_outs, raw_elapsed = asyncio.run(
+                _run_raw_google(
+                    dataset,
+                    transport=_create_offline_transport() if offline else None,
+                    offline=offline,
+                )
+            )
+            raw_metrics, raw_eval_outs = evaluate_text_outputs(mv_bench_game, raw_outs, dataset)
+            tool_outputs["raw_google"] = raw_eval_outs
+            tools_results.append(
+                {
+                    "key": "raw_google",
+                    "name": "Raw Google Translate (`clients5`)",
+                    "url": "",
+                    "commit": "text-only",
+                    "status": "ok",
+                    "error": "Direct string-only MT baseline (no JSON parser or Pillow layout)",
+                    "elapsed_sec": round(raw_elapsed, 2),
+                    "ai_requests": 0,
+                    "metrics": raw_metrics,
+                }
+            )
+            if not offline:
+                runners = {
+                    "davide97l": _run_davide97l,
+                    "huchukato": _run_huchukato,
+                    "lordofturk": _run_lordofturk,
+                }
+                for repo_info in _EXTERNAL_REPOS:
+                    key = repo_info["key"]
+                    repo_dir = tmp_root / f"repo_{key}"
+                    venv_dir = tmp_root / f"venv_{key}"
+                    work_game = tmp_root / f"game_{key}"
+                    shutil.copytree(mv_bench_game, work_game)
+                    clone_proc = subprocess.run(
+                        ["git", "clone", "--depth", "1", repo_info["url"], str(repo_dir)],
+                        capture_output=True,
+                        text=True,
+                        timeout=90,
+                        check=False,
+                    )
+                    if clone_proc.returncode != 0:
+                        tools_results.append(
+                            {
+                                "key": key,
+                                "name": repo_info["name"],
+                                "url": repo_info["url"],
+                                "commit": "unavailable",
+                                "status": "failed",
+                                "error": f"git clone failed: {clone_proc.stderr[:200].strip()}",
+                                "elapsed_sec": 0.0,
+                                "ai_requests": None,
+                                "metrics": None,
+                            }
+                        )
+                        continue
+                    sha = subprocess.check_output(
+                        ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+                        text=True,
+                    ).strip()
+                    run_res = runners[key](repo_dir, work_game, venv_dir)
+                    if run_res.get("error"):
+                        run_res["error"] = _sanitize_runtime_paths(
+                            run_res["error"],
+                            (tmp_root, venv_dir, repo_dir, work_game),
+                        )
+                    metrics = None
+                    if run_res["status"] == "ok":
+                        metrics, _ = evaluate_game_folder(mv_bench_game, work_game, dataset)
+                    tools_results.append(
+                        {
+                            "key": key,
+                            "name": repo_info["name"],
+                            "url": repo_info["url"],
+                            "commit": sha,
+                            "status": run_res["status"],
+                            "error": run_res["error"],
+                            "elapsed_sec": run_res["elapsed_sec"],
+                            "ai_requests": None,
+                            "metrics": metrics,
+                        }
+                    )
+        else:
+            if offline:
+                raw_outs, _ = asyncio.run(
+                    _run_raw_google(
+                        dataset,
+                        transport=_create_offline_transport(),
+                        offline=True,
+                    )
+                )
+                _, raw_eval_outs = evaluate_text_outputs(mv_bench_game, raw_outs, dataset)
+                tool_outputs["raw_google"] = raw_eval_outs
+            else:
+                raw_baseline, baseline_ids = load_raw_google_baseline_from_pack()
+                if raw_baseline:
+                    tool_outputs["raw_google"] = raw_baseline
+                    pinned_ids = baseline_ids
+            tools_results.extend(_load_stored_competitor_rows(BENCHMARK_DIR / "results.json"))
+    finally:
+        _rmtree_force(tmp_root)
+
+    export_blind_judge_pack(
+        dataset=dataset,
+        tool_outputs=tool_outputs,
+        output_dir=target_dir,
+        seed=seed,
+        count=judge_count,
+        pinned_ids=pinned_ids,
+        pack_filename="blind_judge_30.md",
+    )
+
+    rows_by_id = {row["id"]: row for row in dataset}
+    sample_ids = ("bm_001", "bm_015", "bm_037", "bm_051", "bm_061", "bm_074")
+    samples = [
+        {
+            "id": sid,
+            "category": rows_by_id[sid]["category"],
+            "source_en": rows_by_id[sid]["source_en"],
+            "lokarpg_v030_free": tool_outputs.get("lokarpg_v030_free", {}).get(sid, ""),
+            "lokarpg_v030_hybrid": tool_outputs.get("lokarpg_v030_hybrid", {}).get(sid, ""),
+            "lokarpg_v030_ai": tool_outputs.get("lokarpg_v030_ai", {}).get(sid, ""),
+            "raw_ai": tool_outputs.get("raw_ai", {}).get(sid, ""),
+            "reference_id": rows_by_id[sid]["reference_id"],
+        }
+        for sid in sample_ids
+    ]
+
+    judge_pack_path = target_dir / "blind_judge_30.md"
+    judge_key_path = target_dir / "blind_judge_key.json"
+    payload = {
+        "version": _LOKARPG_VERSION,
+        "generated_utc": datetime.now(UTC).isoformat(timespec="seconds"),
+        "mode": "offline" if offline else "live",
+        "provider": provider,
+        "model_id": eff_model,
+        "modes": list(modes),
+        "total_items": len(dataset),
+        "judge_pack_path": str(judge_pack_path),
+        "judge_key_path": str(judge_key_path),
+        "tools": tools_results,
+        "samples": samples,
+    }
+    (target_dir / "results.json").write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    (target_dir / "REPORT.md").write_text(_format_v030_report_md(payload), encoding="utf-8")
+    return payload
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint for benchmarks/run_real_tools_benchmark.py."""
     parser = argparse.ArgumentParser(
-        description="Run LokaRPG v0.2.1 head-to-head real-tool benchmark.",
+        description=(
+            "Run LokaRPG v0.3.0 3-mode benchmark (free/hybrid/ai) & export 30-item blind pack."
+        ),
+    )
+    parser.add_argument(
+        "--modes",
+        nargs="+",
+        default=None,
+        help="Modes to run in isolation: free, hybrid, ai, raw_ai (default: free, hybrid, ai).",
+    )
+    parser.add_argument(
+        "--v030",
+        action="store_true",
+        help="Force LokaRPG v0.3.0 3-mode benchmark even when combined with --offline.",
+    )
+    parser.add_argument(
+        "--provider",
+        default=DEFAULT_V030_PROVIDER,
+        choices=tuple(DEFAULT_MODEL_BY_PROVIDER.keys()),
+        help=f"AI provider for hybrid/ai modes (default: {DEFAULT_V030_PROVIDER}).",
+    )
+    parser.add_argument(
+        "--model",
+        default=DEFAULT_V030_MODEL,
+        help=f"AI model ID for hybrid/ai modes (default: {DEFAULT_V030_MODEL}).",
+    )
+    parser.add_argument(
+        "--register",
+        default=None,
+        choices=("santai", "netral", "formal"),
+        help="Optional Indonesian register override (default: santai for free, profile for AI).",
+    )
+    parser.add_argument(
+        "--include-competitors",
+        action="store_true",
+        help="Also re-run Raw Google Translate and clone/run external GitHub competitors.",
+    )
+    parser.add_argument("--seed", type=int, default=42, help="Shuffle seed for blind judge pack.")
+    parser.add_argument(
+        "--judge-count",
+        type=int,
+        default=30,
+        help="Number of items to export into blind_judge_30.md (default: 30).",
     )
     parser.add_argument("--offline", action="store_true", help="Run deterministic CI mode.")
     parser.add_argument(
         "--export-judge-pack",
         action="store_true",
-        help="Also export blind_judge_pack.md and blind_judge_key.json.",
+        help="Legacy flag: export blind_judge_pack.md in legacy --offline mode.",
     )
     parser.add_argument("--dataset", type=Path, default=DEFAULT_DATASET_PATH)
     parser.add_argument("--game-dir", type=Path, default=DEFAULT_MV_BENCH_GAME)
-    parser.add_argument("--output-dir", type=Path, default=BENCHMARK_DIR)
-    args = parser.parse_args(argv)
-    run_real_tools_benchmark(
-        dataset_path=args.dataset,
-        mv_bench_game=args.game_dir,
-        offline=args.offline,
-        output_dir=args.output_dir,
-        export_judge_pack=args.export_judge_pack,
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help="Output directory (default: benchmarks/_tmp_v030 for v0.3.0, benchmarks/ for legacy).",
     )
-    print((args.output_dir / "REPORT.md").read_text(encoding="utf-8"))
+    args = parser.parse_args(argv)
+
+    use_legacy_offline = args.offline and args.modes is None and not args.v030
+    if use_legacy_offline:
+        out_dir = args.output_dir or BENCHMARK_DIR
+        run_real_tools_benchmark(
+            dataset_path=args.dataset,
+            mv_bench_game=args.game_dir,
+            offline=True,
+            output_dir=out_dir,
+            export_judge_pack=args.export_judge_pack,
+        )
+        print((out_dir / "REPORT.md").read_text(encoding="utf-8"))
+        return 0
+
+    try:
+        selected_modes = _parse_modes_arg(args.modes)
+        out_dir = args.output_dir or DEFAULT_V030_OUTPUT_DIR
+        payload = run_v030_benchmark(
+            modes=selected_modes,
+            provider=args.provider,
+            model_id=args.model,
+            register=args.register,
+            dataset_path=args.dataset,
+            mv_bench_game=args.game_dir,
+            output_dir=out_dir,
+            offline=args.offline,
+            include_competitors=args.include_competitors,
+            seed=args.seed,
+            judge_count=args.judge_count,
+        )
+    except (MissingBenchmarkAPIKeyError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    print("\n".join(_format_v030_summary_table(payload["tools"])))
+    print(f"\nBlind Judge Pack : {payload['judge_pack_path']}")
+    print(f"Blind Judge Key  : {payload['judge_key_path']}")
+    print(f"Full Report      : {out_dir / 'REPORT.md'}")
     return 0
 
 

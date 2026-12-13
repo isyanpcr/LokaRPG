@@ -24,10 +24,12 @@ from lokarpg.core.models import (
 )
 from lokarpg.core.shield import (
     is_common_english_term,
+    is_expressive_vocalization,
     match_choice_directive_at,
     strip_inline_speaker_for_check,
     tokenize_mv_escapes,
 )
+from lokarpg.core.validator import find_tag_leak_issues
 from lokarpg.l10n.en_id.postedit import DEFAULT_DEITY_NYA_WHITELIST
 
 DEFAULT_FORBIDDEN_WORDS_PATH = EN_ID_DATA_DIR / "forbidden_words_id.yaml"
@@ -264,6 +266,12 @@ def _extract_end_punctuation_from_tokens(tokens_seq: Sequence[Any]) -> str:
 
 def _extract_end_punctuation(text: str) -> str:
     return _extract_end_punctuation_from_tokens(tokenize_mv_escapes(text))
+
+
+def _is_compatible_end_punctuation(src_punct: str, dst_punct: str) -> bool:
+    if src_punct == dst_punct:
+        return True
+    return (src_punct, dst_punct) in {("..?", "...?"), ("..!", "...!")}
 
 
 def _extract_emoji_tokens(text: str) -> Counter[str]:
@@ -1125,35 +1133,43 @@ def check_unit_qa(
 ) -> list[QAIssue]:
     """Run deterministic EN->ID QA checks on one unit and return any issues."""
     src_tokens = tokenize_mv_escapes(unit.source_text)
+    dst_tokens = tokenize_mv_escapes(translated_text)
     plain_src = _strip_escapes_from_tokens(src_tokens)
     choice_cond_issue = _check_choice_condition_leak(unit, translated_text)
+    tag_leak_issues = find_tag_leak_issues(
+        unit.source_text,
+        translated_text,
+        src_tokens=src_tokens,
+        dst_tokens=dst_tokens,
+    )
+    early_issues: list[QAIssue] = []
+    if choice_cond_issue is not None:
+        early_issues.append(
+            QAIssue(
+                unit_id=unit.unit_id,
+                code="qa_choice_condition_leak",
+                detail=choice_cond_issue,
+            )
+        )
+    if tag_leak_issues:
+        early_issues.append(
+            QAIssue(
+                unit_id=unit.unit_id,
+                code="qa_tag_leak",
+                detail="; ".join(iss.message for iss in tag_leak_issues),
+            )
+        )
+
     if not plain_src or not _ALPHA_RE.search(plain_src):
-        if choice_cond_issue is not None:
-            return [
-                QAIssue(
-                    unit_id=unit.unit_id,
-                    code="qa_choice_condition_leak",
-                    detail=choice_cond_issue,
-                )
-            ]
-        return []
+        return early_issues
 
     src_sp_prefix, src_body_raw = (
         strip_inline_speaker_for_check(plain_src) if unit.bucket == "DIALOGUE" else ("", plain_src)
     )
     src_body = src_body_raw.strip() if src_sp_prefix else plain_src
     if src_sp_prefix and (not src_body or not _ALPHA_RE.search(src_body)):
-        if choice_cond_issue is not None:
-            return [
-                QAIssue(
-                    unit_id=unit.unit_id,
-                    code="qa_choice_condition_leak",
-                    detail=choice_cond_issue,
-                )
-            ]
-        return []
+        return early_issues
 
-    dst_tokens = tokenize_mv_escapes(translated_text)
     plain_dst = _strip_escapes_from_tokens(dst_tokens)
     if _plain_dst_out is not None and plain_dst:
         _plain_dst_out[unit.unit_id] = plain_dst
@@ -1170,8 +1186,7 @@ def check_unit_qa(
 
     if not plain_dst or not _ALNUM_RE.search(dst_body):
         add("qa_empty_translation", "Translated plain text is empty")
-        if choice_cond_issue is not None:
-            add("qa_choice_condition_leak", choice_cond_issue)
+        issues.extend(early_issues)
         return issues
 
     protected_phrases: tuple[str, ...] = ()
@@ -1222,8 +1237,16 @@ def check_unit_qa(
             _mask_protected_phrases(dst_body, protected_phrases) if src_sp_prefix else dst_masked
         )
 
-    is_nonverbal = _is_nonverbal_interjection(src_body) or (
-        bool(src_check_masked) and _is_nonverbal_interjection(src_check_masked)
+    is_nonverbal = (
+        _is_nonverbal_interjection(src_body)
+        or is_expressive_vocalization(src_body)
+        or (
+            bool(src_check_masked)
+            and (
+                _is_nonverbal_interjection(src_check_masked)
+                or is_expressive_vocalization(src_check_masked)
+            )
+        )
     )
 
     # 1. Untranslated / still English detection.
@@ -1343,29 +1366,29 @@ def check_unit_qa(
     ):
         add("qa_punctuation_drift", "Lost emotional punctuation (!, ??, or ...)")
 
-    # 4. Indonesian affix-aware glossary compliance.
+    # 4. Indonesian affix-aware glossary compliance (body-only so locked Speaker: prefixes pass).
     if _qa_context is not None:
-        src_is_upper = plain_src.isupper()
+        src_is_upper = src_body.isupper()
         for keep_rule in _qa_context.keep_rules:
             if src_is_upper or keep_rule.always_ci:
-                in_src = keep_rule.src_ci_re.search(plain_src) is not None
+                in_src = keep_rule.src_ci_re.search(src_body) is not None
             else:
-                in_src = keep_rule.src_cs_re.search(plain_src) is not None or (
+                in_src = keep_rule.src_cs_re.search(src_body) is not None or (
                     keep_rule.src_upper_re is not None
-                    and keep_rule.src_upper_re.search(plain_src) is not None
+                    and keep_rule.src_upper_re.search(src_body) is not None
                 )
-            if in_src and keep_rule.dst_re is not None and not keep_rule.dst_re.search(plain_dst):
+            if in_src and keep_rule.dst_re is not None and not keep_rule.dst_re.search(dst_body):
                 add(
                     "qa_glossary_mismatch",
                     f"Keep-term {keep_rule.term!r} missing from translation",
                 )
         for tr_rule in _qa_context.translate_rules:
-            if tr_rule.src_ci_re.search(src_masked) is not None:
+            if tr_rule.src_ci_re.search(src_check_masked) is not None:
                 found = tr_rule.dst_main_re is None or (
-                    tr_rule.dst_main_re.search(plain_dst) is not None
+                    tr_rule.dst_main_re.search(dst_body) is not None
                     or (
                         tr_rule.dst_nasal_re is not None
-                        and tr_rule.dst_nasal_re.search(plain_dst) is not None
+                        and tr_rule.dst_nasal_re.search(dst_body) is not None
                     )
                 )
                 if not found:
@@ -1378,25 +1401,29 @@ def check_unit_qa(
             if entry.mode == "keep":
                 if entry.category != "Actors" and is_common_english_term(term):
                     continue
-                if not _keep_term_in_source(term, plain_src):
+                if not _keep_term_in_source(term, src_body):
                     continue
-                if not _keep_term_in_target(term, plain_dst):
+                if not _keep_term_in_target(term, dst_body):
                     add("qa_glossary_mismatch", f"Keep-term {term!r} missing from translation")
             elif _word_boundary_search(
-                term, src_masked, ignore_case=True
-            ) and not _glossary_target_present(entry.target, plain_dst):
+                term, src_check_masked, ignore_case=True
+            ) and not _glossary_target_present(entry.target, dst_body):
                 add(
                     "qa_glossary_mismatch",
                     f"Glossary target {entry.target!r} for {term!r} not found",
                 )
 
-    # 5. Hallucination repetition check (exempting 2x hyphenated Indonesian reduplication).
-    if _has_spam_repetition(plain_dst):
-        add("qa_repetition", "Repeated substring hallucination detected")
-    elif len(dst_words_raw) > 10:
-        unique_ratio = len({w.lower() for w in dst_words_raw}) / len(dst_words_raw)
-        if unique_ratio < 0.35:
-            add("qa_repetition", f"Unique token ratio too low ({unique_ratio:.2f} < 0.35)")
+    # 5. Hallucination repetition check (exempting reduplication and source vocalizations).
+    skip_nonverbal_rep = is_nonverbal and (
+        len(_WORD_RE.findall(dst_body)) <= len(_WORD_RE.findall(src_body)) + 2
+    )
+    if not skip_nonverbal_rep:
+        if _has_spam_repetition(plain_dst):
+            add("qa_repetition", "Repeated substring hallucination detected")
+        elif len(dst_words_raw) > 10:
+            unique_ratio = len({w.lower() for w in dst_words_raw}) / len(dst_words_raw)
+            if unique_ratio < 0.35:
+                add("qa_repetition", f"Unique token ratio too low ({unique_ratio:.2f} < 0.35)")
 
     # 6. Zero-tolerance forbidden words / calques (run on protected-term-masked plain text).
     word_patterns, plain_formats, raw_formats = _load_forbidden_rules(
@@ -1432,7 +1459,7 @@ def check_unit_qa(
     # 8. Strict ending punctuation parity.
     src_punct = _extract_end_punctuation_from_tokens(src_tokens)
     dst_punct = _extract_end_punctuation_from_tokens(dst_tokens)
-    if src_punct != dst_punct:
+    if not _is_compatible_end_punctuation(src_punct, dst_punct):
         add(
             "qa_end_punctuation_mismatch",
             f"Ending punctuation mismatch: source {src_punct!r} vs target {dst_punct!r}",
@@ -1447,9 +1474,8 @@ def check_unit_qa(
             f"Emoji parity mismatch: source {dict(src_emojis)} vs target {dict(dst_emojis)}",
         )
 
-    # 10. MPP_ChoiceEX choice condition leak / altered directive.
-    if choice_cond_issue is not None:
-        add("qa_choice_condition_leak", choice_cond_issue)
+    # 10. MPP_ChoiceEX choice condition leaks and leaked placeholder/angle tags.
+    issues.extend(early_issues)
 
     # 11. Glued protected entity or broken CamelCase merge.
     glued_extra: Sequence[str] = (

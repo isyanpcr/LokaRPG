@@ -2615,3 +2615,509 @@ def test_tier3_rejects_partial_english_first_sentence_and_quarantines() -> None:
     assert result.quarantined is True
     assert result.qa_flags == ("quarantined_fallback_en",)
     assert any(iss.code == "partial_english_first_sentence" for iss in result.issues)
+
+
+def test_async_rate_limiter_exposes_max_concurrency_and_sleeps_outside_gate_lock() -> None:
+    limiter = AsyncRateLimiter(max_concurrency=3, min_delay=1.0, max_delay=1.0, rng=lambda: 0.0)
+    assert limiter.max_concurrency == 3
+    assert AsyncRateLimiter(max_concurrency=0).max_concurrency == 1
+
+    now = [0.0]
+    entered_sleeps: list[float] = []
+    two_sleeping = asyncio.Event()
+    release_sleeps = asyncio.Event()
+    release_worker1 = asyncio.Event()
+
+    async def gated_sleep(delay: float) -> None:
+        entered_sleeps.append(delay)
+        if len(entered_sleeps) >= 2:
+            two_sleeping.set()
+        await release_sleeps.wait()
+
+    async def run() -> None:
+        gated_limiter = AsyncRateLimiter(
+            max_concurrency=3,
+            min_delay=1.0,
+            max_delay=1.0,
+            sleep_fn=gated_sleep,
+            clock=lambda: now[0],
+            rng=lambda: 0.0,
+        )
+
+        async def worker1() -> None:
+            async with gated_limiter:
+                await release_worker1.wait()
+
+        async def sleeping_worker() -> None:
+            async with gated_limiter:
+                return
+
+        t1 = asyncio.create_task(worker1())
+        await asyncio.sleep(0)
+        t2 = asyncio.create_task(sleeping_worker())
+        t3 = asyncio.create_task(sleeping_worker())
+        try:
+            await asyncio.wait_for(two_sleeping.wait(), timeout=1.0)
+            assert entered_sleeps == [1.0, 2.0]
+        finally:
+            release_sleeps.set()
+            release_worker1.set()
+            await asyncio.gather(t1, t2, t3)
+
+    asyncio.run(run())
+
+
+def test_free_google_translates_chunks_concurrently_and_aborts_queued_on_429() -> None:
+    in_flight = 0
+    max_in_flight = 0
+
+    async def concurrent_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal in_flight, max_in_flight
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        try:
+            await asyncio.sleep(0.01)
+            queries = parse_qs(request.content.decode("utf-8"))["q"]
+            return httpx.Response(200, json=[f"ID: {q}" for q in queries])
+        finally:
+            in_flight -= 1
+
+    items = [
+        TranslationItem(
+            unit_id=f"u{i}",
+            source_text=f"Traveler quest line {i} is ready.",
+            bucket="DIALOGUE",
+        )
+        for i in range(8)
+    ]
+
+    async def run_concurrent() -> BatchTranslationResult:
+        _, clock, sleep_fn = _instant_clock_and_sleep()
+        limiter = AsyncRateLimiter(
+            max_concurrency=2,
+            min_delay=0.0,
+            max_delay=0.0,
+            sleep_fn=sleep_fn,
+            clock=clock,
+        )
+        async with FreeGoogleTranslator(
+            transport=httpx.MockTransport(concurrent_handler),
+            rate_limiter=limiter,
+            sleep_fn=sleep_fn,
+            clock=clock,
+            max_batch_items=2,
+        ) as translator:
+            return await translator.translate_batch(items)
+
+    res = asyncio.run(run_concurrent())
+    assert max_in_flight == 2
+    assert res.stats["api_calls"] == 4
+    assert [r.unit_id for r in res.results] == [f"u{i}" for i in range(8)]
+    assert [r.translated_text for r in res.results] == [
+        f"ID: Traveler quest line {i} is ready." for i in range(8)
+    ]
+
+    rate_calls = 0
+
+    async def always_429_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal rate_calls
+        rate_calls += 1
+        await asyncio.sleep(0)
+        return httpx.Response(429, text="Too Many Requests")
+
+    async def run_429() -> tuple[BatchTranslationResult, CircuitBreaker]:
+        _, clock, sleep_fn = _instant_clock_and_sleep()
+        breaker = CircuitBreaker(
+            failure_threshold=2,
+            cooldown_seconds=30.0,
+            jitter_ratio=0.0,
+            clock=clock,
+            rng=lambda: 0.0,
+        )
+        limiter = AsyncRateLimiter(
+            max_concurrency=2,
+            min_delay=0.0,
+            max_delay=0.0,
+            sleep_fn=sleep_fn,
+            clock=clock,
+        )
+        async with FreeGoogleTranslator(
+            transport=httpx.MockTransport(always_429_handler),
+            circuit_breaker=breaker,
+            rate_limiter=limiter,
+            sleep_fn=sleep_fn,
+            clock=clock,
+            max_batch_items=2,
+            max_rate_limit_retries=0,
+        ) as translator:
+            return await translator.translate_batch(items), breaker
+
+    res_429, breaker = asyncio.run(run_429())
+    assert breaker.state == "open"
+    assert rate_calls == 2
+    assert all(r.quarantined is True for r in res_429.results)
+
+
+def test_free_google_translate_batch_memoizes_human_tm_lookups(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_path = tmp_path / "tm_memo.db"
+    src_hit = "Watch the northern bridge carefully."
+    src_miss = "Check the eastern lantern gate."
+    items = [
+        TranslationItem(unit_id="h1", source_text=src_hit, bucket="DIALOGUE", speaker="Alice"),
+        TranslationItem(unit_id="h2", source_text=src_hit, bucket="DIALOGUE", speaker="Bob"),
+        TranslationItem(unit_id="h3", source_text=src_hit, bucket="DIALOGUE", speaker="Cara"),
+        TranslationItem(unit_id="m1", source_text=src_miss, bucket="DIALOGUE", speaker="Alice"),
+        TranslationItem(unit_id="m2", source_text=src_miss, bucket="DIALOGUE", speaker="Bob"),
+        TranslationItem(unit_id="m3", source_text=src_miss, bucket="DIALOGUE", speaker="Cara"),
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        queries = parse_qs(request.content.decode("utf-8"))["q"]
+        return httpx.Response(200, json=["Periksa gerbang lentera timur." for _ in queries])
+
+    async def run() -> tuple[BatchTranslationResult, int]:
+        _, clock, sleep_fn = _instant_clock_and_sleep()
+        with TranslationCache(db_path) as cache:
+            cache.upsert_translations(
+                [
+                    CacheEntry(
+                        cache_key=build_cache_key(
+                            mode="free_html",
+                            provider="google_free",
+                            model_id="clients5+gtx",
+                            prompt_ver="v1",
+                            glossary_hash="none",
+                            pronoun_matrix_hash="none",
+                            style_guide_hash="none",
+                            speaker_id="Hero",
+                            context_bucket="DIALOGUE",
+                            normalized_source=src_hit,
+                        ),
+                        source_hash=hash_source_text(src_hit),
+                        context_bucket="DIALOGUE",
+                        speaker_id="Hero",
+                        mode="free_html",
+                        provider="google_free",
+                        model_id="clients5+gtx",
+                        source_text=src_hit,
+                        translated_text="Awasi jembatan utara dengan hati-hati.",
+                        origin="human_edit",
+                    )
+                ]
+            )
+            orig_lookup = cache.lookup_human_tm
+            tm_calls = 0
+
+            def spy_lookup(source_hash: str, bucket: str) -> CacheEntry | None:
+                nonlocal tm_calls
+                tm_calls += 1
+                return orig_lookup(source_hash, bucket)
+
+            monkeypatch.setattr(cache, "lookup_human_tm", spy_lookup)
+
+            async with FreeGoogleTranslator(
+                cache=cache,
+                transport=httpx.MockTransport(handler),
+                sleep_fn=sleep_fn,
+                clock=clock,
+            ) as translator:
+                batch_res = await translator.translate_batch(items)
+            return batch_res, tm_calls
+
+    res, tm_calls = asyncio.run(run())
+    assert tm_calls == 2
+    by_id = {r.unit_id: r for r in res.results}
+    assert by_id["h1"].translated_text == "Awasi jembatan utara dengan hati-hati."
+    assert by_id["h2"].translated_text == "Awasi jembatan utara dengan hati-hati."
+    assert by_id["h3"].translated_text == "Awasi jembatan utara dengan hati-hati."
+    assert by_id["m1"].translated_text == "Periksa gerbang lentera timur."
+
+
+def test_role_words_excluded_and_honorific_possessive_apostrophe_preserved() -> None:
+    """Generic role nouns never auto-lock, and honorific possessives stop before 's."""
+    from lokarpg.core.models import DatabaseTerms, TextUnit
+    from lokarpg.core.shield import (
+        collect_actor_shield_terms,
+        collect_safe_speaker_names,
+        collect_shield_terms,
+        is_common_english_term,
+        shield_text,
+        unshield_text,
+    )
+
+    sfw_roles = (
+        "landlord",
+        "landlady",
+        "escort",
+        "waitress",
+        "waitresses",
+        "bartender",
+        "innkeeper",
+        "receptionist",
+        "maid",
+        "nurse",
+        "clerk",
+        "warden",
+        "caretaker",
+        "housekeeper",
+        "gatekeeper",
+        "bodyguard",
+        "bouncer",
+        "chauffeur",
+        "prosecutor",
+        "defendant",
+        "informant",
+        "passerby",
+        "bystander",
+        "townsfolk",
+        "villager",
+        "patron",
+        "customer",
+        "client",
+        "beggar",
+        "thug",
+        "priestess",
+        "nun",
+        "nuns",
+        "landladies",
+    )
+    for role in sfw_roles:
+        assert is_common_english_term(role) is True, f"Expected common English term: {role}"
+
+    db = DatabaseTerms(
+        terms_by_table={
+            "Actors": ("Aldric", "Landlord", "Waitress", "Warden"),
+            "Items": ("Landlady", "Bartender", "Sunstone Charm"),
+        },
+        protected_terms=frozenset({"Aldric", "Sunstone Charm"}),
+    )
+    assert collect_shield_terms(db) == ("Sunstone Charm",)
+    assert collect_actor_shield_terms(db) == ("Aldric",)
+
+    units = [
+        TextUnit(
+            unit_id=f"u_{idx}_{spk}",
+            file_name="Map001.json",
+            bucket="DIALOGUE",
+            source_text="Welcome inside.",
+            speaker=spk,
+            location="ev1",
+        )
+        for spk in (
+            "Landlord",
+            "Landlady",
+            "Waitress",
+            "Receptionist",
+            "Caretaker",
+            "Housekeeper",
+            "Townsfolk",
+            "Bystander",
+            "Passerby",
+            "Prosecutor",
+            "Defendant",
+            "Informant",
+            "Nun",
+            "Priestess",
+            "Aldric",
+        )
+        for idx in (1, 2)
+    ]
+    assert collect_safe_speaker_names(units) == ("Aldric",)
+
+    for src, expected_name, suffix in (
+        ("Doctor Holloway's House", "Holloway", "'s House"),
+        ("Doctor Bramwell's Clinic", "Bramwell", "'s Clinic"),
+        ("Doctor Bramwell’s Clinic", "Bramwell", "’s Clinic"),
+        ("Mr. O'Connor's Shop", "O'Connor", "'s Shop"),
+        ("Mr. O’Connor’s Shop", "O’Connor", "’s Shop"),
+        ("Mr. O'Sullivan's Shop", "O'Sullivan", "'s Shop"),
+        ("Dr. O'Shea's Clinic", "O'Shea", "'s Clinic"),
+        ("Dr. Jean-Luc's Lab", "Jean-Luc", "'s Lab"),
+        ("Dr. Al's Diner", "Al", "'s Diner"),
+        ("Dr. James' Clinic", "James", "' Clinic"),
+    ):
+        payload = shield_text(src, mode="free_html")
+        assert set(payload.name_map.values()) == {expected_name}, (src, payload.name_map)
+        dummy = next(iter(payload.name_map))
+        assert payload.masked_text.endswith(f"{dummy}{suffix}"), (src, payload.masked_text)
+        assert unshield_text(payload.masked_text, payload) == src
+
+    sage_payload = shield_text("Ask Doctor Sage today.", mode="free_html")
+    assert set(sage_payload.name_map.values()) == {"Sage"}
+
+    # Contractions and common pronoun/adverb starters after honorifics must stay unlocked.
+    for unlocked_src in (
+        "Doctor It's cold!",
+        "Sir I'm ready.",
+        "Sir You're early.",
+    ):
+        unlocked_payload = shield_text(unlocked_src, mode="free_html")
+        assert unlocked_payload.name_map == {}, (unlocked_src, unlocked_payload.name_map)
+
+    caps_payload = shield_text("ASK DR. VANCE'S ASSISTANT!", mode="free_html")
+    assert [v.lower() for v in caps_payload.name_map.values()] == ["vance"]
+    dummy_v = next(iter(caps_payload.name_map))
+    assert unshield_text(f"Tanya asisten dr. {dummy_v}!", caps_payload) == (
+        "TANYA ASISTEN DR. VANCE!"
+    )
+
+
+def test_expressive_vocalizations_avoid_empty_quarantine_and_ornament_doubling(
+    tmp_path: Path,
+) -> None:
+    """Expressive vocalizations localize cleanly without empty quarantine or dot doubling."""
+    from lokarpg.core.shield import (
+        is_expressive_vocalization,
+        normalize_for_translation,
+        restore_normalization,
+    )
+    from lokarpg.translators.free_google import _is_nonverbal_onomatopoeia
+
+    # Existing vowel-less nonverbal check contract must stay intact.
+    assert _is_nonverbal_onomatopoeia("Why?") is False
+    assert _is_nonverbal_onomatopoeia("Cry!") is False
+    assert _is_nonverbal_onomatopoeia("Ngh... stop!") is False
+    assert _is_nonverbal_onomatopoeia("Ugh......") is False
+    assert _is_nonverbal_onomatopoeia("Ngh♥!") is True
+
+    # Shared vocalization helper strips stutter/speaker prefixes and guards prose/acronyms.
+    assert is_expressive_vocalization("H-haah... Phew......") is True
+    assert is_expressive_vocalization("Aldric: H-haah... Phew......") is True
+    assert is_expressive_vocalization("Ngh... haah... whew......") is True
+    for non_vocal_line in (
+        "OH",
+        "UM",
+        "Aah! Look out!",
+        "I'm... ugh...",
+        "Haah... look at that chest!",
+    ):
+        assert is_expressive_vocalization(non_vocal_line) is False, non_vocal_line
+
+    # Ornament deduplication prevents ... + ...... dot inflation on MT outputs.
+    state_six = normalize_for_translation("Ugh......")
+    assert restore_normalization("Ugh...", state_six) == "Ugh......"
+    state_three = normalize_for_translation("Wait...")
+    assert restore_normalization("Tunggu...", state_three) == "Tunggu..."
+    assert restore_normalization("Tunggu.", state_three) == "Tunggu..."
+    state_lead = normalize_for_translation("...No.")
+    assert restore_normalization("...Tidak.", state_lead) == "...Tidak."
+    state_four = normalize_for_translation("Wait....")
+    assert restore_normalization("Tunggu.", state_four) == "Tunggu...."
+
+    seen_http: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        queries = parse_qs(request.content.decode("utf-8"))["q"]
+        seen_http.extend(queries)
+        outs: list[str] = []
+        for q in queries:
+            if "close!" in q:
+                outs.append("Huft, hampir saja!")
+            elif "wait here." in q.lower():
+                outs.append("...")
+            else:
+                outs.append("")
+        return httpx.Response(200, json=outs)
+
+    items = [
+        TranslationItem(
+            unit_id="voc_phew",
+            source_text="Haah, haah, haah, haah... Phew......",
+            bucket="DIALOGUE",
+        ),
+        TranslationItem(
+            unit_id="voc_haa",
+            source_text="Haa... haa... haah......",
+            bucket="DIALOGUE",
+        ),
+        TranslationItem(
+            unit_id="voc_ugh",
+            source_text="Ugh......",
+            bucket="DIALOGUE",
+        ),
+        TranslationItem(
+            unit_id="voc_caps",
+            source_text="HAA... HAA... HAAH......",
+            bucket="DIALOGUE",
+        ),
+        TranslationItem(
+            unit_id="voc_wrap",
+            source_text=r"\n<Lyra>Haah, haah... Phew......\^",
+            bucket="DIALOGUE",
+        ),
+        TranslationItem(
+            unit_id="voc_stutter",
+            source_text="Aldric: H-haah... Phew......",
+            bucket="DIALOGUE",
+        ),
+        TranslationItem(
+            unit_id="voc_mixed_ngh",
+            source_text="Ngh... haah... whew......",
+            bucket="DIALOGUE",
+        ),
+        TranslationItem(
+            unit_id="prose_phew",
+            source_text="Phew, that was close!",
+            bucket="DIALOGUE",
+        ),
+        TranslationItem(
+            unit_id="empty_prose",
+            source_text="Logan: Please wait here.",
+            bucket="DIALOGUE",
+            speaker="Logan",
+        ),
+    ]
+
+    db_path = tmp_path / "vocalization_cache.db"
+
+    async def run() -> BatchTranslationResult:
+        _, clock, sleep_fn = _instant_clock_and_sleep()
+        with TranslationCache(db_path) as cache:
+            async with FreeGoogleTranslator(
+                cache=cache,
+                transport=httpx.MockTransport(handler),
+                sleep_fn=sleep_fn,
+                clock=clock,
+            ) as translator:
+                return await translator.translate_batch(items)
+
+    res = asyncio.run(run())
+    by_id = {r.unit_id: r for r in res.results}
+
+    assert by_id["voc_phew"].quarantined is False
+    assert by_id["voc_phew"].translated_text == "Haah, haah, haah, haah... Huft......"
+    assert by_id["voc_haa"].quarantined is False
+    assert by_id["voc_haa"].translated_text == "Haa... haa... haah......"
+    assert by_id["voc_ugh"].quarantined is False
+    assert by_id["voc_ugh"].translated_text == "Ugh......"
+    assert by_id["voc_caps"].quarantined is False
+    assert by_id["voc_caps"].translated_text == "HAA... HAA... HAAH......"
+    assert by_id["voc_wrap"].quarantined is False
+    assert by_id["voc_wrap"].translated_text == r"\n<Lyra>Haah, haah... Huft......\^"
+    assert by_id["voc_stutter"].quarantined is False
+    assert by_id["voc_stutter"].translated_text == "Aldric: H-haah... Huft......"
+    assert by_id["voc_mixed_ngh"].quarantined is False
+    assert by_id["voc_mixed_ngh"].translated_text == "Ngh... haah... whew......"
+    assert by_id["prose_phew"].quarantined is False
+    assert by_id["prose_phew"].translated_text == "Huft, hampir saja!"
+    assert by_id["empty_prose"].quarantined is True
+    assert not any("Haah" in q or "Haa" in q or "Ugh" in q for q in seen_http)
+
+    # Cached expressive vocalizations must stay valid on subsequent cache hits.
+    async def run_cached() -> BatchTranslationResult:
+        _, clock, sleep_fn = _instant_clock_and_sleep()
+        with TranslationCache(db_path) as cache:
+            async with FreeGoogleTranslator(
+                cache=cache,
+                transport=httpx.MockTransport(handler),
+                sleep_fn=sleep_fn,
+                clock=clock,
+            ) as translator:
+                return await translator.translate_batch(items[:3])
+
+    cached_res = asyncio.run(run_cached())
+    assert all(r.from_cache is True and not r.quarantined for r in cached_res.results)
+    assert cached_res.results[0].translated_text == "Haah, haah, haah, haah... Huft......"

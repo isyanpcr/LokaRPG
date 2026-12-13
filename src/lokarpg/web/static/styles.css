@@ -438,6 +438,7 @@ button {
 }
 
 button:focus-visible,
+a:focus-visible,
 summary:focus-visible,
 input:focus-visible,
 select:focus-visible,
@@ -457,8 +458,16 @@ textarea:focus-visible {
   border: 1px solid transparent;
   font-size: 0.92rem;
   font-weight: 600;
+  text-decoration: none;
   cursor: pointer;
   transition: background-color 0.16s ease, color 0.16s ease, transform 0.12s ease, opacity 0.16s ease;
+}
+
+.btn-compact {
+  min-height: 36px;
+  padding: 0.38rem 0.85rem;
+  font-size: 0.84rem;
+  border-radius: 10px;
 }
 
 .btn-lg {
@@ -811,9 +820,14 @@ input[type="text"][readonly] {
   border-color: var(--hairline-green);
 }
 
+.billing-tier-pill,
+.resume-billing-tier-pill {
+  min-height: 44px;
+}
+
 .mode-switcher {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 0.35rem;
   padding: 0.35rem;
   border-radius: 14px;
@@ -821,8 +835,13 @@ input[type="text"][readonly] {
 }
 
 .mode-tab {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 0.2rem;
+  min-height: 44px;
   text-align: left;
-  padding: 0.8rem 1rem;
+  padding: 0.8rem 0.9rem;
   border: none;
   border-radius: 10px;
   background: transparent;
@@ -841,16 +860,38 @@ input[type="text"][readonly] {
   box-shadow: var(--shadow-pill);
 }
 
+.mode-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.38rem;
+}
+
 .mode-title {
   display: block;
-  font-size: 0.96rem;
+  font-size: 0.95rem;
   font-weight: 700;
+}
+
+.mode-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.12rem 0.48rem;
+  border-radius: 999px;
+  border: 1px solid var(--hairline-green);
+  background-color: var(--accent-tint);
+  color: var(--accent-ink);
+  font-size: 0.72rem;
+  font-weight: 700;
+  line-height: 1.25;
+  white-space: nowrap;
 }
 
 .mode-sub {
   display: block;
-  margin-top: 0.15rem;
-  font-size: 0.82rem;
+  margin-top: 0.12rem;
+  font-size: 0.81rem;
+  line-height: 1.4;
   color: var(--fg-muted);
 }
 
@@ -862,6 +903,32 @@ input[type="text"][readonly] {
   display: flex;
   flex-direction: column;
   gap: 1.15rem;
+}
+
+.hybrid-routing-note {
+  padding: 0.82rem 1rem;
+  border-radius: 12px;
+  border: 1px solid var(--hairline-green);
+  background-color: var(--accent-tint);
+  color: var(--accent-ink);
+  font-size: 0.86rem;
+  line-height: 1.5;
+}
+
+.resume-switch-panel {
+  border: 1px solid var(--hairline-green);
+}
+
+.resume-quick-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.65rem;
+}
+
+.resume-switch-form {
+  margin-top: 0.75rem;
+  background-color: #ffffff;
+  border: 1px solid var(--hairline);
 }
 
 .section-band,
@@ -896,6 +963,71 @@ input[type="text"][readonly] {
 .status-tag-muted {
   background-color: #ffffff;
   color: var(--fg-muted);
+}
+
+.status-tag-warn {
+  background-color: #fef3c7;
+  color: #92400e;
+  border: 1px solid rgba(180, 83, 9, 0.22);
+}
+
+.ollama-status-card {
+  border: 1px solid var(--hairline-green);
+  min-width: 0;
+  max-width: 100%;
+}
+
+.ollama-status-title-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.ollama-status-card .btn-soft {
+  background-color: #ffffff;
+  border-color: var(--hairline-green);
+}
+
+.ollama-status-card .btn-soft:hover:not(:disabled):not([aria-disabled="true"]) {
+  background-color: var(--accent-tint);
+}
+
+.ollama-setup-guide {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  padding-top: 0.6rem;
+  border-top: 1px solid var(--hairline);
+}
+
+.ollama-download-row,
+.ollama-pull-cmd-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.55rem;
+}
+
+.ollama-pull-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+#ollama-pull-cmd {
+  font-size: 0.85rem;
+  padding: 0.38rem 0.65rem;
+  border: 1px solid var(--hairline-green);
+  background-color: #ffffff;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+
+.ollama-copy-feedback {
+  color: var(--accent-ink);
+  font-size: 0.8rem;
+  font-weight: 600;
 }
 
 .cost-strip {
@@ -959,6 +1091,231 @@ progress#job-progress::-webkit-progress-value {
 progress#job-progress::-moz-progress-bar {
   background-color: var(--accent);
   border-radius: 999px;
+}
+
+.duration-strip {
+  margin: 0.1rem 0 0;
+  font-size: 0.85rem;
+  color: var(--fg-muted);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.duration-strip strong {
+  color: var(--fg);
+  font-weight: 600;
+}
+
+.telemetry-panel {
+  border-top: 1px solid var(--hairline);
+  padding-top: 0.85rem;
+}
+
+.telemetry-body {
+  gap: 1rem;
+}
+
+.telemetry-block {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.telemetry-timeline {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.telemetry-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.6rem;
+  padding: 0.5rem 0.7rem;
+  border-radius: 10px;
+  background-color: #ffffff;
+  border: 1px solid var(--hairline);
+  font-size: 0.86rem;
+}
+
+.telemetry-step-running {
+  border-color: var(--hairline-green);
+  background-color: var(--accent-tint);
+}
+
+.telemetry-step-failed {
+  border-color: var(--danger-border);
+  background-color: var(--danger-bg);
+}
+
+.step-icon {
+  flex-shrink: 0;
+  width: 1.25rem;
+  text-align: center;
+  font-weight: 700;
+  color: var(--fg-muted);
+}
+
+.telemetry-step-done .step-icon,
+.telemetry-step-running .step-icon {
+  color: var(--accent-strong);
+}
+
+.telemetry-step-failed .step-icon {
+  color: var(--danger);
+}
+
+.telemetry-step-paused .step-icon {
+  color: #b45309;
+}
+
+.step-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+
+.step-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.65rem;
+}
+
+.step-label {
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.step-duration {
+  font-size: 0.8rem;
+  color: var(--fg-muted);
+  white-space: nowrap;
+}
+
+.step-detail {
+  font-size: 0.79rem;
+  color: var(--fg-muted);
+  overflow-wrap: anywhere;
+}
+
+.telemetry-breakdown {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.breakdown-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.22rem;
+}
+
+.breakdown-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 0.5rem;
+  font-size: 0.82rem;
+}
+
+.breakdown-label {
+  color: var(--fg);
+  font-weight: 500;
+}
+
+.breakdown-value {
+  color: var(--fg-muted);
+  white-space: nowrap;
+}
+
+progress.breakdown-bar {
+  width: 100%;
+  height: 7px;
+  appearance: none;
+  border: none;
+  border-radius: 999px;
+  background-color: #ffffff;
+  overflow: hidden;
+}
+
+progress.breakdown-bar::-webkit-progress-bar {
+  background-color: #ffffff;
+  border-radius: 999px;
+}
+
+progress.breakdown-bar::-webkit-progress-value {
+  background-color: var(--accent);
+  border-radius: 999px;
+}
+
+progress.breakdown-bar::-moz-progress-bar {
+  background-color: var(--accent);
+  border-radius: 999px;
+}
+
+.telemetry-metrics-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.55rem;
+  margin-top: 0.25rem;
+}
+
+.disclosure-nested {
+  border-top: 1px solid var(--hairline);
+  padding-top: 0.65rem;
+}
+
+.telemetry-events-body {
+  background-color: #ffffff;
+  border: 1px solid var(--hairline);
+  padding: 0.75rem 0.9rem;
+}
+
+.telemetry-events {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.telemetry-event {
+  display: flex;
+  align-items: baseline;
+  gap: 0.55rem;
+  font-size: 0.81rem;
+  line-height: 1.45;
+}
+
+.event-time {
+  flex-shrink: 0;
+  font-size: 0.77rem;
+}
+
+.event-msg {
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+
+.event-level-warn .event-msg {
+  color: #92400e;
+}
+
+.event-level-error .event-msg {
+  color: var(--danger);
+}
+
+.telemetry-event-empty {
+  color: var(--fg-muted);
 }
 
 .secondary-controls {
@@ -1067,12 +1424,30 @@ tr:last-child td {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
+  .telemetry-metrics-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
   .form-grid,
   .mode-switcher {
     grid-template-columns: 1fr;
   }
 
+  .resume-quick-actions .btn {
+    width: 100%;
+  }
+
   .cost-meta {
     text-align: left;
+  }
+
+  .billing-tier-pill,
+  .resume-billing-tier-pill {
+    flex: 1 1 160px;
+    text-align: center;
+  }
+
+  .btn-compact {
+    min-height: 44px;
   }
 }

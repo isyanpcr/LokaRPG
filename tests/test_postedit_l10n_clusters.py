@@ -647,3 +647,137 @@ def test_postedit_replaces_lockpicking_calque_preserving_case() -> None:
         )
         == "KETERAMPILAN MEMBOBOL KUNCI!"
     )
+
+
+def test_postedit_source_aware_trailing_ellipsis_normalization() -> None:
+    """Collapse 4+ trailing dots to ... only when source_text ends with exact 3 dots."""
+    editor = PostEditor()
+
+    # Exact 3-dot sources collapse over-dotted MT endings across quotes and escapes.
+    assert editor.postedit("Tunggu......", source_text="Wait...") == "Tunggu..."
+    assert editor.postedit("Tunggu....", source_text="Wait...") == "Tunggu..."
+    assert editor.postedit('"Tunggu......"', source_text='"Wait..."') == '"Tunggu..."'
+    assert editor.postedit("(Tunggu......)", source_text="(Wait...)") == "(Tunggu...)"
+    assert editor.postedit("[Tunggu......]", source_text="[Wait...]") == "[Tunggu...]"
+    assert editor.postedit(r"Tunggu......\^", source_text=r"Wait...\^  ") == r"Tunggu...\^"
+    assert (
+        editor.postedit(r"\c[1]Tunggu......\c[0]", source_text=r"\c[1]Wait...\c[0] ")
+        == r"\c[1]Tunggu...\c[0]"
+    )
+    assert (
+        editor.postedit("Tunggu...... Aku datang......", source_text="Wait... I'm coming...")
+        == "Tunggu... Aku datang..."
+    )
+
+    # None, 1-dot, 4+-dot, or printing-escape-ending sources leave 4+ dots untouched.
+    assert editor.postedit("Tunggu......", source_text=None) == "Tunggu......"
+    assert editor.postedit("Tunggu......", source_text="Wait....") == "Tunggu......"
+    assert editor.postedit("Tunggu......", source_text="Wait......") == "Tunggu......"
+    assert editor.postedit("Tunggu......", source_text="Wait.") == "Tunggu......"
+    assert editor.postedit("Tunggu....", source_text="Wait.") == "Tunggu...."
+    assert editor.postedit("Tunggu......", source_text="Wait…") == "Tunggu......"
+    assert editor.postedit("Tunggu......", source_text=r"Wait...\N[1]") == "Tunggu......"
+    assert editor.postedit("......Aku datang.", source_text="Wait...") == "...... Aku datang."
+    assert editor.postedit("...... Aku datang.", source_text="Wait...") == "...... Aku datang."
+
+
+def test_postedit_clitic_hyphen_normalization_with_guards() -> None:
+    """Attach -ku/-mu/-nya clitics while sparing reduplication, prefixes, deity, and acronyms."""
+    editor = PostEditor()
+
+    assert editor.postedit("Lihat pertunjukan-ku!", bucket="DIALOGUE") == "Lihat pertunjukanku!"
+    assert editor.postedit("Mana partner-mu?", bucket="DIALOGUE") == "Mana partnermu?"
+    assert editor.postedit("Bukan kamu-nya.", bucket="DIALOGUE") == "Bukan kamunya."
+    assert editor.postedit("Pertunjukan-ku siap.", bucket="DIALOGUE") == "Pertunjukanku siap."
+    assert editor.postedit("PARTNER-MU!", bucket="DIALOGUE") == "PARTNERMU!"
+    assert editor.postedit("Teman-teman-ku datang.", bucket="DIALOGUE") == "Teman-temanku datang."
+
+    # Reduplication, stutters, se- prefixes, deity -Nya whitelist, and acronym clitics stay intact.
+    for intact in (
+        "Hati-hati di jalan.",
+        "Berjalan pelan-pelan saja.",
+        "Jangan ku-ku di sini.",
+        "Itu k-ku sendiri.",
+        "Terkenal se-Indonesia.",
+        "Semua atas kehendak-Nya.",
+        "Tunjukkan KTP-mu sekarang.",
+        "Bawa SIM-ku dan ATM-nya.",
+    ):
+        assert editor.postedit(intact, bucket="DIALOGUE") == intact
+
+    # Existing HP-ku/HP-mu/HP-nya rules and misused non-deity -Nya remain intact.
+    assert editor.postedit("Cek HP-ku, HP-mu, dan HP-nya!", bucket="DIALOGUE") == (
+        "Cek HPku, HPmu, dan HPnya!"
+    )
+    assert editor.postedit("HP-nya tidak cukup!", bucket="BATTLE_LOG") == "Tidak cukup HP!"
+    assert editor.postedit("Lihat pertunjukan-Nya.", bucket="DIALOGUE") == "Lihat pertunjukannya."
+
+    # Title-case common nouns attach -ku/-mu while ALL-CAPS acronyms (-mu/-ku/-Nya) stay intact.
+    assert editor.postedit("Tanya Mentor-ku dan Puzzle-ku dulu.", bucket="DIALOGUE") == (
+        "Tanya Mentorku dan Puzzleku dulu."
+    )
+    assert editor.postedit("Ikuti saran Mentor-mu sekarang.", bucket="DIALOGUE") == (
+        "Ikuti saran Mentormu sekarang."
+    )
+    assert editor.postedit("Cek KTP-Nya dan HP-Nya dulu.", bucket="DIALOGUE") == (
+        "Cek KTP-Nya dan HP-Nya dulu."
+    )
+
+
+def test_postedit_lowercase_aku_capitalized_across_color_wait_and_opening_quotes() -> None:
+    """Sentence-start aku is capitalized after \\C[n], \\., and opening quotes."""
+    editor = PostEditor()
+
+    assert editor.postedit(r'"\C[1]aku siap.\C[0]"', bucket="DIALOGUE") == r'"\C[1]Aku siap.\C[0]"'
+    assert editor.postedit(r'"\.aku siap."', bucket="DIALOGUE") == r'"\.Aku siap."'
+    assert editor.postedit(r'Dia berkata. "\C[1]aku siap.\C[0]"', bucket="DIALOGUE") == (
+        r'Dia berkata. "\C[1]Aku siap.\C[0]"'
+    )
+    assert editor.postedit(r'Dia berkata: "\C[1]aku siap.\C[0]"', bucket="DIALOGUE") == (
+        r'Dia berkata: "\C[1]Aku siap.\C[0]"'
+    )
+    assert editor.postedit(r'Alden: "\C[1]aku siap.\C[0]"', bucket="DIALOGUE") == (
+        r'Alden: "\C[1]Aku siap.\C[0]"'
+    )
+    assert editor.postedit(r"Halo.\. aku siap.", bucket="DIALOGUE") == r"Halo.\. Aku siap."
+    # Mid-sentence quote after comma must remain lowercase.
+    assert editor.postedit(r'Dia bilang, "\C[1]aku siap.\C[0]"', bucket="DIALOGUE") == (
+        r'Dia bilang, "\C[1]aku siap.\C[0]"'
+    )
+
+
+def test_short_phrases_exit_casing_and_choice_hard_vs_dialogue() -> None:
+    """Exit preserves source casing in CHOICE/UI_MENU; Hard->Sulit stays scoped to menus."""
+    phrases = ShortPhraseDict()
+    assert phrases.lookup("Exit", "CHOICE") == "Keluar"
+    assert phrases.lookup("Exit", "UI_MENU") == "Keluar"
+    assert phrases.lookup("Hard", "CHOICE") == "Sulit"
+    assert phrases.lookup("Hard", "UI_MENU") == "Sulit"
+    assert phrases.lookup("Hard", "DIALOGUE") is None
+
+    calls = 0
+
+    def fail_if_called(_req: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(500)
+
+    items = [
+        TranslationItem(unit_id="c1", source_text="Exit", bucket="CHOICE"),
+        TranslationItem(unit_id="c2", source_text="EXIT", bucket="CHOICE"),
+        TranslationItem(unit_id="c3", source_text="Hard", bucket="CHOICE"),
+        TranslationItem(unit_id="u1", source_text="Exit", bucket="UI_MENU"),
+    ]
+
+    async def run() -> BatchTranslationResult:
+        clock, sleep_fn = _instant_clock_and_sleep()
+        async with FreeGoogleTranslator(
+            transport=httpx.MockTransport(fail_if_called),
+            sleep_fn=sleep_fn,  # type: ignore[arg-type]
+            clock=clock,  # type: ignore[arg-type]
+        ) as tr:
+            return await tr.translate_batch(items)
+
+    res = asyncio.run(run())
+    assert calls == 0
+    assert [r.translated_text for r in res.results] == ["Keluar", "KELUAR", "Sulit", "Keluar"]

@@ -28,6 +28,101 @@ from lokarpg.core.shield import (
 
 _VAL_ALPHA_RE = re.compile(r"[A-Za-z]")
 _VAL_ALNUM_RE = re.compile(r"[A-Za-z0-9]")
+_INTERNAL_TAG_RE = re.compile(
+    r"</?(?:"
+    r"T(?:\d+|\*|(?=\s*:))[^<>\r\n]*>"
+    r"|[NVCPIGFY](?:\d+|\*)[^<>\r\n]*>"
+    r"|[TNVCPIGFY](?:\d+|\*)(?:\s*[:=][^<>\r\n]*)?"
+    r"|\s*[TNVCPIGFY](?:\d+|\*)(?:\s*[:=][^<>\r\n]*)?\s*>"
+    r"|(?:b|i|strong|x)\s+id\s*=\s*['\"]?\d+['\"]?\s*/?>"
+    r")",
+    re.IGNORECASE,
+)
+_UNEXPECTED_ANGLE_TAG_RE = re.compile(r"</?[A-Za-z][^<>\r\n]{0,60}>")
+_SPACED_MATH_RHS_RE = re.compile(r"\s+(?:\d+(?:[.,]\d+)?|[A-Za-z]\b)")
+
+
+def _is_spaced_math_comparison(text: str, start: int, end: int) -> bool:
+    """Ignore space-padded `< T1 >` inside binary comparisons such as `x < T1 > 0`."""
+    matched = text[start:end]
+    if len(matched) < 5 or matched.startswith("</") or not matched[1].isspace():
+        return False
+    if not matched[-2].isspace():
+        return False
+    inner = matched[1:-1].strip()
+    if not (len(inner) >= 2 and inner[0].isalpha() and inner[1:].isdigit()):
+        return False
+    if start < 2 or not text[start - 1].isspace():
+        return False
+    if not (text[start - 2].isalnum() or text[start - 2] in "_])"):
+        return False
+    return _SPACED_MATH_RHS_RE.match(text, end) is not None
+
+
+def _extract_plain_tags(tokens: Sequence[EscapeToken]) -> tuple[Counter[str], Counter[str]]:
+    internal_tags: Counter[str] = Counter()
+    angle_tags: Counter[str] = Counter()
+    for tok in tokens:
+        if tok.kind != "TEXT" or not tok.raw or "<" not in tok.raw:
+            continue
+        text = tok.raw
+        # Mask matched internal tags before scanning generic angle tags to avoid duplicate errors.
+        masked_chars = list(text)
+        for match in _INTERNAL_TAG_RE.finditer(text):
+            if _is_spaced_math_comparison(text, match.start(), match.end()):
+                continue
+            internal_tags[match.group(0)] += 1
+            for idx in range(match.start(), match.end()):
+                masked_chars[idx] = " "
+        for match in _UNEXPECTED_ANGLE_TAG_RE.finditer("".join(masked_chars)):
+            angle_tags[match.group(0)] += 1
+    return internal_tags, angle_tags
+
+
+def find_tag_leak_issues(
+    source_text: str,
+    translated_text: str,
+    *,
+    src_tokens: Sequence[EscapeToken] | None = None,
+    dst_tokens: Sequence[EscapeToken] | None = None,
+) -> list[ValidationIssue]:
+    """Detect leaked internal shield tags or newly invented angle tags in plain TEXT tokens."""
+    if "<" not in translated_text:
+        return []
+    resolved_dst = dst_tokens if dst_tokens is not None else tokenize_mv_escapes(translated_text)
+    if not any(tok.kind == "TEXT" and "<" in tok.raw for tok in resolved_dst):
+        return []
+
+    dst_internal, dst_angle = _extract_plain_tags(resolved_dst)
+    if not dst_internal and not dst_angle:
+        return []
+
+    resolved_src = src_tokens if src_tokens is not None else tokenize_mv_escapes(source_text)
+    src_internal, src_angle = _extract_plain_tags(resolved_src)
+
+    issues: list[ValidationIssue] = []
+    excess_internal = dst_internal - src_internal
+    if excess_internal:
+        leaked = ", ".join(repr(tag) for tag in excess_internal)
+        issues.append(
+            ValidationIssue(
+                layer=1,
+                code="internal_tag_leak",
+                message=f"Leaked or mutated internal placeholder tag(s): {leaked}",
+            )
+        )
+
+    excess_angle = dst_angle - src_angle
+    if excess_angle:
+        invented = ", ".join(repr(tag) for tag in excess_angle)
+        issues.append(
+            ValidationIssue(
+                layer=1,
+                code="unexpected_angle_tag",
+                message=f"Unexpected angle tag(s) in translation: {invented}",
+            )
+        )
+    return issues
 
 
 def _extract_unwrapped_body_plain(
@@ -134,6 +229,15 @@ def validate_translation(
                     ),
                 )
             )
+
+    issues.extend(
+        find_tag_leak_issues(
+            source_text,
+            translated_text,
+            src_tokens=src_tokens,
+            dst_tokens=dst_tokens,
+        )
+    )
 
     # Layer 2: source-matched color, size, and Yanfly style multiset without requiring balance.
     src_l2 = Counter(t.code_key for t in src_tokens if _is_layer2_token(t))

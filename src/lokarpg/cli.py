@@ -15,7 +15,7 @@ import uuid
 import webbrowser
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, get_args
 
 import httpx
 from pydantic import SecretStr
@@ -33,16 +33,20 @@ from lokarpg.core.builder import (
     import_review_xlsx,
     resolve_cached_translations,
 )
-from lokarpg.core.cache import TranslationCache, build_cache_key, hash_source_text
+from lokarpg.core.cache import TranslationCache, hash_source_text
 from lokarpg.core.layout import apply_layout
 from lokarpg.core.models import (
     AIProviderKind,
+    BillingTier,
     CacheSecurityError,
     EncryptedOrCorruptDataError,
     GameStyleProfile,
     JobUnitStatus,
     NotMVProjectError,
     SystemTranslationReport,
+    TranslatedItemResult,
+    TranslationItem,
+    TranslationMode,
     UnitProgressRecord,
 )
 from lokarpg.core.qa import run_qa
@@ -60,11 +64,16 @@ from lokarpg.translators.ai_client import (
     AIProviderConfig,
     AIRefusalError,
     UnsupportedModelStageError,
+    build_token_bucket_pacer,
     estimate_translation_cost,
     sanitize_error_text,
 )
-from lokarpg.translators.ai_translator import AITranslator, translation_items_from_parsed
-from lokarpg.translators.base import TranslationBackendError
+from lokarpg.translators.ai_translator import (
+    AITranslator,
+    classify_hybrid_route,
+    translation_items_from_parsed,
+)
+from lokarpg.translators.base import PauseableBackendError, TranslationBackendError
 from lokarpg.translators.free_google import FreeGoogleTranslator
 from lokarpg.translators.profiler import AIProfilerError, GameStyleProfiler
 from lokarpg.web.security import (
@@ -171,6 +180,63 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     return 0
 
 
+def _is_pauseable_cli_error(exc: BaseException) -> bool:
+    if getattr(exc, "fail_fast", False):
+        return False
+    return isinstance(exc, PauseableBackendError) or (
+        isinstance(exc, TranslationBackendError) and exc.status_code == 401
+    )
+
+
+def _sync_cli_partial_progress(
+    cache: TranslationCache,
+    job_id: str,
+    active_items: Sequence[TranslationItem],
+    key_for_item: dict[str, str],
+) -> tuple[int, int]:
+    """Sync any cached translations from `active_items` into `job_unit_progress`."""
+    if not active_items or not key_for_item:
+        return 0, len(active_items)
+    prog_map = cache.get_unit_progress_map(job_id)
+    lookup_keys = [key_for_item[it.unit_id] for it in active_items if it.unit_id in key_for_item]
+    cached_map = cache.get_translations_batch(lookup_keys) if lookup_keys else {}
+    updates: list[UnitProgressRecord] = []
+    for it in active_items:
+        existing = prog_map.get(it.unit_id)
+        if existing is not None and existing.status != "pending":
+            continue
+        item_key = key_for_item.get(it.unit_id)
+        if item_key is None:
+            continue
+        if normalize_for_translation(it.source_text).skip_translation:
+            updates.append(
+                UnitProgressRecord(
+                    job_id=job_id,
+                    unit_id=it.unit_id,
+                    file_name=it.file_name,
+                    cache_key=item_key,
+                    status="skipped",
+                    error_detail="skip_translation",
+                )
+            )
+        elif item_key in cached_map:
+            updates.append(
+                UnitProgressRecord(
+                    job_id=job_id,
+                    unit_id=it.unit_id,
+                    file_name=it.file_name,
+                    cache_key=item_key,
+                    status="translated",
+                    error_detail=None,
+                )
+            )
+    if updates:
+        cache.mark_unit_progress(updates)
+    all_prog = cache.list_job_progress(job_id)
+    done = sum(1 for r in all_prog if r.status in ("translated", "quarantined", "skipped"))
+    return done, len(all_prog)
+
+
 async def _run_translate_async(
     args: argparse.Namespace,
     *,
@@ -184,30 +250,115 @@ async def _run_translate_async(
     project_profile = inspect_project(game_dir)
     parsed = extract_project(project_profile)
     items = translation_items_from_parsed(parsed)
-    mode: Literal["free", "ai"] = args.mode
-    register: RegisterKind | None = args.register
-    job_id = f"job-{uuid.uuid4().hex[:12]}"
+    resume_job_id: str | None = getattr(args, "resume", None)
 
-    ai_cfg: AIProviderConfig | None = None
-    if mode == "ai":
-        provider: AIProviderKind = args.provider
-        model_id = args.model or DEFAULT_MODEL_BY_PROVIDER[provider]
-        api_key = _resolve_api_key(provider)
-        if provider != "ollama" and args.base_url is None and api_key is None:
-            expected = ", ".join(ENV_KEY_BY_PROVIDER.get(provider, ()))
-            raise ValueError(
-                f"Missing API key environment variable ({expected}) for provider '{provider}'"
-            )
-        ai_cfg = AIProviderConfig(
-            provider=provider,
-            model_id=model_id,
-            api_key=api_key,
-            base_url=args.base_url,
-        )
-
+    valid_providers = set(get_args(AIProviderKind))
+    req_billing_tier: Any = getattr(args, "billing_tier", None)
     created_job = False
     with TranslationCache(db_path) as cache:
+        eff_base_url: str | None = args.base_url
+        if resume_job_id:
+            existing_job = cache.get_job(resume_job_id)
+            if existing_job is None:
+                raise ValueError(f"Unknown job_id: {resume_job_id}")
+            if existing_job.status in ("completed", "cancelled"):
+                raise ValueError(
+                    f"Cannot resume job {resume_job_id} in status {existing_job.status!r}"
+                )
+            job_id = resume_job_id
+            created_job = True
+            prev_cfg: dict[str, Any] = {}
+            if existing_job.config_json:
+                with_cfg = json.loads(existing_job.config_json)
+                if isinstance(with_cfg, dict):
+                    prev_cfg = with_cfg
+            if args.mode is not None:
+                mode: TranslationMode = args.mode
+            elif existing_job.mode == "free_html":
+                mode = "free"
+            elif existing_job.mode == "hybrid":
+                mode = "hybrid"
+            else:
+                mode = "ai"
+
+            if args.provider is not None:
+                provider: AIProviderKind = args.provider
+            elif existing_job.provider in valid_providers:
+                provider = existing_job.provider  # type: ignore[assignment]
+            else:
+                provider = "gemini"
+
+            if args.model is not None:
+                req_model: str | None = args.model
+            elif (
+                (args.provider is not None and args.provider != existing_job.provider)
+                or existing_job.mode in ("free", "free_html")
+                or not existing_job.model_id
+                or existing_job.model_id == "clients5+gtx"
+            ):
+                req_model = DEFAULT_MODEL_BY_PROVIDER[provider]
+            else:
+                req_model = existing_job.model_id
+
+            if (
+                eff_base_url is None
+                and provider in ("ollama", "openai_compat")
+                and prev_cfg.get("provider") == provider
+                and isinstance(prev_cfg.get("base_url"), str)
+            ):
+                eff_base_url = prev_cfg["base_url"]
+
+            if req_billing_tier in ("free", "paid"):
+                billing_tier: BillingTier = req_billing_tier
+            elif prev_cfg.get("billing_tier") in ("free", "paid"):
+                billing_tier = prev_cfg["billing_tier"]
+            else:
+                billing_tier = "free"
+
+            register: RegisterKind | None = args.register
+            if register is None:
+                prev_reg = (
+                    prev_cfg.get("free_register") if mode == "free" else prev_cfg.get("register")
+                )
+                if prev_reg in ("santai", "netral", "formal"):
+                    register = prev_reg
+            resumable_ids = {r.unit_id for r in cache.get_resumable_units(job_id)}
+            active_items = [it for it in items if it.unit_id in resumable_ids]
+        else:
+            if args.mode is None:
+                raise ValueError("--mode is required unless --resume is provided")
+            mode = args.mode
+            provider = args.provider or "gemini"
+            req_model = args.model
+            billing_tier = req_billing_tier if req_billing_tier in ("free", "paid") else "free"
+            register = args.register
+            job_id = f"job-{uuid.uuid4().hex[:12]}"
+            active_items = list(items)
+
+        ai_cfg: AIProviderConfig | None = None
+        if mode in ("ai", "hybrid"):
+            model_id = req_model or DEFAULT_MODEL_BY_PROVIDER[provider]
+            api_key = _resolve_api_key(provider)
+            if provider != "ollama" and eff_base_url is None and api_key is None:
+                expected = ", ".join(ENV_KEY_BY_PROVIDER.get(provider, ()))
+                raise ValueError(
+                    f"Missing API key environment variable ({expected}) for provider '{provider}'"
+                )
+            ai_cfg = AIProviderConfig(
+                provider=provider,
+                model_id=model_id,
+                api_key=api_key,
+                base_url=eff_base_url,
+                billing_tier=billing_tier,
+            )
+
+        key_for_item: dict[str, str] = {}
         try:
+            if resume_job_id and not active_items:
+                cache.update_job_status(job_id, "completed")
+                print(f"Job {job_id} already has 0 pending units (db={db_path})")
+                return 0
+
             if mode == "free":
                 free_register: RegisterKind = register or "santai"
                 post_editor = PostEditor(default_register=free_register)
@@ -217,50 +368,51 @@ async def _run_translate_async(
                     post_editor=post_editor,
                     style_guide_hash=hash_source_text(f"register={free_register}"),
                 ) as free_tr:
-                    cache.create_job(
-                        job_id,
-                        project_profile.project_root,
-                        mode="free_html",
-                        provider=free_tr.provider_name,
-                        model_id=free_tr.model_id,
-                        config={"mode": "free", "register": free_register},
-                        total_units=len(items),
-                    )
-                    created_job = True
+                    cfg_meta: dict[str, Any] = {"mode": "free", "register": free_register}
                     key_for_item = {
-                        item.unit_id: build_cache_key(
+                        item.unit_id: free_tr._build_key(item, "free_html") for item in active_items
+                    }
+                    if not resume_job_id:
+                        cache.create_job(
+                            job_id,
+                            project_profile.project_root,
                             mode="free_html",
                             provider=free_tr.provider_name,
                             model_id=free_tr.model_id,
-                            prompt_ver=free_tr.prompt_ver,
-                            glossary_hash=free_tr.glossary_hash,
-                            pronoun_matrix_hash=free_tr.pronoun_matrix_hash,
-                            style_guide_hash=free_tr.style_guide_hash,
-                            speaker_id=item.speaker,
-                            context_bucket=item.bucket,
-                            normalized_source=item.source_text,
+                            config=cfg_meta,
+                            total_units=len(items),
                         )
-                        for item in items
-                    }
-                    cache.register_job_units(
-                        job_id,
-                        [
-                            UnitProgressRecord(
-                                job_id=job_id,
-                                unit_id=it.unit_id,
-                                file_name=it.file_name,
-                                cache_key=key_for_item[it.unit_id],
-                                status="pending",
-                            )
-                            for it in items
-                        ],
-                    )
-                    batch_res = await free_tr.translate_batch(items)
-            else:
+                        created_job = True
+                        cache.register_job_units(
+                            job_id,
+                            [
+                                UnitProgressRecord(
+                                    job_id=job_id,
+                                    unit_id=it.unit_id,
+                                    file_name=it.file_name,
+                                    cache_key=key_for_item[it.unit_id],
+                                    status="pending",
+                                )
+                                for it in items
+                            ],
+                        )
+                    else:
+                        cache.update_job_config(
+                            job_id,
+                            mode="free_html",
+                            provider=free_tr.provider_name,
+                            model_id=free_tr.model_id,
+                            config=cfg_meta,
+                        )
+                        cache.update_job_status(job_id, "running")
+                    batch_res = await free_tr.translate_batch(active_items)
+                    results_by_unit = {r.unit_id: r for r in batch_res.results}
+            elif mode == "ai":
                 assert ai_cfg is not None
+                shared_pacer = build_token_bucket_pacer(ai_cfg)
                 style_profile = _load_style_profile(profile_path)
                 if style_profile is None:
-                    profiler = GameStyleProfiler(ai_cfg, transport=transport)
+                    profiler = GameStyleProfiler(ai_cfg, transport=transport, pacer=shared_pacer)
                     style_profile = await profiler.profile_project(parsed)
                     profile_path.parent.mkdir(parents=True, exist_ok=True)
                     style_profile.save_yaml(profile_path)
@@ -270,70 +422,170 @@ async def _run_translate_async(
                     style_profile=style_profile,
                     cache=cache,
                     transport=transport,
+                    pacer=shared_pacer,
                     register=register,
                 ) as ai_tr:
                     safe_cfg: dict[str, Any] = ai_cfg.to_safe_config()
+                    safe_cfg["mode"] = "ai"
                     safe_cfg["register"] = register or "profile"
-                    cache.create_job(
-                        job_id,
-                        project_profile.project_root,
-                        mode="ai_cerdas",
-                        provider=ai_cfg.provider,
-                        model_id=ai_cfg.model_id,
-                        config=safe_cfg,
-                        total_units=len(items),
-                    )
-                    created_job = True
-                    key_for_item = {}
-                    for it in items:
-                        eff_speaker = (
-                            f"{it.speaker}->{it.addressee}" if it.addressee else it.speaker
-                        )
-                        key_for_item[it.unit_id] = build_cache_key(
+                    key_for_item = {it.unit_id: ai_tr._build_key(it) for it in active_items}
+                    if not resume_job_id:
+                        cache.create_job(
+                            job_id,
+                            project_profile.project_root,
                             mode="ai_cerdas",
                             provider=ai_cfg.provider,
                             model_id=ai_cfg.model_id,
-                            prompt_ver=ai_tr.effective_prompt_ver,
-                            glossary_hash=style_profile.glossary_hash(),
-                            pronoun_matrix_hash=style_profile.pronoun_matrix_hash(),
-                            style_guide_hash=style_profile.style_guide_hash(),
-                            speaker_id=eff_speaker,
-                            context_bucket=it.bucket,
-                            normalized_source=it.source_text,
+                            config=safe_cfg,
+                            total_units=len(items),
                         )
-                    cache.register_job_units(
-                        job_id,
-                        [
-                            UnitProgressRecord(
-                                job_id=job_id,
-                                unit_id=it.unit_id,
-                                file_name=it.file_name,
-                                cache_key=key_for_item[it.unit_id],
-                                status="pending",
-                            )
-                            for it in items
-                        ],
-                    )
-                    batch_res = await ai_tr.translate_batch(items)
+                        created_job = True
+                        cache.register_job_units(
+                            job_id,
+                            [
+                                UnitProgressRecord(
+                                    job_id=job_id,
+                                    unit_id=it.unit_id,
+                                    file_name=it.file_name,
+                                    cache_key=key_for_item[it.unit_id],
+                                    status="pending",
+                                )
+                                for it in items
+                            ],
+                        )
+                    else:
+                        cache.update_job_config(
+                            job_id,
+                            mode="ai_cerdas",
+                            provider=ai_cfg.provider,
+                            model_id=ai_cfg.model_id,
+                            config=safe_cfg,
+                        )
+                        cache.update_job_status(job_id, "running")
+                    batch_res = await ai_tr.translate_batch(active_items, context_items=items)
+                    results_by_unit = {r.unit_id: r for r in batch_res.results}
+            else:
+                # Hybrid mode: route non-dialogue / short-phrase / nonverbal to Free, rest to AI.
+                assert ai_cfg is not None
+                shared_pacer = build_token_bucket_pacer(ai_cfg)
+                ai_needed = any(
+                    not normalize_for_translation(it.source_text).skip_translation
+                    and classify_hybrid_route(it) == "ai"
+                    for it in active_items
+                )
+                style_profile = _load_style_profile(profile_path)
+                if style_profile is None and ai_needed:
+                    profiler = GameStyleProfiler(ai_cfg, transport=transport, pacer=shared_pacer)
+                    style_profile = await profiler.profile_project(parsed)
+                    profile_path.parent.mkdir(parents=True, exist_ok=True)
+                    style_profile.save_yaml(profile_path)
 
-            item_by_uid = {it.unit_id: it for it in items}
+                free_register = register or "santai"
+                post_editor = PostEditor(default_register=free_register)
+                async with (
+                    FreeGoogleTranslator(
+                        cache=cache,
+                        transport=transport,
+                        post_editor=post_editor,
+                        style_guide_hash=hash_source_text(f"register={free_register}"),
+                    ) as free_tr,
+                    AITranslator(
+                        ai_cfg,
+                        style_profile=style_profile,
+                        cache=cache,
+                        transport=transport,
+                        pacer=shared_pacer,
+                        register=register,
+                    ) as ai_tr,
+                ):
+                    safe_cfg = ai_cfg.to_safe_config()
+                    safe_cfg["mode"] = "hybrid"
+                    safe_cfg["register"] = register or "profile"
+                    safe_cfg["free_register"] = free_register
+
+                    free_sub: list[TranslationItem] = []
+                    ai_sub: list[TranslationItem] = []
+                    results_by_unit: dict[str, TranslatedItemResult] = {}
+                    for it in active_items:
+                        if normalize_for_translation(it.source_text).skip_translation:
+                            key_for_item[it.unit_id] = free_tr._build_key(it, "free_html")
+                            results_by_unit[it.unit_id] = TranslatedItemResult(
+                                unit_id=it.unit_id,
+                                source_text=it.source_text,
+                                translated_text=it.source_text,
+                                origin="draft_mt",
+                            )
+                        elif classify_hybrid_route(it) == "free":
+                            key_for_item[it.unit_id] = free_tr._build_key(it, "free_html")
+                            free_sub.append(it)
+                        else:
+                            key_for_item[it.unit_id] = ai_tr._build_key(it)
+                            ai_sub.append(it)
+
+                    if not resume_job_id:
+                        cache.create_job(
+                            job_id,
+                            project_profile.project_root,
+                            mode="hybrid",
+                            provider=ai_cfg.provider,
+                            model_id=ai_cfg.model_id,
+                            config=safe_cfg,
+                            total_units=len(items),
+                        )
+                        created_job = True
+                        cache.register_job_units(
+                            job_id,
+                            [
+                                UnitProgressRecord(
+                                    job_id=job_id,
+                                    unit_id=it.unit_id,
+                                    file_name=it.file_name,
+                                    cache_key=key_for_item[it.unit_id],
+                                    status="pending",
+                                )
+                                for it in items
+                            ],
+                        )
+                    else:
+                        cache.update_job_config(
+                            job_id,
+                            mode="hybrid",
+                            provider=ai_cfg.provider,
+                            model_id=ai_cfg.model_id,
+                            config=safe_cfg,
+                        )
+                        cache.update_job_status(job_id, "running")
+
+                    quarantined_stat = 0
+                    if free_sub:
+                        free_res = await free_tr.translate_batch(free_sub)
+                        quarantined_stat += free_res.stats.get("quarantined", 0)
+                        for r in free_res.results:
+                            results_by_unit[r.unit_id] = r
+                    if ai_sub:
+                        ai_res = await ai_tr.translate_batch(ai_sub, context_items=items)
+                        quarantined_stat += ai_res.stats.get("quarantined", 0)
+                        for r in ai_res.results:
+                            results_by_unit[r.unit_id] = r
+                    from lokarpg.core.models import BatchTranslationResult
+
+                    batch_res = BatchTranslationResult(
+                        results=tuple(results_by_unit[it.unit_id] for it in active_items),
+                        stats={"quarantined": quarantined_stat},
+                    )
+
             progress_updates: list[UnitProgressRecord] = []
-            non_skipped_count = 0
-            quarantined_count = 0
-            for res in batch_res.results:
-                it = item_by_uid[res.unit_id]
+            for it in active_items:
+                res = results_by_unit[it.unit_id]
                 is_noise = normalize_for_translation(it.source_text).skip_translation
                 if res.quarantined:
                     status: JobUnitStatus = "quarantined"
-                    quarantined_count += 1
-                    non_skipped_count += 1
                     detail = ",".join(res.qa_flags) if res.qa_flags else "quarantined"
                 elif is_noise:
                     status = "skipped"
                     detail = "skip_translation"
                 else:
                     status = "translated"
-                    non_skipped_count += 1
                     detail = None
                 progress_updates.append(
                     UnitProgressRecord(
@@ -346,14 +598,66 @@ async def _run_translate_async(
                     )
                 )
             cache.mark_unit_progress(progress_updates)
-            if non_skipped_count > 0 and quarantined_count == non_skipped_count:
+
+            all_progress = cache.list_job_progress(job_id)
+            total_quarantined = sum(1 for r in all_progress if r.status == "quarantined")
+            total_translated = sum(1 for r in all_progress if r.status == "translated")
+            total_non_skipped = total_quarantined + total_translated
+            if total_non_skipped > 0 and total_translated == 0:
                 cache.update_job_status(job_id, "failed")
                 print(
-                    f"Error: All {non_skipped_count} translatable units quarantined (db={db_path})",
+                    f"Error: All {total_non_skipped} translatable units quarantined (db={db_path})",
                     file=sys.stderr,
                 )
                 return 1
             cache.update_job_status(job_id, "completed")
+        except (PauseableBackendError, TranslationBackendError) as exc:
+            if not _is_pauseable_cli_error(exc):
+                if created_job:
+                    cache.update_job_status(job_id, "failed")
+                raise
+            if not created_job and ai_cfg is not None:
+                pause_cfg: dict[str, Any] = ai_cfg.to_safe_config()
+                pause_cfg["mode"] = mode
+                pause_cfg["register"] = register or "profile"
+                if mode == "hybrid":
+                    pause_cfg["free_register"] = register or "santai"
+                cache.create_job(
+                    job_id,
+                    project_profile.project_root,
+                    mode="hybrid" if mode == "hybrid" else "ai_cerdas",
+                    provider=ai_cfg.provider,
+                    model_id=ai_cfg.model_id,
+                    config=pause_cfg,
+                    status="paused",
+                    total_units=len(items),
+                )
+                created_job = True
+                cache.register_job_units(
+                    job_id,
+                    [
+                        UnitProgressRecord(
+                            job_id=job_id,
+                            unit_id=it.unit_id,
+                            file_name=it.file_name,
+                            cache_key=f"pending:{it.unit_id}",
+                            status="pending",
+                        )
+                        for it in items
+                    ],
+                )
+            done_count, total_count = _sync_cli_partial_progress(
+                cache, job_id, active_items, key_for_item
+            )
+            cache.update_job_status(job_id, "paused")
+            print(
+                f"Paused job {job_id} ({done_count}/{total_count} units cached): "
+                f"{sanitize_error_text(str(exc))}\n"
+                f'Resume with: lokarpg translate "{game_dir}" --resume {job_id} '
+                f"(or switch with --mode free --resume {job_id})",
+                file=sys.stderr,
+            )
+            return 1
         except BaseException:
             if created_job:
                 cache.update_job_status(job_id, "failed")
@@ -361,7 +665,7 @@ async def _run_translate_async(
 
     translated_ok = sum(1 for r in batch_res.results if not r.quarantined)
     print(
-        f"Translated {translated_ok}/{len(items)} units "
+        f"Translated {translated_ok}/{len(active_items)} units "
         f"(quarantined={batch_res.stats.get('quarantined', 0)}, db={db_path})"
     )
     return 0
@@ -626,14 +930,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="Translate extracted units into SQLite cache",
     )
     p_tr.add_argument("game_dir", help="Path to unpacked RPG Maker MV/MZ project root")
-    p_tr.add_argument("--mode", choices=("free", "ai"), required=True)
+    p_tr.add_argument("--mode", choices=("free", "ai", "hybrid"), default=None)
+    p_tr.add_argument("--resume", default=None, help="Existing job_id to resume")
     p_tr.add_argument("--register", choices=("santai", "netral", "formal"), default=None)
     p_tr.add_argument(
         "--provider",
         choices=_PROVIDER_CHOICES,
-        default="gemini",
+        default=None,
     )
     p_tr.add_argument("--model", default=None)
+    p_tr.add_argument(
+        "--billing-tier",
+        choices=("free", "paid"),
+        default=None,
+        help="Gemini API billing tier (free=12 RPM, paid=150 RPM)",
+    )
     p_tr.add_argument("--base-url", default=None)
     p_tr.add_argument("--db", default=None)
     p_tr.add_argument("--profile", default=None)
@@ -711,6 +1022,8 @@ def main(
         print(build_ascii_banner())
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
+    if args.command == "translate" and args.mode is None and not args.resume:
+        parser.error("the following arguments are required: --mode (unless --resume is provided)")
 
     try:
         if args.command in ("scan", "inspect"):

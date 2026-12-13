@@ -37,6 +37,7 @@ from lokarpg.translators.ai_client import (
     is_translategemma,
     strip_code_fences,
 )
+from lokarpg.translators.base import TokenBucketPacer
 
 _MAP_NUM_RE = re.compile(r"^Map(\d{3})\.json$")
 _PROFILER_TERM_TABLES: tuple[str, ...] = ("Actors", *SHIELD_TERM_TABLES)
@@ -441,8 +442,11 @@ def _build_profiler_prompts(
         "(tier_1_sopan_santai for elders/mentors/nobles preferring polite -kan/-i verbs like "
         "lupakan/memberikan, tier_2_santai_natural for everyday conversational peers mixing "
         "natural -in verbs, or tier_3_sangat_gaul for street/buddy/modern slang), genre_guard "
-        "(era/register limits, e.g. forbid modern internet slang or anachronisms in serious "
-        "medieval fantasy), per-speaker Indonesian pronoun rules (self_pronoun, other_pronoun, "
+        "(register/slang style limits only, e.g. forbid modern internet slang in serious "
+        "medieval fantasy; NEVER create rules that replace explicit modern objects, tech, or "
+        "eras from the source text—such as phone, smartphone, selfie, email, 90s, mouse, or "
+        "keyboard—with archaic or fantasy euphemisms), per-speaker Indonesian pronoun rules "
+        "(self_pronoun, other_pronoun, "
         "tone, casualness_tier, emotional_style_shifts naming specific emotion triggers like "
         "anger/panic/teasing/vulnerability and noting tone must revert to baseline once the "
         "trigger ends, plus addressee_overrides when status/relationship differs, "
@@ -456,9 +460,15 @@ def _build_profiler_prompts(
     )
 
     db_summary = {
-        table: list(parsed.profile.database.terms_by_table.get(table, ()))[:60]
+        table: filtered
         for table in _PROFILER_TERM_TABLES
-        if parsed.profile.database.terms_by_table.get(table)
+        if (
+            filtered := [
+                t
+                for t in parsed.profile.database.terms_by_table.get(table, ())
+                if table == "Actors" or not is_common_english_term(t)
+            ][:60]
+        )
     }
     sample_lines = [
         {
@@ -486,6 +496,7 @@ class GameStyleProfiler:
         *,
         client: AIClient | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
+        pacer: TokenBucketPacer | None = None,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock: Callable[[], float] = time.monotonic,
         rng: Callable[[], float] = random.random,
@@ -494,6 +505,7 @@ class GameStyleProfiler:
         self._owns_client = client is None
         self._client = client
         self._transport = transport
+        self._pacer = pacer
         self._sleep_fn = sleep_fn
         self._clock = clock
         self._rng = rng
@@ -543,6 +555,7 @@ class GameStyleProfiler:
             async with AIClient(
                 self.config,
                 transport=self._transport,
+                pacer=self._pacer,
                 sleep_fn=self._sleep_fn,
                 clock=self._clock,
                 rng=self._rng,

@@ -32,6 +32,7 @@ from lokarpg.core.models import (
 )
 from lokarpg.core.shield import (
     STAT_ACRONYMS,
+    is_expressive_vocalization,
     make_dedup_key,
     normalize_for_translation,
     protect_inline_entities,
@@ -45,9 +46,11 @@ from lokarpg.core.validator import validate_translation
 from lokarpg.l10n.en_id.postedit import PostEditor
 from lokarpg.translators.base import (
     AsyncRateLimiter,
+    BackendTelemetry,
     CircuitBreaker,
     CircuitBreakerOpenError,
     TranslationBackendError,
+    gather_or_cancel,
 )
 
 DEFAULT_SHORT_PHRASES_PATH = EN_ID_DATA_DIR / "short_phrases_id.json"
@@ -291,6 +294,22 @@ def _is_nonverbal_onomatopoeia(text: str) -> bool:
     return bool(words) and all(_is_nonverbal_token(tok) for tok in words)
 
 
+_is_expressive_vocalization = is_expressive_vocalization
+
+
+def _sort_protected_terms(protected_terms: Sequence[str]) -> tuple[str, ...]:
+    return tuple(
+        sorted(
+            {
+                t.strip()
+                for t in protected_terms
+                if t.strip() and t.strip().upper() not in STAT_ACRONYMS
+            },
+            key=lambda t: (-len(t), t),
+        )
+    )
+
+
 def _plain_text_of(text: str) -> str:
     return "".join(tok.raw for tok in tokenize_mv_escapes(text) if tok.kind == "TEXT")
 
@@ -337,6 +356,7 @@ def _has_partial_english_first_sentence(
         state.skip_translation
         or len(state.normalized_body) < 25
         or _is_nonverbal_onomatopoeia(state.normalized_body)
+        or _is_expressive_vocalization(state.normalized_body)
     ):
         return False
     src_plain = _WHITESPACE_RE.sub(" ", _plain_text_of(state.normalized_body)).strip()
@@ -480,6 +500,7 @@ class FreeGoogleTranslator:
         pronoun_matrix_hash: str = "none",
         style_guide_hash: str = "none",
         request_timeout: float = 10.0,
+        telemetry: BackendTelemetry | None = None,
     ) -> None:
         self.cache = cache
         self._owns_client = client is None
@@ -488,6 +509,7 @@ class FreeGoogleTranslator:
             timeout=request_timeout,
             headers={"User-Agent": "Mozilla/5.0"},
         )
+        self.telemetry = telemetry or BackendTelemetry()
         self.post_editor = post_editor or PostEditor()
         self.short_phrases = ShortPhraseDict(short_phrases_path)
         self.circuit_breaker = circuit_breaker or CircuitBreaker(clock=clock, rng=rng)
@@ -502,8 +524,10 @@ class FreeGoogleTranslator:
             sleep_fn=sleep_fn,
             clock=clock,
             rng=rng,
+            on_wait=self._record_pacer_wait,
         )
         self._sleep_fn = sleep_fn
+        self._clock = clock
         self._rng = rng
         self.max_batch_chars = max(1, max_batch_chars)
         self.max_batch_items = max(1, max_batch_items)
@@ -518,6 +542,9 @@ class FreeGoogleTranslator:
         self.glossary_hash = glossary_hash
         self.pronoun_matrix_hash = pronoun_matrix_hash
         self.style_guide_hash = style_guide_hash
+
+    def _record_pacer_wait(self, seconds: float) -> None:
+        self.telemetry.pacer_wait_seconds += seconds
 
     async def __aenter__(self) -> Self:
         return self
@@ -563,6 +590,8 @@ class FreeGoogleTranslator:
             self.circuit_breaker.ensure_closed()
             async with self.rate_limiter:
                 stats["api_calls"] = stats.get("api_calls", 0) + 1
+                self.telemetry.requests_count += 1
+                net_start = self._clock()
                 try:
                     resp = await self._client.post(
                         CLIENTS5_URL,
@@ -572,8 +601,12 @@ class FreeGoogleTranslator:
                     )
                 except httpx.HTTPError as exc:
                     raise TranslationBackendError(f"clients5 network error: {exc}") from exc
+                finally:
+                    self.telemetry.api_network_seconds += max(0.0, self._clock() - net_start)
 
             if resp.status_code in _RATE_LIMIT_STATUSES:
+                if resp.status_code == 429:
+                    self.telemetry.rate_limit_429_count += 1
                 self.circuit_breaker.record_failure()
                 if self.circuit_breaker.state == "open" or attempt >= self.max_rate_limit_retries:
                     raise TranslationBackendError(
@@ -583,6 +616,10 @@ class FreeGoogleTranslator:
                     )
                 stats["rate_limit_retries"] = stats.get("rate_limit_retries", 0) + 1
                 backoff = min(8.0, 1.0 * (2**attempt)) + 0.25 * self._rng()
+                self.telemetry.retry_count += 1
+                self.telemetry.retry_backoff_seconds += backoff
+                if self.telemetry.on_rate_limit is not None:
+                    self.telemetry.on_rate_limit(resp.status_code, backoff, None)
                 await self._sleep_fn(backoff)
                 continue
 
@@ -630,12 +667,18 @@ class FreeGoogleTranslator:
             self._gtx_circuit_breaker.ensure_closed()
             async with self.rate_limiter:
                 stats["api_calls"] = stats.get("api_calls", 0) + 1
+                self.telemetry.requests_count += 1
+                net_start = self._clock()
                 try:
                     resp = await self._client.get(GTX_URL, params=params)
                 except httpx.HTTPError as exc:
                     raise TranslationBackendError(f"gtx network error: {exc}") from exc
+                finally:
+                    self.telemetry.api_network_seconds += max(0.0, self._clock() - net_start)
 
             if resp.status_code in _RATE_LIMIT_STATUSES:
+                if resp.status_code == 429:
+                    self.telemetry.rate_limit_429_count += 1
                 self._gtx_circuit_breaker.record_failure()
                 if (
                     self._gtx_circuit_breaker.state == "open"
@@ -648,6 +691,10 @@ class FreeGoogleTranslator:
                     )
                 stats["rate_limit_retries"] = stats.get("rate_limit_retries", 0) + 1
                 backoff = min(8.0, 1.0 * (2**attempt)) + 0.25 * self._rng()
+                self.telemetry.retry_count += 1
+                self.telemetry.retry_backoff_seconds += backoff
+                if self.telemetry.on_rate_limit is not None:
+                    self.telemetry.on_rate_limit(resp.status_code, backoff, None)
                 await self._sleep_fn(backoff)
                 continue
 
@@ -730,17 +777,29 @@ class FreeGoogleTranslator:
             max_chars=self.max_batch_chars,
             max_items=self.max_batch_items,
         )
+        chunk_offsets: list[tuple[int, list[str]]] = []
         offset = 0
         for chunk in chunks:
-            try:
-                translated_chunk = await self._translate_chunk(chunk, fmt=fmt, stats=stats)
-                for idx, val in enumerate(translated_chunk):
-                    outputs[offset + idx] = val
-            except (CircuitBreakerOpenError, TranslationBackendError):
-                # Once rate-limited/open, abort remaining chunks to protect IP reputation.
-                if self.circuit_breaker.state == "open":
-                    break
+            chunk_offsets.append((offset, chunk))
             offset += len(chunk)
+
+        max_workers = max(1, getattr(self.rate_limiter, "max_concurrency", 1))
+        semaphore = asyncio.Semaphore(max_workers)
+
+        async def _run_chunk(start_offset: int, chunk: list[str]) -> None:
+            async with semaphore:
+                if self.circuit_breaker.state == "open":
+                    return
+                try:
+                    translated_chunk = await self._translate_chunk(chunk, fmt=fmt, stats=stats)
+                except (CircuitBreakerOpenError, TranslationBackendError):
+                    return
+                for idx, val in enumerate(translated_chunk):
+                    outputs[start_offset + idx] = val
+
+        await gather_or_cancel(
+            [_run_chunk(start_offset, chunk) for start_offset, chunk in chunk_offsets]
+        )
         return outputs
 
     def _finalize_candidate(
@@ -757,6 +816,51 @@ class FreeGoogleTranslator:
             source_text=item.source_text,
         )
 
+    def _localize_expressive_vocalization(
+        self,
+        item: TranslationItem,
+        state: NormalizationState,
+    ) -> str | None:
+        """Localize known interjections via ShortPhraseDict while preserving vocalizations."""
+        sorted_terms = _sort_protected_terms(item.protected_terms)
+        items = split_text_with_terms(
+            tokenize_mv_escapes(state.normalized_body),
+            sorted_terms,
+            ignore_case=state.was_all_caps,
+        )
+
+        def repl_word(match: re.Match[str]) -> str:
+            word = match.group(0)
+            hit = self.short_phrases.lookup(word, item.bucket)
+            if hit is None or any(ch in ".!?…" for ch in hit):
+                return word
+            if word.isupper() and len(word) > 1:
+                return hit.upper()
+            if word[0].isupper():
+                return hit[0].upper() + hit[1:]
+            return hit.lower()
+
+        parts: list[str] = []
+        for is_term, payload in items:
+            if is_term:
+                assert isinstance(payload, str)
+                parts.append(payload)
+            else:
+                assert isinstance(payload, EscapeToken)
+                if payload.kind == "TEXT":
+                    parts.append(_ALPHA_WORD_RE.sub(repl_word, payload.raw))
+                else:
+                    parts.append(payload.raw)
+
+        candidate = restore_normalization(
+            "".join(parts),
+            state,
+            postedit_fn=lambda body, cur=item: self._finalize_candidate(cur, body),
+        )
+        if validate_translation(item.source_text, candidate, bucket=item.bucket).valid:
+            return candidate
+        return None
+
     async def _try_tier3_per_segment(
         self,
         item: TranslationItem,
@@ -764,16 +868,7 @@ class FreeGoogleTranslator:
         stats: dict[str, int],
     ) -> tuple[TranslatedItemResult | None, tuple[ValidationIssue, ...]]:
         """Translate only unprotected alphabetic TEXT spans between escapes and DB terms."""
-        sorted_terms = tuple(
-            sorted(
-                {
-                    t.strip()
-                    for t in item.protected_terms
-                    if t.strip() and t.strip().upper() not in STAT_ACRONYMS
-                },
-                key=lambda t: (-len(t), t),
-            )
-        )
+        sorted_terms = _sort_protected_terms(item.protected_terms)
         tokens = tokenize_mv_escapes(state.normalized_body)
         expanded = split_text_with_terms(
             tokens,
@@ -896,14 +991,15 @@ class FreeGoogleTranslator:
         if self.cache is not None and non_noise:
             batch_cached = self.cache.get_translations_batch([k for _, _, k in non_noise])
 
+        tm_memo: dict[tuple[str, str], CacheEntry | None] = {}
         for item, state, cache_key in non_noise:
             if self.cache is not None:
                 cached = batch_cached.get(cache_key)
                 if cached is None:
-                    cached = self.cache.lookup_human_tm(
-                        hash_source_text(item.source_text),
-                        item.bucket,
-                    )
+                    tm_key = (hash_source_text(item.source_text), item.bucket)
+                    if tm_key not in tm_memo:
+                        tm_memo[tm_key] = self.cache.lookup_human_tm(*tm_key)
+                    cached = tm_memo[tm_key]
                 if cached is not None and cached.origin == "draft_mt":
                     cached_val = validate_translation(
                         item.source_text,
@@ -960,6 +1056,19 @@ class FreeGoogleTranslator:
                     qa_flags=("nonverbal_onomatopoeia",),
                 )
                 continue
+
+            if _is_expressive_vocalization(state.normalized_body):
+                localized_vocal = self._localize_expressive_vocalization(item, state)
+                if localized_vocal is not None:
+                    nonverbal_items.append(item)
+                    results_by_unit[item.unit_id] = TranslatedItemResult(
+                        unit_id=item.unit_id,
+                        source_text=item.source_text,
+                        translated_text=localized_vocal,
+                        origin="draft_mt",
+                        qa_flags=("expressive_vocalization",),
+                    )
+                    continue
 
             base_key = make_dedup_key(
                 item.bucket,

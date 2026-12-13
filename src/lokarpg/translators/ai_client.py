@@ -5,26 +5,42 @@ from __future__ import annotations
 import asyncio
 import email.utils
 import importlib.util
+import ipaddress
 import math
 import random
 import re
 import time
+import urllib.parse
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, Literal, Self
+from typing import TYPE_CHECKING, Any, Literal, Self
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationInfo, field_validator
 
-from lokarpg.core.models import AIProviderKind, CostEstimate, TranslationItem
+from lokarpg.core.models import (
+    AIProviderKind,
+    BillingTier,
+    CostEstimate,
+    GameStyleProfile,
+    OllamaStatusResponse,
+    TranslationItem,
+    TranslationMode,
+)
+from lokarpg.core.shield import normalize_for_translation
 from lokarpg.translators.base import (
     AsyncRateLimiter,
+    BackendTelemetry,
     CircuitBreaker,
     DailyQuotaExhaustedError,
+    PaymentRequiredError,
     TokenBucketPacer,
     TranslationBackendError,
 )
+
+if TYPE_CHECKING:
+    from lokarpg.translators.free_google import ShortPhraseDict
 
 AIStage = Literal["profiler", "translator"]
 AIOutputFormat = Literal["auto", "json_schema", "jsonl", "plain_text"]
@@ -35,9 +51,9 @@ DEFAULT_RATE_LIMITS_BY_PROVIDER: dict[AIProviderKind, tuple[int | None, int | No
     "gemini": (12, 200_000),
     "groq": (25, 8_000),
     "openrouter": (18, None),
-    "deepseek": (30, None),
-    "mistral": (25, None),
-    "openai_compat": (30, None),
+    "deepseek": (120, None),
+    "mistral": (120, None),
+    "openai_compat": (120, None),
     "ollama": (None, None),
 }
 _GEMINI_BLOCK_FINISH_REASONS = frozenset(
@@ -126,6 +142,18 @@ PROVIDER_MODEL_PRESETS: dict[AIProviderKind, tuple[dict[str, Any], ...]] = {
             "note": "Kualitas naratif EN->ID tinggi",
             "paid_only": False,
         },
+        {
+            "id": "deepseek-chat",
+            "label": "deepseek-chat",
+            "note": "Model publik resmi DeepSeek V3 (non-thinking)",
+            "paid_only": False,
+        },
+        {
+            "id": "deepseek-reasoner",
+            "label": "deepseek-reasoner",
+            "note": "Model publik resmi DeepSeek reasoning",
+            "paid_only": False,
+        },
     ),
     "groq": (
         {
@@ -178,6 +206,24 @@ PROVIDER_MODEL_PRESETS: dict[AIProviderKind, tuple[dict[str, Any], ...]] = {
             "note": "DeepSeek v4 Flash",
             "paid_only": False,
         },
+        {
+            "id": "qwen/qwen3-32b",
+            "label": "qwen/qwen3-32b",
+            "note": "Qwen 3 32B open-weight",
+            "paid_only": False,
+        },
+        {
+            "id": "qwen/qwen3-235b-a22b:free",
+            "label": "qwen/qwen3-235b-a22b:free",
+            "note": "Qwen 3 235B MoE tier gratis",
+            "paid_only": False,
+        },
+        {
+            "id": "mistralai/mistral-small-3.2-24b-instruct",
+            "label": "mistralai/mistral-small-3.2-24b-instruct",
+            "note": "Mistral Small 3.2 24B open-weight",
+            "paid_only": False,
+        },
     ),
     "openai_compat": (
         {
@@ -217,34 +263,49 @@ PROVIDER_MODEL_PRESETS: dict[AIProviderKind, tuple[dict[str, Any], ...]] = {
         {
             "id": "gemma4:12b",
             "label": "gemma4:12b",
-            "note": "Lokal offline 12B",
+            "note": "Lokal 12B (~8 GB, RAM >=12 GB)",
             "paid_only": False,
         },
         {
             "id": "gemma4:e4b",
             "label": "gemma4:e4b",
-            "note": "Lokal ringan edge 4B",
+            "note": "Lokal ringan 4B (~5 GB, RAM >=8 GB)",
             "paid_only": False,
         },
-        {"id": "gemma4:26b", "label": "gemma4:26b", "note": "Lokal MoE 26B", "paid_only": False},
+        {
+            "id": "gemma4:26b",
+            "label": "gemma4:26b",
+            "note": "Lokal MoE 26B (~17 GB, RAM >=24 GB)",
+            "paid_only": False,
+        },
         {
             "id": "gemma4:31b",
             "label": "gemma4:31b",
-            "note": "Lokal 31B akurasi tinggi",
+            "note": "Lokal 31B (~20 GB, RAM >=24 GB)",
             "paid_only": False,
         },
-        {"id": "qwen3:8b", "label": "qwen3:8b", "note": "Lokal 8B seimbang", "paid_only": False},
-        {"id": "qwen3:14b", "label": "qwen3:14b", "note": "Lokal 14B", "paid_only": False},
+        {
+            "id": "qwen3:8b",
+            "label": "qwen3:8b",
+            "note": "Lokal 8B (~5 GB, RAM >=8 GB)",
+            "paid_only": False,
+        },
+        {
+            "id": "qwen3:14b",
+            "label": "qwen3:14b",
+            "note": "Lokal 14B (~9 GB, RAM >=16 GB)",
+            "paid_only": False,
+        },
         {
             "id": "sailor2",
             "label": "sailor2",
-            "note": "Model Asia Tenggara (ID)",
+            "note": "Model Asia Tenggara (~5 GB, RAM >=8 GB)",
             "paid_only": False,
         },
         {
             "id": "translategemma:12b",
             "label": "translategemma:12b",
-            "note": "Stage 2 khusus terjemah (bukan Stage 1)",
+            "note": "Khusus Stage 2 (~8 GB, bukan Stage 1)",
             "paid_only": False,
         },
     ),
@@ -256,6 +317,7 @@ PROVIDER_METADATA: dict[AIProviderKind, dict[str, Any]] = {
         "hint": "Rekomendasi EN->ID cepat; Free 15 RPM / 250K TPM / 500 RPD.",
         "notice": "",
         "paid_only": False,
+        "supports_billing_tier": True,
         "supports_base_url": False,
         "requires_api_key": True,
     },
@@ -387,6 +449,172 @@ class AIRefusalError(RuntimeError):
         super().__init__(f"{reason}: {detail}" if detail else reason)
 
 
+def is_paid_tier_config(
+    provider: AIProviderKind,
+    model_id: str,
+    *,
+    billing_tier: BillingTier = "free",
+) -> bool:
+    """Return True when the provider/model targets a paid cloud tier with higher throughput."""
+    if provider in ("deepseek", "mistral", "openai_compat"):
+        return True
+    if provider == "gemini":
+        return billing_tier == "paid"
+    if provider == "openrouter":
+        lower = model_id.strip().lower()
+        return bool(lower) and ":free" not in lower and lower != "openrouter/free"
+    return False
+
+
+_CLOUD_METADATA_HOSTS: frozenset[str] = frozenset({"metadata.google.internal", "metadata"})
+
+
+def _validate_provider_base_url(raw_url: str | None, provider: AIProviderKind | None) -> str | None:
+    if raw_url is None:
+        return None
+    cleaned = raw_url.strip()
+    if not cleaned:
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in cleaned):
+        raise ValueError("base_url tidak boleh mengandung spasi atau karakter kontrol.")
+    parsed = urllib.parse.urlparse(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ValueError("base_url harus menggunakan skema http:// atau https://.")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError("base_url memiliki nomor port yang tidak valid.") from exc
+    try:
+        httpx.URL(cleaned)
+    except httpx.InvalidURL as exc:
+        raise ValueError(f"Format base_url tidak valid: {exc}") from exc
+    hostname = (parsed.hostname or "").strip().lower()
+    if not hostname:
+        raise ValueError("base_url harus memiliki hostname yang valid.")
+    if hostname in _CLOUD_METADATA_HOSTS:
+        raise ValueError("base_url tidak boleh mengarah ke host metadata cloud.")
+
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
+    try:
+        ip_obj = ipaddress.ip_address(hostname)
+    except ValueError:
+        ip_obj = None
+
+    if ip_obj is not None and (ip_obj.is_link_local or ip_obj.is_unspecified):
+        raise ValueError("base_url tidak boleh mengarah ke alamat link-local atau unspecified.")
+
+    is_local_or_lan = (
+        hostname in ("localhost", "localhost.localdomain")
+        or hostname.endswith(".local")
+        or (ip_obj is not None and (ip_obj.is_loopback or ip_obj.is_private))
+    )
+    if scheme == "http" and (provider not in ("ollama", "openai_compat") or not is_local_or_lan):
+        raise ValueError(
+            "Plaintext http:// hanya diizinkan untuk host lokal/LAN pada ollama atau "
+            "openai_compat; gunakan https://."
+        )
+    return cleaned
+
+
+def _strip_ollama_suffixes(raw_url: str) -> str:
+    normalized = raw_url.rstrip("/")
+    while True:
+        lower = normalized.lower()
+        matched = next(
+            (suffix for suffix in ("/api/chat", "/api/tags", "/v1") if lower.endswith(suffix)),
+            None,
+        )
+        if matched is None:
+            return normalized
+        normalized = normalized[: -len(matched)].rstrip("/")
+
+
+async def check_ollama_status(
+    base_url: str | None = None,
+    *,
+    transport: httpx.AsyncBaseTransport | None = None,
+    timeout: float = 2.0,
+) -> OllamaStatusResponse:
+    """Check local Ollama reachability and list installed models safely."""
+    cleaned = (base_url or "").strip()
+    target_raw = cleaned or _DEFAULT_BASE_URLS["ollama"]
+    try:
+        validated = _validate_provider_base_url(target_raw, "ollama")
+    except ValueError as exc:
+        return OllamaStatusResponse(
+            reachable=False,
+            base_url=sanitize_error_text(target_raw),
+            models=(),
+            error_code="invalid_url",
+            message=f"URL Ollama tidak valid: {sanitize_error_text(str(exc))}",
+        )
+    assert validated is not None
+    normalized = _strip_ollama_suffixes(validated)
+    safe_base = sanitize_error_text(normalized)
+    unreachable_msg = (
+        f"Ollama belum terpasang atau belum berjalan di {safe_base}. "
+        "Buka aplikasi Ollama atau unduh di https://ollama.com/download."
+    )
+    unreachable_resp = OllamaStatusResponse(
+        reachable=False,
+        base_url=safe_base,
+        models=(),
+        error_code="unreachable",
+        message=unreachable_msg,
+    )
+    try:
+        async with httpx.AsyncClient(
+            transport=transport,
+            timeout=timeout,
+            follow_redirects=False,
+        ) as client:
+            resp = await client.get(f"{normalized}/api/tags")
+        if resp.status_code != 200:
+            return unreachable_resp
+        payload = resp.json()
+    except httpx.InvalidURL as exc:
+        return OllamaStatusResponse(
+            reachable=False,
+            base_url=safe_base,
+            models=(),
+            error_code="invalid_url",
+            message=f"URL Ollama tidak valid: {sanitize_error_text(str(exc))}",
+        )
+    except (httpx.HTTPError, ValueError):
+        return unreachable_resp
+
+    if not isinstance(payload, dict):
+        return unreachable_resp
+    raw_models = payload.get("models", [])
+    if not isinstance(raw_models, list):
+        return unreachable_resp
+    models: list[str] = []
+    seen: set[str] = set()
+    for item in raw_models:
+        if not isinstance(item, dict):
+            continue
+        raw_name = item.get("name") or item.get("model")
+        if isinstance(raw_name, str):
+            name = raw_name.strip()
+            if name and name not in seen:
+                seen.add(name)
+                models.append(name)
+
+    msg = (
+        f"Ollama lokal aktif di {safe_base} ({len(models)} model terpasang)."
+        if models
+        else f"Ollama lokal aktif di {safe_base}, tetapi belum ada model yang diunduh."
+    )
+    return OllamaStatusResponse(
+        reachable=True,
+        base_url=safe_base,
+        models=tuple(models),
+        error_code=None,
+        message=msg,
+    )
+
+
 class AIProviderConfig(BaseModel):
     """Validated configuration for cloud or local Ollama AI providers."""
 
@@ -394,6 +622,7 @@ class AIProviderConfig(BaseModel):
 
     provider: AIProviderKind
     model_id: str
+    billing_tier: BillingTier = "free"
     api_key: SecretStr | None = None
     base_url: str | None = None
     temperature: float = Field(default=0.2, ge=0.0, le=2.0)
@@ -403,23 +632,46 @@ class AIProviderConfig(BaseModel):
     rpm_limit: int | None = Field(default=None, ge=0)
     tpm_limit: int | None = Field(default=None, ge=0)
 
+    @field_validator("base_url")
+    @classmethod
+    def _validate_base_url(cls, value: str | None, info: ValidationInfo) -> str | None:
+        provider = info.data.get("provider") if info.data else None
+        return _validate_provider_base_url(value, provider)
+
     def resolved_rpm_limit(self) -> int | None:
         """Return effective requests-per-minute limit (0 overrides to unlimited)."""
         if self.rpm_limit is not None:
             return None if self.rpm_limit == 0 else self.rpm_limit
-        return DEFAULT_RATE_LIMITS_BY_PROVIDER[self.provider][0]
+        if self.provider == "gemini" and self.billing_tier == "paid":
+            return 150
+        default_rpm = DEFAULT_RATE_LIMITS_BY_PROVIDER[self.provider][0]
+        if (
+            self.provider == "openrouter"
+            and default_rpm == 18
+            and is_paid_tier_config(self.provider, self.model_id, billing_tier=self.billing_tier)
+        ):
+            return 120
+        return default_rpm
 
     def resolved_tpm_limit(self) -> int | None:
         """Return effective tokens-per-minute limit (0 overrides to unlimited)."""
         if self.tpm_limit is not None:
             return None if self.tpm_limit == 0 else self.tpm_limit
+        if self.provider == "gemini" and self.billing_tier == "paid":
+            return 2_000_000
         return DEFAULT_RATE_LIMITS_BY_PROVIDER[self.provider][1]
 
     def resolved_concurrency(self) -> int:
         """Return safe worker concurrency (Ollama defaults strictly to 1)."""
         if self.concurrency is not None:
             return self.concurrency
-        return 1 if self.provider == "ollama" else 3
+        if self.provider == "ollama":
+            return 1
+        return (
+            6
+            if is_paid_tier_config(self.provider, self.model_id, billing_tier=self.billing_tier)
+            else 3
+        )
 
     def resolved_timeout(self) -> float:
         """Return per-request HTTP timeout in seconds."""
@@ -430,6 +682,8 @@ class AIProviderConfig(BaseModel):
     def resolved_base_url(self) -> str:
         """Return normalized endpoint base URL without trailing slash."""
         raw = self.base_url or _DEFAULT_BASE_URLS[self.provider]
+        if self.provider == "ollama":
+            return _strip_ollama_suffixes(raw)
         return raw.rstrip("/")
 
     def to_safe_config(self) -> dict[str, Any]:
@@ -437,6 +691,7 @@ class AIProviderConfig(BaseModel):
         return {
             "provider": self.provider,
             "model_id": self.model_id,
+            "billing_tier": self.billing_tier,
             "base_url": self.resolved_base_url(),
             "temperature": self.temperature,
             "concurrency": self.resolved_concurrency(),
@@ -459,11 +714,80 @@ class AIChatResult(BaseModel):
     output_tokens: int = 0
 
 
+_GEMINI_3_MINIMAL_THINKING_PREFIXES: tuple[str, ...] = (
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3.6-flash",
+    "gemini-3-flash",
+)
+_OPENROUTER_REASONING_DISABLE_RE = re.compile(
+    r"^(?:qwen/qwen3|google/gemini-2\.5-flash)(?:$|[.\-:])"
+)
+_THINKING_PARAM_ERR_RE = re.compile(
+    r"(?:thinking(?:_?(?:config|level|budget))?|reasoning(?:\.(?:enabled|effort))?)",
+    re.IGNORECASE,
+)
+_OLLAMA_THINK_PARAM_ERR_RE = re.compile(
+    r"(?:[\"']think[\"']\s*(?:is\s+)?(?:not\s+supported|unsupported|unknown|invalid)"
+    r"|(?:unknown|invalid|unsupported)\s+(?:field|parameter|argument|option)\s+[\"']think[\"']"
+    r"|does\s+not\s+support\s+think\b)",
+    re.IGNORECASE,
+)
+
+
 def is_gemini_3_or_4(model_id: str) -> bool:
     """Return True for Gemini 3 / Gemini 4 families where sampling params must be omitted."""
     lower = model_id.strip().lower()
     bare = lower.split("/", 1)[-1]
     return bare.startswith(("gemini-3", "gemini-4"))
+
+
+def _gemini_thinking_config(model_id: str) -> dict[str, Any] | None:
+    bare = model_id.strip().lower().split("/", 1)[-1]
+    if bare.startswith("gemini-2.5-flash") and "gemini-2.5-pro" not in bare:
+        return {"thinkingBudget": 0}
+    if bare.startswith(_GEMINI_3_MINIMAL_THINKING_PREFIXES):
+        return {"thinkingLevel": "minimal"}
+    return None
+
+
+def _is_openrouter_reasoning_disable_model(lower_model: str) -> bool:
+    return _OPENROUTER_REASONING_DISABLE_RE.match(lower_model) is not None
+
+
+def _is_thinking_param_error(resp: httpx.Response, provider: AIProviderKind) -> bool:
+    if resp.status_code != 400:
+        return False
+    parts = [resp.text]
+    err = _unwrap_error_payload(resp)
+    if err is not None:
+        for field in ("message", "detail", "param", "code", "type", "status"):
+            val = err.get(field)
+            if val:
+                parts.append(str(val))
+    joined = " ".join(parts)
+    if _THINKING_PARAM_ERR_RE.search(joined) is not None:
+        return True
+    return provider == "ollama" and _OLLAMA_THINK_PARAM_ERR_RE.search(joined) is not None
+
+
+def _strip_thinking_param(body: dict[str, Any], provider: AIProviderKind) -> bool:
+    if provider == "gemini":
+        gen_cfg = body.get("generationConfig")
+        if isinstance(gen_cfg, dict) and "thinkingConfig" in gen_cfg:
+            gen_cfg.pop("thinkingConfig", None)
+            if not gen_cfg:
+                body.pop("generationConfig", None)
+            return True
+        return False
+    if provider == "ollama":
+        return body.pop("think", None) is not None
+    removed = False
+    for key in ("thinking", "reasoning"):
+        if key in body:
+            body.pop(key, None)
+            removed = True
+    return removed
 
 
 def is_translategemma(model_id: str) -> bool:
@@ -564,12 +888,58 @@ def estimate_translation_cost(
     system_prompt_tokens: int = 600,
     glossary_tokens_per_batch: int = 120,
     context_window_tokens: int = 180,
+    mode: TranslationMode = "ai",
+    style_profile: GameStyleProfile | None = None,
+    short_phrases: ShortPhraseDict | None = None,
 ) -> CostEstimate:
     """Estimate input/output tokens and min/max USD cost before executing AI translation."""
-    texts = [u.source_text if isinstance(u, TranslationItem) else str(u) for u in units]
+    normalized_items = [
+        u
+        if isinstance(u, TranslationItem)
+        else TranslationItem(unit_id=f"u{idx}", source_text=str(u), bucket="DIALOGUE")
+        for idx, u in enumerate(units)
+    ]
     pricing = _lookup_pricing(provider, model_id)
     has_tt = _has_tiktoken()
     backend: Literal["tiktoken", "heuristic"] = "tiktoken" if has_tt else "heuristic"
+
+    skipped_units = 0
+    ai_units = 0
+    free_units = 0
+    texts: list[str] = []
+
+    if mode == "hybrid":
+        from lokarpg.translators.ai_translator import classify_hybrid_route
+        from lokarpg.translators.free_google import ShortPhraseDict as _ShortPhraseDict
+
+        sp_dict = short_phrases if short_phrases is not None else _ShortPhraseDict()
+        for item in normalized_items:
+            if normalize_for_translation(item.source_text).skip_translation:
+                skipped_units += 1
+                continue
+            route = classify_hybrid_route(
+                item,
+                style_profile=style_profile,
+                short_phrases=sp_dict,
+            )
+            if route == "free":
+                free_units += 1
+            else:
+                ai_units += 1
+                texts.append(item.source_text)
+    elif mode == "free":
+        for item in normalized_items:
+            if normalize_for_translation(item.source_text).skip_translation:
+                skipped_units += 1
+            else:
+                free_units += 1
+    else:
+        for item in normalized_items:
+            if normalize_for_translation(item.source_text).skip_translation:
+                skipped_units += 1
+            else:
+                ai_units += 1
+                texts.append(item.source_text)
 
     if not texts:
         return CostEstimate(
@@ -582,6 +952,10 @@ def estimate_translation_cost(
             max_usd=0.0,
             pricing_table_date=PRICING_TABLE_DATE,
             tokenizer_backend=backend,
+            mode=mode,
+            ai_units=ai_units,
+            free_units=free_units,
+            skipped_units=skipped_units,
         )
 
     eff_batch = max(1, batch_size)
@@ -623,6 +997,10 @@ def estimate_translation_cost(
         max_usd=round(max(min_usd, max_usd), 8),
         pricing_table_date=PRICING_TABLE_DATE,
         tokenizer_backend=backend,
+        mode=mode,
+        ai_units=ai_units,
+        free_units=free_units,
+        skipped_units=skipped_units,
     )
 
 
@@ -732,6 +1110,62 @@ def _is_daily_quota_exhausted(resp: httpx.Response) -> bool:
     return any(tok in msg for tok in ("requests per day", "perday", "daily limit", "per day quota"))
 
 
+_PAYMENT_OR_QUOTA_TOKENS: tuple[str, ...] = (
+    "insufficient_quota",
+    "exceeded your current quota",
+    "insufficient balance",
+    "insufficient_balance",
+    "credit",
+    "billing",
+    "payment required",
+)
+
+
+def _is_payment_or_quota_exhausted(resp: httpx.Response) -> bool:
+    """Return True when response indicates HTTP 402 or billing/credit/insufficient_quota 429."""
+    if resp.status_code == 402:
+        return True
+    if resp.status_code != 429:
+        return False
+    parts = [resp.text]
+    err = _unwrap_error_payload(resp)
+    if err is not None:
+        for field in ("code", "type", "status", "message"):
+            val = err.get(field)
+            if val:
+                parts.append(str(val))
+    joined = " ".join(parts).lower()
+    return any(tok in joined for tok in _PAYMENT_OR_QUOTA_TOKENS)
+
+
+def build_token_bucket_pacer(
+    config: AIProviderConfig,
+    *,
+    sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> TokenBucketPacer:
+    """Create a TokenBucketPacer configured from an AIProviderConfig."""
+    eff_concurrency = config.resolved_concurrency()
+    eff_rpm = config.resolved_rpm_limit()
+    eff_burst: float | None = (
+        float(eff_concurrency)
+        if eff_rpm is not None
+        and is_paid_tier_config(
+            config.provider,
+            config.model_id,
+            billing_tier=config.billing_tier,
+        )
+        else None
+    )
+    return TokenBucketPacer(
+        rpm=eff_rpm,
+        tpm=config.resolved_tpm_limit(),
+        rpm_burst=eff_burst,
+        sleep_fn=sleep_fn,
+        clock=clock,
+    )
+
+
 class AIClient:
     """Unified httpx-based client for OpenAI-compatible, Gemini REST, and Ollama."""
 
@@ -748,6 +1182,7 @@ class AIClient:
         clock: Callable[[], float] = time.monotonic,
         rng: Callable[[], float] = random.random,
         max_retries: int = 2,
+        telemetry: BackendTelemetry | None = None,
     ) -> None:
         self.config = config
         self._owns_client = client is None
@@ -755,24 +1190,35 @@ class AIClient:
             transport=transport,
             timeout=config.resolved_timeout(),
         )
+        self.telemetry = telemetry or BackendTelemetry()
+        eff_concurrency = config.resolved_concurrency()
         self.circuit_breaker = circuit_breaker or CircuitBreaker(clock=clock, rng=rng)
         self.rate_limiter = rate_limiter or AsyncRateLimiter(
-            max_concurrency=config.resolved_concurrency(),
+            max_concurrency=eff_concurrency,
             min_delay=0.0,
             max_delay=0.0,
             sleep_fn=sleep_fn,
             clock=clock,
             rng=rng,
+            on_wait=self._record_pacer_wait,
         )
-        self.pacer = pacer or TokenBucketPacer(
-            rpm=config.resolved_rpm_limit(),
-            tpm=config.resolved_tpm_limit(),
+        self.pacer = pacer or build_token_bucket_pacer(
+            config,
             sleep_fn=sleep_fn,
             clock=clock,
         )
+        self.telemetry.current_rpm = self.pacer.rpm
         self._sleep_fn = sleep_fn
+        self._clock = clock
         self._rng = rng
         self.max_retries = max(0, max_retries)
+        self._thinking_param_unsupported: set[tuple[str, str]] = set()
+
+    def _record_pacer_wait(self, seconds: float) -> None:
+        self.telemetry.pacer_wait_seconds += seconds
+
+    def _thinking_model_key(self) -> tuple[str, str]:
+        return (self.config.provider, self.config.model_id.strip().lower())
 
     async def __aenter__(self) -> Self:
         return self
@@ -800,6 +1246,7 @@ class AIClient:
         base_url = self.config.resolved_base_url()
         headers: dict[str, str] = {"Content-Type": "application/json"}
         secret = self._secret_value()
+        allow_thinking_param = self._thinking_model_key() not in self._thinking_param_unsupported
 
         if self.config.provider == "gemini":
             if secret:
@@ -808,8 +1255,10 @@ class AIClient:
             gen_cfg: dict[str, Any] = {}
             if not is_gemini_3_or_4(self.config.model_id):
                 gen_cfg["temperature"] = self.config.temperature
-            if "gemini-3.5-flash-lite" in self.config.model_id.lower():
-                gen_cfg["thinkingConfig"] = {"thinkingLevel": "minimal"}
+            if allow_thinking_param:
+                thinking_cfg = _gemini_thinking_config(self.config.model_id)
+                if thinking_cfg is not None:
+                    gen_cfg["thinkingConfig"] = thinking_cfg
             if json_schema is not None:
                 gen_cfg["responseMimeType"] = "application/json"
                 gen_cfg["responseSchema"] = _to_gemini_schema(json_schema)
@@ -839,7 +1288,7 @@ class AIClient:
                     "temperature": self.config.temperature,
                 },
             }
-            if is_thinking_ollama_model(self.config.model_id):
+            if allow_thinking_param and is_thinking_ollama_model(self.config.model_id):
                 body["think"] = False
             if json_schema is not None and not is_translategemma(self.config.model_id):
                 body["format"] = json_schema
@@ -848,6 +1297,9 @@ class AIClient:
         # OpenAI-compatible Chat Completions (DeepSeek, Groq, OpenRouter, Mistral, OpenAI-compat).
         if secret:
             headers["Authorization"] = f"Bearer {secret}"
+        if self.config.provider == "openrouter":
+            headers["HTTP-Referer"] = "https://github.com/isyanpcr/LokaRPG"
+            headers["X-Title"] = "LokaRPG"
         url = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
         messages = []
         if system_prompt:
@@ -860,10 +1312,15 @@ class AIClient:
         if not is_gemini_3_or_4(self.config.model_id):
             body["temperature"] = self.config.temperature
         lower_model = self.config.model_id.strip().lower()
-        if "deepseek-flash" in lower_model:
-            body["thinking"] = {"type": "disabled"}
-        if "gpt-6-luna" in lower_model:
-            body["reasoning"] = {"effort": "none"}
+        if allow_thinking_param:
+            if "deepseek-flash" in lower_model:
+                body["thinking"] = {"type": "disabled"}
+            elif "gpt-6-luna" in lower_model:
+                body["reasoning"] = {"effort": "none"}
+            elif self.config.provider == "openrouter" and _is_openrouter_reasoning_disable_model(
+                lower_model
+            ):
+                body["reasoning"] = {"enabled": False}
         if json_schema is not None:
             body["response_format"] = {
                 "type": "json_schema",
@@ -873,7 +1330,7 @@ class AIClient:
                     "schema": json_schema,
                 },
             }
-            if self.config.provider == "openrouter":
+            if self.config.provider == "openrouter" and self.config.output_format == "json_schema":
                 body["provider"] = {"require_parameters": True}
         return url, headers, body
 
@@ -1040,24 +1497,64 @@ class AIClient:
             self.config.model_id,
         )
         probed_after_cooldown = False
+        rate_attempt = 0
+        thinking_retried = False
 
-        for attempt in range(self.max_retries + 2):
+        while rate_attempt <= self.max_retries + 1:
             if self.circuit_breaker.state == "open":
                 if self.max_retries > 0 and not probed_after_cooldown:
                     remaining = self.circuit_breaker.remaining_cooldown_seconds()
                     if remaining > 0:
+                        self.telemetry.retry_backoff_seconds += remaining
                         await self._sleep_fn(remaining)
                     probed_after_cooldown = True
                 else:
                     self.circuit_breaker.ensure_closed()
 
-            await self.pacer.acquire(est_tokens)
+            self.telemetry.pacer_wait_seconds += await self.pacer.acquire(est_tokens)
             async with self.rate_limiter:
+                self.telemetry.requests_count += 1
+                net_start = self._clock()
                 try:
                     resp = await self._client.post(url, headers=headers, json=body)
-                except httpx.HTTPError as exc:
+                except httpx.TimeoutException as exc:
+                    if self.config.provider == "ollama":
+                        base = sanitize_error_text(self.config.resolved_base_url(), secret)
+                        raise TranslationBackendError(
+                            f"Ollama tidak merespons (timeout) di {base}. Pastikan aplikasi "
+                            "Ollama berjalan atau pilih model lebih ringan; jika belum "
+                            "terpasang, unduh di https://ollama.com/download.",
+                            status_code=None,
+                            retryable=False,
+                            fail_fast=True,
+                        ) from None
                     msg = sanitize_error_text(str(exc), secret)
                     raise TranslationBackendError(f"AI transport error: {msg}") from None
+                except httpx.HTTPError as exc:
+                    if self.config.provider == "ollama":
+                        base = sanitize_error_text(self.config.resolved_base_url(), secret)
+                        raise TranslationBackendError(
+                            f"Ollama belum terpasang atau belum berjalan di {base}. Buka "
+                            "aplikasi Ollama atau unduh di https://ollama.com/download.",
+                            status_code=None,
+                            retryable=False,
+                            fail_fast=True,
+                        ) from None
+                    msg = sanitize_error_text(str(exc), secret)
+                    raise TranslationBackendError(f"AI transport error: {msg}") from None
+                finally:
+                    self.telemetry.api_network_seconds += max(0.0, self._clock() - net_start)
+
+            if (
+                not thinking_retried
+                and resp.status_code == 400
+                and _is_thinking_param_error(resp, self.config.provider)
+                and _strip_thinking_param(body, self.config.provider)
+            ):
+                # Remember unsupported thinking params per (provider, model) for this session.
+                thinking_retried = True
+                self._thinking_param_unsupported.add(self._thinking_model_key())
+                continue
 
             if _is_daily_quota_exhausted(resp):
                 raise DailyQuotaExhaustedError(
@@ -1068,7 +1565,22 @@ class AIClient:
                     status_code=resp.status_code,
                 )
 
+            if _is_payment_or_quota_exhausted(resp):
+                detail = sanitize_error_text(resp.text, secret)[:160].strip()
+                msg = (
+                    f"Kredit atau kuota berbayar AI habis / memerlukan pembayaran "
+                    f"(HTTP {resp.status_code}). Progres tersimpan di cache dan bisa "
+                    "dilanjutkan dengan Mode Gratis atau provider lain."
+                )
+                if detail:
+                    msg = f"{msg} [{detail}]"
+                raise PaymentRequiredError(msg, status_code=resp.status_code)
+
             if resp.status_code in _RATE_LIMIT_STATUSES:
+                if resp.status_code == 429:
+                    self.telemetry.rate_limit_429_count += 1
+                    self.pacer.throttle_on_rate_limit()
+                    self.telemetry.current_rpm = self.pacer.rpm
                 was_half_open = self.circuit_breaker.state == "half_open"
                 self.circuit_breaker.record_failure()
                 if was_half_open or (
@@ -1082,11 +1594,18 @@ class AIClient:
                     )
                 if self.circuit_breaker.state == "open" and self.max_retries > 0:
                     remaining = self.circuit_breaker.remaining_cooldown_seconds()
+                    self.telemetry.retry_count += 1
                     if remaining > 0:
+                        self.telemetry.retry_backoff_seconds += remaining
+                        if self.telemetry.on_rate_limit is not None:
+                            self.telemetry.on_rate_limit(
+                                resp.status_code, remaining, self.pacer.rpm
+                            )
                         await self._sleep_fn(remaining)
                     probed_after_cooldown = True
+                    rate_attempt += 1
                     continue
-                if attempt >= self.max_retries:
+                if rate_attempt >= self.max_retries:
                     raise TranslationBackendError(
                         f"AI provider rate limited (HTTP {resp.status_code})",
                         status_code=resp.status_code,
@@ -1096,10 +1615,39 @@ class AIClient:
                 delay = (
                     parsed_delay
                     if parsed_delay is not None
-                    else min(8.0, 1.0 * (2**attempt)) + 0.25 * self._rng()
+                    else min(8.0, 1.0 * (2**rate_attempt)) + 0.25 * self._rng()
                 )
+                rate_attempt += 1
+                self.telemetry.retry_count += 1
+                self.telemetry.retry_backoff_seconds += delay
+                if self.telemetry.on_rate_limit is not None:
+                    self.telemetry.on_rate_limit(resp.status_code, delay, self.pacer.rpm)
                 await self._sleep_fn(delay)
                 continue
+
+            if self.config.provider == "ollama" and resp.status_code == 404:
+                err_payload = _unwrap_error_payload(resp)
+                err_parts = [resp.text]
+                if isinstance(err_payload, dict):
+                    for key in ("error", "message", "detail"):
+                        val = err_payload.get(key)
+                        if isinstance(val, str) and val:
+                            err_parts.append(val)
+                if "not found" in " ".join(err_parts).lower():
+                    raise TranslationBackendError(
+                        f"Model '{self.config.model_id}' belum diunduh di Ollama lokal. "
+                        f"Jalankan perintah: ollama pull {self.config.model_id}",
+                        status_code=404,
+                        retryable=False,
+                        fail_fast=True,
+                    )
+                snippet = sanitize_error_text(resp.text, secret)[:200]
+                raise TranslationBackendError(
+                    f"AI provider HTTP {resp.status_code}: {snippet}",
+                    status_code=resp.status_code,
+                    retryable=False,
+                    fail_fast=True,
+                )
 
             if resp.status_code >= 500 or resp.status_code != 200:
                 snippet = sanitize_error_text(resp.text, secret)[:200]

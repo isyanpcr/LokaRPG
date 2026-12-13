@@ -31,6 +31,7 @@ _SPACE_BEFORE_PUNCT_RE = re.compile(r"[ \t]+([?!,;]|:(?![)D(\[/PpOo*]|3(?![0-9])
 _SPACE_BEFORE_ELLIPSIS_RE = re.compile(r"[ \t]+(\.{3}|…)")
 _ELLIPSIS_BEFORE_WORD_RE = re.compile(r"(\.{3}|…)(?=[A-Za-z0-9])")
 _SPACE_BEFORE_PERIOD_RE = re.compile(r"[ \t]+(\.)(?!\.)")
+_TRAILING_MULTI_DOT_RE = re.compile(r"(?<=[^\s.])\.{4,}(?=[!?\"'”’»)\]]*(?:$|\s))")
 _MULTI_SPACE_RE = re.compile(r" {2,}")
 _SENTENCE_END_RE = re.compile(r"(?:[.!?…][\"')\]”’»]*|:(?![)D(\[/PpOo*]|3(?![0-9]))[\"'\]”’»]*)$")
 _LEADING_OPENERS_RE = re.compile(r'^[ \t"\'(\[“‘—–\-~♪«]*$')
@@ -65,6 +66,8 @@ DEFAULT_DEITY_NYA_WHITELIST: frozenset[str] = frozenset(
     }
 )
 _MISUSED_DEITY_NYA_RE = re.compile(r"\b([A-Za-z]{2,})-Nya\b")
+_CLITIC_HYPHEN_RE = re.compile(r"(?<!\w)([A-Za-z]{2,})-(ku|mu|nya|KU|MU|NYA)(?!\w)")
+_CLITIC_HYPHEN_STOP_STEMS: frozenset[str] = frozenset({"ku", "mu", "nya", "di", "ke", "se"})
 _DOUBLE_NYA_SAFE_STEMS: tuple[str, ...] = ("tanya", "nanya", "hanya", "punya", "nyonya")
 _DOUBLE_NYA_RE = re.compile(r"\b([A-Za-z]+?)(nya)nya\b", re.IGNORECASE)
 _ACRONYM_RE = re.compile(r"\b(?:" + "|".join(sorted(STAT_ACRONYMS, key=len, reverse=True)) + r")\b")
@@ -299,11 +302,27 @@ def _fix_source_tag_kanan(
 def _fix_misused_deity_nya(text: str, whitelist: frozenset[str]) -> str:
     def repl(match: re.Match[str]) -> str:
         stem = match.group(1)
-        if stem.lower() in whitelist:
+        if stem.isupper() or stem.lower() in whitelist:
             return match.group(0)
         return f"{stem}nya"
 
     return _MISUSED_DEITY_NYA_RE.sub(repl, text)
+
+
+def _fix_clitic_hyphens(text: str) -> str:
+    """Attach -ku/-mu/-nya clitics while sparing acronyms, prefixes, and reduplication."""
+
+    def repl(match: re.Match[str]) -> str:
+        stem, clitic = match.group(1), match.group(2)
+        if stem.lower() in _CLITIC_HYPHEN_STOP_STEMS:
+            return match.group(0)
+        if stem.isupper() and clitic.isupper():
+            return f"{stem}{clitic}"
+        if clitic.islower() and (stem.islower() or (stem[0].isupper() and stem[1:].islower())):
+            return f"{stem}{clitic}"
+        return match.group(0)
+
+    return _CLITIC_HYPHEN_RE.sub(repl, text)
 
 
 def _fix_double_nya(text: str) -> str:
@@ -366,11 +385,34 @@ def _apply_compiled_rules(
     return out
 
 
-def _cleanup_punctuation(text: str, *, preserve_leading_indent: bool = True) -> str:
+def _source_ends_with_three_dots(source_text: str | None) -> bool:
+    """Return True when source ends with exact three dots, ignoring trailing escapes and closers."""
+    if not source_text:
+        return False
+    for tok in reversed(tokenize_mv_escapes(source_text)):
+        if tok.kind != "TEXT":
+            if tok.kind in _PRINTING_ESCAPE_KINDS and not _ICON_ESCAPE_PREFIX_RE.match(tok.raw):
+                return False
+            continue
+        rem = tok.raw.rstrip(" \t\r\n\"'”’»)]")
+        if not rem:
+            continue
+        return re.search(r"(?<!\.)\.{3}$", rem) is not None
+    return False
+
+
+def _cleanup_punctuation(
+    text: str,
+    *,
+    preserve_leading_indent: bool = True,
+    collapse_trailing_ellipsis: bool = False,
+) -> str:
     out = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", text)
     out = _SPACE_BEFORE_ELLIPSIS_RE.sub(r"\1", out)
     out = _ELLIPSIS_BEFORE_WORD_RE.sub(r"\1 ", out)
     out = _SPACE_BEFORE_PERIOD_RE.sub(r"\1", out)
+    if collapse_trailing_ellipsis:
+        out = _TRAILING_MULTI_DOT_RE.sub("...", out)
     if not preserve_leading_indent:
         return _MULTI_SPACE_RE.sub(" ", out)
     lead_len = len(out) - len(out.lstrip(" \t"))
@@ -602,6 +644,7 @@ class PostEditor:
         at_sentence_start = True
         cap_next_text = False
         cap_unit_start = _source_body_starts_upper(source_text, bucket=bucket)
+        collapse_trailing_ellipsis = _source_ends_with_three_dots(source_text)
         for is_term, payload in items:
             if is_term:
                 assert isinstance(payload, str)
@@ -702,10 +745,15 @@ class PostEditor:
             ):
                 span = _apply_possessive_clitics(span, self._possessive_clitics)
             span = _fix_misused_deity_nya(span, self.deity_nya_whitelist)
+            span = _fix_clitic_hyphens(span)
             span = _fix_double_nya(span)
             if self._decade_fix_enabled:
                 span = _DECADE_FIX_RE.sub(lambda m: f"tahun {m.group(1)}an", span)
-            span = _cleanup_punctuation(span, preserve_leading_indent=(not out))
+            span = _cleanup_punctuation(
+                span,
+                preserve_leading_indent=(not out),
+                collapse_trailing_ellipsis=collapse_trailing_ellipsis,
+            )
             if fix_tag_kanan:
                 span = _fix_source_tag_kanan(
                     span,
@@ -721,9 +769,10 @@ class PostEditor:
                 if resolved:
                     cap_unit_start = False
 
-            stripped = span.strip()
-            if stripped:
-                at_sentence_start = bool(_SENTENCE_END_RE.search(stripped))
+            if span.strip() and not _LEADING_OPENERS_RE.match(span):
+                at_sentence_start = bool(
+                    _AFTER_SENTENCE_END_RE.search(span.translate(_CURVED_QUOTE_TRANS))
+                )
             if (
                 span.startswith(" ")
                 and len(out) >= 2

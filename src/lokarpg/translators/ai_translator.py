@@ -6,10 +6,13 @@ import asyncio
 import json
 import random
 import re
+import threading
 import time
+from collections import Counter, OrderedDict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal, Self
 
@@ -65,16 +68,65 @@ from lokarpg.translators.ai_client import (
 )
 from lokarpg.translators.base import (
     AsyncRateLimiter,
+    BackendTelemetry,
     CircuitBreaker,
     CircuitBreakerOpenError,
-    DailyQuotaExhaustedError,
+    PauseableBackendError,
+    TokenBucketPacer,
     TranslationBackendError,
+    gather_or_cancel,
 )
-from lokarpg.translators.free_google import ShortPhraseDict
+from lokarpg.translators.free_google import ShortPhraseDict, _is_nonverbal_onomatopoeia
 
 _BR_TAG_RE = re.compile(r"<BR>", re.IGNORECASE)
+_WORD_TOKEN_RE = re.compile(r"\w+")
+_RE_I_UNICODE_QUIRK_CHARS = frozenset("\u0130\u0131\u017f\u212aßẞςσµμ")
+_RE_I_FOLD_MAP = str.maketrans(
+    {
+        "\u0130": "i",
+        "\u0131": "i",
+        "\u017f": "s",
+        "\u212a": "k",
+        "\u1e9e": "ß",
+        "\u03c2": "σ",
+        "\u03a3": "σ",
+        "\u00b5": "μ",
+        "\u039c": "μ",
+        "\u1fbe": "ι",
+        "\u03d0": "β",
+        "\u03d1": "θ",
+        "\u03d5": "φ",
+        "\u03d6": "π",
+        "\u03f0": "κ",
+        "\u03f1": "ρ",
+        "\u03f5": "ε",
+        "\u1e9b": "ṡ",
+        "\ufb05": "\ufb06",
+        "\u0390": "\u1fd3",
+        "\u03b0": "\u1fe3",
+        "\u1c80": "в",
+        "\u1c81": "д",
+        "\u1c82": "о",
+        "\u1c83": "с",
+        "\u1c84": "т",
+        "\u1c85": "т",
+        "\u1c86": "ъ",
+        "\u1c87": "ѣ",
+        "\u1c88": "ꙋ",
+    }
+)
+
+
+def _fold_token_text(text: str) -> str:
+    return text.lower() if text.isascii() else text.translate(_RE_I_FOLD_MAP).lower()
+
+
 _FORMFEED_YANFLY_RE = re.compile(r"\x0c([ibr])", re.IGNORECASE)
 _BACKSPACE_YANFLY_RE = re.compile(r"\x08([ibr]?)", re.IGNORECASE)
+_NO_NEW_TAG_RULE = (
+    "Never alter placeholders (do not add colon labels, asterisks, or closing tags) "
+    "and never wrap normal words in new <...> tags."
+)
 _QA_RETRY_CODES: frozenset[str] = frozenset(
     {
         "qa_untranslated_exact",
@@ -84,8 +136,10 @@ _QA_RETRY_CODES: frozenset[str] = frozenset(
         "qa_lost_number",
         "qa_glossary_mismatch",
         "qa_repetition",
+        "qa_tag_leak",
     }
 )
+_TAIL_GRACE_ITEMS = 3
 
 
 def _format_retry_feedback(
@@ -133,14 +187,19 @@ _INDONESIAN_PRAGMATIC_RULES = (
     "'Are you okay?' as 'Kamu gak apa-apa?' (never 'Kamu okay?') and negative-question 'No.' "
     "as 'Nggak kok.'; keep mid-sentence emphasis lowercase unless shouting a whole phrase; "
     "write 'kayak' (like/as if), never 'kaya'; write 'lho' not 'loh'; format clock times "
-    "with a dot (08.00, 14.30), decimals with comma (1,5x), and foreign money with currency "
-    "($100k -> 100 ribu dolar); localize time-skips (4 minutes later -> 4 menit kemudian); use "
+    "with a dot (08.00, 14.30), decimals with comma (1,5x), and preserve all currency symbols "
+    "(£, $, €, ¥, ₩, etc.) and source numeric formats verbatim (never spell currency symbols "
+    "into words like poundsterling or dolar); localize time-skips (4 minutes later -> 4 menit "
+    "kemudian); use "
     "Indonesian D-M head-first order for items/skills (Pedang Besi, Ramuan Penyembuh); infer "
     "short 1-3 word lines from neighboring context; allow max 2 archaic words per line only "
     "for nobles/elders/lore without mixing modern slang. "
     "Register consistency & naturalization: in casual dialogue using particles "
     "(nggak, deh, sih, dong), "
     "render 'I think'/'I guess' as 'Kayaknya' instead of stiff mixed 'Aku rasa ... nggak ... deh'; "
+    "use 'nggak' consistently in casual register (never mix with 'gak'), keep '-nya' lowercase "
+    "for non-deity characters (never '-Nya'), and never mix 'saya' with 'kamu' in the same "
+    "sentence or speaker; "
     "avoid literal English letter cliches like 'Semoga surat ini menjumpaimu dalam keadaan baik' "
     "('I hope this letter finds you well') unless the speaker is genuinely archaic—use natural "
     "'Semoga kabarmu baik-baik saja' or 'Semoga kamu selalu sehat'; translate terms of endearment "
@@ -155,7 +214,8 @@ _INDONESIAN_PRAGMATIC_RULES = (
     "tahun 90an), or hyphenated loanword affixes/clitics (ngechat, dighosting, vibesnya, HPmu, "
     "makeup, nonstop; keep -nya directly on base words, never hyphenated after escape tags) "
     "and keep ending punctuation/emojis verbatim. "
-    "Protected terms & loanwords: keep <T*> tokens and glossary entries only when referring to "
+    "Protected terms & loanwords: keep placeholder tags (such as <T0>, <T1>) and glossary "
+    "entries only when referring to "
     "proper names or unique entities contextually (never leave common English nouns untranslated "
     "in ordinary dialogue); keep popular culinary/cultural loanwords natural in Indonesian "
     "(cheesecake, ramen, pizza, pancake, cupcake, croissant, sushi, latte; never 'kue keju')."
@@ -209,6 +269,7 @@ class _PreparedItem:
     index: int
     item: TranslationItem
     state: NormalizationState
+    protected_terms: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -218,29 +279,177 @@ class _SceneBatch:
     next_context: tuple[str, ...]
 
 
+def _extract_plain_text_haystack(texts: Sequence[str]) -> str:
+    if not texts:
+        return ""
+    plain_spans: list[str] = []
+    for text in texts:
+        if not text:
+            continue
+        if (
+            "\\" not in text
+            and "<" not in text
+            and "%" not in text
+            and "if(" not in text
+            and "en(" not in text
+        ):
+            plain_spans.append(text)
+        else:
+            for tok in tokenize_mv_escapes(text):
+                if tok.kind == "TEXT":
+                    plain_spans.append(tok.raw)
+    return "\n".join(plain_spans) if plain_spans else ""
+
+
+@dataclass(frozen=True)
+class _GlossaryIndex:
+    """Pre-compiled boundary patterns and \\w+-token inverted index for a glossary."""
+
+    glossary_entries: dict[str, GlossaryTerm]
+    term_order: dict[str, int]
+    token_index: dict[str, list[tuple[str, re.Pattern[str], tuple[str, ...]]]]
+    fallback_patterns: tuple[tuple[str, re.Pattern[str]], ...]
+    fallback_any_re: re.Pattern[str] | None
+    translate_lower_terms: frozenset[str]
+    protectable_keep_terms: dict[str, str]
+
+    @classmethod
+    def from_glossary(
+        cls,
+        glossary: Mapping[str, GlossaryTerm] | Sequence[tuple[str, GlossaryTerm]],
+    ) -> _GlossaryIndex:
+        items = glossary if isinstance(glossary, Sequence) else tuple(glossary.items())
+        glossary_entries = dict(items)
+        term_order: dict[str, int] = {}
+        indexed_candidates: list[tuple[str, re.Pattern[str], tuple[str, ...]]] = []
+        fallback_patterns: list[tuple[str, re.Pattern[str]]] = []
+        fallback_cleaned: list[str] = []
+        token_freq: Counter[str] = Counter()
+        lower_modes: dict[str, str] = {}
+        protectable_keep_terms: dict[str, str] = {}
+
+        for idx, (term, entry) in enumerate(items):
+            cleaned = term.strip()
+            if not cleaned:
+                continue
+            lower_modes[cleaned.lower()] = entry.mode
+            if (
+                entry.mode == "keep"
+                and cleaned.upper() not in STAT_ACRONYMS
+                and (entry.category == "Actors" or not is_common_english_term(cleaned))
+            ):
+                protectable_keep_terms[term] = cleaned
+
+            term_order[term] = idx
+            pat = _compile_boundary_pattern(cleaned, ignore_case=True)
+            if "\u0345" not in cleaned:
+                tokens = tuple(dict.fromkeys(_WORD_TOKEN_RE.findall(_fold_token_text(cleaned))))
+                if tokens:
+                    indexed_candidates.append((term, pat, tokens))
+                    token_freq.update(tokens)
+                    continue
+            fallback_patterns.append((term, pat))
+            fallback_cleaned.append(cleaned)
+
+        token_index = _build_token_index(indexed_candidates, token_freq)
+        fallback_any_re = (
+            re.compile(
+                "|".join(
+                    re.escape(c) for c in sorted(fallback_cleaned, key=lambda s: (-len(s), s))
+                ),
+                re.IGNORECASE,
+            )
+            if fallback_cleaned
+            else None
+        )
+        translate_lower_terms = frozenset(
+            k_low for k_low, mode in lower_modes.items() if mode == "translate"
+        )
+        return cls(
+            glossary_entries=glossary_entries,
+            term_order=term_order,
+            token_index=token_index,
+            fallback_patterns=tuple(fallback_patterns),
+            fallback_any_re=fallback_any_re,
+            translate_lower_terms=translate_lower_terms,
+            protectable_keep_terms=protectable_keep_terms,
+        )
+
+    def match_keys(self, texts: Sequence[str]) -> set[str]:
+        if not self.term_order or not texts:
+            return set()
+        haystack = _extract_plain_text_haystack(texts)
+        if not haystack:
+            return set()
+        matched_set: set[str] = set()
+        if not haystack.isascii() and "\u0345" in haystack:
+            for candidates in self.token_index.values():
+                for term, pat, _ in candidates:
+                    if pat.search(haystack) is not None:
+                        matched_set.add(term)
+            for term, pat in self.fallback_patterns:
+                if pat.search(haystack) is not None:
+                    matched_set.add(term)
+            return matched_set
+        if self.token_index:
+            haystack_tokens = set(_WORD_TOKEN_RE.findall(_fold_token_text(haystack)))
+            if haystack_tokens:
+                _match_indexed_terms(haystack, haystack_tokens, self.token_index, matched_set)
+        if self.fallback_any_re is not None and self.fallback_any_re.search(haystack) is not None:
+            for term, pat in self.fallback_patterns:
+                if pat.search(haystack) is not None:
+                    matched_set.add(term)
+        return matched_set
+
+    def match_terms(self, texts: Sequence[str]) -> dict[str, GlossaryTerm]:
+        matched_set = self.match_keys(texts)
+        if not matched_set:
+            return {}
+        if len(matched_set) == 1:
+            term = next(iter(matched_set))
+            return {term: self.glossary_entries[term]}
+        return {
+            term: self.glossary_entries[term]
+            for term in sorted(matched_set, key=self.term_order.__getitem__)
+        }
+
+
+_GLOSSARY_INDEX_CACHE_MAX = 8
+_GLOSSARY_INDEX_LOCK = threading.Lock()
+_GLOSSARY_INDEX_CACHE: OrderedDict[
+    int,
+    tuple[tuple[tuple[str, GlossaryTerm], ...], _GlossaryIndex],
+] = OrderedDict()
+
+
+def _get_glossary_index(glossary: Mapping[str, GlossaryTerm]) -> _GlossaryIndex:
+    gid = id(glossary)
+    items = tuple(glossary.items())
+    with _GLOSSARY_INDEX_LOCK:
+        cached = _GLOSSARY_INDEX_CACHE.get(gid)
+        if cached is not None and cached[0] == items:
+            _GLOSSARY_INDEX_CACHE.move_to_end(gid)
+            return cached[1]
+    index = _GlossaryIndex.from_glossary(items)
+    with _GLOSSARY_INDEX_LOCK:
+        _GLOSSARY_INDEX_CACHE[gid] = (items, index)
+        _GLOSSARY_INDEX_CACHE.move_to_end(gid)
+        while len(_GLOSSARY_INDEX_CACHE) > _GLOSSARY_INDEX_CACHE_MAX:
+            _GLOSSARY_INDEX_CACHE.popitem(last=False)
+    return index
+
+
 def filter_batch_glossary(
     glossary: Mapping[str, GlossaryTerm],
     texts: Sequence[str],
+    *,
+    _index: _GlossaryIndex | None = None,
 ) -> dict[str, GlossaryTerm]:
     """Filter glossary terms appearing in plain TEXT spans using word boundaries."""
     if not glossary or not texts:
         return {}
-    plain_spans = [
-        tok.raw for text in texts for tok in tokenize_mv_escapes(text) if tok.kind == "TEXT"
-    ]
-    if not plain_spans:
-        return {}
-    haystack = "\n".join(plain_spans)
-    matched: dict[str, GlossaryTerm] = {}
-    for term, entry in glossary.items():
-        cleaned = term.strip()
-        if not cleaned:
-            continue
-        left = r"(?<!\w)" if cleaned[0].isalnum() or cleaned[0] == "_" else ""
-        right = r"(?!\w)" if cleaned[-1].isalnum() or cleaned[-1] == "_" else ""
-        if re.search(f"{left}{re.escape(cleaned)}{right}", haystack, re.IGNORECASE):
-            matched[term] = entry
-    return matched
+    index = _index if _index is not None else _get_glossary_index(glossary)
+    return index.match_terms(texts)
 
 
 def _infer_event_id_from_unit(unit_id: str, location: str) -> str:
@@ -249,6 +458,46 @@ def _infer_event_id_from_unit(unit_id: str, location: str) -> str:
     if location == "displayName":
         return "displayName"
     return location
+
+
+def _has_re_i_quirk_chars(text: str) -> bool:
+    return any(ch in _RE_I_UNICODE_QUIRK_CHARS for ch in text)
+
+
+def _compile_boundary_pattern(term: str, *, ignore_case: bool = False) -> re.Pattern[str]:
+    left = r"(?<!\w)" if term[0].isalnum() or term[0] == "_" else ""
+    right = r"(?!\w)" if term[-1].isalnum() or term[-1] == "_" else ""
+    flags = re.IGNORECASE if ignore_case else 0
+    return re.compile(f"{left}{re.escape(term)}{right}", flags)
+
+
+def _match_indexed_terms(
+    src: str,
+    unit_tokens: set[str],
+    index: dict[str, list[tuple[str, re.Pattern[str], tuple[str, ...]]]],
+    matched_set: set[str],
+) -> None:
+    for tok in unit_tokens:
+        candidates = index.get(tok)
+        if not candidates:
+            continue
+        for term, pat, other_tokens in candidates:
+            if (not other_tokens or all(ot in unit_tokens for ot in other_tokens)) and pat.search(
+                src
+            ) is not None:
+                matched_set.add(term)
+
+
+def _build_token_index(
+    entries: Sequence[tuple[str, re.Pattern[str], tuple[str, ...]]],
+    freq: Counter[str],
+) -> dict[str, list[tuple[str, re.Pattern[str], tuple[str, ...]]]]:
+    index: dict[str, list[tuple[str, re.Pattern[str], tuple[str, ...]]]] = {}
+    for term, pat, tokens in entries:
+        anchor = min(tokens, key=freq.__getitem__)
+        other_tokens = tuple(tok for tok in tokens if tok != anchor)
+        index.setdefault(anchor, []).append((term, pat, other_tokens))
+    return index
 
 
 def translation_items_from_parsed(
@@ -263,23 +512,69 @@ def translation_items_from_parsed(
         parsed.units,
         exclude_terms=(*all_terms, *actor_terms),
     )
-    term_patterns: list[tuple[str, re.Pattern[str]]] = []
-    for term in all_terms:
-        left = r"(?<!\w)" if term[0].isalnum() or term[0] == "_" else ""
-        right = r"(?!\w)" if term[-1].isalnum() or term[-1] == "_" else ""
-        term_patterns.append((term, re.compile(f"{left}{re.escape(term)}{right}", re.IGNORECASE)))
 
-    actor_patterns: list[tuple[str, re.Pattern[str], re.Pattern[str]]] = []
-    for term in (*actor_terms, *npc_speaker_terms):
-        left = r"(?<!\w)" if term[0].isalnum() or term[0] == "_" else ""
-        right = r"(?!\w)" if term[-1].isalnum() or term[-1] == "_" else ""
-        actor_patterns.append(
-            (
-                term,
-                re.compile(f"{left}{re.escape(term)}{right}"),
-                re.compile(f"{left}{re.escape(term.upper())}{right}"),
-            )
+    term_patterns: list[tuple[str, re.Pattern[str]]] = []
+    indexed_term_candidates: list[tuple[str, re.Pattern[str], tuple[str, ...]]] = []
+    fallback_term_patterns: list[tuple[str, re.Pattern[str]]] = []
+    term_token_freq: Counter[str] = Counter()
+    for term in all_terms:
+        pat = _compile_boundary_pattern(term, ignore_case=True)
+        term_patterns.append((term, pat))
+        if not _has_re_i_quirk_chars(term):
+            tokens = tuple(dict.fromkeys(tok.lower() for tok in _WORD_TOKEN_RE.findall(term)))
+            if tokens:
+                indexed_term_candidates.append((term, pat, tokens))
+                term_token_freq.update(tokens)
+                continue
+        fallback_term_patterns.append((term, pat))
+    term_index = _build_token_index(indexed_term_candidates, term_token_freq)
+    sorted_fallback_terms = sorted(
+        fallback_term_patterns,
+        key=lambda pair: (-len(pair[0]), pair[0]),
+    )
+    fallback_term_any_re = (
+        re.compile(
+            "|".join(re.escape(term) for term, _ in sorted_fallback_terms),
+            re.IGNORECASE,
         )
+        if sorted_fallback_terms
+        else None
+    )
+
+    exact_candidates: list[tuple[str, re.Pattern[str], tuple[str, ...]]] = []
+    upper_candidates: list[tuple[str, re.Pattern[str], tuple[str, ...]]] = []
+    exact_freq: Counter[str] = Counter()
+    upper_freq: Counter[str] = Counter()
+    fallback_actor_patterns: list[tuple[str, re.Pattern[str], re.Pattern[str]]] = []
+    for term in (*actor_terms, *npc_speaker_terms):
+        exact_pat = _compile_boundary_pattern(term)
+        upper_term = term.upper()
+        upper_pat = _compile_boundary_pattern(upper_term)
+        exact_tokens = tuple(dict.fromkeys(_WORD_TOKEN_RE.findall(term)))
+        upper_tokens = tuple(dict.fromkeys(_WORD_TOKEN_RE.findall(upper_term)))
+        if exact_tokens and upper_tokens:
+            exact_candidates.append((term, exact_pat, exact_tokens))
+            upper_candidates.append((term, upper_pat, upper_tokens))
+            exact_freq.update(exact_tokens)
+            upper_freq.update(upper_tokens)
+            continue
+        fallback_actor_patterns.append((term, exact_pat, upper_pat))
+    actor_exact_index = _build_token_index(exact_candidates, exact_freq)
+    actor_upper_index = _build_token_index(upper_candidates, upper_freq)
+    sorted_fallback_actors = sorted(
+        fallback_actor_patterns,
+        key=lambda triple: (-len(triple[0]), triple[0]),
+    )
+    fallback_actor_exact_any_re = (
+        re.compile("|".join(re.escape(term) for term, _, _ in sorted_fallback_actors))
+        if sorted_fallback_actors
+        else None
+    )
+    fallback_actor_upper_any_re = (
+        re.compile("|".join(re.escape(term.upper()) for term, _, _ in sorted_fallback_actors))
+        if sorted_fallback_actors
+        else None
+    )
 
     event_by_unit: dict[str, str] = {}
     for block in parsed.dialogue_blocks:
@@ -306,15 +601,44 @@ def translation_items_from_parsed(
     for unit in parsed.units:
         if unit.protected_logic or unit.unsupported:
             continue
-        matched_set = {
-            term for term, pat in term_patterns if pat.search(unit.source_text) is not None
-        }
-        is_upper_src = unit.source_text.isupper()
-        for term, exact_pat, upper_pat in actor_patterns:
-            if exact_pat.search(unit.source_text) is not None or (
-                is_upper_src and upper_pat.search(unit.source_text) is not None
-            ):
-                matched_set.add(term)
+        src = unit.source_text
+        unit_tokens = _WORD_TOKEN_RE.findall(src)
+        matched_set: set[str] = set()
+        if any(ch in src for ch in _RE_I_UNICODE_QUIRK_CHARS):
+            for term, pat in term_patterns:
+                if pat.search(src) is not None:
+                    matched_set.add(term)
+        else:
+            if unit_tokens and term_index:
+                unit_tokens_lower = {tok.lower() for tok in unit_tokens}
+                _match_indexed_terms(src, unit_tokens_lower, term_index, matched_set)
+            if fallback_term_any_re is not None and fallback_term_any_re.search(src) is not None:
+                for term, pat in fallback_term_patterns:
+                    if pat.search(src) is not None:
+                        matched_set.add(term)
+
+        is_upper_src = src.isupper()
+        if unit_tokens:
+            unit_tokens_exact = set(unit_tokens)
+            if actor_exact_index:
+                _match_indexed_terms(src, unit_tokens_exact, actor_exact_index, matched_set)
+            if is_upper_src and actor_upper_index:
+                _match_indexed_terms(src, unit_tokens_exact, actor_upper_index, matched_set)
+        check_fb_exact = (
+            fallback_actor_exact_any_re is not None
+            and fallback_actor_exact_any_re.search(src) is not None
+        )
+        check_fb_upper = (
+            is_upper_src
+            and fallback_actor_upper_any_re is not None
+            and fallback_actor_upper_any_re.search(src) is not None
+        )
+        if check_fb_exact or check_fb_upper:
+            for term, exact_pat, upper_pat in fallback_actor_patterns:
+                if (check_fb_exact and exact_pat.search(src) is not None) or (
+                    check_fb_upper and upper_pat.search(src) is not None
+                ):
+                    matched_set.add(term)
         matched_terms = tuple(sorted(matched_set, key=lambda t: (-len(t), t)))
         event_id = event_by_unit.get(unit.unit_id) or _infer_event_id_from_unit(
             unit.unit_id,
@@ -323,7 +647,7 @@ def translation_items_from_parsed(
         built.append(
             TranslationItem(
                 unit_id=unit.unit_id,
-                source_text=unit.source_text,
+                source_text=src,
                 bucket=unit.bucket,
                 speaker=unit.speaker,
                 protected_terms=matched_terms,
@@ -334,8 +658,88 @@ def translation_items_from_parsed(
     return built
 
 
+def _can_absorb_tail(
+    prev_len: int,
+    prev_toks: int,
+    tail_len: int,
+    tail_toks: int,
+    *,
+    effective_max_items: int,
+    max_batch_tokens: int,
+) -> bool:
+    # Plain-text mode (effective_max_items <= 1) and full-batch chunks must never merge.
+    return (
+        effective_max_items > 1
+        and 1 <= tail_len <= _TAIL_GRACE_ITEMS
+        and tail_len < effective_max_items
+        and prev_len + tail_len <= effective_max_items + _TAIL_GRACE_ITEMS
+        and prev_toks + tail_toks <= max_batch_tokens
+    )
+
+
 def _scene_key(item: TranslationItem) -> tuple[str, str | None]:
     return (item.file_name, item.event_id)
+
+
+_OPENROUTER_JSONL_AUTO_HINTS: tuple[str, ...] = (
+    ":free",
+    "openrouter/free",
+    "qwen",
+    "mistral",
+    "deepseek",
+    "gemma",
+    "llama",
+    "hy4",
+)
+_HARD_PROVIDER_REFUSAL_REASONS: frozenset[str] = frozenset(
+    {
+        "gemini_prompt_blocked",
+        "gemini_finish_blocked",
+        "openai_content_filter",
+        "anthropic_refusal",
+        "openai_message_refusal",
+    }
+)
+
+
+@lru_cache(maxsize=1)
+def _default_short_phrases() -> ShortPhraseDict:
+    return ShortPhraseDict()
+
+
+_HYBRID_WORD_RE = re.compile(r"[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*")
+
+
+def classify_hybrid_route(
+    item: TranslationItem,
+    style_profile: GameStyleProfile | None = None,
+    short_phrases: ShortPhraseDict | None = None,
+) -> Literal["free", "ai"]:
+    """Route non-dialogue/short-phrase/nonverbal units to Free ($0) and narrative DIALOGUE to AI."""
+    _ = style_profile
+    if item.bucket in ("UI_MENU", "BATTLE_LOG", "SCROLL"):
+        return "free"
+    state = normalize_for_translation(item.source_text, bucket=item.bucket)
+    if state.skip_translation:
+        return "free"
+    sp_dict = short_phrases if short_phrases is not None else _default_short_phrases()
+    if item.bucket == "CHOICE":
+        plain = "".join(
+            t.raw for t in tokenize_mv_escapes(state.normalized_body) if t.kind == "TEXT"
+        )
+        words = _HYBRID_WORD_RE.findall(plain)
+        if (
+            len(words) <= 1
+            or sp_dict.lookup(state.normalized_body, "CHOICE") is not None
+            or _is_nonverbal_onomatopoeia(state.normalized_body)
+        ):
+            return "free"
+        return "ai"
+    if sp_dict.lookup(state.normalized_body, "DIALOGUE") is not None or _is_nonverbal_onomatopoeia(
+        state.normalized_body
+    ):
+        return "free"
+    return "ai"
 
 
 def _effective_output_format(
@@ -346,7 +750,12 @@ def _effective_output_format(
     fmt: AIOutputFormat = config.output_format
     if fmt != "auto":
         return fmt
-    if config.provider in ("gemini", "ollama", "openrouter"):
+    if config.provider == "openrouter":
+        lower_model = config.model_id.strip().lower()
+        if any(tok in lower_model for tok in _OPENROUTER_JSONL_AUTO_HINTS):
+            return "jsonl"
+        return "json_schema"
+    if config.provider in ("gemini", "ollama"):
         return "json_schema"
     return "jsonl"
 
@@ -419,6 +828,8 @@ def _effective_protected_terms(
     item: TranslationItem,
     style_profile: GameStyleProfile | None,
     normalized_body: str,
+    *,
+    _index: _GlossaryIndex | None = None,
 ) -> tuple[str, ...]:
     terms: set[str] = {
         t.strip()
@@ -428,26 +839,17 @@ def _effective_protected_terms(
     if style_profile is None:
         return tuple(sorted(terms, key=lambda t: (-len(t), t)))
 
-    lower_glossary = {k.strip().lower(): (k.strip(), v) for k, v in style_profile.glossary.items()}
+    index = _index if _index is not None else _get_glossary_index(style_profile.glossary)
+    translate_lower = index.translate_lower_terms
     # Remove any term explicitly overridden as 'translate' in Stage 1/human YAML profile.
-    filtered: set[str] = set()
-    for term in terms:
-        entry = lower_glossary.get(term.lower())
-        if entry is not None and entry[1].mode == "translate":
-            continue
-        filtered.add(term)
+    filtered: set[str] = {t for t in terms if t.lower() not in translate_lower}
 
     # Also protect active glossary 'keep' terms unless generic non-Actor common words.
-    active = filter_batch_glossary(style_profile.glossary, [normalized_body])
-    for term, entry in active.items():
-        cleaned = term.strip()
-        if (
-            cleaned
-            and entry.mode == "keep"
-            and cleaned.upper() not in STAT_ACRONYMS
-            and (entry.category == "Actors" or not is_common_english_term(cleaned))
-        ):
-            filtered.add(cleaned)
+    if index.term_order and normalized_body:
+        for term in index.match_keys((normalized_body,)):
+            cleaned = index.protectable_keep_terms.get(term)
+            if cleaned is not None:
+                filtered.add(cleaned)
 
     return tuple(sorted(filtered, key=lambda t: (-len(t), t)))
 
@@ -465,6 +867,7 @@ class AITranslator:
         transport: httpx.AsyncBaseTransport | None = None,
         circuit_breaker: CircuitBreaker | None = None,
         rate_limiter: AsyncRateLimiter | None = None,
+        pacer: TokenBucketPacer | None = None,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock: Callable[[], float] = time.monotonic,
         rng: Callable[[], float] = random.random,
@@ -478,6 +881,9 @@ class AITranslator:
         use_short_phrases: bool = True,
         short_phrases_path: Path | None = None,
         qa_retry_enabled: bool = False,
+        pack_micro_scenes: bool = True,
+        micro_scene_max_items: int = 15,
+        telemetry: BackendTelemetry | None = None,
     ) -> None:
         self.config = config
         self.provider_name = config.provider
@@ -490,10 +896,13 @@ class AITranslator:
             transport=transport,
             circuit_breaker=circuit_breaker,
             rate_limiter=rate_limiter,
+            pacer=pacer,
             sleep_fn=sleep_fn,
             clock=clock,
             rng=rng,
+            telemetry=telemetry,
         )
+        self.telemetry = self._client.telemetry
         self.max_batch_items = max(1, max_batch_items)
         self.max_batch_tokens = max(100, max_batch_tokens)
         self.prev_context_lines = max(0, prev_context_lines)
@@ -504,6 +913,17 @@ class AITranslator:
         self.use_short_phrases = use_short_phrases
         self.short_phrases = ShortPhraseDict(short_phrases_path) if use_short_phrases else None
         self.qa_retry_enabled = qa_retry_enabled
+        self.pack_micro_scenes = pack_micro_scenes
+        self.micro_scene_max_items = max(1, micro_scene_max_items)
+        self._cached_ctx_index: tuple[int, int, str | None, str | None, dict[str, int]] | None = (
+            None
+        )
+        self._profile_hashes_for: GameStyleProfile | None = None
+        self._profile_glossary_len: int = -1
+        self._profile_pronoun_len: int = -1
+        self._profile_hashes: tuple[str, str, str] = ("none", "none", "none")
+        if style_profile is not None:
+            self._refresh_profile_hashes(style_profile)
 
     async def __aenter__(self) -> Self:
         return self
@@ -525,10 +945,38 @@ class AITranslator:
     def _effective_speaker_id(item: TranslationItem) -> str:
         return f"{item.speaker}->{item.addressee}" if item.addressee else item.speaker
 
+    def _refresh_profile_hashes(self, prof: GameStyleProfile) -> tuple[str, str, str]:
+        hashes = (
+            prof.glossary_hash(),
+            prof.pronoun_matrix_hash(),
+            prof.style_guide_hash(),
+        )
+        self._profile_hashes = hashes
+        self._profile_glossary_len = len(prof.glossary)
+        self._profile_pronoun_len = len(prof.pronoun_matrix)
+        self._profile_hashes_for = prof
+        return hashes
+
+    def _resolved_profile_hashes(self) -> tuple[str, str, str]:
+        prof = self.style_profile
+        if prof is None:
+            return ("none", "none", "none")
+        if (
+            prof is not self._profile_hashes_for
+            or len(prof.glossary) != self._profile_glossary_len
+            or len(prof.pronoun_matrix) != self._profile_pronoun_len
+        ):
+            return self._refresh_profile_hashes(prof)
+        return self._profile_hashes
+
+    def _resolved_glossary_index(self) -> _GlossaryIndex | None:
+        prof = self.style_profile
+        if prof is None:
+            return None
+        return _get_glossary_index(prof.glossary)
+
     def _build_key(self, item: TranslationItem) -> str:
-        glossary_h = self.style_profile.glossary_hash() if self.style_profile else "none"
-        pronoun_h = self.style_profile.pronoun_matrix_hash() if self.style_profile else "none"
-        style_h = self.style_profile.style_guide_hash() if self.style_profile else "none"
+        glossary_h, pronoun_h, style_h = self._resolved_profile_hashes()
         return build_cache_key(
             mode="ai_cerdas",
             provider=self.config.provider,
@@ -548,46 +996,152 @@ class AITranslator:
         pending_indices: Sequence[int],
         *,
         effective_max_items: int,
+        context_items: Sequence[TranslationItem] | None = None,
     ) -> list[_SceneBatch]:
         if not pending_indices:
             return []
 
-        groups: list[list[int]] = []
-        cur_group: list[int] = []
-        cur_tokens = 0
-        cur_scene: tuple[str, str | None] | None = None
-
+        # Split pending items into contiguous single-scene runs.
+        scene_runs: list[tuple[tuple[str, str | None], list[int], list[int]]] = []
         for pos in pending_indices:
             item = all_items[pos]
             scene = _scene_key(item)
             toks, _ = count_tokens_estimate(item.source_text, self.config.model_id)
-            scene_changed = cur_scene is not None and scene != cur_scene
-            over_limits = bool(cur_group) and (
-                len(cur_group) >= effective_max_items or cur_tokens + toks > self.max_batch_tokens
-            )
-            if scene_changed or over_limits:
-                groups.append(cur_group)
-                cur_group = [pos]
-                cur_tokens = toks
-                cur_scene = scene
+            if scene_runs and scene_runs[-1][0] == scene:
+                scene_runs[-1][1].append(pos)
+                scene_runs[-1][2].append(toks)
             else:
-                cur_group.append(pos)
-                cur_tokens += toks
-                cur_scene = scene
+                scene_runs.append((scene, [pos], [toks]))
 
-        if cur_group:
-            groups.append(cur_group)
+        micro_limit = min(self.micro_scene_max_items, effective_max_items)
+        file_pending_counts = Counter(all_items[pos].file_name for pos in pending_indices)
+
+        # Pack consecutive micro-scenes (same file or consecutive micro-maps) within limits.
+        groups: list[list[int]] = []
+        group_tokens: list[int] = []
+        group_packable: list[bool] = []
+        file_group_is_micromap: list[bool] = []
+
+        for scene, run_positions, run_toks in scene_runs:
+            total_run_toks = sum(run_toks)
+            is_micro = (
+                self.pack_micro_scenes
+                and len(run_positions) <= micro_limit
+                and total_run_toks <= self.max_batch_tokens
+            )
+            cur_is_micromap = file_pending_counts[scene[0]] <= micro_limit
+            if is_micro:
+                can_pack = False
+                if groups and group_packable[-1] and effective_max_items > 1:
+                    same_file = all_items[groups[-1][-1]].file_name == scene[0]
+                    if same_file or (file_group_is_micromap[-1] and cur_is_micromap):
+                        prev_len = len(groups[-1])
+                        prev_toks = group_tokens[-1]
+                        run_len = len(run_positions)
+                        within_std = (
+                            prev_len + run_len <= effective_max_items
+                            and prev_toks + total_run_toks <= self.max_batch_tokens
+                        )
+                        can_pack = within_std or _can_absorb_tail(
+                            prev_len,
+                            prev_toks,
+                            run_len,
+                            total_run_toks,
+                            effective_max_items=effective_max_items,
+                            max_batch_tokens=self.max_batch_tokens,
+                        )
+                if can_pack:
+                    groups[-1].extend(run_positions)
+                    group_tokens[-1] += total_run_toks
+                else:
+                    groups.append(list(run_positions))
+                    group_tokens.append(total_run_toks)
+                    group_packable.append(True)
+                    file_group_is_micromap.append(cur_is_micromap)
+                continue
+
+            # Non-micro or oversized scene: split cleanly into single-scene chunks.
+            scene_chunks: list[tuple[list[int], int]] = []
+            cur_chunk: list[int] = []
+            cur_chunk_toks = 0
+            for pos, toks in zip(run_positions, run_toks):
+                if cur_chunk and (
+                    len(cur_chunk) >= effective_max_items
+                    or cur_chunk_toks + toks > self.max_batch_tokens
+                ):
+                    scene_chunks.append((cur_chunk, cur_chunk_toks))
+                    cur_chunk = [pos]
+                    cur_chunk_toks = toks
+                else:
+                    cur_chunk.append(pos)
+                    cur_chunk_toks += toks
+            if cur_chunk:
+                scene_chunks.append((cur_chunk, cur_chunk_toks))
+            if len(scene_chunks) >= 2:
+                prev_chunk, prev_toks = scene_chunks[-2]
+                tail_chunk, tail_toks = scene_chunks[-1]
+                if _can_absorb_tail(
+                    len(prev_chunk),
+                    prev_toks,
+                    len(tail_chunk),
+                    tail_toks,
+                    effective_max_items=effective_max_items,
+                    max_batch_tokens=self.max_batch_tokens,
+                ):
+                    prev_chunk.extend(tail_chunk)
+                    scene_chunks[-2] = (prev_chunk, prev_toks + tail_toks)
+                    scene_chunks.pop()
+            for chunk, chunk_toks in scene_chunks:
+                groups.append(chunk)
+                group_tokens.append(chunk_toks)
+                group_packable.append(False)
+                file_group_is_micromap.append(False)
+
+        ctx_pos_by_id: dict[str, int] = {}
+        if context_items is not None:
+            first_uid = context_items[0].unit_id if context_items else None
+            last_uid = context_items[-1].unit_id if context_items else None
+            cache_sig = (id(context_items), len(context_items), first_uid, last_uid)
+            cached = self._cached_ctx_index
+            if cached is not None and cached[:4] == cache_sig:
+                ctx_pos_by_id = cached[4]
+            else:
+                ctx_pos_by_id = {it.unit_id: idx for idx, it in enumerate(context_items)}
+                self._cached_ctx_index = (*cache_sig, ctx_pos_by_id)
 
         batches: list[_SceneBatch] = []
         for group in groups:
-            batch_scene = _scene_key(all_items[group[0]])
-            first_pos = group[0]
-            last_pos = group[-1]
+            scenes_in_group = {_scene_key(all_items[pos]) for pos in group}
+            if len(scenes_in_group) > 1:
+                batches.append(
+                    _SceneBatch(
+                        indices=tuple(group),
+                        prev_context=(),
+                        next_context=(),
+                    )
+                )
+                continue
+
+            batch_scene = next(iter(scenes_in_group))
+            first_item = all_items[group[0]]
+            last_item = all_items[group[-1]]
+            if (
+                context_items is not None
+                and first_item.unit_id in ctx_pos_by_id
+                and last_item.unit_id in ctx_pos_by_id
+            ):
+                ctx_seq = context_items
+                first_pos = ctx_pos_by_id[first_item.unit_id]
+                last_pos = ctx_pos_by_id[last_item.unit_id]
+            else:
+                ctx_seq = all_items
+                first_pos = group[0]
+                last_pos = group[-1]
 
             prev_lines: list[str] = []
             scan = first_pos - 1
             while scan >= 0 and len(prev_lines) < self.prev_context_lines:
-                cand = all_items[scan]
+                cand = ctx_seq[scan]
                 if _scene_key(cand) != batch_scene:
                     break
                 if cand.source_text.strip():
@@ -597,8 +1151,8 @@ class AITranslator:
 
             next_lines: list[str] = []
             scan = last_pos + 1
-            while scan < len(all_items) and len(next_lines) < self.next_context_lines:
-                cand = all_items[scan]
+            while scan < len(ctx_seq) and len(next_lines) < self.next_context_lines:
+                cand = ctx_seq[scan]
                 if _scene_key(cand) != batch_scene:
                     break
                 if cand.source_text.strip():
@@ -632,7 +1186,10 @@ class AITranslator:
         if self.style_profile:
             tone_hint += f" Default casualness tier: {self.style_profile.default_casualness_tier}."
             if self.style_profile.genre_guard:
-                tone_hint += f" Genre guard: {self.style_profile.genre_guard}."
+                tone_hint += (
+                    " Genre guard (style/slang only; never turn explicit modern/tech source "
+                    f"terms into fantasy euphemisms): {self.style_profile.genre_guard}."
+                )
         if self.register == "santai":
             tone_hint += " Default register when no override applies: santai (aku/kamu)."
         elif self.register == "netral":
@@ -642,7 +1199,11 @@ class AITranslator:
 
         raw_texts = [p.state.normalized_body for p in prepared]
         active_glossary = (
-            filter_batch_glossary(self.style_profile.glossary, raw_texts)
+            filter_batch_glossary(
+                self.style_profile.glossary,
+                raw_texts,
+                _index=self._resolved_glossary_index(),
+            )
             if self.style_profile
             else {}
         )
@@ -657,7 +1218,8 @@ class AITranslator:
             system_prompt = (
                 f"Translate the English RPG line to Indonesian ({tone_hint}). "
                 f"{_INDONESIAN_PRAGMATIC_RULES} "
-                "Preserve every tag such as <N1>, <V1>, <C1>, <T0> verbatim. "
+                "Preserve every numbered placeholder verbatim (such as <N1>, <V1>, <C1>, <T0>) "
+                f"in natural Indonesian syntax. {_NO_NEW_TAG_RULE} "
                 "Output ONLY the translated Indonesian line."
             )
             only = prepared[0]
@@ -704,11 +1266,16 @@ class AITranslator:
         system_prompt = (
             f"You are an expert EN->ID RPG localizer. Style: {tone_hint} "
             f"{_INDONESIAN_PRAGMATIC_RULES} "
-            f"{fmt_instr} Preserve all <N*>, <V*>, <C*>, <I*>, <F*>, <G*>, <P*>, <Y*>, <T*> tags "
-            "exactly in natural Indonesian syntax. Double-escape any backslashes (\\\\) inside "
-            "JSON strings (e.g. \\\\fi, \\\\fb, \\\\fr). Never omit items or include context lines."
+            f"{fmt_instr} Preserve every numbered placeholder verbatim (such as <N1>, <V1>, "
+            "<C1>, <I1>, <F1>, <G1>, <P1>, <Y1>, <T0>, <T1>) in natural Indonesian syntax. "
+            f"{_NO_NEW_TAG_RULE} Follow <speaker_pronouns> when provided "
+            "(prefer speaker->addressee override if listed). Double-escape any backslashes "
+            "(\\\\) inside JSON strings (e.g. \\\\fi, \\\\fb, \\\\fr). Never omit items or "
+            "include context lines."
         )
 
+        speaker_pronouns: dict[str, dict[str, str]] = {}
+        multi_scene = len({_scene_key(p.item) for p in prepared}) > 1
         target_rows: list[dict[str, Any]] = []
         for local_id, (prep, payload) in enumerate(zip(prepared, payloads)):
             text_for_llm = payload.masked_text
@@ -720,11 +1287,15 @@ class AITranslator:
                 "speaker": prep.item.speaker,
                 "text": text_for_llm,
             }
+            if multi_scene:
+                row["scene"] = f"{prep.item.file_name}:{prep.item.event_id}"
             if prep.item.addressee:
                 row["addressee"] = prep.item.addressee
             item_tags = {k: v for k, v in sorted(payload.inline_map.items()) if k.startswith("<T")}
             if item_tags:
                 row["tags"] = item_tags
+
+            has_pronoun_guidance = False
             if self.style_profile:
                 guidance = _resolve_pronoun_guidance(
                     self.style_profile,
@@ -732,14 +1303,32 @@ class AITranslator:
                     prep.item.addressee,
                 )
                 if guidance is not None:
-                    row["pronouns"] = guidance
-            if "pronouns" not in row and prep.item.speaker_style:
+                    has_pronoun_guidance = True
+                    sp_rule = self.style_profile.pronoun_matrix.get(prep.item.speaker)
+                    has_override = (
+                        sp_rule is not None
+                        and bool(prep.item.addressee)
+                        and prep.item.addressee in sp_rule.addressee_overrides
+                    )
+                    pronoun_key = (
+                        f"{prep.item.speaker}->{prep.item.addressee}"
+                        if has_override
+                        else prep.item.speaker
+                    )
+                    speaker_pronouns.setdefault(pronoun_key, guidance)
+            if not has_pronoun_guidance and prep.item.speaker_style:
                 row["style"] = prep.item.speaker_style
             target_rows.append(row)
 
         sections: list[str] = []
         if glossary_hints:
             sections.append("<glossary>\n" + "\n".join(glossary_hints) + "\n</glossary>")
+        if speaker_pronouns:
+            sections.append(
+                "<speaker_pronouns>\n"
+                + json.dumps(speaker_pronouns, ensure_ascii=False)
+                + "\n</speaker_pronouns>"
+            )
         if prev_context:
             sections.append("<prev_context>\n" + "\n".join(prev_context) + "\n</prev_context>")
         if next_context:
@@ -837,14 +1426,24 @@ class AITranslator:
         if not sub_prepared:
             return
 
+        glossary_index = (
+            self._resolved_glossary_index()
+            if any(prep.protected_terms is None for prep in sub_prepared)
+            else None
+        )
         payloads = [
             shield_text(
                 prep.state.normalized_body,
                 mode="ai",
-                protected_terms=_effective_protected_terms(
-                    prep.item,
-                    self.style_profile,
-                    prep.state.normalized_body,
+                protected_terms=(
+                    prep.protected_terms
+                    if prep.protected_terms is not None
+                    else _effective_protected_terms(
+                        prep.item,
+                        self.style_profile,
+                        prep.state.normalized_body,
+                        _index=glossary_index,
+                    )
                 ),
                 normalize=False,
                 ignore_case=prep.state.was_all_caps,
@@ -876,15 +1475,41 @@ class AITranslator:
                 json_schema=schema,
                 schema_name="translation_batch",
             )
-        except DailyQuotaExhaustedError:
+        except PauseableBackendError:
             raise
         except CircuitBreakerOpenError as exc:
             transport_error = str(exc)
         except TranslationBackendError as exc:
+            if (
+                exc.status_code == 401
+                or exc.fail_fast
+                or (self.config.provider == "ollama" and exc.status_code in (None, 404))
+            ):
+                raise
             transport_error = str(exc)
             transport_status = exc.status_code
 
         if transport_error is not None:
+            if (
+                transport_status in (400, 404)
+                and fmt == "json_schema"
+                and qa_fallback is None
+                and self.config.output_format == "auto"
+            ):
+                await self._execute_subbatch(
+                    sub_prepared,
+                    fmt="jsonl",
+                    prev_context=prev_context,
+                    next_context=next_context,
+                    writer=writer,
+                    results_by_unit=results_by_unit,
+                    refused_by_unit=refused_by_unit,
+                    stats=stats,
+                    singleton_attempt=singleton_attempt,
+                    retry_feedback=retry_feedback,
+                    qa_fallback=qa_fallback,
+                )
+                return
             if qa_fallback is not None:
                 prep = sub_prepared[0]
                 results_by_unit[prep.item.unit_id] = qa_fallback
@@ -958,7 +1583,7 @@ class AITranslator:
                 continue
 
             unshielded = unshield_text(decoded, payload, restore_norm=False)
-            # Only clean punctuation spacing; never run Mode 1 PostEditor register overrides.
+            # Only clean punctuation spacing; keep EYD V hyphenated clitics (HP-ku/HP-mu/mouse-mu) intact.
             cleaned_body = _cleanup_punctuation(unshielded)
             candidate = restore_normalization(cleaned_body, prep.state)
             validation = validate_translation(
@@ -1088,8 +1713,10 @@ class AITranslator:
             return
 
         prep, is_refusal, fail_reason, fail_detail, fail_issues = failed_entries[0]
+        is_hard_refusal = is_refusal and (fail_reason in _HARD_PROVIDER_REFUSAL_REASONS)
         if (
-            singleton_attempt < self.max_singleton_retries
+            not is_hard_refusal
+            and singleton_attempt < self.max_singleton_retries
             and self._client.circuit_breaker.state != "open"
         ):
             stats["retries"] = stats.get("retries", 0) + 1
@@ -1120,7 +1747,12 @@ class AITranslator:
             issues=fail_issues,
         )
 
-    async def translate_batch(self, items: Sequence[TranslationItem]) -> BatchTranslationResult:
+    async def translate_batch(
+        self,
+        items: Sequence[TranslationItem],
+        *,
+        context_items: Sequence[TranslationItem] | None = None,
+    ) -> BatchTranslationResult:
         """Translate items using cache lookup, scene sliding window, and safe recovery."""
         stats: dict[str, int] = {
             "cache_hits": 0,
@@ -1136,6 +1768,8 @@ class AITranslator:
         prepared_by_index: dict[int, _PreparedItem] = {}
         non_noise: list[tuple[int, TranslationItem, NormalizationState, str]] = []
 
+        if self.style_profile is not None:
+            self._refresh_profile_hashes(self.style_profile)
         for idx, item in enumerate(items):
             state = normalize_for_translation(item.source_text)
             if state.skip_translation:
@@ -1159,6 +1793,7 @@ class AITranslator:
             list[tuple[int, TranslationItem]],
         ] = {}
         pending_indices: list[int] = []
+        glossary_index = self._resolved_glossary_index()
         for idx, item, state, cache_key in non_noise:
             if self.cache is not None:
                 cached = batch_cached.get(cache_key)
@@ -1208,6 +1843,7 @@ class AITranslator:
                 item,
                 self.style_profile,
                 state.normalized_body,
+                _index=glossary_index,
             )
             dedup_key = (
                 make_dedup_key(
@@ -1217,12 +1853,17 @@ class AITranslator:
                     speaker_style=item.speaker_style,
                 ),
                 item.source_text,
-                tuple(sorted(eff_terms)),
+                eff_terms,
             )
             group = dedup_groups.setdefault(dedup_key, [])
             group.append((idx, item))
             if len(group) == 1:
-                prepared_by_index[idx] = _PreparedItem(index=idx, item=item, state=state)
+                prepared_by_index[idx] = _PreparedItem(
+                    index=idx,
+                    item=item,
+                    state=state,
+                    protected_terms=eff_terms,
+                )
                 pending_indices.append(idx)
 
         fmt = _effective_output_format(self.config)
@@ -1231,6 +1872,7 @@ class AITranslator:
             items,
             pending_indices,
             effective_max_items=eff_max_items,
+            context_items=context_items,
         )
 
         semaphore = asyncio.Semaphore(self.config.resolved_concurrency())
@@ -1239,6 +1881,9 @@ class AITranslator:
             writer: AsyncCacheWriter | None = None
             if self.cache is not None and (scene_batches or short_phrase_accepted):
                 writer = await stack.enter_async_context(self.cache.async_writer())
+
+            if short_phrase_accepted:
+                await self._commit_valid_results(writer, short_phrase_accepted)
 
             async def run_batch(batch: _SceneBatch) -> None:
                 async with semaphore:
@@ -1255,7 +1900,7 @@ class AITranslator:
                     )
 
             if scene_batches:
-                await asyncio.gather(*(run_batch(b) for b in scene_batches))
+                await gather_or_cancel([run_batch(b) for b in scene_batches])
 
             for group in dedup_groups.values():
                 if len(group) <= 1:
@@ -1287,9 +1932,6 @@ class AITranslator:
                                 detail=rep_refused.detail,
                                 source_text=sib_item.source_text,
                             )
-
-            if short_phrase_accepted:
-                await self._commit_valid_results(writer, short_phrase_accepted)
 
         ordered = tuple(results_by_unit[item.unit_id] for item in items)
         ordered_refused = tuple(

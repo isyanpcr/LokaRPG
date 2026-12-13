@@ -4,6 +4,8 @@ import copy
 import json
 from pathlib import Path
 
+import pytest
+
 from lokarpg.core.layout import (
     TextWidthMeasurer,
     apply_layout,
@@ -620,3 +622,105 @@ def test_conservative_safety_margin_for_custom_and_fallback_fonts(tmp_path: Path
     )
     assert plan.report.used_fallback_font is True
     assert plan.config.safety_margin == 0.82
+
+
+def test_text_width_measurer_caches_getlength_and_caps_memory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from PIL import ImageFont
+
+    profile = inspect_project(FIXTURE_ROOT)
+    fake_font = tmp_path / "GameFont.ttf"
+    fake_font.write_bytes(b"synthetic-ttf-bytes")
+
+    getlength_calls: list[tuple[int, str]] = []
+
+    class _SpyFont:
+        def __init__(self, size: int) -> None:
+            self._size = size
+
+        def getlength(self, text: str) -> float:
+            getlength_calls.append((self._size, text))
+            scale = self._size / 28.0
+            return sum((16.0 if ch.isupper() else 10.0) * scale for ch in text)
+
+    monkeypatch.setattr(ImageFont, "truetype", lambda _path, size: _SpyFont(size))
+
+    measurer = TextWidthMeasurer(profile, font_path_override=fake_font)
+    assert measurer.using_fallback_font is False
+    assert measurer.measure_text("") == 0.0
+    assert getlength_calls == []
+
+    first_w = measurer.measure_text("Halo")
+    for _ in range(5):
+        assert measurer.measure_text("Halo") == first_w
+    scaled_w = measurer.measure_text("Halo", font_size=32)
+    for _ in range(3):
+        assert measurer.measure_text("Halo", font_size=32) == scaled_w
+
+    line_w = measurer.measure_line(r"\V[1] \V[1]")
+    assert measurer.measure_line(r"\V[1] \V[1]") == line_w
+
+    assert getlength_calls.count((28, "Halo")) == 1
+    assert getlength_calls.count((32, "Halo")) == 1
+    assert getlength_calls.count((28, "9999")) == 1
+    assert measurer._measure_cache[(28, "Halo")] == first_w
+
+    for idx in range(65600):
+        measurer.measure_text(f"kata_{idx}")
+    assert len(measurer._measure_cache) <= 65536
+
+
+def test_apply_layout_identical_with_and_without_measure_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from PIL import ImageFont
+
+    game_root = _copy_fixture_game(tmp_path)
+    profile = inspect_project(game_root)
+    parsed = extract_project(profile)
+
+    fake_font = tmp_path / "GameFont.ttf"
+    fake_font.write_bytes(b"synthetic-ttf-bytes")
+
+    class _StubFont:
+        def __init__(self, size: int) -> None:
+            self._size = size
+
+        def getlength(self, text: str) -> float:
+            scale = self._size / 28.0
+            return sum((15.0 if ch.isupper() else 9.5) * scale for ch in text)
+
+    monkeypatch.setattr(ImageFont, "truetype", lambda _path, size: _StubFont(size))
+
+    translations = {u.unit_id: u.source_text for u in parsed.units}
+    first_dlg = next(u for u in parsed.units if u.bucket == "DIALOGUE")
+    translations[first_dlg.unit_id] = (
+        r"\n<Aldric>\C[2]\{Halo \N[1]! Apakah kamu membawa \C[3]Ramuan\C[2] "
+        r"seharga \V[1]\G dengan \I[16] untuk perjalanan panjang menuju benteng utara "
+        r"sebelum malam tiba dan gerbang kota ditutup rapat?\fr\}"
+    )
+
+    plan_cached_font = apply_layout(parsed, translations, font_path_override=fake_font)
+    plan_cached_fallback = apply_layout(parsed, translations, force_fallback_font=True)
+
+    orig_measure_text = TextWidthMeasurer.measure_text
+
+    def uncached_measure_text(
+        self: TextWidthMeasurer,
+        text: str,
+        *,
+        font_size: int | None = None,
+    ) -> float:
+        self._measure_cache.clear()
+        return orig_measure_text(self, text, font_size=font_size)
+
+    monkeypatch.setattr(TextWidthMeasurer, "measure_text", uncached_measure_text)
+
+    plan_uncached_font = apply_layout(parsed, translations, font_path_override=fake_font)
+    plan_uncached_fallback = apply_layout(parsed, translations, force_fallback_font=True)
+
+    assert plan_cached_font.model_dump() == plan_uncached_font.model_dump()
+    assert plan_cached_fallback.model_dump() == plan_uncached_fallback.model_dump()

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import copy
+import json
 import re
 from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from lokarpg._paths import EN_ID_DATA_DIR
 from lokarpg.core.models import (
@@ -23,6 +25,7 @@ from lokarpg.core.models import (
     SystemTranslationReport,
     TextSegment,
     TextUnit,
+    ValidationIssue,
 )
 from lokarpg.core.shield import (
     _JS_COND_STRONG_RE,
@@ -32,7 +35,7 @@ from lokarpg.core.shield import (
     match_choice_directive_at,
     tokenize_mv_escapes,
 )
-from lokarpg.core.validator import validate_translation
+from lokarpg.core.validator import _normalize_command_skeleton, validate_translation
 from lokarpg.engines.rm_json.inspector import (
     has_image_menu_plugin,
     is_asset_bound_command,
@@ -952,6 +955,88 @@ def _get_command_list(root_data: Any, loc: CommandLocation) -> list[Any]:
     raise ValueError(f"Unsupported container kind for command list: {loc.container_kind}")
 
 
+def _serialize_mv_json(data: Any, label: str | Path) -> bytes:
+    serialized = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    payload = serialized.encode("utf-8")
+    if payload.startswith(b"\xef\xbb\xbf") or b"\n" in payload:
+        raise ValueError(f"MV JSON serialization invariant violated for {label}")
+    return payload
+
+
+@dataclass(frozen=True, slots=True)
+class EventStructureSnapshot:
+    """Pre-mutation command-skeleton snapshot for event-bearing MV/MZ JSON files."""
+
+    kind: Literal["common_events", "troops", "map"]
+    top_len: int
+    page_counts: dict[int, int]
+    command_skeletons: dict[
+        tuple[int, ...],
+        tuple[list[tuple[Any, ...]], tuple[ValidationIssue, ...]],
+    ]
+
+
+@dataclass(frozen=True, slots=True)
+class InjectedEventFile:
+    """In-memory captured payload and pre-mutation snapshot for a dirty event JSON file."""
+
+    orig_snapshot: EventStructureSnapshot | None
+    patched_data: Any
+    patched_bytes: bytes
+
+
+def snapshot_event_structure(orig: Any, file_name: str) -> EventStructureSnapshot | None:
+    """Capture pre-mutation event array lengths, page counts, and command skeletons."""
+    if file_name == "CommonEvents.json":
+        if not isinstance(orig, list):
+            return None
+        command_skeletons: dict[
+            tuple[int, ...],
+            tuple[list[tuple[Any, ...]], tuple[ValidationIssue, ...]],
+        ] = {}
+        for idx, o_ev in enumerate(orig):
+            if isinstance(o_ev, dict) and isinstance(o_ev.get("list"), list):
+                issues: list[ValidationIssue] = []
+                skel = _normalize_command_skeleton(o_ev["list"], issues, "orig")
+                command_skeletons[(idx,)] = (skel, tuple(issues))
+        return EventStructureSnapshot(
+            kind="common_events",
+            top_len=len(orig),
+            page_counts={},
+            command_skeletons=command_skeletons,
+        )
+
+    if file_name == "Troops.json":
+        if not isinstance(orig, list):
+            return None
+        kind: Literal["troops", "map"] = "troops"
+        items: Sequence[Any] = orig
+    else:
+        if not isinstance(orig, dict) or not isinstance(orig.get("events"), list):
+            return None
+        kind = "map"
+        items = orig["events"]
+
+    page_counts: dict[int, int] = {}
+    command_skeletons = {}
+    for idx, o_item in enumerate(items):
+        if isinstance(o_item, dict) and isinstance(o_item.get("pages"), list):
+            pages = o_item["pages"]
+            page_counts[idx] = len(pages)
+            for p_idx, o_pg in enumerate(pages):
+                if isinstance(o_pg, dict) and isinstance(o_pg.get("list"), list):
+                    issues = []
+                    skel = _normalize_command_skeleton(o_pg["list"], issues, "orig")
+                    command_skeletons[(idx, p_idx)] = (skel, tuple(issues))
+
+    return EventStructureSnapshot(
+        kind=kind,
+        top_len=len(items),
+        page_counts=page_counts,
+        command_skeletons=command_skeletons,
+    )
+
+
 def inject_project(
     parsed: ParsedProject,
     translations: Mapping[str, str | Sequence[str]],
@@ -960,6 +1045,8 @@ def inject_project(
     translate_system: bool = True,
     system_dict_path: Path | None = None,
     paginated_blocks: Mapping[str, Sequence[Sequence[str]]] | None = None,
+    capture_injected: dict[str, InjectedEventFile] | None = None,
+    write_event_files: bool = True,
 ) -> SystemTranslationReport | None:
     """Inject eligible translations into Maps, CommonEvents, Troops, and optionally System.json."""
     src_dir = parsed.profile.data_dir
@@ -972,11 +1059,15 @@ def inject_project(
     }
 
     loaded_files: dict[str, Any] = {}
+    orig_snapshots: dict[str, EventStructureSnapshot | None] = {}
     dirty_files: set[str] = set()
 
     def ensure_loaded(file_name: str) -> Any:
         if file_name not in loaded_files:
-            loaded_files[file_name] = read_mv_json(src_dir / file_name)
+            data = read_mv_json(src_dir / file_name)
+            if capture_injected is not None:
+                orig_snapshots[file_name] = snapshot_event_structure(data, file_name)
+            loaded_files[file_name] = data
         return loaded_files[file_name]
 
     for entry in parsed.display_names:
@@ -1113,7 +1204,20 @@ def inject_project(
         dirty_files.add(block.location.file_name)
 
     for file_name in sorted(dirty_files):
-        write_mv_json(dst_dir / file_name, loaded_files[file_name])
+        data = loaded_files[file_name]
+        if write_event_files:
+            patched_bytes = write_mv_json(dst_dir / file_name, data)
+        elif capture_injected is not None:
+            patched_bytes = _serialize_mv_json(data, dst_dir / file_name)
+        else:
+            patched_bytes = b""
+
+        if capture_injected is not None:
+            capture_injected[file_name] = InjectedEventFile(
+                orig_snapshot=orig_snapshots.get(file_name),
+                patched_data=data,
+                patched_bytes=patched_bytes,
+            )
 
     if translate_system:
         sys_path = src_dir / "System.json"

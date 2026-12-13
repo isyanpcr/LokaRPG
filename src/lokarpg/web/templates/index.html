@@ -157,12 +157,19 @@
 
           <div class="mode-switcher" role="tablist" aria-label="Pilihan Mode Terjemahan">
             <button id="tab-mode-free" type="button" class="mode-tab" role="tab" aria-pressed="true" aria-selected="true">
-              <span class="mode-title">Mode Gratis Instan</span>
-              <span class="mode-sub">Draf cepat tanpa API key</span>
+              <span class="mode-title">Mode Gratis</span>
+              <span class="mode-sub">100% gratis tanpa API key</span>
+            </button>
+            <button id="tab-mode-hybrid" type="button" class="mode-tab" role="tab" aria-pressed="false" aria-selected="false">
+              <span class="mode-title-row">
+                <span class="mode-title">Mode Hybrid</span>
+                <span class="mode-badge">Hemat Token</span>
+              </span>
+              <span class="mode-sub">Dialog AI &middot; Menu &amp; pendek gratis</span>
             </button>
             <button id="tab-mode-ai" type="button" class="mode-tab" role="tab" aria-pressed="false" aria-selected="false">
               <span class="mode-title">Mode AI Cerdas</span>
-              <span class="mode-sub">API sendiri atau Ollama lokal</span>
+              <span class="mode-sub">Konteks penuh semua unit</span>
             </button>
           </div>
 
@@ -187,14 +194,18 @@
           </div>
 
           <div id="panel-mode-ai" class="mode-panel hidden">
+            <div id="hybrid-routing-note" class="hybrid-routing-note hidden" role="status" aria-live="polite">
+              <strong>Mode Hybrid Hemat Token:</strong> Dialog utama (<code>DIALOGUE</code>) diterjemahkan dengan AI, sedangkan <code>UI_MENU</code>, <code>CHOICE</code>, <code>BATTLE_LOG</code>, <code>SCROLL</code>, serta frasa pendek &amp; onomatope diproses via Mode Gratis ($0).
+            </div>
+
             <div class="form-grid">
               <div class="form-field">
                 <label class="field-label" for="ai-provider">Penyedia AI</label>
                 <select id="ai-provider">
                   <option value="gemini">Google Gemini (gemini-3.5-flash-lite)</option>
-                  <option value="deepseek">DeepSeek (deepseek-flash)</option>
+                  <option value="deepseek">DeepSeek (deepseek-flash &middot; deepseek-chat)</option>
                   <option value="groq">Groq Cloud (openai/gpt-oss-20b)</option>
-                  <option value="openrouter">OpenRouter (openrouter/free)</option>
+                  <option value="openrouter">OpenRouter (openrouter/free &middot; Qwen &middot; Mistral)</option>
                   <option value="openai_compat">OpenAI / OpenAI-Compatible (gpt-6-luna)</option>
                   <option value="mistral">Mistral (Berbayar: mistral-small-latest)</option>
                   <option value="ollama">Ollama Lokal (gemma4:12b)</option>
@@ -217,6 +228,14 @@
               </div>
             </div>
 
+            <div id="gemini-billing-tier-group" class="field-block">
+              <span class="field-label">Tier API Gemini</span>
+              <div class="pill-group compact" role="group" aria-label="Pilih Tier API Gemini">
+                <button type="button" class="choice-pill billing-tier-pill" data-billing-tier="free" aria-pressed="true">Free Tier (12 RPM)</button>
+                <button type="button" class="choice-pill billing-tier-pill" data-billing-tier="paid" aria-pressed="false">Paid Tier (Cepat)</button>
+              </div>
+            </div>
+
             <div id="base-url-group" class="form-field hidden">
               <label class="field-label" for="ai-base-url">Base URL (opsional)</label>
               <input id="ai-base-url" type="text" placeholder="Contoh: http://localhost:11434" autocomplete="off" />
@@ -235,6 +254,31 @@
               <div class="pill-group compact" role="group" aria-label="Mode penyimpanan kredensial">
                 <button type="button" class="choice-pill persist-pill" data-persist="session" aria-pressed="true">Hanya sesi ini</button>
                 <button type="button" class="choice-pill persist-pill" data-persist="keyring" aria-pressed="false">Simpan di OS Manager</button>
+              </div>
+            </div>
+
+            <div id="ollama-status-card" class="section-band ollama-status-card hidden">
+              <div class="band-head">
+                <div class="ollama-status-title-group">
+                  <strong>Status Ollama Lokal</strong>
+                  <span id="ollama-status-badge" class="status-tag status-tag-muted">Memeriksa...</span>
+                </div>
+                <button id="btn-ollama-recheck" type="button" class="btn btn-soft btn-compact">Cek Ulang</button>
+              </div>
+              <p id="ollama-status-message" class="hint" role="status" aria-live="polite"></p>
+              <div id="ollama-setup-guide" class="ollama-setup-guide hidden">
+                <div id="ollama-download-row" class="ollama-download-row">
+                  <span class="hint">Belum memasang Ollama?</span>
+                  <a id="link-ollama-download" class="btn btn-soft btn-compact" href="https://ollama.com/download" target="_blank" rel="noopener noreferrer">Unduh Ollama</a>
+                </div>
+                <div id="ollama-pull-row" class="ollama-pull-row">
+                  <span class="field-label">Perintah unduh model terpilih:</span>
+                  <div class="ollama-pull-cmd-group">
+                    <code id="ollama-pull-cmd">ollama pull gemma4:12b</code>
+                    <button id="btn-copy-ollama-pull" type="button" class="btn btn-soft btn-compact">Salin Perintah</button>
+                    <span id="ollama-copy-feedback" class="hint ollama-copy-feedback hidden" role="status" aria-live="polite"></span>
+                  </div>
+                </div>
               </div>
             </div>
 
@@ -281,6 +325,11 @@
               <span id="live-progress-pct" class="tabular">0%</span>
             </div>
             <progress id="job-progress" max="100" value="0" aria-label="Kemajuan terjemahan"></progress>
+            <p id="live-duration-strip" class="duration-strip tabular">
+              Berjalan: <strong id="live-elapsed">00m 00d</strong> &middot;
+              Kecepatan: <strong id="live-speed">&mdash; unit/mnt</strong> &middot;
+              Estimasi sisa: <strong id="live-eta">&mdash;</strong>
+            </p>
             <p id="live-phase-detail" class="hint hidden" role="status" aria-live="polite"></p>
             <p class="hint">File aktif: <code id="live-current-file">-</code></p>
           </div>
@@ -312,10 +361,125 @@
             </div>
           </div>
 
+          <details id="live-telemetry-disclosure" class="disclosure disclosure-chevron telemetry-panel">
+            <summary id="live-telemetry-summary">Rincian Langkah &amp; Waktu &middot; Berjalan 00m 00d (0/5 tahap)</summary>
+            <div class="disclosure-body telemetry-body">
+              <div class="telemetry-block">
+                <span class="field-label">Timeline Tahap</span>
+                <ul id="live-timeline-list" class="telemetry-timeline"></ul>
+              </div>
+              <div class="telemetry-block">
+                <span class="field-label">Diagnosa Waktu (Penyebab Lama)</span>
+                <div id="live-breakdown-list" class="telemetry-breakdown"></div>
+                <div class="telemetry-metrics-strip">
+                  <div class="stat-cell">
+                    <span class="stat-label">Request AI</span>
+                    <strong class="stat-value" id="live-metric-req-ai">0</strong>
+                  </div>
+                  <div class="stat-cell">
+                    <span class="stat-label">Request Gratis</span>
+                    <strong class="stat-value" id="live-metric-req-free">0</strong>
+                  </div>
+                  <div class="stat-cell">
+                    <span class="stat-label">Kena 429</span>
+                    <strong class="stat-value" id="live-metric-429">0</strong>
+                  </div>
+                  <div class="stat-cell">
+                    <span class="stat-label">RPM Efektif</span>
+                    <strong class="stat-value" id="live-metric-rpm">&mdash;</strong>
+                  </div>
+                </div>
+              </div>
+              <details id="live-events-disclosure" class="disclosure disclosure-nested">
+                <summary id="live-events-summary">Log Aktivitas Terbaru</summary>
+                <div class="disclosure-body telemetry-events-body">
+                  <ul id="live-events-list" class="telemetry-events"></ul>
+                </div>
+              </details>
+            </div>
+          </details>
+
+          <div id="resume-switch-panel" class="section-band resume-switch-panel hidden">
+            <div class="band-head">
+              <strong>Penerjemahan Dijeda</strong>
+              <span class="status-tag">Progres Tersimpan</span>
+            </div>
+            <p id="resume-summary-text" class="hint" role="status" aria-live="polite">
+              Penerjemahan dijeda. Progres aman tersimpan di cache.
+            </p>
+            <div class="resume-quick-actions">
+              <button id="btn-resume-same" type="button" class="btn btn-primary">
+                Lanjutkan provider saat ini
+              </button>
+              <button id="btn-resume-free" type="button" class="btn btn-soft">
+                Lanjutkan pakai Mode Gratis ($0)
+              </button>
+            </div>
+            <details id="resume-switch-disclosure" class="disclosure">
+              <summary>Ganti Provider / Mode</summary>
+              <div id="resume-switch-form" class="disclosure-body resume-switch-form">
+                <div class="form-grid">
+                  <div class="form-field">
+                    <label class="field-label" for="resume-mode">Mode Terjemahan</label>
+                    <select id="resume-mode">
+                      <option value="hybrid">Mode Hybrid (Dialog AI &middot; Menu &amp; pendek gratis)</option>
+                      <option value="ai">Mode AI Cerdas (Semua unit via AI)</option>
+                    </select>
+                  </div>
+                  <div class="form-field">
+                    <label class="field-label" for="resume-provider">Penyedia AI</label>
+                    <select id="resume-provider">
+                      <option value="gemini">Google Gemini</option>
+                      <option value="deepseek">DeepSeek</option>
+                      <option value="groq">Groq Cloud</option>
+                      <option value="openrouter">OpenRouter</option>
+                      <option value="openai_compat">OpenAI / OpenAI-Compatible</option>
+                      <option value="mistral">Mistral (Berbayar)</option>
+                      <option value="ollama">Ollama (Lokal Offline)</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="form-field">
+                  <label class="field-label" for="resume-model-preset">Model AI</label>
+                  <select id="resume-model-preset">
+                    <option value="__custom__">Custom Model ID...</option>
+                  </select>
+                  <input id="resume-model" type="text" class="hidden" placeholder="Masukkan custom Model ID" aria-label="Custom Model ID untuk lanjutkan" autocomplete="off" />
+                  <small id="resume-model-hint" class="field-hint"></small>
+                  <small id="resume-provider-notice" class="field-hint hidden"></small>
+                </div>
+                <div id="resume-gemini-billing-tier-group" class="field-block hidden">
+                  <span class="field-label">Tier API Gemini</span>
+                  <div class="pill-group compact" role="group" aria-label="Pilih Tier API Gemini untuk Lanjutkan">
+                    <button type="button" class="choice-pill resume-billing-tier-pill" data-billing-tier="free" aria-pressed="true">Free Tier (12 RPM)</button>
+                    <button type="button" class="choice-pill resume-billing-tier-pill" data-billing-tier="paid" aria-pressed="false">Paid Tier (Cepat)</button>
+                  </div>
+                </div>
+                <div id="resume-base-url-group" class="form-field hidden">
+                  <label class="field-label" for="resume-base-url">Base URL (opsional)</label>
+                  <input id="resume-base-url" type="text" placeholder="Contoh: http://localhost:11434" autocomplete="off" />
+                </div>
+                <div id="resume-cred-group" class="form-field hidden">
+                  <label class="field-label" for="resume-api-key">API Key Provider</label>
+                  <div class="input-group">
+                    <input id="resume-api-key" type="password" placeholder="Tempel API Key untuk provider ini" autocomplete="off" />
+                    <button id="btn-resume-save-cred" type="button" class="btn btn-soft">Simpan Key</button>
+                  </div>
+                </div>
+                <div class="primary-actions">
+                  <button id="btn-resume-switch" type="button" class="btn btn-primary">
+                    Lanjutkan dengan Pilihan Ini
+                  </button>
+                </div>
+              </div>
+            </details>
+          </div>
+
           <div class="secondary-controls">
             <button id="btn-job-pause" type="button" class="btn btn-soft">Jeda</button>
             <button id="btn-job-resume" type="button" class="btn btn-primary hidden">Lanjutkan</button>
             <button id="btn-job-cancel" type="button" class="btn btn-text-danger">Batalkan</button>
+            <button id="btn-job-back-settings" type="button" class="btn btn-soft hidden">Kembali ke Pengaturan</button>
           </div>
         </section>
 
@@ -352,6 +516,44 @@
             </div>
           </div>
           <p id="cov-asset-note" class="stage-desc hidden"></p>
+
+          <details id="result-telemetry-disclosure" class="disclosure disclosure-chevron telemetry-panel">
+            <summary id="result-telemetry-summary">Total waktu: 00m 00d &middot; Lihat rincian langkah</summary>
+            <div class="disclosure-body telemetry-body">
+              <div class="telemetry-block">
+                <span class="field-label">Timeline Tahap</span>
+                <ul id="result-timeline-list" class="telemetry-timeline"></ul>
+              </div>
+              <div class="telemetry-block">
+                <span class="field-label">Diagnosa Waktu (Penyebab Lama)</span>
+                <div id="result-breakdown-list" class="telemetry-breakdown"></div>
+                <div class="telemetry-metrics-strip">
+                  <div class="stat-cell">
+                    <span class="stat-label">Request AI</span>
+                    <strong class="stat-value" id="result-metric-req-ai">0</strong>
+                  </div>
+                  <div class="stat-cell">
+                    <span class="stat-label">Request Gratis</span>
+                    <strong class="stat-value" id="result-metric-req-free">0</strong>
+                  </div>
+                  <div class="stat-cell">
+                    <span class="stat-label">Kena 429</span>
+                    <strong class="stat-value" id="result-metric-429">0</strong>
+                  </div>
+                  <div class="stat-cell">
+                    <span class="stat-label">RPM Efektif</span>
+                    <strong class="stat-value" id="result-metric-rpm">&mdash;</strong>
+                  </div>
+                </div>
+              </div>
+              <details id="result-events-disclosure" class="disclosure disclosure-nested">
+                <summary id="result-events-summary">Log Aktivitas Terbaru</summary>
+                <div class="disclosure-body telemetry-events-body">
+                  <ul id="result-events-list" class="telemetry-events"></ul>
+                </div>
+              </details>
+            </div>
+          </details>
 
           <div class="primary-actions">
             <button type="button" class="btn btn-primary btn-lg btn-download" data-artifact="zip">

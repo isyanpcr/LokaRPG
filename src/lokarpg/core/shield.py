@@ -121,34 +121,291 @@ COMMON_ENGLISH_TERMS: frozenset[str] = frozenset(
         "water",
         "wind",
         "world",
+        "alive",
         "angel",
+        "asleep",
+        "attic",
+        "awake",
+        "basement",
+        "bathroom",
+        "bedroom",
         "boss",
         "boy",
         "cat",
+        "confused",
+        "confusion",
+        "corridor",
         "dad",
+        "dead",
         "demon",
         "doctor",
         "dog",
+        "downstairs",
+        "easy",
+        "enter",
+        "entrance",
+        "escape",
+        "exit",
         "father",
         "ghost",
         "girl",
         "guard",
+        "hallway",
+        "hard",
         "hero",
+        "hide",
+        "hungry",
+        "inside",
         "king",
+        "kitchen",
         "knight",
+        "lobby",
         "mage",
         "man",
         "mom",
         "mother",
+        "normal",
+        "office",
+        "outside",
+        "park",
         "player",
         "prince",
         "princess",
         "queen",
+        "rest",
+        "return",
+        "sick",
+        "sleep",
         "soldier",
         "stranger",
+        "street",
         "thief",
+        "tired",
+        "upstairs",
+        "wait",
         "witch",
         "woman",
+        "yard",
+        "actor",
+        "actress",
+        "advisor",
+        "ambassador",
+        "announcer",
+        "assistant",
+        "attorney",
+        "baker",
+        "barista",
+        "barmaid",
+        "baron",
+        "bartender",
+        "beggar",
+        "bishop",
+        "blacksmith",
+        "bodyguard",
+        "bouncer",
+        "broker",
+        "brother",
+        "butcher",
+        "butler",
+        "bystander",
+        "captain",
+        "caretaker",
+        "carpenter",
+        "cashier",
+        "chancellor",
+        "chauffeur",
+        "chef",
+        "chief",
+        "citizen",
+        "cleaner",
+        "clerk",
+        "client",
+        "colonel",
+        "commander",
+        "commoner",
+        "concierge",
+        "constable",
+        "cook",
+        "cop",
+        "counselor",
+        "countess",
+        "courier",
+        "courtesan",
+        "cousin",
+        "culprit",
+        "custodian",
+        "customer",
+        "dancer",
+        "dealer",
+        "defendant",
+        "deputy",
+        "detective",
+        "director",
+        "doorman",
+        "driver",
+        "duchess",
+        "duke",
+        "elder",
+        "employee",
+        "engineer",
+        "envoy",
+        "escort",
+        "farmer",
+        "fisher",
+        "fisherman",
+        "gangster",
+        "gardener",
+        "gatekeeper",
+        "gentleman",
+        "governor",
+        "grandma",
+        "grandpa",
+        "grocer",
+        "guardian",
+        "guest",
+        "guide",
+        "guy",
+        "henchman",
+        "hermit",
+        "heroine",
+        "host",
+        "hostess",
+        "housekeeper",
+        "husband",
+        "informant",
+        "innkeeper",
+        "inspector",
+        "intern",
+        "inventor",
+        "jailer",
+        "janitor",
+        "jester",
+        "journalist",
+        "judge",
+        "keeper",
+        "kid",
+        "lady",
+        "landlady",
+        "landlord",
+        "lawyer",
+        "leader",
+        "legislator",
+        "librarian",
+        "lieutenant",
+        "lord",
+        "lover",
+        "lumberjack",
+        "madam",
+        "maid",
+        "manager",
+        "marshal",
+        "master",
+        "matron",
+        "mayor",
+        "mechanic",
+        "member",
+        "merchant",
+        "messenger",
+        "midwife",
+        "miner",
+        "minister",
+        "monarch",
+        "nanny",
+        "neighbor",
+        "neighbour",
+        "noble",
+        "nun",
+        "nurse",
+        "officer",
+        "outlaw",
+        "owner",
+        "parent",
+        "partner",
+        "passerby",
+        "passersby",
+        "passenger",
+        "patient",
+        "patron",
+        "patroness",
+        "peasant",
+        "peddler",
+        "pedestrian",
+        "pharmacist",
+        "photographer",
+        "pilgrim",
+        "porter",
+        "postman",
+        "priest",
+        "priestess",
+        "prisoner",
+        "professor",
+        "prosecutor",
+        "prostitute",
+        "rebel",
+        "receptionist",
+        "recruit",
+        "referee",
+        "reporter",
+        "researcher",
+        "resident",
+        "sailor",
+        "scholar",
+        "scientist",
+        "scout",
+        "scribe",
+        "secretary",
+        "senator",
+        "sentinel",
+        "sergeant",
+        "servant",
+        "shepherd",
+        "sheriff",
+        "shopkeep",
+        "shopkeeper",
+        "singer",
+        "sir",
+        "sister",
+        "smith",
+        "spectator",
+        "spouse",
+        "spy",
+        "squire",
+        "stablehand",
+        "steward",
+        "stewardess",
+        "student",
+        "suspect",
+        "tailor",
+        "tanner",
+        "tavernkeeper",
+        "teacher",
+        "technician",
+        "teller",
+        "thug",
+        "townsfolk",
+        "trainer",
+        "traveler",
+        "traveller",
+        "treasurer",
+        "uncle",
+        "vagabond",
+        "vagrant",
+        "vendor",
+        "veteran",
+        "victim",
+        "villager",
+        "visitor",
+        "waiter",
+        "waitress",
+        "wanderer",
+        "warden",
+        "watchman",
+        "watchwoman",
+        "weaver",
+        "wife",
+        "witness",
+        "woodsman",
+        "worker",
     }
 )
 
@@ -161,8 +418,13 @@ def is_common_english_term(term: str) -> bool:
     lower = cleaned.lower()
     if lower in COMMON_ENGLISH_TERMS:
         return True
-    if len(lower) > 4 and lower.endswith("s") and not lower.endswith("ss"):
-        return lower[:-1] in COMMON_ENGLISH_TERMS
+    if len(lower) >= 4 and lower.endswith("s") and not lower.endswith("ss"):
+        if lower[:-1] in COMMON_ENGLISH_TERMS:
+            return True
+        if len(lower) > 5 and lower.endswith(("sses", "ches", "shes", "xes", "zes")):
+            return lower[:-2] in COMMON_ENGLISH_TERMS
+        if len(lower) > 5 and lower.endswith("ies"):
+            return f"{lower[:-3]}y" in COMMON_ENGLISH_TERMS
     return False
 
 
@@ -661,20 +923,71 @@ _VISUMZ_ANGLE_TAG_RE = re.compile(
 )
 _PRINTF_RE = re.compile(r"%\d+")
 _LEADING_NAMEBOX_RE = re.compile(r"^(?:\\(?:nd[cr]?|nt[cr]?|n[cr]?)<[^>]+>)", re.IGNORECASE)
-_LEADING_ORNAMENTS_RE = re.compile(r"^((?:\.\.\.|…|[~♪])(?:\s*(?:\.\.\.|…|[~♪]))*\s*)")
-_TRAILING_ORNAMENTS_RE = re.compile(r"(\s*(?:\.\.\.|…|[~♪])(?:\s*(?:\.\.\.|…|[~♪]))*)$")
+_LEADING_ORNAMENTS_RE = re.compile(r"^((?:\.{3,}|…|[~♪])(?:\s*(?:\.{3,}|…|[~♪]))*\s*)")
+_TRAILING_ORNAMENTS_RE = re.compile(r"(\s*(?:\.{3,}|…|[~♪])(?:\s*(?:\.{3,}|…|[~♪]))*)$")
+_LEADING_DOT_ORNAMENT_RE = re.compile(r"^[ \t]*(?:\.{2,}|…)+[ \t]*")
+_TRAILING_DOT_ORNAMENT_RE = re.compile(r"[ \t]*(?:\.{2,}|…)+[ \t]*$")
+_TRAILING_SINGLE_DOT_RE = re.compile(r"[ \t]*\.[ \t]*$")
 _SENTENCE_SPLIT_RE = re.compile(
     r"((?:(?<!\bMr)(?<!\bMs)(?<!\bDr)(?<!\bJr)(?<!\bSr)(?<!\bSt)"
     r"(?<!\bMrs)(?<!\bProf)\.(?!\.)"
     r"|[.!?…]{2,}|[!?…]+)(?:\s+|$))",
     re.IGNORECASE,
 )
+# Exclude possessive 's and trailing apostrophes so trailing capitalized words stay separate.
+_HONORIFIC_WORD_PAT = r"[A-Z](?:[a-zA-Z]|-[A-Za-z]|['’](?![sS]?(?![A-Za-z]))[A-Za-z])+"
+_HONORIFIC_WORD_CI_PAT = r"[A-Za-z](?:[A-Za-z]|-[A-Za-z]|['’](?![sS]?(?![A-Za-z]))[A-Za-z])+"
 _HONORIFIC_PROPER_NOUN_RE = re.compile(
-    r"\b(?:(?:Mr|Mrs|Ms|Dr|Prof)\.|Doctor|Sir)\s+"
-    r"([A-Z][a-zA-Z'-]{1,}(?:\s+[A-Z][a-zA-Z'-]{1,})?)"
+    rf"\b(?:(?:Mr|Mrs|Ms|Dr|Prof)\.|Doctor|Sir)\s+"
+    rf"({_HONORIFIC_WORD_PAT}(?:\s+{_HONORIFIC_WORD_PAT})?)"
 )
 _HONORIFIC_PROPER_NOUN_CI_RE = re.compile(
-    r"\b(?:(?:Mr|Mrs|Ms|Dr|Prof)\.|Doctor|Sir)\s+([A-Za-z][A-Za-z'-]{1,})",
+    rf"\b(?:(?:Mr|Mrs|Ms|Dr|Prof)\.|Doctor|Sir)\s+({_HONORIFIC_WORD_CI_PAT})",
+    re.IGNORECASE,
+)
+_HONORIFIC_CONTRACTION_RE = re.compile(r"^[A-Za-z]['’](?:m|re|ve|d|ll)$", re.IGNORECASE)
+_HONORIFIC_PROSE_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "i",
+        "it",
+        "he",
+        "she",
+        "we",
+        "they",
+        "you",
+        "this",
+        "that",
+        "there",
+        "here",
+        "what",
+        "who",
+        "please",
+    }
+)
+_ALPHA_APOS_WORD_RE = re.compile(r"[A-Za-z]+(?:['’][A-Za-z]+)*")
+_EXPRESSIVE_STUTTER_STRIP_RE = re.compile(r"\b([A-Za-z])-(?:\1-)*(?=\1[A-Za-z]*)", re.IGNORECASE)
+_EXPRESSIVE_VOCALIZATION_RE = re.compile(
+    r"^(?:"
+    r"hm|hn|nn|sh|zz"
+    r"|tsk|tch|ngh|rgh|ghk|mgh|hgh|ngk|mnh|hnh"
+    r"|n+[gr]*h+|n+n+g*h*|n+g{2,}h*|h+n+g+h*"
+    r"|h*m{2,}p*h*|g+r{2,}|s+h{2,}|t+s+k+|t+c+h+|p+f{2,}t*|p+s{2,}t*|b+r{2,}|z{3,}|m+h+m+"
+    r"|([aeou])\1*h+"
+    r"|h([aeou])\2+h*"
+    r"|h[aeo]h+"
+    r"|hu{2,}h+"
+    r"|(?:ha){2,}h?|(?:he){2,}h?|(?:ho){2,}h?"
+    r"|u+g+h+"
+    r"|(?:a+r+|u+r+|e+r+)g+h+"
+    r"|b+l+[ae]+r*g+h+"
+    r"|[bgw]a+h+"
+    r"|p+h+e+w+|w+h+e+w+|w+h+o+a+|w+o+a+h+"
+    r"|u+h*m+"
+    r"|a+w+|o+w+"
+    r"|e+e+k+|e+e+p+"
+    r"|o+o+f+"
+    r"|[kgh]ya+h*"
+    r")$",
     re.IGNORECASE,
 )
 _SINGLE_TITLE_NAME_RE = re.compile(r"^[A-Z][a-z]{2,}$")
@@ -1605,6 +1918,49 @@ _COMMON_NON_NAME_WORDS: frozenset[str] = frozenset(
         "your",
         "yours",
         "zombie",
+        "attorney",
+        "barista",
+        "bodyguard",
+        "bouncer",
+        "bystander",
+        "caretaker",
+        "chauffeur",
+        "cleaner",
+        "concierge",
+        "courtesan",
+        "custodian",
+        "defendant",
+        "deputy",
+        "doorman",
+        "enchantress",
+        "escort",
+        "gardener",
+        "gatekeeper",
+        "grocer",
+        "henchman",
+        "housekeeper",
+        "informant",
+        "janitor",
+        "landlady",
+        "landlord",
+        "matron",
+        "midwife",
+        "nanny",
+        "nun",
+        "passerby",
+        "passersby",
+        "patroness",
+        "porter",
+        "postman",
+        "priestess",
+        "prosecutor",
+        "prostitute",
+        "secretary",
+        "stablehand",
+        "stewardess",
+        "teller",
+        "townsfolk",
+        "watchwoman",
     }
 )
 _STUTTER_RE = re.compile(r"\b([A-Za-z])(?:-\1)+([A-Za-z]*)\b", re.IGNORECASE)
@@ -2160,6 +2516,16 @@ def restore_normalization(
         tokens = tokenize_mv_escapes(body)
         body = "".join(t.raw.upper() if t.kind == "TEXT" else t.raw for t in tokens)
 
+    # Deduplicate overlapping ellipsis ornaments added by MT or post-editing.
+    if state.leading_ornaments and state.leading_ornaments.rstrip().endswith(("...", "…")):
+        body = _LEADING_DOT_ORNAMENT_RE.sub("", body)
+    if state.trailing_ornaments and state.trailing_ornaments.lstrip().startswith(("..", "…")):
+        norm_tail = state.normalized_body.rstrip()
+        if not norm_tail.endswith(("..", "…")):
+            body = _TRAILING_DOT_ORNAMENT_RE.sub("", body)
+        if state.trailing_ornaments.startswith((".", "…")) and not norm_tail.endswith("."):
+            body = _TRAILING_SINGLE_DOT_RE.sub("", body)
+
     return (
         f"{state.leading_spaces}"
         f"{state.leading_namebox}"
@@ -2197,6 +2563,42 @@ def collect_actor_shield_terms(database: DatabaseTerms) -> tuple[str, ...]:
     return tuple(sorted(terms, key=lambda t: (-len(t), t)))
 
 
+def _is_expressive_vocalization_token(tok: str) -> bool:
+    if tok.isupper() and len(tok) <= 2:
+        return False
+    return _EXPRESSIVE_VOCALIZATION_RE.fullmatch(tok) is not None
+
+
+def is_expressive_vocalization(text: str) -> bool:
+    """Return True when prose (after speaker/stutter/escape strip) is solely vocalizations."""
+    work = text.lstrip()
+    nb_match = _LEADING_NAMEBOX_RE.match(work)
+    if nb_match is not None:
+        work = work[len(nb_match.group(0)) :]
+    sp_prefix, _ = extract_inline_speaker_prefix(work)
+    if sp_prefix:
+        work = work[len(sp_prefix) :]
+    plain = "".join(tok.raw for tok in tokenize_mv_escapes(work) if tok.kind == "TEXT")
+    if any(ch.isdigit() or (ch.isalpha() and not ch.isascii()) for ch in plain):
+        return False
+    plain = _EXPRESSIVE_STUTTER_STRIP_RE.sub("", plain)
+    words = _ALPHA_APOS_WORD_RE.findall(plain)
+    return bool(words) and all(_is_expressive_vocalization_token(w) for w in words)
+
+
+def _is_honorific_prose_stopword(captured: str) -> bool:
+    if _HONORIFIC_CONTRACTION_RE.fullmatch(captured):
+        return True
+    first_word = captured.split()[0].lower()
+    if first_word in _HONORIFIC_PROSE_STOPWORDS:
+        return True
+    if "'" in first_word or "’" in first_word:
+        stem, suffix = re.split(r"['’]", first_word, maxsplit=1)
+        if stem in _HONORIFIC_PROSE_STOPWORDS and suffix in {"m", "re", "ve", "d", "ll"}:
+            return True
+    return False
+
+
 def _protect_honorific_proper_nouns(
     items: Sequence[tuple[bool, EscapeToken | str]],
     *,
@@ -2215,6 +2617,8 @@ def _protect_honorific_proper_nouns(
         last = 0
         for match in pattern.finditer(payload.raw):
             captured = match.group(1)
+            if _is_honorific_prose_stopword(captured):
+                continue
             if case_insensitive:
                 low = captured.lower()
                 if (

@@ -113,6 +113,7 @@ replacements:
     preserve_initial_case: false
   - pattern: "HP-nya"
     replacement: "HPnya"
+    case_sensitive: true
     preserve_initial_case: false
   - pattern: "nge-chat"
     replacement: "ngechat"

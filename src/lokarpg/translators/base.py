@@ -5,12 +5,27 @@ from __future__ import annotations
 import asyncio
 import random
 import time
-from collections.abc import Awaitable, Callable, Sequence
-from typing import Literal, Protocol, Self
+from collections.abc import Awaitable, Callable, Coroutine, Sequence
+from dataclasses import dataclass
+from typing import Any, Literal, Protocol, Self, TypeVar
 
 from lokarpg.core.models import BatchTranslationResult, TranslationItem
 
 BreakerState = Literal["closed", "open", "half_open"]
+
+
+@dataclass
+class BackendTelemetry:
+    """Lightweight in-memory timing and request counters for a translation backend."""
+
+    pacer_wait_seconds: float = 0.0
+    api_network_seconds: float = 0.0
+    retry_backoff_seconds: float = 0.0
+    requests_count: int = 0
+    rate_limit_429_count: int = 0
+    retry_count: int = 0
+    current_rpm: float | None = None
+    on_rate_limit: Callable[[int, float, float | None], None] | None = None
 
 
 class CircuitBreakerOpenError(RuntimeError):
@@ -32,16 +47,29 @@ class TranslationBackendError(RuntimeError):
         *,
         status_code: int | None = None,
         retryable: bool = False,
+        fail_fast: bool = False,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.retryable = retryable
+        self.fail_fast = fail_fast
 
 
-class DailyQuotaExhaustedError(TranslationBackendError):
+class PauseableBackendError(TranslationBackendError):
+    """Raised when an upstream backend error should pause the job safely."""
+
+
+class DailyQuotaExhaustedError(PauseableBackendError):
     """Raised when the upstream provider reports daily (RPD) quota exhaustion."""
 
     def __init__(self, message: str, *, status_code: int | None = 429) -> None:
+        super().__init__(message, status_code=status_code, retryable=False)
+
+
+class PaymentRequiredError(PauseableBackendError):
+    """Raised when the upstream provider reports insufficient credit or billing failure."""
+
+    def __init__(self, message: str, *, status_code: int | None = 402) -> None:
         super().__init__(message, status_code=status_code, retryable=False)
 
 
@@ -116,13 +144,17 @@ class AsyncRateLimiter:
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock: Callable[[], float] = time.monotonic,
         rng: Callable[[], float] = random.random,
+        on_wait: Callable[[float], None] | None = None,
     ) -> None:
-        self._semaphore = asyncio.Semaphore(max(1, max_concurrency))
+        self.max_concurrency = max(1, max_concurrency)
+        self._semaphore = asyncio.Semaphore(self.max_concurrency)
         self.min_delay = max(0.0, min_delay)
         self.max_delay = max(self.min_delay, max_delay)
         self._sleep_fn = sleep_fn
         self._clock = clock
         self._rng = rng
+        self._on_wait = on_wait
+        self.total_wait_seconds = 0.0
         self._gate_lock = asyncio.Lock()
         self._next_allowed_at = 0.0
 
@@ -131,12 +163,15 @@ class AsyncRateLimiter:
         try:
             async with self._gate_lock:
                 now = self._clock()
-                wait = self._next_allowed_at - now
-                if wait > 0:
-                    await self._sleep_fn(wait)
-                    now = self._clock()
+                slot_at = max(now, self._next_allowed_at)
                 jitter = self.min_delay + (self.max_delay - self.min_delay) * self._rng()
-                self._next_allowed_at = now + jitter
+                self._next_allowed_at = slot_at + jitter
+                wait = slot_at - now
+            if wait > 0:
+                await self._sleep_fn(wait)
+                self.total_wait_seconds += wait
+                if self._on_wait is not None:
+                    self._on_wait(wait)
         except BaseException:
             self._semaphore.release()
             raise
@@ -154,19 +189,44 @@ class TokenBucketPacer:
         *,
         rpm: float | None = None,
         tpm: float | None = None,
+        rpm_burst: float | None = None,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock: Callable[[], float] = time.monotonic,
+        on_wait: Callable[[float], None] | None = None,
     ) -> None:
         self.rpm = float(rpm) if rpm is not None and rpm > 0 else None
         self.tpm = float(tpm) if tpm is not None and tpm > 0 else None
         self._sleep_fn = sleep_fn
         self._clock = clock
+        self._on_wait = on_wait
+        self.total_wait_seconds = 0.0
         self._lock = asyncio.Lock()
-        self._rpm_capacity = 1.0 if self.rpm is not None else 0.0
+        if self.rpm is not None:
+            self._rpm_capacity = (
+                float(rpm_burst) if rpm_burst is not None and rpm_burst > 0 else 1.0
+            )
+        else:
+            self._rpm_capacity = 0.0
         self._rpm_tokens = self._rpm_capacity
         self._tpm_capacity = float(self.tpm) if self.tpm is not None else 0.0
         self._tpm_tokens = self._tpm_capacity
         self._last_refill = clock()
+
+    def throttle_on_rate_limit(self, *, factor: float = 0.5, min_rpm: float = 6.0) -> None:
+        """Adaptively reduce RPM and collapse burst capacity after an upstream 429."""
+        if self.rpm is None:
+            return
+        safe_factor = max(0.1, min(1.0, factor))
+        if self.rpm <= min_rpm:
+            self.rpm = max(1.0, self.rpm * safe_factor)
+        else:
+            self.rpm = max(min_rpm, self.rpm * safe_factor)
+        self._rpm_capacity = 1.0
+        self._rpm_tokens = min(self._rpm_tokens, 1.0)
+
+    def record_rate_limit(self, *, factor: float = 0.5, min_rpm: float = 6.0) -> None:
+        """Alias for throttle_on_rate_limit()."""
+        self.throttle_on_rate_limit(factor=factor, min_rpm=min_rpm)
 
     def _refill(self, now: float) -> None:
         elapsed = max(0.0, now - self._last_refill)
@@ -209,6 +269,32 @@ class TokenBucketPacer:
                     return slept
                 await self._sleep_fn(wait)
                 slept += wait
+                self.total_wait_seconds += wait
+                if self._on_wait is not None:
+                    self._on_wait(wait)
+
+
+_T = TypeVar("_T")
+
+
+async def gather_or_cancel(coros: Sequence[Coroutine[Any, Any, _T]]) -> list[_T]:
+    """Run coroutines concurrently, cancelling and draining siblings on failure."""
+    if not coros:
+        return []
+    if len(coros) == 1:
+        return [await coros[0]]
+    tasks = [asyncio.create_task(coro) for coro in coros]
+    try:
+        return list(await asyncio.gather(*tasks))
+    finally:
+        pending = [task for task in tasks if not task.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        for task in tasks:
+            if task.done() and not task.cancelled():
+                task.exception()
 
 
 class TranslatorBackend(Protocol):

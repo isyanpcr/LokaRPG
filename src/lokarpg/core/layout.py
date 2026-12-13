@@ -40,6 +40,7 @@ _MIN_FONT_SIZE = 12
 _MAX_FONT_SIZE = 108
 _ICON_WIDTH_PX = 34.0
 _WIDTH_EPSILON = 1e-6
+_MEASURE_CACHE_MAX_SIZE = 65536
 
 _TYPO_TRANS = str.maketrans(
     {
@@ -549,6 +550,7 @@ class TextWidthMeasurer:
         self._font_path = font_path_override or profile.font.font_path
         self._font_cache: dict[int, Any] = {}
         self._max_actor_name_cache: dict[int, str] = {}
+        self._measure_cache: dict[tuple[int, str], float] = {}
         self._fallback = force_fallback or self._font_path is None
         self._actor_names_by_id = profile.database.actor_names_by_id
         self._currency_unit = profile.currency_unit or "G"
@@ -592,18 +594,31 @@ class TextWidthMeasurer:
         if not text:
             return 0.0
         size = _clamp_font_size(self.config.font_size if font_size is None else font_size)
+        cache_key = (size, text)
+        cached = self._measure_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
         font = None if self._fallback else self._load_font(size)
         if font is not None:
-            return float(font.getlength(text))
-        table = _FALLBACK_ASCII_CACHE.get(size)
-        if table is None:
-            table = tuple(_fallback_char_width(chr(i), size) for i in range(128))
-            _FALLBACK_ASCII_CACHE[size] = table
-        if text.isascii():
-            return sum(table[ord(ch)] for ch in text)
-        return sum(
-            table[ord(ch)] if ord(ch) < 128 else _fallback_char_width(ch, size) for ch in text
-        )
+            width = float(font.getlength(text))
+        else:
+            table = _FALLBACK_ASCII_CACHE.get(size)
+            if table is None:
+                table = tuple(_fallback_char_width(chr(i), size) for i in range(128))
+                _FALLBACK_ASCII_CACHE[size] = table
+            if text.isascii():
+                width = sum(table[ord(ch)] for ch in text)
+            else:
+                width = sum(
+                    table[ord(ch)] if ord(ch) < 128 else _fallback_char_width(ch, size)
+                    for ch in text
+                )
+
+        if len(self._measure_cache) >= _MEASURE_CACHE_MAX_SIZE:
+            self._measure_cache.clear()
+        self._measure_cache[cache_key] = width
+        return width
 
     def _actor_placeholder_name(self, tok: EscapeToken, font_size: int) -> str:
         if tok.code_key.startswith("\\n["):

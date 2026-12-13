@@ -12,6 +12,9 @@ import pytest
 from lokarpg.cli import _resolve_cached_translations
 from lokarpg.cli import main as cli_main
 from lokarpg.core.builder import (
+    OutputBuildError,
+    _verify_event_data_invariants,
+    _verify_event_file_invariants,
     apply_delta_patch,
     build_coverage_report,
     build_patch_zip,
@@ -22,18 +25,25 @@ from lokarpg.core.builder import (
     import_review_xlsx,
 )
 from lokarpg.core.cache import TranslationCache, build_cache_key, hash_source_text
+from lokarpg.core.layout import apply_layout
 from lokarpg.core.models import (
     CacheEntry,
+    DatabaseTerms,
     DeltaPatchEntry,
     DeltaPatchFile,
+    FontInfo,
     GameStyleProfile,
     GlossaryTerm,
+    LogicScanReport,
+    ParsedProject,
+    PluginFlags,
+    ProjectProfile,
     TextUnit,
 )
 from lokarpg.core.qa import audit_hapax_legomena, check_unit_qa, run_qa
 from lokarpg.core.validator import verify_structure_invariant
 from lokarpg.engines.rm_json.inspector import inspect_project, read_mv_json, write_mv_json
-from lokarpg.engines.rm_json.parser import extract_project
+from lokarpg.engines.rm_json.parser import extract_project, inject_project
 
 FIXTURE_ROOT = Path(__file__).resolve().parent / "fixtures" / "sample_mv_game"
 
@@ -972,6 +982,10 @@ def test_qa_v02_forbidden_words_formats_end_punct_emoji_and_hapax_audit() -> Non
     )
     assert check_unit_qa(_make_unit("ep_2", r"Why?!\|"), r"Kenapa?!\|") == []
     assert check_unit_qa(_make_unit("ep_3", "Save Game", bucket="UI_MENU"), "Simpan") == []
+    assert check_unit_qa(_make_unit("ep_4", "Wait..?"), "Tunggu...?") == []
+    assert check_unit_qa(_make_unit("ep_5", "Stop..!"), "Berhenti...!") == []
+    assert check_unit_qa(_make_unit("ep_6", "Wait..?"), "Tunggu..?") == []
+    assert check_unit_qa(_make_unit("ep_7", "Stop..!"), "Berhenti..!") == []
 
     for src, dst in (
         ("Wait...", "Tunggu.."),
@@ -1747,3 +1761,735 @@ def test_mpp_choice_ex_excel_roundtrip_and_double_directive_rejection(tmp_path: 
     assert patched_list[3]["parameters"][1] == expected_final[1]
     assert patched_list[5]["parameters"][1] == expected_final[2]
     assert verify_structure_invariant(orig_cmd_list, patched_list).valid is True
+
+
+def test_import_review_xlsx_explicit_job_id_targets_exact_job(tmp_path: Path) -> None:
+    from lokarpg.core.builder import resolve_cached_translations
+    from lokarpg.core.models import UnitProgressRecord
+
+    game_root = _copy_fixture_game(tmp_path / "xlsx_job_game")
+    parsed = extract_project(inspect_project(game_root))
+    target_unit = next(
+        u for u in parsed.units if u.bucket == "DIALOGUE" and "\\" not in u.source_text
+    )
+
+    db_path = tmp_path / "multi_job.db"
+    key_a = build_cache_key(
+        mode="ai_cerdas",
+        provider="gemini",
+        model_id="gemini-3.5-flash-lite",
+        prompt_ver="v1",
+        glossary_hash="ga",
+        pronoun_matrix_hash="pa",
+        style_guide_hash="sa",
+        speaker_id=target_unit.speaker,
+        context_bucket=target_unit.bucket,
+        normalized_source=target_unit.source_text,
+    )
+    key_b = build_cache_key(
+        mode="free_html",
+        provider="google_free",
+        model_id="clients5+gtx",
+        prompt_ver="v1",
+        glossary_hash="none",
+        pronoun_matrix_hash="none",
+        style_guide_hash="sb",
+        speaker_id=target_unit.speaker,
+        context_bucket=target_unit.bucket,
+        normalized_source=target_unit.source_text,
+    )
+    with TranslationCache(db_path) as cache:
+        cache.create_job(
+            job_id="job-a",
+            project_root=parsed.profile.project_root,
+            mode="ai_cerdas",
+            provider="gemini",
+            model_id="gemini-3.5-flash-lite",
+            config={"mode": "ai"},
+            status="completed",
+            total_units=1,
+        )
+        cache.register_job_units(
+            "job-a",
+            [
+                UnitProgressRecord(
+                    job_id="job-a",
+                    unit_id=target_unit.unit_id,
+                    file_name=target_unit.file_name,
+                    cache_key=key_a,
+                    status="translated",
+                )
+            ],
+        )
+        cache.upsert_translations(
+            [
+                CacheEntry(
+                    cache_key=key_a,
+                    source_hash=hash_source_text(target_unit.source_text),
+                    context_bucket=target_unit.bucket,
+                    speaker_id=target_unit.speaker,
+                    mode="ai_cerdas",
+                    provider="gemini",
+                    model_id="gemini-3.5-flash-lite",
+                    source_text=target_unit.source_text,
+                    translated_text="Draf AI awal",
+                    origin="ai_cerdas",
+                )
+            ]
+        )
+        # Job B is created after Job A so get_latest_job_for_project returns Job B.
+        cache.create_job(
+            job_id="job-b",
+            project_root=parsed.profile.project_root,
+            mode="free_html",
+            provider="google_free",
+            model_id="clients5+gtx",
+            config={"mode": "free"},
+            status="completed",
+            total_units=1,
+        )
+        cache.register_job_units(
+            "job-b",
+            [
+                UnitProgressRecord(
+                    job_id="job-b",
+                    unit_id=target_unit.unit_id,
+                    file_name=target_unit.file_name,
+                    cache_key=key_b,
+                    status="translated",
+                )
+            ],
+        )
+        cache.upsert_translations(
+            [
+                CacheEntry(
+                    cache_key=key_b,
+                    source_hash=hash_source_text(target_unit.source_text),
+                    context_bucket=target_unit.bucket,
+                    speaker_id=target_unit.speaker,
+                    mode="free_html",
+                    provider="google_free",
+                    model_id="clients5+gtx",
+                    source_text=target_unit.source_text,
+                    translated_text="Draf Gratis",
+                    origin="draft_mt",
+                )
+            ]
+        )
+
+    xlsx_path = tmp_path / "review.xlsx"
+    export_review_xlsx(parsed, {target_unit.unit_id: "Draf AI awal"}, xlsx_path)
+    wb = openpyxl.load_workbook(xlsx_path)
+    try:
+        ws = wb.active
+        assert ws is not None
+        headers = [cell.value for cell in ws[1]]
+        uid_col = headers.index("unit_id") + 1
+        dst_col = headers.index("translation_id") + 1
+        for row_idx in range(2, ws.max_row + 1):
+            if ws.cell(row=row_idx, column=uid_col).value == target_unit.unit_id:
+                ws.cell(row=row_idx, column=dst_col, value="Suntingan Job A")
+        wb.save(xlsx_path)
+    finally:
+        wb.close()
+
+    with TranslationCache(db_path) as cache:
+        imported = import_review_xlsx(xlsx_path, cache, parsed=parsed, job_id="job-a")
+        assert imported == 1
+        entry_a = cache.get_translation(key_a)
+        assert entry_a is not None
+        assert entry_a.origin == "human_edit"
+        assert entry_a.translated_text == "Suntingan Job A"
+        resolved_a, _ = resolve_cached_translations(parsed, cache, job_id="job-a")
+        assert resolved_a[target_unit.unit_id] == "Suntingan Job A"
+
+
+def test_cli_hybrid_mode_routing_and_pause_resume_cross_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    game_root = _copy_fixture_game(tmp_path / "cli_hybrid_game")
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaCliHybridSecret12345")
+    db_path = tmp_path / "hybrid_cli.db"
+    stats_seen = {"free_calls": 0, "ai_calls": 0, "profiler_calls": 0}
+
+    def hybrid_pause_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "clients5.google.com" in url or "translate.googleapis.com" in url:
+            stats_seen["free_calls"] += 1
+            queries = parse_qs(request.content.decode("utf-8"))["q"]
+            return httpx.Response(200, json=[f"Gratis: {q}" for q in queries])
+        body = json.loads(request.content.decode("utf-8"))
+        sys_text = body.get("systemInstruction", {}).get("parts", [{}])[0].get("text", "")
+        if "localization director" in sys_text:
+            stats_seen["profiler_calls"] += 1
+            payload = {
+                "genre_and_tone": "Fantasi Netral",
+                "pronoun_entries": [],
+                "glossary_entries": [],
+            }
+            return httpx.Response(
+                200,
+                json={"candidates": [{"content": {"parts": [{"text": json.dumps(payload)}]}}]},
+            )
+        stats_seen["ai_calls"] += 1
+        return httpx.Response(402, json={"error": {"message": "Payment required"}})
+
+    rc_pause = cli_main(
+        [
+            "translate",
+            str(game_root),
+            "--mode",
+            "hybrid",
+            "--provider",
+            "gemini",
+            "--register",
+            "santai",
+            "--db",
+            str(db_path),
+        ],
+        transport=httpx.MockTransport(hybrid_pause_handler),
+    )
+    assert rc_pause == 1
+    captured = capsys.readouterr()
+    combined_out = captured.out + captured.err
+    assert "--resume" in combined_out
+    assert "--mode free" in combined_out
+    assert stats_seen["free_calls"] >= 1
+    assert stats_seen["profiler_calls"] == 1
+    assert stats_seen["ai_calls"] >= 1
+
+    with TranslationCache(db_path) as cache:
+        job = cache.get_latest_job_for_project(game_root)
+        assert job is not None
+        assert job.status == "paused"
+        assert job.mode == "hybrid"
+        prog = cache.list_job_progress(job.job_id)
+        translated_rows = [r for r in prog if r.status == "translated"]
+        pending_rows = [r for r in prog if r.status == "pending"]
+        assert translated_rows
+        assert pending_rows
+        free_keys_before = {r.unit_id: r.cache_key for r in translated_rows}
+        paused_job_id = job.job_id
+
+    # Cross-mode resume from CLI to free mode must translate ONLY pending units.
+    resumed_free_queries: list[str] = []
+
+    def resume_free_handler(request: httpx.Request) -> httpx.Response:
+        queries = parse_qs(request.content.decode("utf-8"))["q"]
+        resumed_free_queries.extend(queries)
+        return httpx.Response(200, json=[f"Lanjut: {q}" for q in queries])
+
+    rc_resume = cli_main(
+        [
+            "translate",
+            str(game_root),
+            "--resume",
+            paused_job_id,
+            "--mode",
+            "free",
+            "--register",
+            "santai",
+            "--db",
+            str(db_path),
+        ],
+        transport=httpx.MockTransport(resume_free_handler),
+    )
+    assert rc_resume == 0
+    assert len(resumed_free_queries) >= 1
+    assert len(resumed_free_queries) < len(prog)
+
+    with TranslationCache(db_path) as cache:
+        resumed_job = cache.get_job(paused_job_id)
+        assert resumed_job is not None
+        assert resumed_job.status == "completed"
+        assert cache.get_resumable_units(paused_job_id) == ()
+        prog_after = cache.get_unit_progress_map(paused_job_id)
+        for uid, old_key in free_keys_before.items():
+            assert prog_after[uid].cache_key == old_key
+
+
+def _create_multi_event_game(game_root: Path) -> Path:
+    _copy_fixture_game(game_root)
+    data_dir = game_root / "www" / "data"
+
+    map2 = {
+        "displayName": "North Gate",
+        "events": [
+            None,
+            {
+                "id": 1,
+                "name": "Guard",
+                "pages": [
+                    {
+                        "list": [
+                            {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2]},
+                            {"code": 401, "indent": 0, "parameters": ["Halt, traveler!"]},
+                            {"code": 102, "indent": 0, "parameters": [["Enter", "Leave"], 1]},
+                            {"code": 402, "indent": 0, "parameters": [0, "Enter"]},
+                            {"code": 0, "indent": 0, "parameters": []},
+                            {"code": 402, "indent": 0, "parameters": [1, "Leave"]},
+                            {"code": 0, "indent": 0, "parameters": []},
+                            {"code": 404, "indent": 0, "parameters": []},
+                            {"code": 0, "indent": 0, "parameters": []},
+                        ]
+                    }
+                ],
+            },
+        ],
+    }
+    write_mv_json(data_dir / "Map002.json", map2)
+
+    common_events = [
+        None,
+        {
+            "id": 1,
+            "name": "Camp",
+            "list": [
+                {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2]},
+                {"code": 401, "indent": 0, "parameters": ["Resting at the camp."]},
+                {"code": 0, "indent": 0, "parameters": []},
+            ],
+        },
+    ]
+    write_mv_json(data_dir / "CommonEvents.json", common_events)
+
+    troops = [
+        None,
+        {
+            "id": 1,
+            "name": "SlimePack",
+            "pages": [
+                {
+                    "list": [
+                        {"code": 105, "indent": 0, "parameters": [2, False]},
+                        {"code": 405, "indent": 0, "parameters": ["A wild slime appears!"]},
+                        {"code": 0, "indent": 0, "parameters": []},
+                    ]
+                }
+            ],
+        },
+    ]
+    write_mv_json(data_dir / "Troops.json", troops)
+    return game_root
+
+
+def test_build_patch_zip_reads_each_modified_event_file_once_and_matches_checksums(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import lokarpg.core.builder as builder_mod
+    import lokarpg.engines.rm_json.parser as parser_mod
+
+    game_root = _create_multi_event_game(tmp_path / "multi_game")
+    profile = inspect_project(game_root)
+    parsed = extract_project(profile)
+
+    translations: dict[str, str] = {}
+    for unit in parsed.units:
+        if unit.protected_logic or unit.unsupported:
+            continue
+        if unit.bucket == "DISPLAY_NAME":
+            translations[unit.unit_id] = f"Gerbang {unit.source_text}"
+        elif unit.bucket == "CHOICE":
+            translations[unit.unit_id] = f"Pilih {unit.source_text}"
+        else:
+            translations[unit.unit_id] = f"Terjemahan: {unit.source_text}"
+
+    # Build reference disk output independently before spying on read_mv_json.
+    ref_dir = tmp_path / "ref_data"
+    ref_dir.mkdir(parents=True)
+    plan = apply_layout(parsed, translations, force_fallback_font=True)
+    inject_project(
+        parsed,
+        plan.translations,
+        output_data_dir=ref_dir,
+        translate_system=True,
+        paginated_blocks=plan.paginated_blocks,
+    )
+
+    read_counts: dict[str, int] = {}
+    real_read_mv_json = read_mv_json
+
+    def spy_read_mv_json(path: Path) -> object:
+        name = Path(path).name
+        read_counts[name] = read_counts.get(name, 0) + 1
+        return real_read_mv_json(path)
+
+    monkeypatch.setattr(parser_mod, "read_mv_json", spy_read_mv_json)
+    monkeypatch.setattr(builder_mod, "read_mv_json", spy_read_mv_json)
+
+    out_zip = tmp_path / "dist" / "patch-id.zip"
+    zip_path, manifest = build_patch_zip(
+        parsed,
+        translations,
+        out_zip,
+        force_fallback_font=True,
+    )
+
+    for modified_event_file in ("Map001.json", "Map002.json", "CommonEvents.json", "Troops.json"):
+        assert read_counts.get(modified_event_file, 0) <= 1
+
+    file_names = [entry["file_name"] for entry in manifest["files"]]
+    assert file_names == sorted(file_names)
+    assert set(file_names) >= {
+        "CommonEvents.json",
+        "Map001.json",
+        "Map002.json",
+        "System.json",
+        "Troops.json",
+    }
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        z_manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+        assert z_manifest["files"] == manifest["files"]
+        for entry in manifest["files"]:
+            fname = entry["file_name"]
+            ref_bytes = (ref_dir / fname).read_bytes()
+            zip_bytes = zf.read(entry["archive_path"])
+            assert zip_bytes == ref_bytes
+            assert entry["bytes_size"] == len(ref_bytes)
+            assert entry["patched_sha256"] == builder_mod._sha256_bytes(ref_bytes)
+
+
+def test_build_patch_zip_in_memory_invariant_catches_tampering_identically(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import lokarpg.core.builder as builder_mod
+    import lokarpg.engines.rm_json.parser as parser_mod
+
+    game_root = _create_multi_event_game(tmp_path / "tamper_game")
+    profile = inspect_project(game_root)
+    parsed = extract_project(profile)
+    translations = {
+        u.unit_id: f"Terjemahan: {u.source_text}"
+        for u in parsed.units
+        if not u.protected_logic and not u.unsupported
+    }
+
+    # 1. End-to-end build_patch_zip detects structural mismatch in memory when lines vanish.
+    monkeypatch.setattr(parser_mod, "_resolve_line_replacement", lambda _t: [])
+    with pytest.raises(OutputBuildError, match="Structure check failed"):
+        build_patch_zip(
+            parsed,
+            translations,
+            tmp_path / "bad_patch.zip",
+            force_fallback_font=True,
+        )
+    monkeypatch.undo()
+
+    # 2. End-to-end build_patch_zip detects in-place 102/402 choice desync on captured data.
+    real_inject = builder_mod.inject_project
+
+    def desync_inject(*args: object, **kwargs: object) -> object:
+        res = real_inject(*args, **kwargs)  # type: ignore[arg-type]
+        captured = kwargs.get("capture_injected")
+        if isinstance(captured, dict) and "Map002.json" in captured:
+            captured["Map002.json"].patched_data["events"][1]["pages"][0]["list"][2]["parameters"][
+                0
+            ][0] = "DESYNCED_CHOICE"
+        return res
+
+    monkeypatch.setattr(builder_mod, "inject_project", desync_inject)
+    with pytest.raises(OutputBuildError, match="choice_402_label_desync"):
+        build_patch_zip(
+            parsed,
+            translations,
+            tmp_path / "desync_patch.zip",
+            force_fallback_font=True,
+        )
+    monkeypatch.undo()
+
+    # 3. Direct _verify_event_data_invariants matches _verify_event_file_invariants identically.
+    data_dir = game_root / "www" / "data"
+    for fname, tamper_fn in (
+        ("Map002.json", lambda d: d["events"].append(None)),
+        ("Map002.json", lambda d: d["events"][1]["pages"].append({"list": []})),
+        (
+            "Map002.json",
+            lambda d: (
+                d["events"][1]["pages"][0]["list"][2]["parameters"][0].__setitem__(0, "X") or None
+            ),
+        ),
+        ("CommonEvents.json", lambda d: d.append(None)),
+        (
+            "CommonEvents.json",
+            lambda d: d[1]["list"].insert(0, {"code": 117, "indent": 0, "parameters": [1]}),
+        ),
+        ("Troops.json", lambda d: d.append(None)),
+        ("Troops.json", lambda d: d[1]["pages"].append({"list": []})),
+    ):
+        orig_path = data_dir / fname
+        orig_data = read_mv_json(orig_path)
+        bad_data = json.loads(json.dumps(orig_data))
+        tamper_fn(bad_data)
+        bad_path = tmp_path / f"bad_{fname}"
+        write_mv_json(bad_path, bad_data)
+
+        with pytest.raises(OutputBuildError) as file_exc:
+            _verify_event_file_invariants(orig_path, bad_path, fname)
+        with pytest.raises(OutputBuildError) as mem_exc:
+            _verify_event_data_invariants(orig_data, bad_data, fname)
+        assert str(mem_exc.value) == str(file_exc.value)
+
+
+def _make_synthetic_parsed(units: tuple[TextUnit, ...]) -> ParsedProject:
+    profile = ProjectProfile(
+        project_root=Path("."),
+        app_root=Path("."),
+        data_dir=Path("."),
+        game_title="Synthetic Quest",
+        plugins=PluginFlags(),
+        font=FontInfo(),
+        database=DatabaseTerms(),
+    )
+    return ParsedProject(
+        profile=profile,
+        logic_scan=LogicScanReport(),
+        units=units,
+    )
+
+
+def test_qa_tag_leak_flags_leaked_and_allows_legitimate_escapes_and_math() -> None:
+    """QA emits qa_tag_leak on leaked/unexpected tags even for skipped/short units."""
+    leak_cases = (
+        ("tl_1", "Visit the guild hall.", "Kunjungi <T0>.", "DIALOGUE", "NARRATOR"),
+        (
+            "tl_2",
+            "Inspector Bramwell: Follow me.",
+            "<T0:Inspector Bramwell>: Ikuti aku.",
+            "DIALOGUE",
+            "Inspector Bramwell",
+        ),
+        ("tl_3", "Visit the Sun Gallery.", "Kunjungi <T*Sun Gallery>.", "DIALOGUE", "NARRATOR"),
+        (
+            "tl_4",
+            "Use Iron Gauntlet now!",
+            "Gunakan <T*>Iron Gauntlet</T*> sekarang!",
+            "DIALOGUE",
+            "NARRATOR",
+        ),
+        ("tl_5", "Hello traveler.", "Halo <N1>.", "DIALOGUE", "NARRATOR"),
+        ("tl_6", "Watch out!", "<C2>Awas!", "DIALOGUE", "NARRATOR"),
+        ("tl_7", "Talk to the guard.", "Bicara pada <T0", "DIALOGUE", "NARRATOR"),
+        ("tl_8", "Visit the gallery.", "Kunjungi <T*Art", "DIALOGUE", "NARRATOR"),
+        ("tl_9", "Talk to the hero.", "Bicara pada <em>pahlawan</em>.", "DIALOGUE", "NARRATOR"),
+        ("tl_skip_dots", "...", "...<T0>", "DIALOGUE", "NARRATOR"),
+        ("tl_skip_esc", r"\N[1]!!!", r"\N[1]!!! <N1>", "DIALOGUE", "NARRATOR"),
+        ("tl_skip_sp", "Logan: ...", "Logan: ... <note>", "DIALOGUE", "Logan"),
+        ("tl_short", "Go", "<T0> Pergi", "CHOICE", "NARRATOR"),
+    )
+    for uid, src, dst, bucket, speaker in leak_cases:
+        unit = _make_unit(uid, src, bucket=bucket, speaker=speaker)
+        flags = {i.code for i in check_unit_qa(unit, dst, force_no_lingua=True)}
+        assert "qa_tag_leak" in flags, (uid, src, dst, flags)
+
+    clean_cases = (
+        (
+            "ok_1",
+            "<b>Caution!</b> <WordWrap>Line one<br>Line two</WordWrap>",
+            "<b>Hati-hati!</b> <WordWrap>Baris satu<br>Baris dua</WordWrap>",
+        ),
+        ("ok_2", "Ensure x < 5 and y > 3.", "Pastikan x < 5 dan y > 3."),
+        ("ok_3", "I <3 this village!", "Aku <3 desa ini!"),
+        ("ok_4", "Press <Action> to continue.", "Tekan <Action> untuk lanjut."),
+    )
+    for uid, src, dst in clean_cases:
+        unit = _make_unit(uid, src)
+        assert check_unit_qa(unit, dst, force_no_lingua=True) == [], (uid, src, dst)
+
+    u_run = _make_unit("run_leak", "Go", bucket="CHOICE")
+    report = run_qa(
+        _make_synthetic_parsed((u_run,)),
+        {"run_leak": "<T0> Pergi"},
+        force_no_lingua=True,
+    )
+    assert "qa_tag_leak" in report.unit_flags.get("run_leak", ())
+    assert report.flag_counts.get("qa_tag_leak") == 1
+
+
+def test_qa_glossary_ignores_locked_speaker_prefix_but_enforces_body() -> None:
+    """Glossary QA inspects dialogue body instead of locked English Speaker: prefix."""
+    profile = GameStyleProfile(
+        genre_and_tone="Mystery RPG",
+        glossary={
+            "Inspector": GlossaryTerm(target="Inspektur", mode="translate", confidence="high"),
+            "Bramwell": GlossaryTerm(target="Bramwell", mode="keep", confidence="high"),
+            "sword": GlossaryTerm(target="pedang", mode="translate", confidence="high"),
+        },
+    )
+
+    u_narr = _make_unit("sp_narr", "Inspector Bramwell: Follow me.", speaker="NARRATOR")
+    u_named = _make_unit("sp_named", "Inspector Bramwell: Follow me.", speaker="Inspector Bramwell")
+    u_body_ok = _make_unit(
+        "sp_body_ok",
+        "Inspector Bramwell: Tell the inspector about the sword.",
+        speaker="Inspector Bramwell",
+    )
+    u_body_bad = _make_unit(
+        "sp_body_bad",
+        "Inspector Bramwell: Tell the inspector about the sword.",
+        speaker="Inspector Bramwell",
+    )
+    u_keep_drop = _make_unit(
+        "sp_keep_drop",
+        "Bramwell: Ask Bramwell later.",
+        speaker="Bramwell",
+    )
+    u_keep_ok = _make_unit(
+        "sp_keep_ok",
+        "Bramwell: Ask Bramwell later.",
+        speaker="Bramwell",
+    )
+    u_caps_body = _make_unit(
+        "sp_caps",
+        "Bramwell: DRAW THE SWORD!",
+        speaker="Bramwell",
+    )
+
+    # Fallback style_profile path (without _qa_context).
+    assert (
+        check_unit_qa(
+            u_narr,
+            "Inspector Bramwell: Ikuti aku.",
+            style_profile=profile,
+            force_no_lingua=True,
+        )
+        == []
+    )
+    assert (
+        check_unit_qa(
+            u_named,
+            "Inspector Bramwell: Ikuti aku.",
+            style_profile=profile,
+            force_no_lingua=True,
+        )
+        == []
+    )
+    assert (
+        check_unit_qa(
+            u_body_ok,
+            "Inspector Bramwell: Beri tahu inspektur tentang pedang itu.",
+            style_profile=profile,
+            force_no_lingua=True,
+        )
+        == []
+    )
+    assert "qa_glossary_mismatch" in {
+        i.code
+        for i in check_unit_qa(
+            u_body_bad,
+            "Inspector Bramwell: Beri tahu petugas tentang senjata itu.",
+            style_profile=profile,
+            force_no_lingua=True,
+        )
+    }
+    assert "qa_glossary_mismatch" in {
+        i.code
+        for i in check_unit_qa(
+            u_keep_drop,
+            "Bramwell: Tanya dia nanti.",
+            style_profile=profile,
+            force_no_lingua=True,
+        )
+    }
+    assert (
+        check_unit_qa(
+            u_keep_ok,
+            "Bramwell: Tanya Bramwell nanti.",
+            style_profile=profile,
+            force_no_lingua=True,
+        )
+        == []
+    )
+    assert (
+        check_unit_qa(
+            u_caps_body,
+            "Bramwell: CABUT PEDANG ITU!",
+            style_profile=profile,
+            force_no_lingua=True,
+        )
+        == []
+    )
+
+    # _qa_context path via run_qa.
+    parsed = _make_synthetic_parsed(
+        (u_narr, u_named, u_body_ok, u_body_bad, u_keep_drop, u_keep_ok, u_caps_body)
+    )
+    report = run_qa(
+        parsed,
+        {
+            "sp_narr": "Inspector Bramwell: Ikuti aku.",
+            "sp_named": "Inspector Bramwell: Ikuti aku.",
+            "sp_body_ok": "Inspector Bramwell: Beri tahu inspektur tentang pedang itu.",
+            "sp_body_bad": "Inspector Bramwell: Beri tahu petugas tentang senjata itu.",
+            "sp_keep_drop": "Bramwell: Tanya dia nanti.",
+            "sp_keep_ok": "Bramwell: Tanya Bramwell nanti.",
+            "sp_caps": "Bramwell: CABUT PEDANG ITU!",
+        },
+        style_profile=profile,
+        force_no_lingua=True,
+    )
+    assert "sp_narr" not in report.unit_flags
+    assert "sp_named" not in report.unit_flags
+    assert "sp_body_ok" not in report.unit_flags
+    assert "sp_keep_ok" not in report.unit_flags
+    assert "sp_caps" not in report.unit_flags
+    assert "qa_glossary_mismatch" in report.unit_flags.get("sp_body_bad", ())
+    assert "qa_glossary_mismatch" in report.unit_flags.get("sp_keep_drop", ())
+
+
+def test_qa_expressive_vocalizations_and_repetition_guards() -> None:
+    """Expressive vocalizations avoid false English/repetition flags while catching leaks/spam."""
+    clean_cases = (
+        (
+            "voc_1",
+            "Haah, haah, haah, haah... Phew......",
+            "Haah, haah, haah, haah... Huft......",
+            "NARRATOR",
+        ),
+        (
+            "voc_2",
+            "Haa... haa... haah......",
+            "Haa... haa... haah......",
+            "NARRATOR",
+        ),
+        (
+            "voc_3",
+            "Aldric: H-haah... Phew......",
+            "Aldric: H-haah... Huft......",
+            "Aldric",
+        ),
+        (
+            "voc_4",
+            "Haah, haah, haah, haah, haah...",
+            "Haah, haah, haah, haah, haah...",
+            "NARRATOR",
+        ),
+    )
+    for uid, src, dst, speaker in clean_cases:
+        unit = _make_unit(uid, src, speaker=speaker)
+        assert check_unit_qa(unit, dst) == [], (uid, src, dst)
+
+    u_spam = _make_unit("voc_rep", "Ugh...")
+    spam_flags = {i.code for i in check_unit_qa(u_spam, "Ugh ugh ugh ugh ugh ugh...")}
+    assert "qa_repetition" in spam_flags
+
+    u_leak = _make_unit("voc_leak", "Ugh...")
+    leak_flags = {i.code for i in check_unit_qa(u_leak, "Ugh... <T0>")}
+    assert "qa_tag_leak" in leak_flags
+
+    units = tuple(_make_unit(uid, src, speaker=sp) for uid, src, _, sp in clean_cases) + (
+        u_spam,
+        u_leak,
+    )
+    translations = {uid: dst for uid, _, dst, _ in clean_cases}
+    translations["voc_rep"] = "Ugh ugh ugh ugh ugh ugh..."
+    translations["voc_leak"] = "Ugh... <T0>"
+    report = run_qa(_make_synthetic_parsed(units), translations)
+    for uid, _, _, _ in clean_cases:
+        assert uid not in report.unit_flags
+    assert "qa_repetition" in report.unit_flags.get("voc_rep", ())
+    assert "qa_tag_leak" in report.unit_flags.get("voc_leak", ())

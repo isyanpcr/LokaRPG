@@ -14,10 +14,10 @@ import xml.etree.ElementTree as ET
 import zipfile
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import yaml
-from fastapi import FastAPI, HTTPException, Request, Response, UploadFile
+from fastapi import Body, FastAPI, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from openpyxl.utils.exceptions import InvalidFileException
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
@@ -28,10 +28,13 @@ from lokarpg._paths import WEB_STATIC_DIR, WEB_TEMPLATES_DIR
 from lokarpg.core.builder import OutputBuildError
 from lokarpg.core.models import (
     AIProviderKind,
+    BillingTier,
     CostEstimate,
     CredentialStatus,
     JobSnapshot,
+    OllamaStatusResponse,
     ProjectInspectionError,
+    TranslationMode,
     WebJobSummary,
     WebScanSummary,
 )
@@ -39,6 +42,7 @@ from lokarpg.l10n.en_id.postedit import RegisterKind
 from lokarpg.translators.ai_client import (
     AIRefusalError,
     UnsupportedModelStageError,
+    check_ollama_status,
     get_provider_catalog_payload,
     sanitize_error_text,
 )
@@ -81,6 +85,7 @@ _STATIC_MEDIA_TYPES: dict[str, str] = {
 
 class _EstimateBody(BaseModel):
     scan_id: str
+    mode: TranslationMode = "ai"
     provider: AIProviderKind = "gemini"
     model: str | None = None
 
@@ -106,18 +111,31 @@ class _ProfileBody(BaseModel):
     provider: AIProviderKind = "gemini"
     model: str | None = None
     base_url: str | None = None
+    billing_tier: BillingTier = "free"
 
 
 class _StartJobBody(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
     scan_id: str
-    mode: Literal["free", "ai"]
+    mode: TranslationMode
     style_register: RegisterKind | None = Field(default=None, alias="register")
     provider: AIProviderKind = "gemini"
     model: str | None = None
     base_url: str | None = None
+    billing_tier: BillingTier = "free"
     profile_yaml: str | None = None
+
+
+class _ResumeJobBody(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    mode: TranslationMode | None = None
+    provider: AIProviderKind | None = None
+    model: str | None = None
+    base_url: str | None = None
+    billing_tier: BillingTier | None = None
+    style_register: RegisterKind | None = Field(default=None, alias="register")
 
 
 def _enable_windows_dpi_awareness() -> None:
@@ -322,6 +340,13 @@ def create_app(
     async def list_ai_providers() -> dict[str, Any]:
         return get_provider_catalog_payload()
 
+    @app.get("/api/ollama/status", response_model=OllamaStatusResponse)
+    async def get_ollama_status(base_url: str | None = None) -> OllamaStatusResponse:
+        effective_transport = (
+            transport if transport is not None else getattr(manager, "transport", None)
+        )
+        return await check_ollama_status(base_url, transport=effective_transport)
+
     @app.get("/api/scans/{scan_id}", response_model=WebScanSummary)
     async def get_scan_details(scan_id: str) -> WebScanSummary:
         return await manager.get_scan_summary(scan_id)
@@ -330,6 +355,7 @@ def create_app(
     async def estimate_project_cost(body: _EstimateBody) -> CostEstimate:
         return await manager.estimate_cost(
             scan_id=body.scan_id,
+            mode=body.mode,
             provider=body.provider,
             model_id=body.model,
         )
@@ -405,6 +431,7 @@ def create_app(
             provider=body.provider,
             model_id=body.model,
             base_url=body.base_url,
+            billing_tier=body.billing_tier,
         )
         return {
             "profile_yaml": prof.to_yaml(),
@@ -422,6 +449,7 @@ def create_app(
             provider=body.provider,
             model_id=body.model,
             base_url=body.base_url,
+            billing_tier=body.billing_tier,
             profile_yaml=body.profile_yaml,
         )
 
@@ -430,8 +458,21 @@ def create_app(
         return manager.pause_job(job_id)
 
     @app.post("/api/jobs/{job_id}/resume", response_model=JobSnapshot)
-    async def resume_translation_job(job_id: str) -> JobSnapshot:
-        return manager.resume_job(job_id)
+    async def resume_translation_job(
+        job_id: str,
+        body: Annotated[_ResumeJobBody | None, Body()] = None,
+    ) -> JobSnapshot:
+        if body is None:
+            return manager.resume_job(job_id)
+        return manager.resume_job(
+            job_id,
+            mode=body.mode,
+            provider=body.provider,
+            model_id=body.model,
+            base_url=body.base_url,
+            billing_tier=body.billing_tier,
+            register=body.style_register,
+        )
 
     @app.post("/api/jobs/{job_id}/cancel", response_model=JobSnapshot)
     async def cancel_translation_job(job_id: str) -> JobSnapshot:

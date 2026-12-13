@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
+import weakref
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal, Self
 
@@ -123,6 +126,8 @@ LogicSourceKind = Literal[
 UnitBucket = Literal["DIALOGUE", "CHOICE", "SCROLL", "UI_MENU", "BATTLE_LOG"]
 ContainerKind = Literal["map_display_name", "map_event", "common_event", "troop_page"]
 ShieldMode = Literal["free_html", "free_plain", "ai"]
+TranslationMode = Literal["free", "ai", "hybrid"]
+PauseReason = Literal["user", "payment_required", "quota_rpd", "auth_error"]
 TranslationOrigin = Literal["draft_mt", "ai_cerdas", "human_edit"]
 JobUnitStatus = Literal["pending", "translated", "quarantined", "skipped"]
 EscapeTokenKind = Literal[
@@ -524,6 +529,7 @@ AIProviderKind = Literal[
     "mistral",
     "ollama",
 ]
+BillingTier = Literal["free", "paid"]
 GlossaryMode = Literal["keep", "translate"]
 GlossaryConfidence = Literal["high", "low"]
 CasualnessTier = Literal[
@@ -547,6 +553,10 @@ class CostEstimate(BaseModel):
     max_usd: float = Field(ge=0.0)
     pricing_table_date: str
     tokenizer_backend: Literal["tiktoken", "heuristic"]
+    mode: TranslationMode = "ai"
+    ai_units: int = Field(default=0, ge=0)
+    free_units: int = Field(default=0, ge=0)
+    skipped_units: int = Field(default=0, ge=0)
 
 
 class DirectedPronounRule(BaseModel):
@@ -594,6 +604,44 @@ class GlossaryTerm(BaseModel):
     mode: GlossaryMode = "keep"
     confidence: GlossaryConfidence = "high"
     category: str = ""
+
+
+_PROFILE_HASH_LOCK = threading.RLock()
+_PROFILE_HASH_CACHE: dict[
+    int,
+    tuple[weakref.ref[GameStyleProfile], dict[str, tuple[Any, str]]],
+] = {}
+
+
+def _evict_profile_hash_cache(ref: weakref.ref[GameStyleProfile], pid: int) -> None:
+    with _PROFILE_HASH_LOCK:
+        entry = _PROFILE_HASH_CACHE.get(pid)
+        if entry is not None and entry[0] is ref:
+            _PROFILE_HASH_CACHE.pop(pid, None)
+
+
+def _profile_cached_digest(
+    profile: GameStyleProfile,
+    kind: str,
+    snapshot: Any,
+    compute: Callable[[], str],
+) -> str:
+    pid = id(profile)
+    with _PROFILE_HASH_LOCK:
+        entry = _PROFILE_HASH_CACHE.get(pid)
+        if entry is not None and entry[0]() is profile:
+            cached = entry[1].get(kind)
+            if cached is not None and cached[0] == snapshot:
+                return cached[1]
+    digest = compute()
+    with _PROFILE_HASH_LOCK:
+        entry = _PROFILE_HASH_CACHE.get(pid)
+        if entry is None or entry[0]() is not profile:
+            ref = weakref.ref(profile, lambda r, p=pid: _evict_profile_hash_cache(r, p))
+            _PROFILE_HASH_CACHE[pid] = (ref, {kind: (snapshot, digest)})
+        else:
+            entry[1][kind] = (snapshot, digest)
+    return digest
 
 
 class GameStyleProfile(BaseModel):
@@ -689,30 +737,79 @@ class GameStyleProfile(BaseModel):
 
     def glossary_hash(self) -> str:
         """Deterministic SHA-256 digest of glossary entries for cache keying."""
-        payload = {k: v.model_dump(mode="json") for k, v in sorted(self.glossary.items())}
-        return canonical_json_sha256(payload)
+        items = tuple(self.glossary.items())
+
+        def _compute() -> str:
+            payload = {k: v.model_dump(mode="json") for k, v in sorted(items)}
+            return canonical_json_sha256(payload)
+
+        return _profile_cached_digest(self, "glossary", items, _compute)
 
     def pronoun_matrix_hash(self) -> str:
         """Deterministic SHA-256 digest of pronoun matrix for cache keying."""
-        payload = {k: v.model_dump(mode="json") for k, v in sorted(self.pronoun_matrix.items())}
-        return canonical_json_sha256(payload)
+        items = tuple(
+            (k, v, tuple(v.addressee_overrides.items())) for k, v in self.pronoun_matrix.items()
+        )
+
+        def _compute() -> str:
+            payload = {k: v.model_dump(mode="json") for k, v, _ in sorted(items)}
+            return canonical_json_sha256(payload)
+
+        return _profile_cached_digest(self, "pronoun_matrix", items, _compute)
 
     def style_guide_hash(self) -> str:
         """Deterministic SHA-256 digest of narrative tone/version settings."""
-        payload: dict[str, Any] = {
-            "version": self.version,
-            "game_title": self.game_title,
-            "genre_and_tone": self.genre_and_tone,
-        }
-        if self.default_casualness_tier != "tier_2_santai_natural":
-            payload["default_casualness_tier"] = self.default_casualness_tier
-        if self.genre_guard:
-            payload["genre_guard"] = self.genre_guard
-        return canonical_json_sha256(payload)
+        snapshot = (
+            self.version,
+            self.game_title,
+            self.genre_and_tone,
+            self.default_casualness_tier,
+            self.genre_guard,
+        )
+
+        def _compute() -> str:
+            payload: dict[str, Any] = {
+                "version": self.version,
+                "game_title": self.game_title,
+                "genre_and_tone": self.genre_and_tone,
+            }
+            if self.default_casualness_tier != "tier_2_santai_natural":
+                payload["default_casualness_tier"] = self.default_casualness_tier
+            if self.genre_guard:
+                payload["genre_guard"] = self.genre_guard
+            return canonical_json_sha256(payload)
+
+        return _profile_cached_digest(self, "style_guide", snapshot, _compute)
 
     def profile_hash(self) -> str:
         """Deterministic SHA-256 digest of the complete style profile."""
-        return canonical_json_sha256(self.model_dump(mode="json"))
+        pronoun_items = tuple(
+            (k, v, tuple(v.addressee_overrides.items())) for k, v in self.pronoun_matrix.items()
+        )
+        glossary_items = tuple(self.glossary.items())
+        snapshot = (
+            self.version,
+            self.game_title,
+            self.genre_and_tone,
+            self.default_casualness_tier,
+            self.genre_guard,
+            pronoun_items,
+            glossary_items,
+        )
+
+        def _compute() -> str:
+            data = {
+                "version": self.version,
+                "game_title": self.game_title,
+                "genre_and_tone": self.genre_and_tone,
+                "default_casualness_tier": self.default_casualness_tier,
+                "genre_guard": self.genre_guard,
+                "pronoun_matrix": {k: v.model_dump(mode="json") for k, v, _ in pronoun_items},
+                "glossary": {k: v.model_dump(mode="json") for k, v in glossary_items},
+            }
+            return canonical_json_sha256(data)
+
+        return _profile_cached_digest(self, "profile", snapshot, _compute)
 
 
 LayoutWarningCode = Literal[
@@ -805,6 +902,7 @@ QAFlagCode = Literal[
     "qa_choice_condition_leak",
     "qa_glued_entity",
     "qa_lowercase_pronoun_boundary",
+    "qa_tag_leak",
 ]
 
 
@@ -917,6 +1015,18 @@ class CredentialStatus(BaseModel):
     keyring_available: bool
 
 
+class OllamaStatusResponse(BaseModel):
+    """Preflight reachability and installed model tags returned by `/api/ollama/status`."""
+
+    model_config = ConfigDict(frozen=True)
+
+    reachable: bool
+    base_url: str
+    models: tuple[str, ...] = ()
+    error_code: Literal["unreachable", "invalid_url"] | None = None
+    message: str
+
+
 class WebScanSummary(BaseModel):
     """Project inspection and AI cost summary returned by `POST /api/scan`."""
 
@@ -947,6 +1057,48 @@ class WebScanSummary(BaseModel):
     style_profile_yaml: str | None = None
 
 
+PhaseStepStatus = Literal["pending", "running", "done", "paused", "failed", "skipped"]
+PhaseStepId = Literal["prepare", "profiling", "free_translate", "ai_translate", "export"]
+
+
+class PhaseStep(BaseModel):
+    """Execution status and elapsed time for a single job phase."""
+
+    model_config = ConfigDict(frozen=True)
+
+    id: PhaseStepId
+    label: str
+    status: PhaseStepStatus = "pending"
+    elapsed_seconds: float = 0.0
+    detail: str = ""
+
+
+class TimingBreakdown(BaseModel):
+    """Aggregated bottleneck timing and request counters for a job."""
+
+    model_config = ConfigDict(frozen=True)
+
+    pacer_wait_seconds: float = 0.0
+    api_network_seconds: float = 0.0
+    retry_backoff_seconds: float = 0.0
+    local_cpu_db_seconds: float = 0.0
+    requests_ai: int = 0
+    requests_free: int = 0
+    rate_limit_429_count: int = 0
+    retry_count: int = 0
+    effective_rpm: float | None = None
+
+
+class JobEventEntry(BaseModel):
+    """Timestamped milestone or warning event recorded during a job."""
+
+    model_config = ConfigDict(frozen=True)
+
+    offset_seconds: float
+    level: Literal["info", "warn", "error"] = "info"
+    message: str
+
+
 class JobSnapshot(BaseModel):
     """Live web translation job progress and artifact status snapshot."""
 
@@ -958,16 +1110,20 @@ class JobSnapshot(BaseModel):
 
     job_id: str
     scan_id: str
-    mode: Literal["free", "ai"]
+    mode: TranslationMode
     provider: str
     model_id: str
+    billing_tier: BillingTier = "free"
     style_register: str | None = Field(default=None, alias="register")
     status: WebJobStatus
+    pause_reason: PauseReason | None = None
     total_units: int = 0
     completed_units: int = 0
     translated_units: int = 0
     quarantined_units: int = 0
     skipped_units: int = 0
+    ai_units: int = 0
+    free_units: int = 0
     qa_flagged_units: int = 0
     cache_hits: int = 0
     retries: int = 0
@@ -978,6 +1134,13 @@ class JobSnapshot(BaseModel):
     artifacts_ready: bool = False
     artifacts_dirty: bool = False
     error: str | None = None
+    elapsed_seconds: float = 0.0
+    paused_seconds: float = 0.0
+    units_per_minute: float | None = None
+    eta_seconds: float | None = None
+    phase_steps: list[PhaseStep] = Field(default_factory=list)
+    timing_breakdown: TimingBreakdown = Field(default_factory=TimingBreakdown)
+    recent_events: list[JobEventEntry] = Field(default_factory=list)
 
 
 class WebQAFlaggedItem(BaseModel):

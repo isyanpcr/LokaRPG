@@ -869,3 +869,136 @@ def test_shield_doctor_allcaps_honorific_and_dollar_speaker_prefix() -> None:
         "Street Doctor",
     )
     assert extract_inline_speaker_prefix(r"\$Too Many Capitalized Words Here: Hi.") == ("", "")
+
+
+def test_validator_detects_internal_tag_leaks_and_unexpected_angle_tags() -> None:
+    """Reject leaked AI/HTML placeholders and invented tags while allowing MV escapes and math."""
+    internal_leak_cases = (
+        ("Visit the guild hall.", "Kunjungi <T0>."),
+        ("Inspector Bramwell: Follow me.", "<T0:Inspector Bramwell>: Ikuti aku."),
+        ("Visit the Sun Gallery.", "Kunjungi <T*Sun Gallery>."),
+        ("Use Iron Gauntlet now!", "Gunakan <T*>Iron Gauntlet</T*> sekarang!"),
+        ("Use Iron Gauntlet now!", "Gunakan Iron Gauntlet</T*> sekarang!"),
+        ("Hello traveler.", "Halo <N1>."),
+        ("Watch out!", "<C2>Awas!"),
+        ("Talk to the guard.", "Bicara pada <T0"),
+        ("Visit the gallery.", "Kunjungi <T*Art"),
+        ("Watch out!", "Awas! <N1"),
+        ("Check value.", "Periksa <V2"),
+        ("Watch out!", "Awas! < T* >"),
+        ("Watch out!", "Awas! < N1 >"),
+        ("Strong blow!", '<b id="1">Pukulan kuat!</b>'),
+        ("Take the potion.", 'Ambil ramuan <x id="2"/>.'),
+    )
+    for src, dst in internal_leak_cases:
+        res = validate_translation(src, dst, bucket="DIALOGUE")
+        assert res.valid is False, (src, dst)
+        codes = {iss.code for iss in res.issues}
+        assert "internal_tag_leak" in codes, (src, dst, res)
+        assert "unexpected_angle_tag" not in codes, (src, dst, res)
+        assert all(iss.layer == 1 for iss in res.issues if iss.code == "internal_tag_leak")
+
+    unexpected_angle_cases = (
+        ("Talk to the hero.", "Bicara pada <hero>pahlawan</hero>."),
+        ("Open the chest.", 'Buka <span class="item">peti</span>.'),
+        ("Read the notice.", "Baca <note>catatan</note>."),
+        ("Beware of traps.", "Waspada <em>jebakan</em>."),
+    )
+    for src, dst in unexpected_angle_cases:
+        res = validate_translation(src, dst, bucket="DIALOGUE")
+        assert res.valid is False, (src, dst)
+        codes = {iss.code for iss in res.issues}
+        assert "unexpected_angle_tag" in codes, (src, dst, res)
+        assert "internal_tag_leak" not in codes, (src, dst, res)
+        assert all(iss.layer == 1 for iss in res.issues if iss.code == "unexpected_angle_tag")
+
+    allowed_cases = (
+        (
+            "<b>Caution!</b> <WordWrap>Line one<br>Line two</WordWrap>",
+            "<b>Hati-hati!</b> <WordWrap>Baris satu<br>Baris dua</WordWrap>",
+        ),
+        (r"\n<Elena><Help>Check status.", r"\n<Elena><Help>Periksa status."),
+        ("Ensure x < 5 and y > 3.", "Pastikan x < 5 dan y > 3."),
+        ("Check x < T1 > 0.", "Periksa x < T1 > 0."),
+        ("Ensure a < b and c > d.", "Pastikan a < b dan c > d."),
+        ("I <3 this village!", "Aku <3 desa ini!"),
+        ("Cost < 100G > 50G", "Biaya < 100G > 50G"),
+        ("HP < 50% and MP > 10", "HP < 50% dan MP > 10"),
+        ("Press <Action> to continue.", "Tekan <Action> untuk lanjut."),
+        ("Literal <T0> token in source.", "Token <T0> literal di sumber."),
+        (r"Press <\C[2]Confirm\C[0]> now.", r"Tekan <\C[2]Konfirmasi\C[0]> sekarang."),
+    )
+    for src, dst in allowed_cases:
+        res = validate_translation(src, dst, bucket="DIALOGUE")
+        assert res.valid is True, (src, dst, res)
+
+    # Choice conditions containing `<` remain valid ESCAPE_CHOICE_COND tokens.
+    res_choice_lt = validate_translation(
+        "if(v[1] < 5)Attack", "if(v[1] < 5)Serang", bucket="CHOICE"
+    )
+    assert res_choice_lt.valid is True, res_choice_lt
+
+    # Combined internal and invented angle tags report both layer-1 codes cleanly.
+    res_both = validate_translation("Hello hero.", "Halo <T0> <hero>pahlawan</hero>.")
+    assert {iss.code for iss in res_both.issues} == {"internal_tag_leak", "unexpected_angle_tag"}
+
+    # validate_batch quarantines units with leaked tags.
+    profile = inspect_project(FIXTURE_ROOT)
+    parsed = extract_project(profile)
+    eligible = [u for u in parsed.units if not u.protected_logic and not u.unsupported]
+    candidates = {u.unit_id: u.source_text for u in eligible}
+    target_unit = eligible[0]
+    candidates[target_unit.unit_id] = f"{target_unit.source_text} <T0:Leaked>"
+    batch_report = validate_batch(parsed, candidates)
+    assert batch_report.total_quarantined == 1
+    assert batch_report.quarantined_units[0].unit_id == target_unit.unit_id
+    assert any(iss.code == "internal_tag_leak" for iss in batch_report.quarantined_units[0].issues)
+
+
+def test_common_english_skill_state_map_terms_not_locked_while_classes_protected() -> None:
+    """Common EN words in Skills/States/MapInfos must not auto-lock, unlike Classes/proper nouns."""
+    from lokarpg.core.models import DatabaseTerms
+    from lokarpg.core.shield import is_common_english_term
+
+    common_words = (
+        "wait",
+        "outside",
+        "inside",
+        "confusion",
+        "escape",
+        "guard",
+        "sleep",
+        "hard",
+        "easy",
+        "normal",
+        "exit",
+    )
+    for word in common_words:
+        assert is_common_english_term(word) is True, word
+
+    db = DatabaseTerms(
+        terms_by_table={
+            "Actors": ("Aldric",),
+            "Classes": ("Paladin",),
+            "Skills": ("Wait", "Escape", "Guard", "Silver Slash"),
+            "States": ("Confusion", "Sleep"),
+            "MapInfos": ("Outside", "Inside", "Exit", "Hard", "Easy", "Normal", "Crystal Cave"),
+        },
+        protected_terms=frozenset({"Aldric", "Paladin", "Silver Slash", "Crystal Cave"}),
+    )
+    shielded = set(collect_shield_terms(db))
+    assert {"Paladin", "Silver Slash", "Crystal Cave"} <= shielded
+    for w in common_words:
+        assert w.capitalize() not in shielded
+
+    payload = shield_text(
+        "Wait outside or escape inside before Paladin casts Silver Slash!",
+        mode="free_plain",
+        protected_terms=collect_shield_terms(db),
+    )
+    assert "Wait" in payload.masked_text
+    assert "outside" in payload.masked_text
+    assert "escape" in payload.masked_text
+    assert "inside" in payload.masked_text
+    assert "Paladin" not in payload.masked_text
+    assert "Silver Slash" not in payload.masked_text

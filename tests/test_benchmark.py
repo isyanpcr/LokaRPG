@@ -6,6 +6,9 @@ import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType
+from typing import Any
+
+import pytest
 
 from lokarpg.core.models import TextUnit
 from lokarpg.core.qa import check_unit_qa
@@ -401,3 +404,129 @@ def test_blind_judge_pack_anonymizes_and_excludes_tool_leaks(tmp_path: Path) -> 
     assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
     assert (cli_dir / "blind_judge_pack.md").is_file()
     assert (cli_dir / "blind_judge_key.json").is_file()
+
+
+def _load_real_bench_module() -> ModuleType:
+    real_runner = REPO_ROOT / "benchmarks" / "run_real_tools_benchmark.py"
+    spec = importlib.util.spec_from_file_location("rpgmv_real_bench_v030", real_runner)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_v030_benchmark_raw_ai_mode_and_stored_competitors_offline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """--modes with raw_ai runs unshielded 1-2 batch Gemini baseline & keeps stored OSS rows."""
+    from lokarpg.translators.ai_client import AIProviderConfig
+
+    monkeypatch.setattr(AIProviderConfig, "resolved_rpm_limit", lambda self: None)
+    mod = _load_real_bench_module()
+    out_dir = tmp_path / "v030_out"
+    payload = mod.run_v030_benchmark(
+        modes=("hybrid", "ai", "raw_ai"),
+        offline=True,
+        output_dir=out_dir,
+    )
+    tools = {t["key"]: t for t in payload["tools"]}
+    assert "lokarpg_v030_hybrid" in tools
+    assert "lokarpg_v030_ai" in tools
+    assert "raw_ai" in tools
+
+    # Stored baselines from benchmarks/results.json must all appear alongside raw_google.
+    for stored_key in ("raw_google", "huchukato", "lordofturk", "davide97l"):
+        assert stored_key in tools, f"Missing stored baseline {stored_key!r}"
+        assert tools[stored_key].get("stored_baseline") is True
+
+    raw_ai = tools["raw_ai"]
+    assert raw_ai["status"] == "ok"
+    assert 1 <= raw_ai["ai_requests"] <= 2
+    assert raw_ai["metrics"]["coverage_pct"] == 100.0
+    assert raw_ai["metrics"]["logic_safety_pct"] is None
+
+    for mode_key in ("lokarpg_v030_hybrid", "lokarpg_v030_ai", "raw_ai"):
+        rs = tools[mode_key]["run_stats"]
+        for stat_key in ("rate_limit_429_count", "retry_count", "batch_retries"):
+            assert stat_key in rs and isinstance(rs[stat_key], int)
+
+    report_txt = (out_dir / "REPORT.md").read_text(encoding="utf-8")
+    for expected_name in (
+        "huchukato/RPGM-Translator-Tool",
+        "Lord0fTurk/RPGMLocalizer",
+        "davide97l/rpgmaker-mv-translator",
+        "Raw Google Translate",
+        "Raw Gemini",
+    ):
+        assert expected_name in report_txt
+
+    judge_md = (out_dir / "blind_judge_30.md").read_text(encoding="utf-8")
+    judge_key = json.loads((out_dir / "blind_judge_key.json").read_text(encoding="utf-8"))
+    assert "raw_ai" in judge_key["tool_names"]
+    assert "lokarpg" not in judge_md.lower()
+    assert "raw_ai" not in judge_md.lower()
+
+
+def test_v030_benchmark_shares_pacer_and_records_rate_limit_stats(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Benchmark AI mode must share one TokenBucketPacer across Stage 1/2 and log 429 retries."""
+    import asyncio
+
+    import httpx
+    from pydantic import SecretStr
+
+    from lokarpg.translators.ai_client import AIClient, AIProviderConfig
+    from lokarpg.translators.base import TokenBucketPacer
+
+    mod = _load_real_bench_module()
+    base_transport = mod._create_offline_benchmark_transport()
+    calls = {"count": 0}
+
+    async def rate_limit_once(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "clients5.google.com" not in url and "translate.googleapis.com" not in url:
+            calls["count"] += 1
+            if calls["count"] == 2:
+                return httpx.Response(429, headers={"Retry-After": "0"}, json={"error": "429"})
+        return await base_transport.handle_async_request(request)
+
+    seen_pacers: list[TokenBucketPacer] = []
+    orig_client_init = AIClient.__init__
+
+    def spy_client_init(self: AIClient, config: AIProviderConfig, *a: Any, **kw: Any) -> None:
+        orig_client_init(self, config, *a, **kw)
+        seen_pacers.append(self.pacer)
+
+    monkeypatch.setattr(AIClient, "__init__", spy_client_init)
+    monkeypatch.setattr(
+        mod,
+        "_create_offline_benchmark_transport",
+        lambda: httpx.MockTransport(rate_limit_once),
+    )
+
+    import shutil
+
+    work_game = tmp_path / "bench_game"
+    shutil.copytree(mod.DEFAULT_MV_BENCH_GAME, work_game)
+    _, run_stats = asyncio.run(
+        mod._run_lokarpg_v030_mode(
+            work_game,
+            mode="ai",
+            cache_db_path=tmp_path / "cache.db",
+            profile_path=tmp_path / "style.yaml",
+            provider="gemini",
+            model_id="gemini-3.5-flash-lite",
+            api_key=SecretStr("AIzaFakeBenchPacer12345"),
+            register=None,
+            offline=True,
+        )
+    )
+    assert len(seen_pacers) == 2
+    assert seen_pacers[0] is seen_pacers[1]
+    assert run_stats["rate_limit_429_count"] == 1
+    assert run_stats["retry_count"] == 1
+    assert run_stats["batch_retries"] == 0

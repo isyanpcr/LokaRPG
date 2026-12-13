@@ -1360,3 +1360,410 @@ async def test_sse_generator_and_daemon_worker_close_cleanly_on_shutdown(
         assert sse_resp.status_code == 200
         assert "event: snapshot" in sse_resp.text
         assert len(managed.subscribers) == 0
+
+
+@pytest.mark.anyio
+async def test_web_estimate_hybrid_and_hybrid_job_routing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from lokarpg.core.cache import TranslationCache
+    from lokarpg.translators.ai_client import DEFAULT_RATE_LIMITS_BY_PROVIDER
+    from lokarpg.web.job_manager import _chunk_translation_items
+
+    monkeypatch.setitem(DEFAULT_RATE_LIMITS_BY_PROVIDER, "gemini", (60000, None))
+    game_root = _copy_fixture_game(tmp_path / "hybrid_web_game")
+    store = CredentialStore(keyring_backend=_FakeKeyring(), environ={})
+    store.set_key("gemini", "AIzaHybridWebSecret12345", persist="session")
+
+    seen = {"free_calls": 0, "ai_calls": 0, "profiler_calls": 0}
+
+    def hybrid_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "clients5.google.com" in url or "translate.googleapis.com" in url:
+            seen["free_calls"] += 1
+            queries = parse_qs(request.content.decode("utf-8"))["q"]
+            return httpx.Response(200, json=[f"Gratis: {q}" for q in queries])
+        body = json.loads(request.content.decode("utf-8"))
+        sys_text = body.get("systemInstruction", {}).get("parts", [{}])[0].get("text", "")
+        if "localization director" in sys_text:
+            seen["profiler_calls"] += 1
+            payload = {
+                "genre_and_tone": "Fantasi",
+                "pronoun_entries": [],
+                "glossary_entries": [],
+            }
+            return httpx.Response(
+                200,
+                json={"candidates": [{"content": {"parts": [{"text": json.dumps(payload)}]}}]},
+            )
+        seen["ai_calls"] += 1
+        user_text = body["contents"][0]["parts"][0]["text"]
+        rows = [json.loads(line) for line in user_text.splitlines() if line.strip().startswith("{")]
+        trans = [{"id": r["id"], "text": f"AI: {r['text']}"} for r in rows]
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {"content": {"parts": [{"text": json.dumps({"translations": trans})}]}}
+                ]
+            },
+        )
+
+    jm = JobManager(
+        credential_store=store,
+        transport=httpx.MockTransport(hybrid_handler),
+        keepalive_interval=0.05,
+    )
+    app = create_app(
+        port=18470,
+        session_token="hybrid-tok",
+        credential_store=store,
+        job_manager=jm,
+    )
+    headers = _auth_headers("hybrid-tok")
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:18470",
+        ) as client,
+    ):
+        scan_id = (
+            await client.post(
+                "/api/scan",
+                headers=headers,
+                json={"project_path": str(game_root), "provider": "gemini"},
+            )
+        ).json()["scan_id"]
+
+        est_ai = (
+            await client.post(
+                "/api/estimate",
+                headers=headers,
+                json={"scan_id": scan_id, "mode": "ai", "provider": "gemini"},
+            )
+        ).json()
+        est_hybrid = (
+            await client.post(
+                "/api/estimate",
+                headers=headers,
+                json={"scan_id": scan_id, "mode": "hybrid", "provider": "gemini"},
+            )
+        ).json()
+        assert est_hybrid["mode"] == "hybrid"
+        assert est_hybrid["ai_units"] > 0
+        assert est_hybrid["free_units"] > 0
+        assert est_hybrid["ai_units"] < est_ai["ai_units"]
+
+        ws = jm._get_workspace(scan_id)
+        assert len(_chunk_translation_items(list(ws.items), max_chunk_items=60)) == 1
+
+        start_resp = await client.post(
+            "/api/jobs",
+            headers=headers,
+            json={"scan_id": scan_id, "mode": "hybrid", "provider": "gemini", "register": "santai"},
+        )
+        assert start_resp.status_code == 200
+        job_id = start_resp.json()["job_id"]
+        job = jm._get_job(job_id)
+        assert job.task is not None
+        await asyncio.wait_for(job.task, timeout=10.0)
+
+        snap = (await client.get(f"/api/jobs/{job_id}", headers=headers)).json()
+        assert snap["status"] == "completed"
+        assert snap["mode"] == "hybrid"
+        assert snap["ai_units"] == est_hybrid["ai_units"]
+        assert snap["free_units"] == est_hybrid["free_units"]
+        assert snap["artifacts_ready"] is True
+        assert seen["free_calls"] >= 1
+        assert seen["ai_calls"] >= 1
+        assert seen["profiler_calls"] == 1
+
+        with TranslationCache(ws.db_path) as cache:
+            job_rec = cache.get_job(job_id)
+            assert job_rec is not None
+            assert job_rec.mode == "hybrid"
+            cfg = json.loads(job_rec.config_json)
+            assert cfg["mode"] == "hybrid"
+            assert cfg["free_register"] == "santai"
+            prog = cache.list_job_progress(job_id)
+            entries = cache.get_translations_batch([r.cache_key for r in prog])
+            modes_seen = {e.mode for e in entries.values()}
+            assert "free_html" in modes_seen
+            assert "ai_cerdas" in modes_seen
+
+
+@pytest.mark.anyio
+async def test_web_job_pauses_on_402_401_rpd_syncs_partial_progress_and_cross_mode_resumes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from lokarpg.core.cache import TranslationCache
+    from lokarpg.translators.ai_client import DEFAULT_RATE_LIMITS_BY_PROVIDER
+
+    monkeypatch.setitem(DEFAULT_RATE_LIMITS_BY_PROVIDER, "gemini", (60000, None))
+    game_root = _copy_fixture_game(tmp_path / "pause_resume_game")
+    store = CredentialStore(keyring_backend=_FakeKeyring(), environ={})
+    store.set_key("gemini", "AIzaPauseResumeKey12345", persist="session")
+
+    state = {"ai_mode": "402"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "clients5.google.com" in url or "translate.googleapis.com" in url:
+            queries = parse_qs(request.content.decode("utf-8"))["q"]
+            return httpx.Response(200, json=[f"Gratis: {q}" for q in queries])
+        body = json.loads(request.content.decode("utf-8"))
+        sys_text = body.get("systemInstruction", {}).get("parts", [{}])[0].get("text", "")
+        if "localization director" in sys_text:
+            if state["ai_mode"] == "401_profiler":
+                return httpx.Response(401, json={"error": {"message": "Invalid API key"}})
+            payload = {
+                "genre_and_tone": "Fantasi",
+                "pronoun_entries": [],
+                "glossary_entries": [],
+            }
+            return httpx.Response(
+                200,
+                json={"candidates": [{"content": {"parts": [{"text": json.dumps(payload)}]}}]},
+            )
+        if state["ai_mode"] == "402":
+            return httpx.Response(402, json={"error": {"message": "Payment required"}})
+        if state["ai_mode"] == "rpd":
+            return httpx.Response(
+                429,
+                json={
+                    "error": {
+                        "message": "Quota exceeded for quota metric 'Requests per day'",
+                        "details": [
+                            {
+                                "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                                "violations": [{"quotaId": "GenerateRequestsPerDayPerProject"}],
+                            }
+                        ],
+                    }
+                },
+            )
+        user_text = body["contents"][0]["parts"][0]["text"]
+        rows = [json.loads(line) for line in user_text.splitlines() if line.strip().startswith("{")]
+        trans = [{"id": r["id"], "text": f"AI: {r['text']}"} for r in rows]
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {"content": {"parts": [{"text": json.dumps({"translations": trans})}]}}
+                ]
+            },
+        )
+
+    jm = JobManager(
+        credential_store=store,
+        transport=httpx.MockTransport(handler),
+        keepalive_interval=0.05,
+    )
+    app = create_app(
+        port=18470,
+        session_token="pr-tok",
+        credential_store=store,
+        job_manager=jm,
+    )
+    headers = _auth_headers("pr-tok")
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:18470",
+        ) as client,
+    ):
+        scan_id = (
+            await client.post(
+                "/api/scan",
+                headers=headers,
+                json={"project_path": str(game_root), "provider": "gemini"},
+            )
+        ).json()["scan_id"]
+
+        # Hybrid job hits 402 on AI subbatch after Free subbatch succeeds -> PAUSED + partial sync.
+        job_id = (
+            await client.post(
+                "/api/jobs",
+                headers=headers,
+                json={
+                    "scan_id": scan_id,
+                    "mode": "hybrid",
+                    "provider": "gemini",
+                    "register": "santai",
+                },
+            )
+        ).json()["job_id"]
+
+        snap: dict[str, Any] = {}
+        for _ in range(100):
+            snap = (await client.get(f"/api/jobs/{job_id}", headers=headers)).json()
+            if snap["status"] == "paused":
+                break
+            await asyncio.sleep(0.02)
+        assert snap["status"] == "paused"
+        assert snap["pause_reason"] == "payment_required"
+        assert snap["completed_units"] > 0
+        assert snap["translated_units"] > 0
+        assert snap["error"]
+
+        # Switching to unconfigured AI provider raises 400 and preserves paused state/error.
+        bad_resume = await client.post(
+            f"/api/jobs/{job_id}/resume",
+            headers=headers,
+            json={"mode": "ai", "provider": "deepseek"},
+        )
+        assert bad_resume.status_code == 400
+        still_paused = (await client.get(f"/api/jobs/{job_id}", headers=headers)).json()
+        assert still_paused["status"] == "paused"
+        assert still_paused["pause_reason"] == "payment_required"
+
+        ws = jm._get_workspace(scan_id)
+        with TranslationCache(ws.db_path) as cache:
+            pre_keys = {
+                r.unit_id: r.cache_key
+                for r in cache.list_job_progress(job_id)
+                if r.status == "translated"
+            }
+            assert pre_keys
+
+        # Cross-Mode Resume to Free finishes remaining units without altering pre_keys.
+        resume_free = await client.post(
+            f"/api/jobs/{job_id}/resume",
+            headers=headers,
+            json={"mode": "free", "register": "santai"},
+        )
+        assert resume_free.status_code == 200
+        job = jm._get_job(job_id)
+        assert job.task is not None
+        await asyncio.wait_for(job.task, timeout=10.0)
+        done_snap = (await client.get(f"/api/jobs/{job_id}", headers=headers)).json()
+        assert done_snap["status"] == "completed"
+        assert done_snap["mode"] == "free"
+        assert done_snap["artifacts_ready"] is True
+
+        with TranslationCache(ws.db_path) as cache:
+            post_map = cache.get_unit_progress_map(job_id)
+            for uid, k in pre_keys.items():
+                assert post_map[uid].cache_key == k
+
+        # 401 during Stage 1 Profiler pauses cleanly and resumes with empty body.
+        ws.style_profile_path.unlink(missing_ok=True)
+        state["ai_mode"] = "401_profiler"
+        job401_id = (
+            await client.post(
+                "/api/jobs",
+                headers=headers,
+                json={"scan_id": scan_id, "mode": "ai", "provider": "gemini"},
+            )
+        ).json()["job_id"]
+        for _ in range(100):
+            snap401 = (await client.get(f"/api/jobs/{job401_id}", headers=headers)).json()
+            if snap401["status"] == "paused":
+                break
+            await asyncio.sleep(0.02)
+        assert snap401["status"] == "paused"
+        assert snap401["pause_reason"] == "auth_error"
+
+        store.set_key("gemini", "AIzaFixedKey67890", persist="session")
+        state["ai_mode"] = "ok"
+        res401 = await client.post(f"/api/jobs/{job401_id}/resume", headers=headers)
+        assert res401.status_code == 200
+        job401 = jm._get_job(job401_id)
+        assert job401.task is not None
+        await asyncio.wait_for(job401.task, timeout=10.0)
+        assert (await client.get(f"/api/jobs/{job401_id}", headers=headers)).json()[
+            "status"
+        ] == "completed"
+
+        # 3. RPD exhaustion sets pause_reason='quota_rpd' (use uncached model preset).
+        state["ai_mode"] = "rpd"
+        job_rpd_id = (
+            await client.post(
+                "/api/jobs",
+                headers=headers,
+                json={
+                    "scan_id": scan_id,
+                    "mode": "ai",
+                    "provider": "gemini",
+                    "model": "gemini-3.6-flash",
+                },
+            )
+        ).json()["job_id"]
+        for _ in range(100):
+            snap_rpd = (await client.get(f"/api/jobs/{job_rpd_id}", headers=headers)).json()
+            if snap_rpd["status"] == "paused":
+                break
+            await asyncio.sleep(0.02)
+        assert snap_rpd["status"] == "paused"
+        assert snap_rpd["pause_reason"] == "quota_rpd"
+        await client.post(f"/api/jobs/{job_rpd_id}/cancel", headers=headers)
+        job_rpd = jm._get_job(job_rpd_id)
+        assert job_rpd.task is not None
+        await asyncio.wait_for(job_rpd.task, timeout=5.0)
+
+
+@pytest.mark.anyio
+async def test_web_cancel_and_pause_responsiveness_mid_flight(tmp_path: Path) -> None:
+    import time
+
+    game_root = _copy_fixture_game(tmp_path / "cancel_fast_game")
+    started = asyncio.Event()
+    never_released = asyncio.Event()
+
+    class _HangingTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            started.set()
+            await never_released.wait()
+            return httpx.Response(200, json=[])
+
+    jm = JobManager(transport=_HangingTransport(), keepalive_interval=0.05)
+    app = create_app(port=18470, session_token="fast-cancel-tok", job_manager=jm)
+    headers = _auth_headers("fast-cancel-tok")
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:18470",
+        ) as client,
+    ):
+        scan_id = (
+            await client.post(
+                "/api/scan",
+                headers=headers,
+                json={"project_path": str(game_root)},
+            )
+        ).json()["scan_id"]
+        job_id = (
+            await client.post(
+                "/api/jobs",
+                headers=headers,
+                json={"scan_id": scan_id, "mode": "free"},
+            )
+        ).json()["job_id"]
+
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+
+        pause_resp = await client.post(f"/api/jobs/{job_id}/pause", headers=headers)
+        assert pause_resp.status_code == 200
+        pause_json = pause_resp.json()
+        assert pause_json["status"] == "running"
+        assert "jeda" in pause_json["phase_detail"].lower()
+
+        t0 = time.perf_counter()
+        cancel_resp = await client.post(f"/api/jobs/{job_id}/cancel", headers=headers)
+        assert cancel_resp.status_code == 200
+        assert "membatalkan" in cancel_resp.json()["phase_detail"].lower()
+
+        job = jm._get_job(job_id)
+        assert job.task is not None
+        await asyncio.wait_for(job.task, timeout=0.5)
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.5
+        assert jm.get_snapshot(job_id).status == "cancelled"

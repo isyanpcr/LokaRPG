@@ -37,15 +37,63 @@ _CATEGORY_QUOTAS: tuple[tuple[str, int], ...] = (
     ("rpg_short_ui", 3),
 )
 
-_SYSTEM_LABELS: tuple[str, ...] = ("System A", "System B", "System C", "System D", "System E")
+_SYSTEM_LABELS: tuple[str, ...] = (
+    "System A",
+    "System B",
+    "System C",
+    "System D",
+    "System E",
+    "System F",
+    "System G",
+    "System H",
+)
 
 _TOOL_DISPLAY_NAMES: dict[str, str] = {
     "lokarpg": "LokaRPG v0.2.1 (Mode Gratis)",
+    "lokarpg_v030_free": "LokaRPG v0.3.0 (Mode Gratis)",
+    "lokarpg_v030_hybrid": "LokaRPG v0.3.0 (Mode Hybrid)",
+    "lokarpg_v030_ai": "LokaRPG v0.3.0 (Mode AI Penuh)",
+    "raw_ai": "Raw Gemini (tanpa LokaRPG)",
     "raw_google": "Raw Google Translate (clients5)",
     "davide97l": "davide97l/rpgmaker-mv-translator",
     "huchukato": "huchukato/RPGM-Translator-Tool",
     "lordofturk": "Lord0fTurk/RPGMLocalizer",
 }
+
+_JUDGE_HEADER_RE = re.compile(r"^### \[\d+/\d+\] `([^`]+)`[^\n]*\n", re.MULTILINE)
+_JUDGE_CANDIDATE_RE = re.compile(
+    r"\*\*((?:System\s+)?[A-E])\*\*:\s*\n(`{3,4})text\n(.*?)\n\2",
+    re.DOTALL,
+)
+
+
+def load_raw_google_baseline_from_pack(
+    pack_path: Path | None = None,
+    key_path: Path | None = None,
+) -> tuple[dict[str, str], list[str]]:
+    """Extract existing 30-item Raw Google Translate baseline from checked-in judge pack."""
+    resolved_pack = pack_path or (BENCHMARK_DIR / "blind_judge_pack.md")
+    resolved_key = key_path or (BENCHMARK_DIR / "blind_judge_key.json")
+    if not resolved_pack.is_file() or not resolved_key.is_file():
+        return {}, []
+
+    key_data = json.loads(resolved_key.read_text(encoding="utf-8"))
+    pack_md = resolved_pack.read_text(encoding="utf-8")
+    blocks = _JUDGE_HEADER_RE.split(pack_md)
+    parsed_blocks: dict[str, dict[str, str]] = {}
+    for uid, body in zip(blocks[1::2], blocks[2::2], strict=False):
+        parsed_blocks[uid] = {lbl: txt for lbl, _, txt in _JUDGE_CANDIDATE_RE.findall(body)}
+
+    raw_outs: dict[str, str] = {}
+    ordered_ids: list[str] = []
+    for item in key_data.get("items", []):
+        uid = str(item.get("id", ""))
+        mapping = item.get("mapping", {})
+        raw_lbl = next((lbl for lbl, tk in mapping.items() if tk == "raw_google"), None)
+        if raw_lbl and uid in parsed_blocks and raw_lbl in parsed_blocks[uid]:
+            raw_outs[uid] = parsed_blocks[uid][raw_lbl]
+            ordered_ids.append(uid)
+    return raw_outs, ordered_ids
 
 
 def _is_translated(
@@ -64,8 +112,15 @@ def select_diverse_judge_items(
     tool_outputs: Mapping[str, Mapping[str, str]],
     *,
     count: int = 30,
+    pinned_ids: Sequence[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Select balanced benchmark lines covering all categories & translated external lines."""
+    if pinned_ids:
+        pinned_set = set(pinned_ids)
+        pinned_rows = [row for row in dataset if str(row["id"]) in pinned_set]
+        if len(pinned_rows) >= count:
+            return pinned_rows[:count]
+
     by_category: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for row in dataset:
         by_category[str(row["category"])].append(row)
@@ -123,15 +178,24 @@ def build_blind_judge_pack(
     tool_outputs: Mapping[str, Mapping[str, str]],
     seed: int = 42,
     count: int = 30,
+    pinned_ids: Sequence[str] | None = None,
+    system_labels: Sequence[str] = _SYSTEM_LABELS,
 ) -> tuple[str, dict[str, Any]]:
     """Build anonymized Markdown prompt/items pack and its reverse decoding key."""
-    chosen = select_diverse_judge_items(dataset, tool_outputs, count=count)
+    chosen = select_diverse_judge_items(
+        dataset,
+        tool_outputs,
+        count=count,
+        pinned_ids=pinned_ids,
+    )
     extra_keys = [
         k
         for k in sorted(tool_outputs.keys())
         if k not in ("lokarpg", "raw_google", "unsafe_baseline")
     ]
     tool_order = ["raw_google", *extra_keys, "lokarpg"]
+    active_count = sum(1 for k in tool_order if tool_outputs.get(k))
+    label_hint = ", ".join(f"`{lbl}`" for lbl in system_labels[: max(2, active_count)])
 
     key_items: list[dict[str, Any]] = []
     md_lines: list[str] = [
@@ -143,8 +207,8 @@ def build_blind_judge_pack(
         "## Instructions for the Judge",
         "",
         f"Evaluate all **{len(chosen)}** items below strictly and independently.",
-        "System labels (`System A`, `System B`, `System C`) are **shuffled per item** — do NOT",
-        "assume `System A` is the same tool across different items.",
+        f"System labels ({label_hint}) are **shuffled per item** — do NOT",
+        f"assume `{system_labels[0]}` is the same tool across different items.",
         "",
         "Score each listed system per item from **1 to 10** (integers) on three criteria:",
         "1. **Naturalness (`1-10`)**: Sounds like real spoken Indonesian / natural RPG prose",
@@ -171,9 +235,9 @@ def build_blind_judge_pack(
         "    {",
         '      "id": "bm_001",',
         '      "scores": {',
-        '        "System A": {"naturalness": 9, "accuracy": 9, "tone_register": 9}',
+        f'        "{system_labels[0]}": {{"naturalness": 9, "accuracy": 9, "tone_register": 9}}',
         "      },",
-        '      "winner": "System A",',
+        f'      "winner": "{system_labels[0]}",',
         '      "note": "Brief 1-sentence reason"',
         "    }",
         "  ]",
@@ -201,7 +265,11 @@ def build_blind_judge_pack(
             val = str(tmap.get(uid, "")).strip()
             if not val:
                 continue
-            if tkey not in ("lokarpg", "raw_google") and val == src.strip():
+            if (
+                tkey not in ("raw_google", "raw_ai")
+                and not tkey.startswith("lokarpg")
+                and val == src.strip()
+            ):
                 continue
             candidates.append((tkey, val))
 
@@ -225,7 +293,7 @@ def build_blind_judge_pack(
             ]
         )
         for slot_idx, (tkey, out_text) in enumerate(candidates):
-            label = _SYSTEM_LABELS[slot_idx]
+            label = system_labels[slot_idx]
             mapping[label] = tkey
             md_lines.extend(
                 [
@@ -265,16 +333,21 @@ def export_blind_judge_pack(
     output_dir: Path = BENCHMARK_DIR,
     seed: int = 42,
     count: int = 30,
+    pinned_ids: Sequence[str] | None = None,
+    pack_filename: str = "blind_judge_pack.md",
+    system_labels: Sequence[str] = _SYSTEM_LABELS,
 ) -> tuple[str, dict[str, Any]]:
-    """Write blind_judge_pack.md and blind_judge_key.json into output_dir."""
+    """Write blind judge Markdown pack and blind_judge_key.json into output_dir."""
     pack_md, key_payload = build_blind_judge_pack(
         dataset=dataset,
         tool_outputs=tool_outputs,
         seed=seed,
         count=count,
+        pinned_ids=pinned_ids,
+        system_labels=system_labels,
     )
     output_dir.mkdir(parents=True, exist_ok=True)
-    (output_dir / "blind_judge_pack.md").write_text(pack_md, encoding="utf-8")
+    (output_dir / pack_filename).write_text(pack_md, encoding="utf-8")
     (output_dir / "blind_judge_key.json").write_text(
         json.dumps(key_payload, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
@@ -282,7 +355,7 @@ def export_blind_judge_pack(
     return pack_md, key_payload
 
 
-_SYSTEM_LABEL_RE = re.compile(r"System\s+[A-Z]")
+_SYSTEM_LABEL_RE = re.compile(r"(?:System\s+[A-Z]|\b[A-Z]\b)")
 
 
 def _parse_winner_labels(winner_val: Any, present_labels: Sequence[str]) -> tuple[set[str], bool]:
@@ -375,11 +448,22 @@ def format_decoded_judge_markdown(
 ) -> str:
     """Format decoded Blind LLM-as-a-Judge results into Markdown."""
     tool_names = key_payload.get("tool_names") or _TOOL_DISPLAY_NAMES
-    preferred = ("lokarpg", "raw_google", "lordofturk", "davide97l", "huchukato")
+    preferred = (
+        "lokarpg_v030_ai",
+        "lokarpg_v030_hybrid",
+        "lokarpg_v030_free",
+        "lokarpg",
+        "raw_ai",
+        "raw_google",
+        "lordofturk",
+        "davide97l",
+        "huchukato",
+    )
     ordered_keys = [k for k in preferred if k in summary] + [
         k for k in sorted(summary) if k not in preferred
     ]
     total_items = int(key_payload.get("total_items", 30))
+    seed_val = int(key_payload.get("seed", 42))
     lines = [
         (
             "## Blind LLM-as-a-Judge Naturalness Evaluation "
@@ -387,9 +471,8 @@ def format_decoded_judge_markdown(
         ),
         "",
         (
-            "All candidate outputs (`System A`/`B`/`C`) were anonymized and randomly shuffled "
-            "per item (`seed=42`) in [`blind_judge_pack.md`](blind_judge_pack.md), scored "
-            "independently by Gemini Web in [`blind_judge_scores.json`](blind_judge_scores.json), "
+            "All candidate outputs (`System A`/`B`/`C`/`D`) were anonymized and randomly shuffled "
+            f"per item (`seed={seed_val}`), scored independently, "
             f"and decoded via [`{key_filename}`]({key_filename}) using "
             "`decode_judge_scores()`."
         ),

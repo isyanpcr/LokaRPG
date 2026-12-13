@@ -659,19 +659,8 @@ class TranslationCache:
             ).fetchone()
             return _row_to_cache_entry(row) if row is not None else None
 
-    def create_job(
-        self,
-        job_id: str,
-        project_root: str | Path,
-        mode: str,
-        provider: str,
-        model_id: str,
-        config: Mapping[str, Any] | str = "",
-        *,
-        status: str = "running",
-        total_units: int = 0,
-    ) -> JobRecord:
-        """Persist a new translation job after verifying config contains no secrets."""
+    @staticmethod
+    def _serialize_job_config(config: Mapping[str, Any] | str) -> str:
         if isinstance(config, str):
             stripped = config.strip()
             if not stripped:
@@ -685,13 +674,28 @@ class TranslationCache:
             parsed_config = dict(config)
 
         assert_no_secrets(parsed_config, field_path="config")
-        config_json = json.dumps(
+        return json.dumps(
             parsed_config,
             ensure_ascii=False,
             sort_keys=True,
             separators=(",", ":"),
             allow_nan=False,
         )
+
+    def create_job(
+        self,
+        job_id: str,
+        project_root: str | Path,
+        mode: str,
+        provider: str,
+        model_id: str,
+        config: Mapping[str, Any] | str = "",
+        *,
+        status: str = "running",
+        total_units: int = 0,
+    ) -> JobRecord:
+        """Persist a new translation job after verifying config contains no secrets."""
+        config_json = self._serialize_job_config(config)
 
         now = _utc_now_iso()
         record = JobRecord(
@@ -852,6 +856,30 @@ class TranslationCache:
     def update_job_status(self, job_id: str, status: str) -> None:
         """Transition a translation job to a new lifecycle status."""
         self._run_write_tx(lambda conn: self._update_job_status_in_tx(conn, job_id, status))
+
+    def update_job_config(
+        self,
+        job_id: str,
+        *,
+        mode: str,
+        provider: str,
+        model_id: str,
+        config: Mapping[str, Any],
+    ) -> None:
+        """Update job mode, provider, model_id, and sanitized canonical config_json."""
+        config_json = self._serialize_job_config(config)
+
+        def _update(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                """
+                UPDATE jobs
+                SET mode = ?, provider = ?, model_id = ?, config_json = ?, updated_at = ?
+                WHERE job_id = ?;
+                """,
+                (mode, provider, model_id, config_json, _utc_now_iso(), job_id),
+            )
+
+        self._run_write_tx(_update)
 
     def get_job(self, job_id: str) -> JobRecord | None:
         """Return persisted JobRecord if present."""
