@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: "Questions & Usage Help"
+    url: "https://github.com/isyanpcr/LokaRPG/discussions"
+    about: "Ask questions, share localization tips, or get help in English or Bahasa Indonesia"
+  - name: "Contributing Guidelines"
+    url: "https://github.com/isyanpcr/LokaRPG/blob/main/CONTRIBUTING.md"
+    about: "Read development setup, CI checks, and repository rules before submitting a PR"

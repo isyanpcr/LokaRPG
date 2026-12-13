@@ -1,0 +1,83 @@
+name: "Bug Report"
+description: "Report a bug or unexpected behavior in LokaRPG (CLI or Web UI)"
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Issues may be written in **English** or **Bahasa Indonesia**.
+        Please **do not** attach copyrighted game files or API keys/tokens—use 100% SFW synthetic examples instead.
+
+  - type: dropdown
+    id: mode
+    attributes:
+      label: "Mode / Component"
+      description: "Which mode or component were you using when the bug occurred?"
+      options:
+        - "Free Mode (Built-in MT)"
+        - "AI Mode (Gemini / DeepSeek / Groq / OpenRouter / OpenAI / Mistral)"
+        - "Local AI (Ollama)"
+        - "CLI / Parser / QA / Web UI (non-translation)"
+    validations:
+      required: true
+
+  - type: input
+    id: lokarpg-version
+    attributes:
+      label: "LokaRPG Version"
+      description: "Output of `lokarpg --version`"
+      placeholder: "e.g., 0.2.3"
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: "OS & Python Environment"
+      description: "Your operating system and Python version"
+      placeholder: "e.g., Windows 11, Python 3.13"
+    validations:
+      required: true
+
+  - type: input
+    id: mv-plugins
+    attributes:
+      label: "Active RPG Maker MV Plugins (Optional)"
+      description: "Relevant plugins from js/plugins.js, if any"
+      placeholder: "e.g., MOG_SceneMenu, YEP_MessageCore"
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: "What Happened? (Actual vs Expected Behavior)"
+      description: "Describe clearly what went wrong and what you expected to happen."
+      placeholder: "Actual: ...\nExpected: ..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro-steps
+    attributes:
+      label: "Steps to Reproduce & Synthetic Sample"
+      description: "Provide minimal steps to reproduce and a 100% SFW synthetic dialogue/JSON example (no commercial game text)."
+      placeholder: "1. Run ...\n2. Input text: \"\\C[2]Red Potion\\C[0]\"\n3. Observe ..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: "Terminal Logs or Traceback (Optional)"
+      description: "Paste relevant console output or traceback. Make sure to redact any personal paths, API keys, or auth tokens."
+      render: shell
+
+  - type: checkboxes
+    id: safety-checks
+    attributes:
+      label: "Safety & Compliance Checklist"
+      options:
+        - label: "I am not attaching or pasting copyrighted game files, assets, or commercial game text."
+          required: true
+        - label: "This report is 100% SFW and contains no API keys, secrets, or session tokens."
+          required: true
