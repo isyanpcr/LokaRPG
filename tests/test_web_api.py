@@ -305,7 +305,7 @@ def test_credential_store_precedence_headless_fallback_and_log_redaction(tmp_pat
         safe_extract_zip(dot_buf.getvalue(), tmp_path / "unused-dest")
 
 
-def test_favicon_route_returns_204() -> None:
+def test_favicon_route_serves_ico() -> None:
     from fastapi.testclient import TestClient
 
     from lokarpg.web.server import create_app
@@ -313,7 +313,11 @@ def test_favicon_route_returns_204() -> None:
     app = create_app(port=18470, session_token="tok-favicon-test")
     with TestClient(app, base_url="http://127.0.0.1:18470") as client:
         resp = client.get("/favicon.ico")
-        assert resp.status_code == 204
+        assert resp.status_code == 200
+        ctype = resp.headers.get("content-type", "")
+        assert ctype.startswith(("image/x-icon", "image/vnd.microsoft.icon"))
+        assert "max-age=86400" in resp.headers.get("cache-control", "")
+        assert resp.content[:4] == b"\x00\x00\x01\x00"
 
 
 @pytest.mark.anyio

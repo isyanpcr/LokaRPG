@@ -1,6 +1,12 @@
-<div align="center">
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/isyanpcr/LokaRPG/main/docs/assets/lokarpg_horizontal_dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/isyanpcr/LokaRPG/main/docs/assets/lokarpg_horizontal_light.png" />
+    <img alt="LokaRPG" src="https://raw.githubusercontent.com/isyanpcr/LokaRPG/main/docs/assets/lokarpg_horizontal_light.png" width="440" />
+  </picture>
+</p>
 
-# LokaRPG
+<div align="center">
 
 Penerjemah otomatis game RPG Maker ke Bahasa Indonesia yang natural, aman dari *crash*, dan anti-terpotong. Saat ini mendukung **RPG Maker MV &amp; MZ (`EN → ID`)**, menuju **seluruh keluarga RPG Maker (`EN / JP / ZH → ID`)** di `v1.0`.
 

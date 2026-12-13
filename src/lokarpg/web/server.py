@@ -67,10 +67,13 @@ FolderPickerFn = Callable[[], Awaitable[str | None] | str | None]
 _PROVIDER_ADAPTER: TypeAdapter[AIProviderKind] = TypeAdapter(AIProviderKind)
 _TK_PICKER_LOCK = threading.Lock()
 _STATIC_DIR = WEB_STATIC_DIR
+_FAVICON_PATH = _STATIC_DIR / "img" / "favicon.ico"
 _TEMPLATE_PATH = WEB_TEMPLATES_DIR / "index.html"
 _STATIC_MEDIA_TYPES: dict[str, str] = {
     ".css": "text/css; charset=utf-8",
+    ".ico": "image/x-icon",
     ".js": "application/javascript; charset=utf-8",
+    ".png": "image/png",
     ".svg": "image/svg+xml",
 }
 
@@ -245,6 +248,12 @@ def create_app(
 
     @app.get("/favicon.ico", include_in_schema=False)
     async def favicon() -> Response:
+        if _FAVICON_PATH.is_file():
+            return FileResponse(
+                path=_FAVICON_PATH,
+                media_type="image/x-icon",
+                headers={"Cache-Control": "public, max-age=86400"},
+            )
         return Response(status_code=204)
 
     @app.get("/", response_class=HTMLResponse)

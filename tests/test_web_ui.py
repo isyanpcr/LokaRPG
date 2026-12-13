@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import io
 import re
+import struct
 import tomllib
 import zipfile
 from pathlib import Path
@@ -73,6 +74,9 @@ async def test_web_ui_html_csp_static_assets_and_zero_external_cdns() -> None:
         assert "Lokalisasi RPG Maker MV &amp; MZ (EN &rarr; ID)" in html
         assert f'<span class="version-label">v{lokarpg.__version__}</span>' in html
         assert f'<script nonce="{nonce}">window.__LOCAL_TOKEN__ = "ui-tok-123";</script>' in html
+        assert '<link rel="icon"' in html
+        assert '<link rel="apple-touch-icon"' in html
+        assert 'src="/static/img/lokarpg_horizontal_light.png"' in html
         assert "/static/styles.css" in html
         assert "/static/app.js" in html
         assert 'data-artifact="mtool"' in html
@@ -101,6 +105,16 @@ async def test_web_ui_html_csp_static_assets_and_zero_external_cdns() -> None:
         assert "/api/estimate" in js.text
         assert "/api/profile" in js.text
         assert "/api/jobs" in js.text
+
+        for img_url in (
+            "/static/img/favicon-32x32.png",
+            "/static/img/apple-touch-icon.png",
+            "/static/img/lokarpg_horizontal_light.png",
+        ):
+            img_resp = await client.get(img_url)
+            assert img_resp.status_code == 200, img_url
+            assert img_resp.headers.get("content-type", "").startswith("image/png"), img_url
+            assert img_resp.content[:8] == b"\x89PNG\r\n\x1a\n", img_url
 
         # Path traversal (slash and backslash) under /static must never leak repository files.
         trav = await client.get("/static/..%2F..%2Fpyproject.toml")
@@ -290,3 +304,18 @@ def test_run_bat_packaging_version_and_indonesian_readme() -> None:
         "patch-delta.json",
     ):
         assert required_topic in readme
+
+
+def test_readme_logo_assets_exist_with_valid_dimensions() -> None:
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    for rel_path in (
+        "docs/assets/lokarpg_horizontal_dark.png",
+        "docs/assets/lokarpg_horizontal_light.png",
+    ):
+        asset_path = REPO_ROOT / rel_path
+        assert asset_path.is_file(), rel_path
+        raw = asset_path.read_bytes()
+        assert raw[:8] == b"\x89PNG\r\n\x1a\n", rel_path
+        width, height = struct.unpack(">II", raw[16:24])
+        assert (width, height) == (1500, 500), rel_path
+        assert rel_path in readme

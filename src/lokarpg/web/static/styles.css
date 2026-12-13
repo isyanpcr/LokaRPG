@@ -70,6 +70,18 @@ code {
   display: none !important;
 }
 
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
 .tabular {
   font-variant-numeric: tabular-nums;
 }
@@ -94,21 +106,20 @@ code {
   gap: 0.8rem;
 }
 
-.brand-mark {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 38px;
-  height: 38px;
-  border-radius: 12px;
-  background-color: var(--accent-tint);
-  color: var(--accent-strong);
-  flex-shrink: 0;
+.brand-identity {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.22rem;
 }
 
-.icon-brand {
-  width: 21px;
-  height: 21px;
+.brand-logo {
+  height: 40px;
+  width: auto;
+  max-width: 100%;
+  object-fit: contain;
+  display: block;
+  flex-shrink: 0;
 }
 
 .icon-sm {
@@ -863,6 +874,10 @@ tr:last-child td {
 
   .topbar {
     padding-top: 1.25rem;
+  }
+
+  .brand-logo {
+    height: 32px;
   }
 
   .canvas {
