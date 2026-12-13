@@ -33,10 +33,9 @@
 
     <nav class="shell stepper" aria-label="Tahapan kerja">
       <button type="button" class="step-pill" data-step="1" aria-pressed="true">Folder Game</button>
-      <button type="button" class="step-pill" data-step="2" aria-pressed="false" disabled>Ringkasan</button>
-      <button type="button" class="step-pill" data-step="3" aria-pressed="false" disabled>Mode</button>
-      <button type="button" class="step-pill" data-step="4" aria-pressed="false" disabled>Proses</button>
-      <button type="button" class="step-pill" data-step="5" aria-pressed="false" disabled>Hasil</button>
+      <button type="button" class="step-pill" data-step="2" aria-pressed="false" disabled>Siapkan Mode</button>
+      <button type="button" class="step-pill" data-step="3" aria-pressed="false" disabled>Proses</button>
+      <button type="button" class="step-pill" data-step="4" aria-pressed="false" disabled>Hasil</button>
     </nav>
 
     <main class="shell">
@@ -67,7 +66,23 @@
 
           <div class="input-group">
             <input id="input-project-path" type="text" placeholder="Contoh: D:\Games\SilverbrookMV atau D:\Games\OakvaleMZ" aria-label="Path folder game manual" autocomplete="off" />
-            <button id="btn-scan-path" type="button" class="btn btn-soft">Scan Folder</button>
+            <button id="btn-scan-path" type="button" class="btn btn-soft">
+              <span class="btn-spinner hidden" aria-hidden="true"></span>
+              <span id="btn-scan-path-label">Scan Folder</span>
+            </button>
+          </div>
+
+          <div id="scan-status-banner" class="scan-status-banner hidden">
+            <div class="scan-banner-top">
+              <span id="scan-status-text" role="status" aria-live="polite">Memindai folder game, membaca file Map &amp; mendeteksi plugin…</span>
+              <div class="scan-banner-actions">
+                <span id="scan-elapsed" class="scan-elapsed tabular hidden"></span>
+                <button id="btn-cancel-scan" type="button" class="btn-link btn-cancel-scan">Batal</button>
+              </div>
+            </div>
+            <div class="scan-progress-track" aria-hidden="true">
+              <div class="scan-progress-bar"></div>
+            </div>
           </div>
 
           <details class="disclosure">
@@ -83,62 +98,62 @@
         </section>
 
         <section id="step-2" class="stage hidden">
-          <div class="stage-head">
-            <div class="band-head">
-              <h2 id="scan-game-title">Ringkasan Proyek</h2>
-              <span id="scan-engine-badge" class="status-tag">RPG Maker MV</span>
+          <div class="scan-summary-bar">
+            <div class="scan-summary-head">
+              <div class="scan-summary-title-group">
+                <h2 id="scan-game-title">Siapkan Mode Terjemahan</h2>
+                <span id="scan-engine-badge" class="status-tag">RPG Maker MV</span>
+              </div>
+              <button id="btn-change-folder" type="button" class="btn-link">Ganti Folder</button>
             </div>
-            <p class="stage-desc">Struktur <code id="scan-layout-kind">-</code> &middot; <code id="scan-data-dir">-</code></p>
+            <p class="scan-compact-metrics">
+              <strong id="scan-compact-total" class="tabular">0 unit</strong>
+              <span id="scan-compact-breakdown" class="tabular">(0 dialog &middot; 0 pilihan &middot; 0 map &middot; 0 plugin)</span>
+            </p>
+            <p id="scan-engine-notes" class="inline-engine-alert hidden" role="status"></p>
           </div>
 
-          <div class="summary-strip">
-            <div class="stat-cell">
-              <span class="stat-label">Total Unit</span>
-              <strong class="stat-value" id="stat-total-units">0</strong>
-            </div>
-            <div class="stat-cell">
-              <span class="stat-label">Dialog</span>
-              <strong class="stat-value" id="stat-dialogues">0</strong>
-            </div>
-            <div class="stat-cell">
-              <span class="stat-label">Pilihan</span>
-              <strong class="stat-value" id="stat-choices">0</strong>
-            </div>
-            <div class="stat-cell">
-              <span class="stat-label">Teks Gulir</span>
-              <strong class="stat-value" id="stat-scrolls">0</strong>
-            </div>
-            <div class="stat-cell">
-              <span class="stat-label">Nama Map</span>
-              <strong class="stat-value" id="stat-displaynames">0</strong>
-            </div>
-            <div class="stat-cell">
-              <span class="stat-label">Logic Aman</span>
-              <strong class="stat-value" id="stat-protected">0</strong>
-            </div>
-          </div>
+          <details id="scan-details-disclosure" class="disclosure disclosure-chevron">
+            <summary id="scan-details-summary">Lihat rincian scan, statistik unit &amp; 0 plugin aktif</summary>
+            <div class="disclosure-body">
+              <p class="hint">Struktur <code id="scan-layout-kind">-</code> &middot; <code id="scan-data-dir">-</code></p>
+              <div class="summary-strip">
+                <div class="stat-cell">
+                  <span class="stat-label">Total Unit</span>
+                  <strong class="stat-value" id="stat-total-units">0</strong>
+                </div>
+                <div class="stat-cell">
+                  <span class="stat-label">Dialog</span>
+                  <strong class="stat-value" id="stat-dialogues">0</strong>
+                </div>
+                <div class="stat-cell">
+                  <span class="stat-label">Pilihan</span>
+                  <strong class="stat-value" id="stat-choices">0</strong>
+                </div>
+                <div class="stat-cell">
+                  <span class="stat-label">Teks Gulir</span>
+                  <strong class="stat-value" id="stat-scrolls">0</strong>
+                </div>
+                <div class="stat-cell">
+                  <span class="stat-label">Nama Map</span>
+                  <strong class="stat-value" id="stat-displaynames">0</strong>
+                </div>
+                <div class="stat-cell">
+                  <span class="stat-label">Logic Aman</span>
+                  <strong class="stat-value" id="stat-protected">0</strong>
+                </div>
+              </div>
 
-          <p id="scan-engine-notes" class="quiet-note hidden"></p>
+              <div class="meta-block">
+                <span class="field-label">Plugin Aktif Terdeteksi</span>
+                <div id="scan-plugins-list" class="chip-list"></div>
+              </div>
 
-          <div class="meta-block">
-            <span class="field-label">Plugin Aktif Terdeteksi</span>
-            <div id="scan-plugins-list" class="chip-list"></div>
-          </div>
-
-          <p class="quiet-note">
-            Skrip dan kondisi berisiko (<code>355/655</code>, <code>357</code>, cabang bersyarat <code>111</code>, dan note) otomatis dilewati agar alur event tetap utuh. Teks dialog hanya dikirim ke layanan terjemahan pilihan Anda, atau tetap offline bila memakai <strong>Ollama Lokal</strong>.
-          </p>
-
-          <div class="primary-actions">
-            <button id="btn-to-step-3" type="button" class="btn btn-primary">Lanjut Pilih Mode</button>
-          </div>
-        </section>
-
-        <section id="step-3" class="stage hidden">
-          <div class="stage-head">
-            <h2>Pilih Mode Terjemahan</h2>
-            <p class="stage-desc">Pilih terjemahan gratis untuk draf cepat, atau AI Cerdas untuk gaya bahasa natural dan Pronoun Matrix.</p>
-          </div>
+              <p class="quiet-note">
+                Skrip dan kondisi berisiko (<code>355/655</code>, <code>357</code>, cabang bersyarat <code>111</code>, dan note) otomatis dilewati agar alur event tetap utuh. Teks dialog hanya dikirim ke layanan terjemahan pilihan Anda, atau tetap offline bila memakai <strong>Ollama Lokal</strong>.
+              </p>
+            </div>
+          </details>
 
           <div class="mode-switcher" role="tablist" aria-label="Pilihan Mode Terjemahan">
             <button id="tab-mode-free" type="button" class="mode-tab" role="tab" aria-pressed="true" aria-selected="true">
@@ -164,7 +179,10 @@
             </div>
 
             <div class="primary-actions">
-              <button id="btn-start-free" type="button" class="btn btn-primary">Mulai Terjemahkan</button>
+              <button id="btn-start-free" type="button" class="btn btn-primary">
+                <span class="btn-spinner hidden" aria-hidden="true"></span>
+                <span id="btn-start-free-label">Mulai Terjemahkan</span>
+              </button>
             </div>
           </div>
 
@@ -243,12 +261,15 @@
             </details>
 
             <div class="primary-actions">
-              <button id="btn-start-ai" type="button" class="btn btn-primary">Mulai Terjemahkan dengan AI</button>
+              <button id="btn-start-ai" type="button" class="btn btn-primary">
+                <span class="btn-spinner hidden" aria-hidden="true"></span>
+                <span id="btn-start-ai-label">Mulai Terjemahkan dengan AI</span>
+              </button>
             </div>
           </div>
         </section>
 
-        <section id="step-4" class="stage hidden">
+        <section id="step-3" class="stage hidden">
           <div class="stage-head">
             <h2 id="live-stage-title">Sedang Menerjemahkan</h2>
             <p id="live-stage-desc" class="stage-desc">Berjalan di latar belakang. Anda aman menyegarkan halaman atau membuka tab lain.</p>
@@ -260,6 +281,7 @@
               <span id="live-progress-pct" class="tabular">0%</span>
             </div>
             <progress id="job-progress" max="100" value="0" aria-label="Kemajuan terjemahan"></progress>
+            <p id="live-phase-detail" class="hint hidden" role="status" aria-live="polite"></p>
             <p class="hint">File aktif: <code id="live-current-file">-</code></p>
           </div>
 
@@ -297,7 +319,7 @@
           </div>
         </section>
 
-        <section id="step-5" class="stage hidden">
+        <section id="step-4" class="stage hidden">
           <div class="stage-head">
             <h2>Patch Siap Diunduh</h2>
             <p class="stage-desc">Periksa cakupan terjemahan dan kualitas QA sebelum memasang patch ke folder game.</p>

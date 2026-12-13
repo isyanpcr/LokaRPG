@@ -489,3 +489,63 @@ def test_strict_json_rejects_non_standard_nan_constants(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError):
         write_mv_json(tmp_path / "out.json", {"x": float("nan")})
+
+
+def test_check_json_nesting_depth_edge_cases_and_speed(tmp_path: Path) -> None:
+    import time
+
+    from lokarpg.engines.rm_json.inspector import (
+        MAX_JSON_NESTING_DEPTH,
+        _check_json_nesting_depth,
+    )
+
+    # 1. Exact boundary: MAX_JSON_NESTING_DEPTH passes; +1 fails deterministically.
+    ok_depth = "[" * MAX_JSON_NESTING_DEPTH + "1" + "]" * MAX_JSON_NESTING_DEPTH
+    _check_json_nesting_depth(ok_depth, path="ok.json")
+
+    too_deep = "[" * (MAX_JSON_NESTING_DEPTH + 1) + "1" + "]" * (MAX_JSON_NESTING_DEPTH + 1)
+    with pytest.raises(EncryptedOrCorruptDataError) as exc_info:
+        _check_json_nesting_depth(too_deep, path="deep.json")
+    assert exc_info.value.code == "json_too_deep"
+
+    # 2. Escaped quote \" inside string must NOT close the string prematurely.
+    escaped_quote_json = json.dumps({"s": 'before " ' + "[" * 200 + ' " after'})
+    _check_json_nesting_depth(escaped_quote_json, path="esc_quote.json")
+
+    # 3. Escaped backslash \\ immediately before closing quote DOES close the string.
+    depth = MAX_JSON_NESTING_DEPTH + 5
+    escaped_bs_then_deep = '{"k": "ends\\\\", "v": ' + "[" * depth + "1" + "]" * depth + "}"
+    with pytest.raises(EncryptedOrCorruptDataError) as bs_exc:
+        _check_json_nesting_depth(escaped_bs_then_deep, path="esc_bs.json")
+    assert bs_exc.value.code == "json_too_deep"
+
+    # 4. Unclosed string containing deep brackets must not false-trigger json_too_deep;
+    #    read_mv_json reports invalid_json instead.
+    unclosed = '{"broken": "' + "[" * 200
+    _check_json_nesting_depth(unclosed, path="unclosed.json")
+    unclosed_path = tmp_path / "unclosed.json"
+    unclosed_path.write_text(unclosed, encoding="utf-8")
+    with pytest.raises(EncryptedOrCorruptDataError) as unclosed_exc:
+        read_mv_json(unclosed_path)
+    assert unclosed_exc.value.code == "invalid_json"
+
+    # 5. Non-ASCII content outside strings exercises the non-ASCII bracket strip path.
+    non_ascii_deep = '{"nama": "Ksatria 日本語", "x": ' + "[" * depth + "1" + "]" * depth + "}"
+    with pytest.raises(EncryptedOrCorruptDataError) as na_exc:
+        _check_json_nesting_depth(non_ascii_deep, path="non_ascii.json")
+    assert na_exc.value.code == "json_too_deep"
+
+    non_ascii_ok = json.dumps(
+        [{"nama": "Ksatria 日本語 " + "[" * 5, "v": [1, 2, 3]}] * 100,
+        ensure_ascii=False,
+    )
+    _check_json_nesting_depth(non_ascii_ok, path="non_ascii_ok.json")
+
+    # 6. C-engine possessive-quantifier check handles large string-heavy JSON quickly (no ReDoS).
+    large_payload = json.dumps(
+        [{"code": 401, "parameters": [r"Hello \"[world]\\" + "x" * 60]} for _ in range(5000)],
+        ensure_ascii=False,
+    )
+    t0 = time.perf_counter()
+    _check_json_nesting_depth(large_payload, path="large.json")
+    assert (time.perf_counter() - t0) < 1.0

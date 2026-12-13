@@ -54,6 +54,7 @@ _TYPO_TRANS = str.maketrans(
     }
 )
 
+_TYPO_DETECT_RE = re.compile(r"[\u201c\u201d\u2018\u2019\u2014\u2013\u00a0\u200b\u2026]")
 _ORPHAN_PUNCT_RE = re.compile(r"^[.,!?;:…)\]”’\"']+$")
 _WS_CHUNK_RE = re.compile(r"(\s+)")
 _EXPR_TOKEN_RE = re.compile(r"\s*([+-]|[A-Za-z_][A-Za-z0-9_.]*|\d+(?:\.\d+)?)\s*")
@@ -65,7 +66,7 @@ def _apply_ascii_typography(span: str) -> str:
 
 def normalize_typography(text: str) -> str:
     """Normalize typographic punctuation to ASCII on text spans without touching escapes."""
-    if not text:
+    if not text or _TYPO_DETECT_RE.search(text) is None:
         return text
     tokens = tokenize_mv_escapes(text)
     out: list[str] = []
@@ -451,6 +452,8 @@ def resolve_layout_config(
 
 def has_dynamic_face_code(text: str) -> bool:
     """Return True if text contains Yanfly dynamic face commands `\\af[n]` or `\\pf[n]`."""
+    if "\\" not in text:
+        return False
     return any(
         tok.kind in ("ESCAPE_YANFLY", "ESCAPE_NESTED")
         and tok.code_key.startswith(("\\af[", "\\pf[", "\\actorface[", "\\partyface["))
@@ -460,6 +463,8 @@ def has_dynamic_face_code(text: str) -> bool:
 
 def has_pixel_positioning(text: str) -> bool:
     """Return True if text contains absolute pixel positioning `\\px[n]` or `\\py[n]`."""
+    if "\\" not in text:
+        return False
     return any(
         tok.kind in ("ESCAPE_YANFLY", "ESCAPE_NESTED")
         and tok.code_key.startswith(("\\px[", "\\py["))
@@ -469,6 +474,8 @@ def has_pixel_positioning(text: str) -> bool:
 
 def has_visumz_alignment_tag(text: str) -> bool:
     """Return True if text contains VisuMZ alignment tags (`<left>`, `<center>`, `<right>`)."""
+    if "<" not in text:
+        return False
     return any(
         tok.kind == "ESCAPE_YANFLY"
         and tok.code_key in ("<left>", "</left>", "<center>", "</center>", "<right>", "</right>")
@@ -478,6 +485,8 @@ def has_visumz_alignment_tag(text: str) -> bool:
 
 def has_visumz_layout_control(text: str) -> bool:
     """Return True if text contains VisuMZ window-sizing, positioning, or `<Next Page>` tags."""
+    if "<" not in text:
+        return False
     return any(
         tok.kind == "ESCAPE_YANFLY"
         and (
@@ -505,6 +514,9 @@ def _step_font_size(tok: EscapeToken, active_size: int, box_base_size: int) -> i
             if arg.lstrip("+-").isdigit():
                 return _clamp_font_size(int(arg))
     return active_size
+
+
+_FALLBACK_ASCII_CACHE: dict[int, tuple[float, ...]] = {}
 
 
 def _fallback_char_width(ch: str, font_size: int) -> float:
@@ -536,6 +548,7 @@ class TextWidthMeasurer:
         self.config = config or resolve_layout_config(profile)
         self._font_path = font_path_override or profile.font.font_path
         self._font_cache: dict[int, Any] = {}
+        self._max_actor_name_cache: dict[int, str] = {}
         self._fallback = force_fallback or self._font_path is None
         self._actor_names_by_id = profile.database.actor_names_by_id
         self._currency_unit = profile.currency_unit or "G"
@@ -582,7 +595,15 @@ class TextWidthMeasurer:
         font = None if self._fallback else self._load_font(size)
         if font is not None:
             return float(font.getlength(text))
-        return sum(_fallback_char_width(ch, size) for ch in text)
+        table = _FALLBACK_ASCII_CACHE.get(size)
+        if table is None:
+            table = tuple(_fallback_char_width(chr(i), size) for i in range(128))
+            _FALLBACK_ASCII_CACHE[size] = table
+        if text.isascii():
+            return sum(table[ord(ch)] for ch in text)
+        return sum(
+            table[ord(ch)] if ord(ch) < 128 else _fallback_char_width(ch, size) for ch in text
+        )
 
     def _actor_placeholder_name(self, tok: EscapeToken, font_size: int) -> str:
         if tok.code_key.startswith("\\n["):
@@ -592,10 +613,14 @@ class TextWidthMeasurer:
                 if name:
                     return name
         if self._actor_names_by_id:
-            return max(
-                self._actor_names_by_id.values(),
-                key=lambda name: self.measure_text(name, font_size=font_size),
-            )
+            cached = self._max_actor_name_cache.get(font_size)
+            if cached is None:
+                cached = max(
+                    self._actor_names_by_id.values(),
+                    key=lambda name: self.measure_text(name, font_size=font_size),
+                )
+                self._max_actor_name_cache[font_size] = cached
+            return cached
         return "Character"
 
     def measure_tokens(
@@ -660,38 +685,46 @@ class TextWidthMeasurer:
 
 
 def _is_punct_only_cluster(raw_cluster: str) -> bool:
+    if "\\" not in raw_cluster and "<" not in raw_cluster:
+        return bool(raw_cluster) and bool(_ORPHAN_PUNCT_RE.fullmatch(raw_cluster))
     plain_parts = [t.raw for t in tokenize_mv_escapes(raw_cluster) if t.kind == "TEXT"]
     joined = "".join(plain_parts)
     return bool(joined) and bool(_ORPHAN_PUNCT_RE.fullmatch(joined))
 
 
-def _split_tokens_into_clusters(tokens: Sequence[EscapeToken]) -> list[tuple[bool, str]]:
-    """Split tokens into `(is_whitespace, raw_chunk)` preserving escapes atomically."""
-    raw_chunks: list[tuple[bool, str]] = []
+def _split_tokens_into_token_clusters(
+    tokens: Sequence[EscapeToken],
+) -> list[tuple[bool, str, tuple[EscapeToken, ...]]]:
+    """Split tokens into `(is_ws, raw_chunk, chunk_tokens)` preserving escapes atomically."""
+    raw_chunks: list[tuple[bool, str, tuple[EscapeToken, ...]]] = []
     cur_word: list[str] = []
+    cur_toks: list[EscapeToken] = []
 
     def flush_word() -> None:
         if cur_word:
-            raw_chunks.append((False, "".join(cur_word)))
+            raw_chunks.append((False, "".join(cur_word), tuple(cur_toks)))
             cur_word.clear()
+            cur_toks.clear()
 
     for tok in tokens:
         if tok.kind != "TEXT":
             cur_word.append(tok.raw)
+            cur_toks.append(tok)
             continue
         for piece in _WS_CHUNK_RE.split(tok.raw):
             if not piece:
                 continue
+            piece_tok = EscapeToken(kind="TEXT", raw=piece)
             if piece.isspace():
                 flush_word()
-                raw_chunks.append((True, piece))
+                raw_chunks.append((True, piece, (piece_tok,)))
             else:
                 cur_word.append(piece)
+                cur_toks.append(piece_tok)
     flush_word()
 
-    # Bind trailing punctuation clusters (even with inline escapes) onto the preceding word.
-    merged: list[tuple[bool, str]] = []
-    for is_ws, chunk in raw_chunks:
+    merged: list[tuple[bool, str, tuple[EscapeToken, ...]]] = []
+    for is_ws, chunk, c_toks in raw_chunks:
         if (
             not is_ws
             and _is_punct_only_cluster(chunk)
@@ -699,12 +732,17 @@ def _split_tokens_into_clusters(tokens: Sequence[EscapeToken]) -> list[tuple[boo
             and merged[-1][0]
             and not merged[-2][0]
         ):
-            ws_chunk = merged.pop()[1]
-            prev_word = merged.pop()[1]
-            merged.append((False, f"{prev_word}{ws_chunk}{chunk}"))
+            _, ws_chunk, ws_toks = merged.pop()
+            _, prev_word, prev_toks = merged.pop()
+            merged.append((False, f"{prev_word}{ws_chunk}{chunk}", prev_toks + ws_toks + c_toks))
         else:
-            merged.append((is_ws, chunk))
+            merged.append((is_ws, chunk, c_toks))
     return merged
+
+
+def _split_tokens_into_clusters(tokens: Sequence[EscapeToken]) -> list[tuple[bool, str]]:
+    """Split tokens into `(is_whitespace, raw_chunk)` preserving escapes atomically."""
+    return [(is_ws, chunk) for is_ws, chunk, _ in _split_tokens_into_token_clusters(tokens)]
 
 
 def _advance_font_size(text: str, active_size: int, box_base_size: int) -> int:
@@ -747,31 +785,65 @@ def _hard_wrap_text(
     initial_font_size: int,
 ) -> tuple[list[str], int]:
     base_size = _clamp_font_size(measurer.config.font_size)
-    clusters = _split_tokens_into_clusters(tokenize_mv_escapes(text))
+    tokens = tokenize_mv_escapes(text)
+    line_base_size = _clamp_font_size(initial_font_size)
+    if text and not text[-1].isspace():
+        full_width, end_size = measurer.measure_tokens(tokens, base_font_size=line_base_size)
+        if full_width <= max_width:
+            return [text], end_size
+    clusters = _split_tokens_into_token_clusters(tokens)
     lines: list[str] = []
     current_line = ""
-    line_base_size = _clamp_font_size(initial_font_size)
+    current_tokens: list[EscapeToken] = []
+    current_end_size = line_base_size
     pending_ws = ""
+    pending_ws_tokens: list[EscapeToken] = []
 
-    for is_ws, chunk in clusters:
+    for is_ws, chunk, chunk_toks in clusters:
         if is_ws:
-            pending_ws = chunk if current_line else f"{pending_ws}{chunk}"
+            if current_line:
+                pending_ws = chunk
+                pending_ws_tokens = list(chunk_toks)
+            else:
+                pending_ws = f"{pending_ws}{chunk}"
+                pending_ws_tokens.extend(chunk_toks)
             continue
 
         candidate = f"{current_line}{pending_ws}{chunk}" if current_line else f"{pending_ws}{chunk}"
-        if measurer.measure_line(candidate, base_font_size=line_base_size) <= max_width:
+        cand_tokens = (
+            [*current_tokens, *pending_ws_tokens, *chunk_toks]
+            if current_tokens
+            else [*pending_ws_tokens, *chunk_toks]
+        )
+        cand_width, cand_end_size = measurer.measure_tokens(
+            cand_tokens,
+            base_font_size=line_base_size,
+        )
+        if cand_width <= max_width:
             current_line = candidate
+            current_tokens = cand_tokens
+            current_end_size = cand_end_size
             pending_ws = ""
+            pending_ws_tokens = []
             continue
 
         if current_line:
             lines.append(current_line)
-            line_base_size = _advance_font_size(current_line, line_base_size, base_size)
+            line_base_size = current_end_size
             current_line = ""
+            current_tokens = []
+            current_end_size = line_base_size
             pending_ws = ""
+            pending_ws_tokens = []
 
-        if measurer.measure_line(chunk, base_font_size=line_base_size) <= max_width:
+        chunk_width, chunk_end_size = measurer.measure_tokens(
+            chunk_toks,
+            base_font_size=line_base_size,
+        )
+        if chunk_width <= max_width:
             current_line = chunk
+            current_tokens = list(chunk_toks)
+            current_end_size = chunk_end_size
         else:
             pieces = _split_plain_oversized_word(
                 chunk,
@@ -783,10 +855,15 @@ def _hard_wrap_text(
                 lines.append(piece)
                 line_base_size = _advance_font_size(piece, line_base_size, base_size)
             current_line = pieces[-1]
+            current_tokens = list(tokenize_mv_escapes(current_line))
+            _, current_end_size = measurer.measure_tokens(
+                current_tokens,
+                base_font_size=line_base_size,
+            )
 
     if current_line:
         lines.append(current_line)
-        line_base_size = _advance_font_size(current_line, line_base_size, base_size)
+        line_base_size = current_end_size
 
     return lines, line_base_size
 

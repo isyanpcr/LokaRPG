@@ -81,6 +81,48 @@ async def test_web_ui_html_csp_static_assets_and_zero_external_cdns() -> None:
         assert "/static/app.js" in html
         assert 'data-artifact="mtool"' in html
 
+        # 4-step wizard: Folder Game · Siapkan Mode · Proses · Hasil (no 5th step).
+        step_pills = re.findall(r'class="step-pill"[^>]*data-step="(\d+)"', html)
+        assert step_pills == ["1", "2", "3", "4"]
+        assert ">Folder Game<" in html
+        assert ">Siapkan Mode<" in html
+        assert ">Proses<" in html
+        assert ">Hasil<" in html
+        assert 'id="step-5"' not in html
+        assert 'id="btn-to-step-3"' not in html
+
+        # Scan loading UX controls (spinner, inline banner, elapsed timer, Cancel button).
+        assert 'id="btn-scan-path-label"' in html
+        assert 'class="btn-spinner hidden"' in html
+        assert 'id="scan-status-banner"' in html
+        assert 'id="scan-status-text" role="status" aria-live="polite"' in html
+        assert 'id="scan-elapsed"' in html
+        assert 'id="btn-cancel-scan"' in html
+        assert 'class="scan-progress-track"' in html
+
+        # Merged Step 2 (Siapkan Mode): compact summary bar + collapsed <details> + mode switcher.
+        step2_match = re.search(
+            r'<section id="step-2"[^>]*>(.*?)</section>',
+            html,
+            re.DOTALL,
+        )
+        assert step2_match is not None
+        step2_html = step2_match.group(1)
+        assert 'id="btn-change-folder"' in step2_html
+        assert 'id="scan-compact-total"' in step2_html
+        assert 'id="scan-compact-breakdown"' in step2_html
+        assert 'id="scan-details-disclosure"' in step2_html
+        assert 'id="scan-details-summary"' in step2_html
+        assert 'id="tab-mode-free"' in step2_html
+        assert 'id="tab-mode-ai"' in step2_html
+        assert 'id="btn-start-free"' in step2_html
+        assert 'id="btn-start-free-label"' in step2_html
+        assert 'id="btn-start-ai"' in step2_html
+        assert 'id="btn-start-ai-label"' in step2_html
+
+        # Step 3 (Proses) displays post-translation phase detail cleanly.
+        assert 'id="live-phase-detail"' in html
+
         # Zero external CDNs, external URLs, inline event handlers, or inline styles.
         assert not re.search(r"https?://(?!(?:127\.0\.0\.1|localhost)\b)", html, re.IGNORECASE)
         assert not re.search(r"\son[a-z]+\s*=", html, re.IGNORECASE)
@@ -94,6 +136,7 @@ async def test_web_ui_html_csp_static_assets_and_zero_external_cdns() -> None:
         assert "text/css" in css.headers.get("content-type", "")
         assert not re.search(r"https?://", css.text, re.IGNORECASE)
         assert "prefers-reduced-motion" in css.text
+        assert ".btn-primary .btn-spinner" in css.text
 
         js = await client.get("/static/app.js")
         assert js.status_code == 200
@@ -105,6 +148,12 @@ async def test_web_ui_html_csp_static_assets_and_zero_external_cdns() -> None:
         assert "/api/estimate" in js.text
         assert "/api/profile" in js.text
         assert "/api/jobs" in js.text
+        assert "AbortController" in js.text
+        assert "aria-disabled" in js.text
+        assert "Memindai…" in js.text
+        assert "Menyiapkan terjemahan…" in js.text
+        assert "isStartingJob" in js.text
+        assert "Game berukuran besar" in js.text
 
         for img_url in (
             "/static/img/favicon-32x32.png",
@@ -167,6 +216,7 @@ async def test_web_api_estimate_scan_breakdown_telemetry_and_summary(tmp_path: P
             assert scan_resp.status_code == 200
             scan_data = scan_resp.json()
             assert scan_data["display_names_count"] >= 1
+            assert scan_data["map_files_count"] >= 1
             assert scan_data["protected_logic_count"] >= 1
             scan_id = scan_data["scan_id"]
 
@@ -293,6 +343,7 @@ def test_run_bat_packaging_version_and_indonesian_readme() -> None:
 
     readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     for required_topic in (
+        "[Fitur](#kenapa-lokarpg) · [Cara Pakai](#cara-pakai)",
         "LokaRPG",
         "https://github.com/isyanpcr/LokaRPG",
         "benchmarks/REPORT.md",

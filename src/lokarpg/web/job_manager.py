@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
+import re
 import tempfile
+import threading
 import uuid
-from collections.abc import AsyncIterator
-from contextlib import AsyncExitStack
+from collections.abc import AsyncIterator, Callable
+from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
+from queue import SimpleQueue
 from typing import Any, Literal
 
 import httpx
@@ -60,9 +64,12 @@ from lokarpg.translators.profiler import GameStyleProfiler
 from lokarpg.web.security import CredentialStore, safe_extract_zip
 
 ArtifactKind = Literal["zip", "delta", "xlsx", "report", "mtool"]
+logger = logging.getLogger(__name__)
 
 _TERMINAL_STATUSES: frozenset[WebJobStatus] = frozenset({"completed", "cancelled", "failed"})
 _ACTIVE_STATUSES: frozenset[WebJobStatus] = frozenset({"queued", "running", "paused"})
+_MAP_FILE_RE = re.compile(r"^Map\d{3}\.json$")
+_PREPARING_PHASE_DETAIL = "Menyiapkan file game & memeriksa cache…"
 
 _ARTIFACT_META: dict[ArtifactKind, tuple[str, str]] = {
     "zip": ("patch-id.zip", "application/zip"),
@@ -86,6 +93,110 @@ class JobNotFoundError(LookupError):
 
 class JobConflictError(RuntimeError):
     """Raised when an operation conflicts with the job's current lifecycle state."""
+
+
+class _JobCancelledError(Exception):
+    """Internal cooperative signal raised inside daemon worker on cancel or shutdown."""
+
+
+def _resolve_future_result(fut: asyncio.Future[Any], result: Any) -> None:
+    if not fut.done():
+        fut.set_result(result)
+
+
+def _resolve_future_error(fut: asyncio.Future[Any], exc: BaseException) -> None:
+    if not fut.done():
+        fut.set_exception(exc)
+
+
+async def _run_in_daemon_thread(
+    fn: Callable[..., Any],
+    /,
+    *args: Any,
+    **kwargs: Any,
+) -> Any:
+    """Run blocking work in a daemon thread so Ctrl+C never blocks default executor exit."""
+    loop = asyncio.get_running_loop()
+    fut: asyncio.Future[Any] = loop.create_future()
+
+    def _target() -> None:
+        if fut.cancelled():
+            return
+        try:
+            res = fn(*args, **kwargs)
+        except BaseException as exc:  # noqa: BLE001
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(_resolve_future_error, fut, exc)
+        else:
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(_resolve_future_result, fut, res)
+
+    thread = threading.Thread(target=_target, name="lokarpg-bg-io", daemon=True)
+    thread.start()
+    return await fut
+
+
+class _DaemonJobWorker:
+    """Per-job daemon worker thread ensuring blocking steps never hang Uvicorn shutdown."""
+
+    def __init__(self, name: str) -> None:
+        self._queue: SimpleQueue[
+            tuple[
+                Callable[..., Any],
+                tuple[Any, ...],
+                dict[str, Any],
+                asyncio.AbstractEventLoop,
+                asyncio.Future[Any],
+            ]
+            | None
+        ] = SimpleQueue()
+        self.thread = threading.Thread(target=self._run_loop, name=name, daemon=True)
+        self._busy_event = threading.Event()
+        self._started = False
+        self._stopped = False
+
+    @property
+    def is_busy(self) -> bool:
+        return self._busy_event.is_set()
+
+    def start(self) -> None:
+        if not self._started:
+            self._started = True
+            self.thread.start()
+
+    def stop(self) -> None:
+        if not self._stopped:
+            self._stopped = True
+            self._queue.put(None)
+
+    def _run_loop(self) -> None:
+        while True:
+            item = self._queue.get()
+            if item is None:
+                return
+            fn, args, kwargs, loop, fut = item
+            if fut.cancelled():
+                continue
+            self._busy_event.set()
+            try:
+                res = fn(*args, **kwargs)
+            except BaseException as exc:  # noqa: BLE001
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(_resolve_future_error, fut, exc)
+            else:
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(_resolve_future_result, fut, res)
+            finally:
+                self._busy_event.clear()
+
+    async def run(self, fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+        if self._stopped:
+            raise _JobCancelledError("Daemon job worker stopped")
+        self.start()
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[Any] = loop.create_future()
+        self._queue.put((fn, args, kwargs, loop, fut))
+        return await fut
 
 
 @dataclass
@@ -113,12 +224,17 @@ class _ManagedJob:
     base_url: str | None
     style_profile: GameStyleProfile | None
     artifact_dir: Path
+    persist_style_profile: bool = False
     pause_event: asyncio.Event = field(default_factory=asyncio.Event)
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
+    cancel_flag: threading.Event = field(default_factory=threading.Event)
     subscribers: set[asyncio.Queue[tuple[str, str]]] = field(default_factory=set)
     artifact_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     artifact_paths: dict[str, Path] = field(default_factory=dict)
     summary: WebJobSummary | None = None
+    worker: _DaemonJobWorker | None = None
+    worker_thread: threading.Thread | None = None
+    loop: asyncio.AbstractEventLoop | None = None
     task: asyncio.Task[None] | None = None
 
 
@@ -184,6 +300,57 @@ class JobManager:
         self._workspaces: dict[str, _WorkspaceEntry] = {}
         self._jobs: dict[str, _ManagedJob] = {}
         self._shutting_down = False
+        self._shutdown_event = threading.Event()
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    @property
+    def is_shutting_down(self) -> bool:
+        """Return True once graceful shutdown has been initiated."""
+        return self._shutting_down or self._shutdown_event.is_set()
+
+    @property
+    def shutdown_event(self) -> threading.Event:
+        """Thread-safe event set immediately on server shutdown / Ctrl+C."""
+        return self._shutdown_event
+
+    def _should_abort_job(self, job: _ManagedJob) -> bool:
+        return self.is_shutting_down or job.cancel_flag.is_set() or job.cancel_event.is_set()
+
+    def _raise_if_aborted(self, job: _ManagedJob) -> None:
+        if self._should_abort_job(job):
+            raise _JobCancelledError("Job cancelled or server shutting down")
+
+    def request_shutdown(self) -> None:
+        """Signal all SSE streams and daemon workers to terminate immediately (signal-safe)."""
+        self._shutting_down = True
+        self._shutdown_event.set()
+        loops: set[asyncio.AbstractEventLoop] = set()
+        if self._loop is not None:
+            loops.add(self._loop)
+        for job in tuple(self._jobs.values()):
+            job.cancel_flag.set()
+            if job.worker is not None:
+                job.worker.stop()
+            if job.loop is not None:
+                loops.add(job.loop)
+
+        def _wake_async() -> None:
+            for job in tuple(self._jobs.values()):
+                job.cancel_event.set()
+                job.pause_event.set()
+                for sub_q in tuple(job.subscribers):
+                    if sub_q.full():
+                        with suppress(asyncio.QueueEmpty):
+                            sub_q.get_nowait()
+                    with suppress(asyncio.QueueFull):
+                        sub_q.put_nowait(("shutdown", ""))
+
+        if loops:
+            for loop in loops:
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(_wake_async)
+        else:
+            _wake_async()
 
     def _get_workspace(self, scan_id: str) -> _WorkspaceEntry:
         ws = self._workspaces.get(scan_id)
@@ -240,7 +407,7 @@ class JobManager:
             )
             root = Path(temp_dir.name)
             try:
-                await asyncio.to_thread(safe_extract_zip, zip_bytes, root)
+                await _run_in_daemon_thread(safe_extract_zip, zip_bytes, root)
             except BaseException:
                 temp_dir.cleanup()
                 raise
@@ -262,7 +429,7 @@ class JobManager:
             return prof, prs, itms, cst
 
         try:
-            profile, parsed, items, cost = await asyncio.to_thread(_inspect_sync)
+            profile, parsed, items, cost = await _run_in_daemon_thread(_inspect_sync)
         except BaseException:
             if temp_dir is not None:
                 temp_dir.cleanup()
@@ -272,7 +439,7 @@ class JobManager:
         style_path = work_dir / "style_profile.yaml"
         existing_yaml: str | None = None
         if style_path.is_file():
-            existing_yaml = await asyncio.to_thread(style_path.read_text, encoding="utf-8")
+            existing_yaml = await _run_in_daemon_thread(style_path.read_text, encoding="utf-8")
 
         scan_id = f"scan-{uuid.uuid4().hex[:12]}"
         layout_kind = profile.data_dir.relative_to(profile.project_root).as_posix()
@@ -282,6 +449,7 @@ class JobManager:
         speaker_name_units = sum(
             1 for b in parsed.dialogue_blocks if b.speaker_name_unit_id is not None
         )
+        map_files_count = sum(1 for name in profile.data_files if _MAP_FILE_RE.fullmatch(name))
         self._workspaces[scan_id] = _WorkspaceEntry(
             scan_id=scan_id,
             project_root=profile.project_root,
@@ -306,6 +474,7 @@ class JobManager:
             choice_groups=len(parsed.choice_groups),
             scroll_blocks=len(parsed.scroll_blocks),
             display_names_count=len(parsed.display_names),
+            map_files_count=map_files_count,
             protected_logic_count=protected_count,
             untouched_logic_total=parsed.logic_scan.untouched_english_like_total,
             speaker_name_units=speaker_name_units,
@@ -326,7 +495,7 @@ class JobManager:
         assert ws.summary is not None
         latest_yaml = ws.summary.style_profile_yaml
         if ws.style_profile_path.is_file():
-            latest_yaml = await asyncio.to_thread(
+            latest_yaml = await _run_in_daemon_thread(
                 ws.style_profile_path.read_text,
                 encoding="utf-8",
             )
@@ -346,7 +515,7 @@ class JobManager:
         """Re-compute AI cost estimate cleanly for any selected provider/model preset."""
         ws = self._get_workspace(scan_id)
         resolved_model = model_id or DEFAULT_MODEL_BY_PROVIDER[provider]
-        return await asyncio.to_thread(
+        return await _run_in_daemon_thread(
             estimate_translation_cost,
             ws.items,
             provider=provider,
@@ -393,7 +562,7 @@ class JobManager:
             ws.style_profile_path.parent.mkdir(parents=True, exist_ok=True)
             profile.save_yaml(ws.style_profile_path)
 
-        await asyncio.to_thread(_save_sync)
+        await _run_in_daemon_thread(_save_sync)
         return profile
 
     async def start_job(
@@ -407,11 +576,12 @@ class JobManager:
         base_url: str | None = None,
         profile_yaml: str | None = None,
     ) -> JobSnapshot:
-        """Launch a decoupled background translation job and return its initial snapshot."""
-        if self._shutting_down:
+        """Register a non-blocking job in `preparing` phase and launch its daemon worker."""
+        if self.is_shutting_down:
             raise JobConflictError("Server is shutting down")
         ws = self._get_workspace(scan_id)
-        items = await asyncio.to_thread(translation_items_from_parsed, ws.parsed)
+        loop = asyncio.get_running_loop()
+        self._loop = loop
 
         if mode == "free":
             resolved_model = "clients5+gtx"
@@ -424,21 +594,14 @@ class JobManager:
             eff_provider_label = provider
 
         parsed_profile: GameStyleProfile | None = None
+        persist_style_profile = False
         if profile_yaml is not None and profile_yaml.strip():
             parsed_profile = GameStyleProfile.from_yaml(profile_yaml)
-
-            def _save_edited() -> None:
-                ws.style_profile_path.parent.mkdir(parents=True, exist_ok=True)
-                parsed_profile.save_yaml(ws.style_profile_path)
-
-            await asyncio.to_thread(_save_edited)
-        elif ws.style_profile_path.is_file():
-            parsed_profile = await asyncio.to_thread(
-                GameStyleProfile.load_yaml,
-                ws.style_profile_path,
-            )
+            persist_style_profile = True
 
         job_id = f"job-{uuid.uuid4().hex[:12]}"
+        worker = _DaemonJobWorker(f"lokarpg-worker-{job_id}")
+        worker.start()
         snapshot = JobSnapshot(
             job_id=job_id,
             scan_id=scan_id,
@@ -447,7 +610,10 @@ class JobManager:
             model_id=resolved_model,
             style_register=register,
             status="queued",
-            total_units=len(items),
+            total_units=len(ws.items),
+            phase="preparing",
+            phase_detail=_PREPARING_PHASE_DETAIL,
+            progress_percent=0,
         )
         job = _ManagedJob(
             workspace=ws,
@@ -459,25 +625,41 @@ class JobManager:
             base_url=base_url,
             style_profile=parsed_profile,
             artifact_dir=ws.work_dir / "web_exports" / job_id,
+            persist_style_profile=persist_style_profile,
+            worker=worker,
+            worker_thread=worker.thread,
+            loop=loop,
         )
         job.pause_event.set()
         self._jobs[job_id] = job
-        job.task = asyncio.create_task(self._run_job(job, items), name=f"mv-id-{job_id}")
+        job.task = asyncio.create_task(self._run_job(job), name=f"mv-id-{job_id}")
         return snapshot
+
+    async def _run_job_sync(
+        self,
+        job: _ManagedJob,
+        fn: Callable[..., Any],
+        /,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        if job.worker is not None:
+            return await job.worker.run(fn, *args, **kwargs)
+        return await _run_in_daemon_thread(fn, *args, **kwargs)
 
     async def _await_pause_gate(self, job: _ManagedJob, cache: TranslationCache) -> bool:
         """Pause cleanly between chunks; return True if cancelled before next chunk."""
-        if job.cancel_event.is_set():
+        if self._should_abort_job(job):
             return True
         if not job.pause_event.is_set():
-            await asyncio.to_thread(cache.update_job_status, job.snapshot.job_id, "paused")
+            await self._run_job_sync(job, cache.update_job_status, job.snapshot.job_id, "paused")
             self._update_snapshot(job, status="paused")
             await job.pause_event.wait()
-            if job.cancel_event.is_set():
+            if self._should_abort_job(job):
                 return True
-            await asyncio.to_thread(cache.update_job_status, job.snapshot.job_id, "running")
+            await self._run_job_sync(job, cache.update_job_status, job.snapshot.job_id, "running")
             self._update_snapshot(job, status="running")
-        return job.cancel_event.is_set()
+        return self._should_abort_job(job)
 
     async def _wait_for_breaker_cooldown(
         self,
@@ -498,16 +680,37 @@ class JobManager:
             await asyncio.sleep(min(0.25, remaining))
         return await self._await_pause_gate(job, cache)
 
-    def _build_artifacts_sync(self, job: _ManagedJob) -> None:
+    def _build_artifacts_sync(
+        self,
+        job: _ManagedJob,
+        *,
+        cache: TranslationCache | None = None,
+        on_phase: Callable[[str, str, int], None] | None = None,
+    ) -> None:
         ws = job.workspace
-        with TranslationCache(ws.db_path) as cache:
+
+        def emit(phase: str, detail: str, pct: int) -> None:
+            self._raise_if_aborted(job)
+            if on_phase is not None:
+                on_phase(phase, detail, pct)
+
+        emit("layout", "Menyusun layout 4 baris & menyiapkan data terjemahan...", 95)
+        if cache is not None:
             raw_translations, quarantined_items = resolve_cached_translations(
                 ws.parsed,
                 cache,
                 job_id=job.snapshot.job_id,
             )
+        else:
+            with TranslationCache(ws.db_path) as local_cache:
+                raw_translations, quarantined_items = resolve_cached_translations(
+                    ws.parsed,
+                    local_cache,
+                    job_id=job.snapshot.job_id,
+                )
 
         plan = apply_layout(ws.parsed, raw_translations)
+        emit("qa", "Menjalankan audit kualitas QA Bahasa Indonesia...", 96)
         qa_report = run_qa(ws.parsed, plan.translations, style_profile=job.style_profile)
         quarantined_ids = {q.unit_id for q in quarantined_items}
 
@@ -518,11 +721,13 @@ class JobManager:
         mtool_path = job.artifact_dir / "ManualTransFile.json"
         report_path = job.artifact_dir / "coverage_report.json"
 
+        emit("packaging", "Menyuntikkan JSON, memvalidasi integritas & mengemas arsip ZIP...", 97)
         _, manifest = build_patch_zip(ws.parsed, raw_translations, zip_path, layout_plan=plan)
         sys_data = manifest.get("system_report")
         sys_report = (
             SystemTranslationReport.model_validate(sys_data) if isinstance(sys_data, dict) else None
         )
+        emit("exporting", "Menulis laporan cakupan, Delta Patch & review.xlsx...", 99)
         export_delta_patch(ws.parsed, raw_translations, delta_path)
         export_review_xlsx(
             ws.parsed,
@@ -608,22 +813,67 @@ class JobManager:
             }
         )
 
-    async def _run_job(self, job: _ManagedJob, items: list[TranslationItem]) -> None:
+    async def _run_job(self, job: _ManagedJob) -> None:
         ws = job.workspace
         job_id = job.snapshot.job_id
         cache: TranslationCache | None = None
         created_in_db = False
 
         try:
-            cache = await asyncio.to_thread(TranslationCache, ws.db_path)
-            self._update_snapshot(job, status="running")
+            self._update_snapshot(
+                job,
+                status="running",
+                phase="preparing",
+                phase_detail=_PREPARING_PHASE_DETAIL,
+                progress_percent=0,
+            )
+
+            def _prepare_sync() -> tuple[
+                list[TranslationItem],
+                TranslationCache,
+                GameStyleProfile | None,
+                PostEditor | None,
+            ]:
+                self._raise_if_aborted(job)
+                if ws.items:
+                    resolved_items = list(ws.items)
+                else:
+                    resolved_items = list(translation_items_from_parsed(ws.parsed))
+                    ws.items = tuple(resolved_items)
+                self._raise_if_aborted(job)
+
+                loaded_profile = job.style_profile
+                if job.persist_style_profile and loaded_profile is not None:
+                    ws.style_profile_path.parent.mkdir(parents=True, exist_ok=True)
+                    loaded_profile.save_yaml(ws.style_profile_path)
+                elif loaded_profile is None and ws.style_profile_path.is_file():
+                    loaded_profile = GameStyleProfile.load_yaml(ws.style_profile_path)
+                self._raise_if_aborted(job)
+
+                opened_cache = TranslationCache(ws.db_path)
+                try:
+                    self._raise_if_aborted(job)
+                    post_ed: PostEditor | None = None
+                    if job.mode == "free":
+                        post_ed = PostEditor(default_register=job.register or "santai")
+                    return resolved_items, opened_cache, loaded_profile, post_ed
+                except BaseException:
+                    opened_cache.close()
+                    raise
+
+            items, cache, prepared_profile, free_post_editor = await self._run_job_sync(
+                job,
+                _prepare_sync,
+            )
+            job.style_profile = prepared_profile
+            self._raise_if_aborted(job)
 
             if job.mode == "free":
                 free_reg: RegisterKind = job.register or "santai"
                 translator_ctx = FreeGoogleTranslator(
                     cache=cache,
                     transport=self.transport,
-                    post_editor=PostEditor(default_register=free_reg),
+                    post_editor=free_post_editor,
                     style_guide_hash=hash_source_text(f"register={free_reg}"),
                 )
                 cfg_meta: dict[str, Any] = {"mode": "free", "register": free_reg}
@@ -645,10 +895,22 @@ class JobManager:
             else:
                 ai_cfg = self._build_ai_config(job.provider, job.model_id, job.base_url)
                 if job.style_profile is None:
+                    self._update_snapshot(
+                        job,
+                        event_name="progress",
+                        total_units=len(items),
+                        phase="profiling",
+                        phase_detail="Menganalisis gaya bahasa & Pronoun Matrix...",
+                    )
                     profiler = GameStyleProfiler(ai_cfg, transport=self.transport)
                     job.style_profile = await profiler.profile_project(ws.parsed)
-                    if job.cancel_event.is_set():
-                        self._update_snapshot(job, status="cancelled")
+                    if self._should_abort_job(job):
+                        self._update_snapshot(
+                            job,
+                            status="cancelled",
+                            phase="cancelled",
+                            phase_detail="",
+                        )
                         return
 
                     def _save_prof() -> None:
@@ -656,7 +918,7 @@ class JobManager:
                         ws.style_profile_path.parent.mkdir(parents=True, exist_ok=True)
                         job.style_profile.save_yaml(ws.style_profile_path)
 
-                    await asyncio.to_thread(_save_prof)
+                    await self._run_job_sync(job, _save_prof)
 
                 ai_translator = AITranslator(
                     ai_cfg,
@@ -685,10 +947,14 @@ class JobManager:
                         normalized_source=it.source_text,
                     )
 
-            key_for_item = {it.unit_id: key_builder(it) for it in items}
-
-            def _init_db_job() -> None:
+            def _init_db_job() -> dict[str, str]:
                 assert cache is not None
+                built_keys: dict[str, str] = {}
+                for idx, it in enumerate(items):
+                    if idx % 250 == 0:
+                        self._raise_if_aborted(job)
+                    built_keys[it.unit_id] = key_builder(it)
+                self._raise_if_aborted(job)
                 cache.create_job(
                     job_id,
                     ws.project_root,
@@ -705,15 +971,25 @@ class JobManager:
                             job_id=job_id,
                             unit_id=it.unit_id,
                             file_name=it.file_name,
-                            cache_key=key_for_item[it.unit_id],
+                            cache_key=built_keys[it.unit_id],
                             status="pending",
                         )
                         for it in items
                     ],
                 )
+                return built_keys
 
-            await asyncio.to_thread(_init_db_job)
+            key_for_item = await self._run_job_sync(job, _init_db_job)
             created_in_db = True
+
+            self._update_snapshot(
+                job,
+                event_name="progress",
+                total_units=len(items),
+                phase="translating",
+                phase_detail="Menerjemahkan unit dialog...",
+                progress_percent=0,
+            )
 
             chunks = _chunk_translation_items(items)
             completed = 0
@@ -729,8 +1005,13 @@ class JobManager:
                 breaker = getattr(backend, "circuit_breaker", None)
                 for chunk in chunks:
                     if await self._await_pause_gate(job, cache):
-                        await asyncio.to_thread(cache.update_job_status, job_id, "cancelled")
-                        self._update_snapshot(job, status="cancelled")
+                        await self._run_job_sync(job, cache.update_job_status, job_id, "cancelled")
+                        self._update_snapshot(
+                            job,
+                            status="cancelled",
+                            phase="cancelled",
+                            phase_detail="",
+                        )
                         return
 
                     if (
@@ -740,8 +1021,15 @@ class JobManager:
                     ):
                         cooldown_waits_used += 1
                         if await self._wait_for_breaker_cooldown(job, backend, cache):
-                            await asyncio.to_thread(cache.update_job_status, job_id, "cancelled")
-                            self._update_snapshot(job, status="cancelled")
+                            await self._run_job_sync(
+                                job, cache.update_job_status, job_id, "cancelled"
+                            )
+                            self._update_snapshot(
+                                job,
+                                status="cancelled",
+                                phase="cancelled",
+                                phase_detail="",
+                            )
                             return
 
                     while True:
@@ -750,20 +1038,27 @@ class JobManager:
                             break
                         except DailyQuotaExhaustedError as exc:
                             job.pause_event.clear()
-                            await asyncio.to_thread(cache.update_job_status, job_id, "paused")
+                            await self._run_job_sync(job, cache.update_job_status, job_id, "paused")
                             self._update_snapshot(
                                 job,
                                 status="paused",
                                 error=sanitize_error_text(str(exc)),
                             )
                             await job.pause_event.wait()
-                            if job.cancel_event.is_set():
-                                await asyncio.to_thread(
-                                    cache.update_job_status, job_id, "cancelled"
+                            if self._should_abort_job(job):
+                                await self._run_job_sync(
+                                    job, cache.update_job_status, job_id, "cancelled"
                                 )
-                                self._update_snapshot(job, status="cancelled")
+                                self._update_snapshot(
+                                    job,
+                                    status="cancelled",
+                                    phase="cancelled",
+                                    phase_detail="",
+                                )
                                 return
-                            await asyncio.to_thread(cache.update_job_status, job_id, "running")
+                            await self._run_job_sync(
+                                job, cache.update_job_status, job_id, "running"
+                            )
                             self._update_snapshot(job, status="running", error=None)
                     cache_hits += chunk_res.stats.get("cache_hits", 0)
                     retries += _extract_retry_count(chunk_res.stats)
@@ -786,10 +1081,15 @@ class JobManager:
                         if retry_items:
                             cooldown_waits_used += 1
                             if await self._wait_for_breaker_cooldown(job, backend, cache):
-                                await asyncio.to_thread(
-                                    cache.update_job_status, job_id, "cancelled"
+                                await self._run_job_sync(
+                                    job, cache.update_job_status, job_id, "cancelled"
                                 )
-                                self._update_snapshot(job, status="cancelled")
+                                self._update_snapshot(
+                                    job,
+                                    status="cancelled",
+                                    phase="cancelled",
+                                    phase_detail="",
+                                )
                                 return
                             retry_res = await backend.translate_batch(retry_items)
                             cache_hits += retry_res.stats.get("cache_hits", 0)
@@ -828,7 +1128,22 @@ class JobManager:
                             )
                         )
 
-                    await asyncio.to_thread(cache.mark_unit_progress, updates)
+                    await self._run_job_sync(job, cache.mark_unit_progress, updates)
+                    total_count = job.snapshot.total_units
+                    if total_count > 0:
+                        pct = (
+                            95
+                            if completed >= total_count
+                            else min(94, int((completed / total_count) * 94))
+                        )
+                    else:
+                        pct = 95
+                    phase_code = "finalizing" if completed >= total_count else "translating"
+                    phase_msg = (
+                        "Penerjemahan unit selesai — menyiapkan penyusunan patch..."
+                        if completed >= total_count
+                        else "Menerjemahkan unit dialog..."
+                    )
                     self._update_snapshot(
                         job,
                         event_name="progress",
@@ -839,44 +1154,109 @@ class JobManager:
                         cache_hits=cache_hits,
                         retries=retries,
                         current_file=chunk[-1].file_name,
+                        phase=phase_code,
+                        phase_detail=phase_msg,
+                        progress_percent=pct,
                     )
 
                     if await self._await_pause_gate(job, cache):
-                        await asyncio.to_thread(cache.update_job_status, job_id, "cancelled")
-                        self._update_snapshot(job, status="cancelled")
+                        await self._run_job_sync(job, cache.update_job_status, job_id, "cancelled")
+                        self._update_snapshot(
+                            job,
+                            status="cancelled",
+                            phase="cancelled",
+                            phase_detail="",
+                        )
                         return
 
             non_skipped = translated + quarantined
             if non_skipped > 0 and translated == 0:
-                await asyncio.to_thread(cache.update_job_status, job_id, "failed")
+                await self._run_job_sync(job, cache.update_job_status, job_id, "failed")
                 self._update_snapshot(
                     job,
                     status="failed",
+                    phase="failed",
+                    phase_detail="",
                     error=f"All {non_skipped} translatable units quarantined",
                 )
                 return
 
-            if job.cancel_event.is_set():
-                await asyncio.to_thread(cache.update_job_status, job_id, "cancelled")
-                self._update_snapshot(job, status="cancelled")
+            if self._should_abort_job(job):
+                await self._run_job_sync(job, cache.update_job_status, job_id, "cancelled")
+                self._update_snapshot(job, status="cancelled", phase="cancelled", phase_detail="")
                 return
 
+            loop = asyncio.get_running_loop()
+
+            def _emit_build_phase(phase_code: str, detail: str, pct: int) -> None:
+                def _apply() -> None:
+                    if job.snapshot.status == "running" and not self._should_abort_job(job):
+                        self._update_snapshot(
+                            job,
+                            event_name="progress",
+                            phase=phase_code,
+                            phase_detail=detail,
+                            progress_percent=pct,
+                        )
+
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(_apply)
+
             async with job.artifact_lock:
-                await asyncio.to_thread(self._build_artifacts_sync, job)
-            final_status: WebJobStatus = "cancelled" if job.cancel_event.is_set() else "completed"
-            await asyncio.to_thread(cache.update_job_status, job_id, final_status)
-            self._update_snapshot(job, status=final_status)
-        except asyncio.CancelledError:
-            if cache is not None and created_in_db:
-                await asyncio.to_thread(cache.update_job_status, job_id, "cancelled")
-            self._update_snapshot(job, status="cancelled")
+                await self._run_job_sync(
+                    job,
+                    self._build_artifacts_sync,
+                    job,
+                    cache=cache,
+                    on_phase=_emit_build_phase,
+                )
+            final_status: WebJobStatus = "cancelled" if self._should_abort_job(job) else "completed"
+            await self._run_job_sync(job, cache.update_job_status, job_id, final_status)
+            if final_status == "completed":
+                self._update_snapshot(
+                    job,
+                    status="completed",
+                    phase="completed",
+                    phase_detail="Patch siap diunduh.",
+                    progress_percent=100,
+                )
+            else:
+                self._update_snapshot(
+                    job,
+                    status="cancelled",
+                    phase="cancelled",
+                    phase_detail="",
+                )
+        except (asyncio.CancelledError, _JobCancelledError):
+            if cache is not None and created_in_db and not self.is_shutting_down:
+                try:
+                    await _run_in_daemon_thread(cache.update_job_status, job_id, "cancelled")
+                except Exception:  # noqa: BLE001
+                    logger.warning("Failed to persist cancelled status for job %s", job_id)
+            self._update_snapshot(job, status="cancelled", phase="cancelled", phase_detail="")
         except Exception as exc:  # noqa: BLE001
-            if cache is not None and created_in_db:
-                await asyncio.to_thread(cache.update_job_status, job_id, "failed")
-            self._update_snapshot(job, status="failed", error=sanitize_error_text(str(exc)))
+            err_msg = sanitize_error_text(str(exc).strip() or type(exc).__name__)
+            if cache is not None and created_in_db and not self.is_shutting_down:
+                try:
+                    await _run_in_daemon_thread(cache.update_job_status, job_id, "failed")
+                except Exception:  # noqa: BLE001
+                    logger.warning("Failed to persist failed status for job %s", job_id)
+            self._update_snapshot(
+                job,
+                status="failed",
+                phase="failed",
+                phase_detail="",
+                error=err_msg,
+            )
         finally:
-            if cache is not None:
-                await asyncio.to_thread(cache.close)
+            worker = job.worker
+            if cache is not None and not (
+                self.is_shutting_down and worker is not None and worker.is_busy
+            ):
+                with suppress(Exception):
+                    await _run_in_daemon_thread(cache.close)
+            if worker is not None:
+                worker.stop()
 
     def pause_job(self, job_id: str) -> JobSnapshot:
         """Request cooperative pause after the active batch chunk finishes."""
@@ -899,6 +1279,7 @@ class JobManager:
         job = self._get_job(job_id)
         if job.snapshot.status in _TERMINAL_STATUSES:
             return job.snapshot
+        job.cancel_flag.set()
         job.cancel_event.set()
         job.pause_event.set()
         return job.snapshot
@@ -909,25 +1290,34 @@ class JobManager:
 
     async def subscribe(self, job_id: str) -> AsyncIterator[tuple[str, str]]:
         """Yield initial snapshot, incremental updates, and keepalive pings for SSE."""
+        self._loop = asyncio.get_running_loop()
+        if self.is_shutting_down:
+            return
         job = self._get_job(job_id)
         queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue(maxsize=64)
         job.subscribers.add(queue)
         try:
+            if self.is_shutting_down:
+                return
             initial_snap = job.snapshot
             yield ("snapshot", initial_snap.model_dump_json())
-            if initial_snap.status in _TERMINAL_STATUSES:
+            if initial_snap.status in _TERMINAL_STATUSES or self.is_shutting_down:
                 return
 
-            while True:
+            while not self.is_shutting_down:
                 try:
                     event_name, payload = await asyncio.wait_for(
                         queue.get(),
                         timeout=self.keepalive_interval,
                     )
+                    if event_name == "shutdown" or self.is_shutting_down:
+                        return
                     yield (event_name, payload)
                     if job.snapshot.status in _TERMINAL_STATUSES and queue.empty():
                         return
                 except TimeoutError:
+                    if self.is_shutting_down:
+                        return
                     yield ("keepalive", "")
                     if job.snapshot.status in _TERMINAL_STATUSES:
                         yield ("snapshot", job.snapshot.model_dump_json())
@@ -969,7 +1359,7 @@ class JobManager:
         async with AsyncExitStack() as stack:
             for target_job in affected_jobs:
                 await stack.enter_async_context(target_job.artifact_lock)
-            imported = await asyncio.to_thread(_import_sync)
+            imported = await _run_in_daemon_thread(_import_sync)
             for target_job in affected_jobs:
                 self._update_snapshot(target_job, artifacts_dirty=True)
             return imported
@@ -993,7 +1383,7 @@ class JobManager:
                 or artifact not in job.artifact_paths
                 or not job.artifact_paths[artifact].is_file()
             ):
-                await asyncio.to_thread(self._build_artifacts_sync, job)
+                await _run_in_daemon_thread(self._build_artifacts_sync, job)
                 self._broadcast(job, "snapshot", job.snapshot)
 
         filename, media_type = _ARTIFACT_META[artifact]
@@ -1017,18 +1407,21 @@ class JobManager:
                 or not job.snapshot.artifacts_ready
                 or job.snapshot.artifacts_dirty
             ):
-                await asyncio.to_thread(self._build_artifacts_sync, job)
+                await _run_in_daemon_thread(self._build_artifacts_sync, job)
                 self._broadcast(job, "snapshot", job.snapshot)
             assert job.summary is not None
             return job.summary
 
     async def shutdown(self) -> None:
-        """Cooperatively cancel background tasks and remove temporary zip workspaces."""
-        self._shutting_down = True
+        """Close SSE streams immediately, cancel daemon jobs, and clean temporary workspaces."""
+        self.request_shutdown()
         tasks: list[asyncio.Task[None]] = []
         for job in self._jobs.values():
+            job.cancel_flag.set()
             job.cancel_event.set()
             job.pause_event.set()
+            if job.worker is not None:
+                job.worker.stop()
             if job.task is not None and not job.task.done():
                 tasks.append(job.task)
 
@@ -1036,7 +1429,7 @@ class JobManager:
             try:
                 await asyncio.wait_for(
                     asyncio.gather(*tasks, return_exceptions=True),
-                    timeout=1.5,
+                    timeout=0.4,
                 )
             except TimeoutError:
                 for task in tasks:
@@ -1045,5 +1438,6 @@ class JobManager:
 
         for ws in self._workspaces.values():
             if ws.temp_dir is not None:
-                ws.temp_dir.cleanup()
+                with suppress(OSError):
+                    ws.temp_dir.cleanup()
                 ws.temp_dir = None

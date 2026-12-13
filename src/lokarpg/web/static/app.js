@@ -94,8 +94,16 @@
     mode: "free",
     persistMode: "session",
     sseController: null,
+    isScanning: false,
+    isStartingJob: false,
+    scanAbortController: null,
     providerCatalog: FALLBACK_PROVIDER_CATALOG,
   };
+
+  function formatNumber(val) {
+    const num = Number(val || 0);
+    return Number.isFinite(num) ? num.toLocaleString("id-ID") : "0";
+  }
 
   function persistSessionState() {
     try {
@@ -140,6 +148,11 @@
     byId("job-progress").value = 0;
     byId("live-progress-pct").textContent = "0%";
     byId("live-status-label").textContent = "Menunggu...";
+    const phaseDetail = byId("live-phase-detail");
+    if (phaseDetail) {
+      phaseDetail.textContent = "";
+      phaseDetail.classList.add("hidden");
+    }
     byId("live-current-file").textContent = "-";
     byId("live-completed").textContent = "0 / 0";
     byId("live-translated").textContent = "0";
@@ -230,7 +243,7 @@
     if (stepNum > state.maxStep) {
       state.maxStep = stepNum;
     }
-    for (let i = 1; i <= 5; i += 1) {
+    for (let i = 1; i <= 4; i += 1) {
       const sec = byId(`step-${i}`);
       if (sec) {
         sec.classList.toggle("hidden", i !== stepNum);
@@ -241,7 +254,7 @@
       btn.setAttribute("aria-pressed", num === stepNum ? "true" : "false");
       btn.disabled = num > state.maxStep;
     });
-    if (stepNum === 3 && state.mode === "ai") {
+    if (stepNum === 2 && state.mode === "ai") {
       refreshEstimate();
     }
   }
@@ -275,7 +288,7 @@
       }
       state.jobId = null;
       state.jobStatus = null;
-      state.maxStep = 3;
+      state.maxStep = 2;
       resetJobProgressUi();
     }
     state.scanId = summary.scan_id;
@@ -288,12 +301,34 @@
     }
     byId("scan-layout-kind").textContent = summary.layout_kind || "data";
     byId("scan-data-dir").textContent = summary.data_dir || "-";
-    byId("stat-total-units").textContent = String(summary.translatable_units);
-    byId("stat-dialogues").textContent = String(summary.dialogue_blocks);
-    byId("stat-choices").textContent = String(summary.choice_groups);
-    byId("stat-scrolls").textContent = String(summary.scroll_blocks);
-    byId("stat-displaynames").textContent = String(summary.display_names_count);
-    byId("stat-protected").textContent = String(summary.protected_logic_count);
+    byId("stat-total-units").textContent = formatNumber(summary.translatable_units);
+    byId("stat-dialogues").textContent = formatNumber(summary.dialogue_blocks);
+    byId("stat-choices").textContent = formatNumber(summary.choice_groups);
+    byId("stat-scrolls").textContent = formatNumber(summary.scroll_blocks);
+    byId("stat-displaynames").textContent = formatNumber(summary.display_names_count);
+    byId("stat-protected").textContent = formatNumber(summary.protected_logic_count);
+
+    const plugins = Array.isArray(summary.active_plugins) ? summary.active_plugins : [];
+    const mapCount =
+      typeof summary.map_files_count === "number"
+        ? summary.map_files_count
+        : summary.display_names_count || 0;
+    const compactTotal = byId("scan-compact-total");
+    if (compactTotal) {
+      compactTotal.textContent = `${formatNumber(summary.translatable_units)} unit`;
+    }
+    const compactBreakdown = byId("scan-compact-breakdown");
+    if (compactBreakdown) {
+      compactBreakdown.textContent = `(${formatNumber(summary.dialogue_blocks)} dialog · ${formatNumber(summary.choice_groups)} pilihan · ${formatNumber(mapCount)} map · ${formatNumber(plugins.length)} plugin)`;
+    }
+    const detailsSummary = byId("scan-details-summary");
+    if (detailsSummary) {
+      detailsSummary.textContent = `Lihat rincian scan, statistik unit & ${formatNumber(plugins.length)} plugin aktif`;
+    }
+    const detailsDisclosure = byId("scan-details-disclosure");
+    if (detailsDisclosure && !opts.preserveJob) {
+      detailsDisclosure.open = false;
+    }
 
     const engineNotes = byId("scan-engine-notes");
     if (engineNotes) {
@@ -301,18 +336,18 @@
       const speakerUnits = summary.speaker_name_units || 0;
       const mzSkipped = summary.mz_plugin_commands_skipped || 0;
       const encAssets = summary.encrypted_asset_count || 0;
+      if (encAssets > 0) {
+        const extLabel = state.engine === "mz" ? ".png_" : ".rpgmvp";
+        noteParts.push(`${formatNumber(encAssets)} aset terenkripsi (${extLabel}) dideteksi read-only`);
+      }
       if (state.engine === "mz" || speakerUnits > 0) {
-        noteParts.push(`speakerName 101[4]: ${speakerUnits} unit`);
+        noteParts.push(`speakerName 101[4]: ${formatNumber(speakerUnits)} unit`);
       }
       if (state.engine === "mz" || mzSkipped > 0) {
-        noteParts.push(`plugin command 357 dilewati: ${mzSkipped}`);
-      }
-      if (state.engine === "mz" || encAssets > 0) {
-        const extLabel = state.engine === "mz" ? ".png_" : ".rpgmvp";
-        noteParts.push(`aset terenkripsi (${extLabel}): ${encAssets}`);
+        noteParts.push(`plugin command 357 dilewati: ${formatNumber(mzSkipped)}`);
       }
       if (noteParts.length > 0) {
-        engineNotes.textContent = `Info Engine (${state.engine.toUpperCase()}): ${noteParts.join(" · ")}.`;
+        engineNotes.textContent = `Catatan ${state.engine.toUpperCase()}: ${noteParts.join(" · ")}.`;
         engineNotes.classList.remove("hidden");
       } else {
         engineNotes.textContent = "";
@@ -322,7 +357,6 @@
 
     const plugWrap = byId("scan-plugins-list");
     plugWrap.replaceChildren();
-    const plugins = Array.isArray(summary.active_plugins) ? summary.active_plugins : [];
     const maxPluginChips = 50;
     if (plugins.length === 0) {
       const empty = document.createElement("span");
@@ -436,18 +470,39 @@
     state.jobStatus = snap.status;
     const total = snap.total_units || 0;
     const done = snap.completed_units || 0;
-    const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+    let pct = 0;
+    if (snap.status === "completed") {
+      pct = 100;
+    } else if (typeof snap.progress_percent === "number") {
+      pct = Math.max(0, Math.min(99, Math.round(snap.progress_percent)));
+    } else if (total > 0) {
+      pct = done >= total ? 95 : Math.min(94, Math.floor((done / total) * 95));
+    }
+
+    const buildPhases = ["finalizing", "layout", "qa", "packaging", "exporting"];
+    const isBuildPhase = snap.status === "running" && buildPhases.includes(snap.phase || "");
+    const phaseText = typeof snap.phase_detail === "string" ? snap.phase_detail.trim() : "";
 
     byId("job-progress").value = pct;
     byId("live-progress-pct").textContent = `${pct}%`;
-    byId("live-status-label").textContent = `Status: ${snap.status.toUpperCase()}`;
+    byId("live-status-label").textContent =
+      isBuildPhase && phaseText ? phaseText : `Status: ${snap.status.toUpperCase()}`;
+    const phaseDetailEl = byId("live-phase-detail");
+    if (phaseDetailEl) {
+      const showPhaseDetail =
+        Boolean(phaseText) &&
+        !isBuildPhase &&
+        (snap.status === "running" || snap.status === "queued");
+      phaseDetailEl.textContent = showPhaseDetail ? phaseText : "";
+      phaseDetailEl.classList.toggle("hidden", !showPhaseDetail);
+    }
     byId("live-current-file").textContent = snap.current_file || "-";
-    byId("live-completed").textContent = `${done} / ${total}`;
-    byId("live-translated").textContent = String(snap.translated_units || 0);
-    byId("live-cache-hits").textContent = String(snap.cache_hits || 0);
-    byId("live-retries").textContent = String(snap.retries || 0);
-    byId("live-quarantined").textContent = String(snap.quarantined_units || 0);
-    byId("live-skipped").textContent = String(snap.skipped_units || 0);
+    byId("live-completed").textContent = `${formatNumber(done)} / ${formatNumber(total)}`;
+    byId("live-translated").textContent = formatNumber(snap.translated_units || 0);
+    byId("live-cache-hits").textContent = formatNumber(snap.cache_hits || 0);
+    byId("live-retries").textContent = formatNumber(snap.retries || 0);
+    byId("live-quarantined").textContent = formatNumber(snap.quarantined_units || 0);
+    byId("live-skipped").textContent = formatNumber(snap.skipped_units || 0);
 
     const isPaused = snap.status === "paused";
     const isTerminal = ["completed", "cancelled", "failed"].includes(snap.status);
@@ -457,16 +512,19 @@
       failed: "Terjemahan Gagal",
     };
     const stageDescs = {
-      completed: "Proses penerjemahan selesai. Lanjutkan ke tahap Unduh untuk mengambil patch.",
+      completed: "Proses penerjemahan selesai. Lanjutkan ke tahap Hasil untuk mengunduh patch.",
       cancelled: "Penerjemahan dihentikan sebelum selesai.",
       failed: "Terjadi kendala saat menerjemahkan. Periksa pesan peringatan di atas.",
       paused: "Penerjemahan dijeda. Klik Lanjutkan saat Anda siap meneruskan.",
     };
-    byId("live-stage-title").textContent = stageTitles[snap.status] || "Sedang Menerjemahkan";
-    byId("live-stage-desc").textContent =
-      stageDescs[snap.status] ||
-      "Berjalan di latar belakang. Anda aman menyegarkan halaman atau membuka tab lain.";
-    byId("btn-job-pause").classList.toggle("hidden", isPaused || isTerminal);
+    byId("live-stage-title").textContent = isBuildPhase
+      ? "Menyusun Patch & Laporan"
+      : stageTitles[snap.status] || "Sedang Menerjemahkan";
+    byId("live-stage-desc").textContent = isBuildPhase
+      ? "Terjemahan unit selesai. Sedang menyusun layout, memvalidasi JSON, dan mengemas arsip patch."
+      : stageDescs[snap.status] ||
+        "Berjalan di latar belakang. Anda aman menyegarkan halaman atau membuka tab lain.";
+    byId("btn-job-pause").classList.toggle("hidden", isPaused || isTerminal || isBuildPhase);
     byId("btn-job-resume").classList.toggle("hidden", !isPaused);
     const cancelBtn = byId("btn-job-cancel");
     cancelBtn.classList.toggle("hidden", isTerminal);
@@ -478,7 +536,7 @@
       showAlert(snap.error);
     }
     if (snap.status === "completed") {
-      state.maxStep = 5;
+      state.maxStep = 4;
       loadJobSummary(snap.job_id);
     }
   }
@@ -555,7 +613,7 @@
         prevBody.appendChild(tr);
       });
 
-      goToStep(5);
+      goToStep(4);
     } catch (err) {
       showAlert(err.message);
     }
@@ -714,10 +772,10 @@
     const snap = await resp.json();
     state.jobId = snap.job_id;
     state.jobStatus = snap.status;
-    state.maxStep = Math.max(state.maxStep, 4);
+    state.maxStep = Math.max(state.maxStep, 3);
     persistSessionState();
     applyJobSnapshot(snap);
-    goToStep(4);
+    goToStep(3);
     if (bc) {
       bc.postMessage({ type: "job", jobId: snap.job_id });
     }
@@ -819,53 +877,185 @@
       });
     });
 
+    function setScanLoadingUi(active) {
+      const scanBtn = byId("btn-scan-path");
+      const scanLabel = byId("btn-scan-path-label");
+      const spinner = scanBtn ? scanBtn.querySelector(".btn-spinner") : null;
+      const pathInput = byId("input-project-path");
+      const pickBtn = byId("btn-pick-folder");
+      const zipBtn = byId("btn-scan-zip");
+
+      if (scanBtn) {
+        if (active) {
+          scanBtn.setAttribute("aria-disabled", "true");
+          scanBtn.classList.add("is-scanning");
+        } else {
+          scanBtn.removeAttribute("aria-disabled");
+          scanBtn.classList.remove("is-scanning");
+        }
+      }
+      if (spinner) {
+        spinner.classList.toggle("hidden", !active);
+      }
+      if (scanLabel) {
+        scanLabel.textContent = active ? "Memindai…" : "Scan Folder";
+      }
+      if (pathInput) {
+        pathInput.readOnly = active;
+      }
+      if (pickBtn) {
+        if (active) {
+          pickBtn.setAttribute("aria-disabled", "true");
+        } else {
+          pickBtn.removeAttribute("aria-disabled");
+        }
+      }
+      if (zipBtn) {
+        if (active) {
+          zipBtn.setAttribute("aria-disabled", "true");
+        } else {
+          zipBtn.removeAttribute("aria-disabled");
+        }
+      }
+    }
+
+    async function runScanRequest(requestFactory) {
+      if (state.isScanning) {
+        return;
+      }
+      hideAlert();
+      state.isScanning = true;
+      const ctrl = new AbortController();
+      state.scanAbortController = ctrl;
+
+      const banner = byId("scan-status-banner");
+      const statusText = byId("scan-status-text");
+      const elapsedEl = byId("scan-elapsed");
+      const defaultMsg = "Memindai folder game, membaca file Map & mendeteksi plugin…";
+      if (statusText) {
+        statusText.textContent = defaultMsg;
+      }
+      if (elapsedEl) {
+        elapsedEl.textContent = "";
+        elapsedEl.classList.add("hidden");
+      }
+      if (banner) {
+        banner.classList.add("hidden");
+      }
+
+      setScanLoadingUi(true);
+      const startedAt = Date.now();
+      const showTimer = window.setTimeout(() => {
+        if (state.isScanning && banner) {
+          banner.classList.remove("hidden");
+        }
+      }, 150);
+      const elapsedTimer = window.setInterval(() => {
+        if (!state.isScanning) {
+          return;
+        }
+        const elapsedSec = Math.floor((Date.now() - startedAt) / 1000);
+        if (elapsedEl && elapsedSec >= 2) {
+          elapsedEl.textContent = `${elapsedSec} dtk`;
+          elapsedEl.classList.remove("hidden");
+        }
+        if (statusText && elapsedSec > 8) {
+          statusText.textContent = "Game berukuran besar — masih membaca file Map & plugin…";
+        }
+      }, 1000);
+
+      try {
+        const resp = await requestFactory(ctrl.signal);
+        renderScanSummary(await resp.json());
+      } catch (err) {
+        if (err && err.name === "AbortError") {
+          return;
+        }
+        showAlert(err.message);
+      } finally {
+        window.clearTimeout(showTimer);
+        window.clearInterval(elapsedTimer);
+        if (banner) {
+          banner.classList.add("hidden");
+        }
+        if (elapsedEl) {
+          elapsedEl.textContent = "";
+          elapsedEl.classList.add("hidden");
+        }
+        if (statusText) {
+          statusText.textContent = defaultMsg;
+        }
+        setScanLoadingUi(false);
+        state.isScanning = false;
+        if (state.scanAbortController === ctrl) {
+          state.scanAbortController = null;
+        }
+      }
+    }
+
+    const cancelScanBtn = byId("btn-cancel-scan");
+    if (cancelScanBtn) {
+      cancelScanBtn.addEventListener("click", () => {
+        if (state.scanAbortController) {
+          state.scanAbortController.abort();
+        }
+      });
+    }
+
     byId("btn-pick-folder").addEventListener("click", async () => {
+      if (state.isScanning) {
+        return;
+      }
       hideAlert();
       const btn = byId("btn-pick-folder");
       setBusy(btn, true);
+      let chosenPath = null;
       try {
         const pick = await apiFetch("/api/pick-folder", { method: "POST" });
-        const { path } = await pick.json();
-        if (path) {
-          byId("input-project-path").value = path;
-          const scan = await apiFetch("/api/scan", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ project_path: path }),
-          });
-          renderScanSummary(await scan.json());
-        }
+        const data = await pick.json();
+        chosenPath = data && data.path ? data.path : null;
       } catch (err) {
         showAlert(err.message);
       } finally {
         setBusy(btn, false);
       }
+      if (chosenPath) {
+        byId("input-project-path").value = chosenPath;
+        await runScanRequest((signal) =>
+          apiFetch("/api/scan", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ project_path: chosenPath }),
+            signal,
+          })
+        );
+      }
     });
 
     byId("btn-scan-path").addEventListener("click", async () => {
+      if (state.isScanning) {
+        return;
+      }
       hideAlert();
       const pathVal = byId("input-project-path").value.trim();
       if (!pathVal) {
         showAlert("Masukkan path folder game terlebih dahulu.");
         return;
       }
-      const btn = byId("btn-scan-path");
-      setBusy(btn, true);
-      try {
-        const resp = await apiFetch("/api/scan", {
+      await runScanRequest((signal) =>
+        apiFetch("/api/scan", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ project_path: pathVal }),
-        });
-        renderScanSummary(await resp.json());
-      } catch (err) {
-        showAlert(err.message);
-      } finally {
-        setBusy(btn, false);
-      }
+          signal,
+        })
+      );
     });
 
     byId("btn-scan-zip").addEventListener("click", async () => {
+      if (state.isScanning) {
+        return;
+      }
       hideAlert();
       const fileInput = byId("input-zip-file");
       const file = fileInput.files && fileInput.files[0];
@@ -873,21 +1063,23 @@
         showAlert("Pilih file data.zip terlebih dahulu.");
         return;
       }
-      const btn = byId("btn-scan-zip");
-      setBusy(btn, true);
-      try {
+      await runScanRequest((signal) => {
         const form = new FormData();
         form.append("file", file);
-        const resp = await apiFetch("/api/scan", { method: "POST", body: form });
-        renderScanSummary(await resp.json());
-      } catch (err) {
-        showAlert(err.message);
-      } finally {
-        setBusy(btn, false);
-      }
+        return apiFetch("/api/scan", { method: "POST", body: form, signal });
+      });
     });
 
-    byId("btn-to-step-3").addEventListener("click", () => goToStep(3));
+    const changeFolderBtn = byId("btn-change-folder");
+    if (changeFolderBtn) {
+      changeFolderBtn.addEventListener("click", () => {
+        goToStep(1);
+        const pathInput = byId("input-project-path");
+        if (pathInput) {
+          pathInput.focus();
+        }
+      });
+    }
     byId("tab-mode-free").addEventListener("click", () => setMode("free"));
     byId("tab-mode-ai").addEventListener("click", () => {
       setMode("ai");
@@ -1007,29 +1199,60 @@
       }
     });
 
-    byId("btn-start-free").addEventListener("click", async () => {
-      const btn = byId("btn-start-free");
-      setBusy(btn, true);
-      try {
-        await startJob("free");
-      } catch (err) {
-        showAlert(err.message);
-      } finally {
-        setBusy(btn, false);
-      }
-    });
+    function setStartJobLoadingUi(mode, active) {
+      const configs = [
+        {
+          key: "free",
+          btnId: "btn-start-free",
+          labelId: "btn-start-free-label",
+          idle: "Mulai Terjemahkan",
+        },
+        {
+          key: "ai",
+          btnId: "btn-start-ai",
+          labelId: "btn-start-ai-label",
+          idle: "Mulai Terjemahkan dengan AI",
+        },
+      ];
+      configs.forEach((cfg) => {
+        const btn = byId(cfg.btnId);
+        const label = byId(cfg.labelId);
+        const spinner = btn ? btn.querySelector(".btn-spinner") : null;
+        const isTarget = active && cfg.key === mode;
+        if (btn) {
+          if (active) {
+            btn.setAttribute("aria-disabled", "true");
+          } else {
+            btn.removeAttribute("aria-disabled");
+          }
+        }
+        if (spinner) {
+          spinner.classList.toggle("hidden", !isTarget);
+        }
+        if (label) {
+          label.textContent = isTarget ? "Menyiapkan terjemahan…" : cfg.idle;
+        }
+      });
+    }
 
-    byId("btn-start-ai").addEventListener("click", async () => {
-      const btn = byId("btn-start-ai");
-      setBusy(btn, true);
+    async function handleStartJobClick(mode) {
+      if (state.isStartingJob) {
+        return;
+      }
+      state.isStartingJob = true;
+      setStartJobLoadingUi(mode, true);
       try {
-        await startJob("ai");
+        await startJob(mode);
       } catch (err) {
         showAlert(err.message);
       } finally {
-        setBusy(btn, false);
+        setStartJobLoadingUi(mode, false);
+        state.isStartingJob = false;
       }
-    });
+    }
+
+    byId("btn-start-free").addEventListener("click", () => handleStartJobClick("free"));
+    byId("btn-start-ai").addEventListener("click", () => handleStartJobClick("ai"));
 
     byId("btn-job-pause").addEventListener("click", async () => {
       if (!state.jobId) {
@@ -1113,7 +1336,7 @@
       state.jobId = snap.job_id;
       state.scanId = snap.scan_id;
       state.jobStatus = snap.status;
-      state.maxStep = snap.status === "completed" ? 5 : Math.max(state.maxStep, 4);
+      state.maxStep = snap.status === "completed" ? 4 : Math.max(state.maxStep, 3);
       persistSessionState();
       try {
         const scanResp = await apiFetch(`/api/scans/${encodeURIComponent(snap.scan_id)}`);
@@ -1126,7 +1349,7 @@
         // Scan summary may not exist across process boundaries; job UI still renders cleanly.
       }
       applyJobSnapshot(snap);
-      goToStep(snap.status === "completed" ? 5 : 4);
+      goToStep(snap.status === "completed" ? 4 : 3);
       if (["completed", "cancelled", "failed"].includes(snap.status)) {
         byId("status-connection").textContent = "Selesai";
       } else {

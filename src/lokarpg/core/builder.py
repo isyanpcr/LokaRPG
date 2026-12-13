@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, get_args
 
 import openpyxl
+from openpyxl.cell import WriteOnlyCell
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 
 from lokarpg.core.cache import (
@@ -627,11 +628,11 @@ def build_coverage_report(
     )
 
 
-def _write_str_cell(ws: Any, row: int, col: int, value: str) -> None:
-    cell = ws.cell(row=row, column=col)
-    cell.value = ILLEGAL_CHARACTERS_RE.sub("", value)
+def _make_str_cell(ws: Any, value: str) -> WriteOnlyCell:
+    cell = WriteOnlyCell(ws, value=ILLEGAL_CHARACTERS_RE.sub("", value))
     cell.data_type = "s"
     cell.number_format = "@"
+    return cell
 
 
 _XLSX_HEADERS: tuple[str, ...] = (
@@ -692,18 +693,13 @@ def export_review_xlsx(
 
     indexed_rows.sort(key=lambda pair: pair[0])
 
-    wb = openpyxl.Workbook()
+    wb = openpyxl.Workbook(write_only=True)
     try:
-        ws = wb.active
-        assert ws is not None
-        ws.title = "Review"
+        ws = wb.create_sheet(title="Review")
+        ws.append([_make_str_cell(ws, header) for header in _XLSX_HEADERS])
 
-        for col_idx, header in enumerate(_XLSX_HEADERS, start=1):
-            _write_str_cell(ws, 1, col_idx, header)
-
-        for r_idx, (_, vals) in enumerate(indexed_rows, start=2):
-            for col_idx, val in enumerate(vals, start=1):
-                _write_str_cell(ws, r_idx, col_idx, val)
+        for _, vals in indexed_rows:
+            ws.append([_make_str_cell(ws, val) for val in vals])
 
         out = output_path.resolve()
         out.parent.mkdir(parents=True, exist_ok=True)

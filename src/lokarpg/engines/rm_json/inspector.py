@@ -24,7 +24,13 @@ from lokarpg.engines.base import EngineType, get_engine_spec
 ENIGMA_EXE_THRESHOLD_BYTES = 50 * 1024 * 1024
 MAX_JSON_FILE_BYTES = 50 * 1024 * 1024
 MAX_JSON_NESTING_DEPTH = 128
-_JSON_STRUCT_RE = re.compile(r'["\[\]{}]')
+_JSON_STRING_RE = re.compile(r'"(?:[^"\\]++|\\.)*+"?', re.DOTALL)
+_JSON_NON_BRACKET_RE = re.compile(r"[^\[\]{}]++")
+_ASCII_KEEP_BRACKETS_TRANS = str.maketrans(
+    "",
+    "",
+    "".join(chr(i) for i in range(128) if chr(i) not in "[]{}"),
+)
 _MZ_ADVANCED_KEYS: frozenset[str] = frozenset({"uiAreaWidth", "mainFontFilename", "screenWidth"})
 _MZ_EXCLUSIVE_SYSTEM_KEYS: frozenset[str] = frozenset(
     {"battleSystem", "optAutosave", "itemCategories", "titleCommandWindow"}
@@ -113,30 +119,21 @@ def _check_json_nesting_depth(
     path: Path | str = "<json>",
 ) -> None:
     """Reject deeply nested JSON structures iteratively before calling `json.loads`."""
-    if text.count("[") + text.count("{") <= max_depth:
+    if len(text) <= max_depth or (text.count("[") + text.count("{") <= max_depth):
         return
 
-    depth = 0
-    in_string = False
-    str_start = 0
-    for match in _JSON_STRUCT_RE.finditer(text):
-        ch = match.group(0)
-        idx = match.start()
-        if in_string:
-            if ch == '"':
-                backslashes = 0
-                scan = idx - 1
-                while scan >= str_start and text[scan] == "\\":
-                    backslashes += 1
-                    scan -= 1
-                if backslashes % 2 == 0:
-                    in_string = False
-            continue
+    stripped = _JSON_STRING_RE.sub("", text)
+    if stripped.count("[") + stripped.count("{") <= max_depth:
+        return
 
-        if ch == '"':
-            in_string = True
-            str_start = idx + 1
-        elif ch in ("[", "{"):
+    brackets = (
+        stripped.translate(_ASCII_KEEP_BRACKETS_TRANS)
+        if stripped.isascii()
+        else _JSON_NON_BRACKET_RE.sub("", stripped)
+    )
+    depth = 0
+    for ch in brackets:
+        if ch == "[" or ch == "{":
             depth += 1
             if depth > max_depth:
                 raise EncryptedOrCorruptDataError(

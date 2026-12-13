@@ -1039,3 +1039,324 @@ async def test_path_injection_guards_and_workflow_permissions(tmp_path: Path) ->
         "id-token": "write",
         "contents": "read",
     }
+
+
+@pytest.mark.anyio
+async def test_web_job_post_translation_phases_never_show_100_early_and_fail_cleanly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import lokarpg.web.job_manager as jm_mod
+
+    game_root = _copy_fixture_game(tmp_path / "phase_game")
+
+    def free_handler(request: httpx.Request) -> httpx.Response:
+        queries = parse_qs(request.content.decode("utf-8"))["q"]
+        return httpx.Response(200, json=[f"Terjemahan: {q}" for q in queries])
+
+    jm = JobManager(transport=httpx.MockTransport(free_handler), keepalive_interval=0.05)
+    summary = await jm.register_scan(project_path=game_root)
+
+    # Record every broadcast snapshot in exact chronological order.
+    observed: list[tuple[str, str, str, int | None]] = []
+    orig_broadcast = jm._broadcast
+
+    def spy_broadcast(job: Any, event_name: str, snapshot: Any) -> None:
+        observed.append(
+            (snapshot.status, snapshot.phase, snapshot.phase_detail, snapshot.progress_percent)
+        )
+        orig_broadcast(job, event_name, snapshot)
+
+    monkeypatch.setattr(jm, "_broadcast", spy_broadcast)
+
+    snap = await jm.start_job(scan_id=summary.scan_id, mode="free", register="santai")
+    job = jm._get_job(snap.job_id)
+    assert job.task is not None
+    await asyncio.wait_for(job.task, timeout=10.0)
+
+    final_snap = jm.get_snapshot(snap.job_id)
+    assert final_snap.status == "completed"
+    assert final_snap.progress_percent == 100
+    assert final_snap.artifacts_ready is True
+
+    # No running snapshot may report 100%, and build phases must appear before completed.
+    running_pcts = [
+        pct for status, _, _, pct in observed if status == "running" and pct is not None
+    ]
+    assert running_pcts
+    assert all(pct < 100 for pct in running_pcts)
+    seen_phases = [phase for _, phase, _, _ in observed if phase]
+    assert "layout" in seen_phases
+    assert "qa" in seen_phases
+    assert "packaging" in seen_phases
+    assert "exporting" in seen_phases
+    assert seen_phases[-1] == "completed"
+
+    # Now force a failure during post-translation packaging AND secondary DB status update error.
+    def boom_zip(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("Simulated disk full during ZIP build")
+
+    monkeypatch.setattr(jm_mod, "build_patch_zip", boom_zip)
+    snap_fail = await jm.start_job(scan_id=summary.scan_id, mode="free", register="santai")
+    fail_job = jm._get_job(snap_fail.job_id)
+    assert fail_job.task is not None
+    await asyncio.wait_for(fail_job.task, timeout=10.0)
+
+    failed_snap = jm.get_snapshot(snap_fail.job_id)
+    assert failed_snap.status == "failed"
+    assert failed_snap.error is not None
+    assert "Simulated disk full" in failed_snap.error
+    assert failed_snap.artifacts_ready is False
+
+
+def test_run_qa_scales_linearly_with_many_protected_terms(tmp_path: Path) -> None:
+    import time
+
+    from lokarpg.core.models import (
+        DatabaseTerms,
+        FontInfo,
+        LogicScanReport,
+        ParsedProject,
+        PluginFlags,
+        ProjectProfile,
+        TextUnit,
+    )
+    from lokarpg.core.qa import run_qa
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    many_terms = frozenset(f"Arcane Item Term {i}" for i in range(1000)) | {"Aldric"}
+    profile = ProjectProfile(
+        project_root=tmp_path,
+        app_root=tmp_path,
+        data_dir=data_dir,
+        game_title="ScaleTest",
+        plugins=PluginFlags(),
+        font=FontInfo(),
+        database=DatabaseTerms(protected_terms=many_terms),
+    )
+    units = tuple(
+        TextUnit(
+            unit_id=f"u{i}",
+            file_name="Map001.json",
+            bucket="DIALOGUE",
+            source_text=f"Aldric found Arcane Item Term {i % 100} inside the dungeon room {i}!",
+            speaker="Aldric",
+            location=f"Map001:ev1:p0.list[{i}]",
+        )
+        for i in range(500)
+    )
+    translations = {
+        u.unit_id: (
+            f"Aldric menemukan Arcane Item Term {idx % 100} di dalam ruang bawah tanah {idx}!"
+        )
+        for idx, u in enumerate(units)
+    }
+    parsed = ParsedProject(profile=profile, logic_scan=LogicScanReport(), units=units)
+
+    t0 = time.perf_counter()
+    report = run_qa(parsed, translations, force_no_lingua=True)
+    elapsed = time.perf_counter() - t0
+    assert report.total_checked == 500
+    assert elapsed < 3.0, f"run_qa regressed to {elapsed:.2f}s for 500 units x 1000 terms"
+
+
+@pytest.mark.anyio
+async def test_post_jobs_non_blocking_preparing_phase_and_failure_transition(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    import time
+
+    import lokarpg.web.job_manager as jm_mod
+
+    game_root = _copy_fixture_game(tmp_path / "prep_game")
+
+    def free_handler(request: httpx.Request) -> httpx.Response:
+        queries = parse_qs(request.content.decode("utf-8"))["q"]
+        return httpx.Response(200, json=[f"Terjemahan: {q}" for q in queries])
+
+    jm = JobManager(transport=httpx.MockTransport(free_handler), keepalive_interval=0.05)
+    app = create_app(port=18470, session_token="prep-tok", job_manager=jm)
+    headers = _auth_headers("prep-tok")
+
+    observed_phases: list[str] = []
+    orig_broadcast = jm._broadcast
+
+    def spy_broadcast(job: Any, event_name: str, snapshot: Any) -> None:
+        if snapshot.phase and (not observed_phases or observed_phases[-1] != snapshot.phase):
+            observed_phases.append(snapshot.phase)
+        orig_broadcast(job, event_name, snapshot)
+
+    monkeypatch.setattr(jm, "_broadcast", spy_broadcast)
+
+    prep_entered = threading.Event()
+    prep_release = threading.Event()
+    real_cache_cls = jm_mod.TranslationCache
+
+    def gated_cache(*args: Any, **kwargs: Any) -> Any:
+        prep_entered.set()
+        prep_release.wait(timeout=5.0)
+        return real_cache_cls(*args, **kwargs)
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:18470",
+        ) as client,
+    ):
+        scan_resp = await client.post(
+            "/api/scan",
+            headers=headers,
+            json={"project_path": str(game_root)},
+        )
+        assert scan_resp.status_code == 200
+        scan_id = scan_resp.json()["scan_id"]
+
+        # Force background item extraction + cache init to be gated; POST /api/jobs must not block.
+        ws = jm._get_workspace(scan_id)
+        orig_extract = jm_mod.translation_items_from_parsed
+
+        def slow_extract(parsed_proj: Any) -> Any:
+            time.sleep(0.2)
+            return orig_extract(parsed_proj)
+
+        ws.items = ()
+        monkeypatch.setattr(jm_mod, "translation_items_from_parsed", slow_extract)
+        monkeypatch.setattr(jm_mod, "TranslationCache", gated_cache)
+
+        t0 = time.perf_counter()
+        start_resp = await client.post(
+            "/api/jobs",
+            headers=headers,
+            json={"scan_id": scan_id, "mode": "free", "register": "santai"},
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+        assert start_resp.status_code == 200
+        assert elapsed_ms < 50.0, f"POST /api/jobs blocked for {elapsed_ms:.1f}ms"
+        initial_snap = start_resp.json()
+        job_id = initial_snap["job_id"]
+        assert initial_snap["phase"] == "preparing"
+        assert "Menyiapkan file game" in initial_snap["phase_detail"]
+
+        for _ in range(100):
+            if prep_entered.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert prep_entered.is_set()
+
+        mid_snap = (await client.get(f"/api/jobs/{job_id}", headers=headers)).json()
+        assert mid_snap["phase"] == "preparing"
+        prep_release.set()
+
+        managed_job = jm._get_job(job_id)
+        assert managed_job.worker_thread is not None
+        assert managed_job.worker_thread.daemon is True
+        assert managed_job.task is not None
+        await asyncio.wait_for(managed_job.task, timeout=10.0)
+
+        done_snap = (await client.get(f"/api/jobs/{job_id}", headers=headers)).json()
+        assert done_snap["status"] == "completed"
+        for expected_phase in (
+            "preparing",
+            "translating",
+            "layout",
+            "qa",
+            "packaging",
+            "exporting",
+            "completed",
+        ):
+            assert expected_phase in observed_phases, observed_phases
+
+        # Error during `preparing` must transition status cleanly to `failed` with sanitized detail.
+        def failing_cache(*_args: Any, **_kwargs: Any) -> Any:
+            raise RuntimeError("Simulated cache open failure during preparing")
+
+        monkeypatch.setattr(jm_mod, "translation_items_from_parsed", orig_extract)
+        monkeypatch.setattr(jm_mod, "TranslationCache", failing_cache)
+
+        fail_start = await client.post(
+            "/api/jobs",
+            headers=headers,
+            json={"scan_id": scan_id, "mode": "free", "register": "santai"},
+        )
+        assert fail_start.status_code == 200
+        fail_init = fail_start.json()
+        assert fail_init["phase"] == "preparing"
+        fail_job = jm._get_job(fail_init["job_id"])
+        assert fail_job.task is not None
+        await asyncio.wait_for(fail_job.task, timeout=5.0)
+
+        fail_snap = (await client.get(f"/api/jobs/{fail_init['job_id']}", headers=headers)).json()
+        assert fail_snap["status"] == "failed"
+        assert fail_snap["phase"] == "failed"
+        assert fail_snap["error"] is not None
+        assert "Simulated cache open failure during preparing" in fail_snap["error"]
+
+
+@pytest.mark.anyio
+async def test_sse_generator_and_daemon_worker_close_cleanly_on_shutdown(
+    tmp_path: Path,
+) -> None:
+    import time
+
+    game_root = _copy_fixture_game(tmp_path / "shutdown_game")
+    transport_started = asyncio.Event()
+    transport_release = asyncio.Event()
+
+    class _BlockedTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            transport_started.set()
+            await transport_release.wait()
+            queries = parse_qs(request.content.decode("utf-8"))["q"]
+            return httpx.Response(200, json=[f"ID: {q}" for q in queries])
+
+    # Long keepalive_interval proves shutdown event breaks SSE immediately without waiting 30s.
+    jm = JobManager(transport=_BlockedTransport(), keepalive_interval=30.0)
+    app = create_app(port=18470, session_token="shut-tok", job_manager=jm, keepalive_interval=30.0)
+    headers = _auth_headers("shut-tok")
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:18470",
+        ) as client,
+    ):
+        scan_id = (
+            await client.post(
+                "/api/scan",
+                headers=headers,
+                json={"project_path": str(game_root)},
+            )
+        ).json()["scan_id"]
+        job_id = (
+            await client.post(
+                "/api/jobs",
+                headers=headers,
+                json={"scan_id": scan_id, "mode": "free"},
+            )
+        ).json()["job_id"]
+
+        await asyncio.wait_for(transport_started.wait(), timeout=5.0)
+        managed = jm._get_job(job_id)
+        assert managed.worker_thread is not None
+        assert managed.worker_thread.daemon is True
+
+        sse_task = asyncio.create_task(client.get(f"/api/jobs/{job_id}/events", headers=headers))
+        for _ in range(50):
+            if len(managed.subscribers) == 1:
+                break
+            await asyncio.sleep(0.01)
+        assert len(managed.subscribers) == 1
+
+        t0 = time.perf_counter()
+        jm.request_shutdown()
+        sse_resp = await asyncio.wait_for(sse_task, timeout=0.5)
+        assert (time.perf_counter() - t0) < 0.5
+        assert sse_resp.status_code == 200
+        assert "event: snapshot" in sse_resp.text
+        assert len(managed.subscribers) == 0

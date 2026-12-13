@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import json
 import secrets
+import signal
 import sqlite3
 import sys
 import threading
@@ -200,11 +201,43 @@ def create_app(
         }
     )
 
+    shutdown_event = asyncio.Event()
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        loop = asyncio.get_running_loop()
+        saved_handlers: list[tuple[signal.Signals, Any]] = []
+        if threading.current_thread() is threading.main_thread():
+            for sig_name in ("SIGINT", "SIGTERM"):
+                sig = getattr(signal, sig_name, None)
+                if sig is None:
+                    continue
+                with suppress(ValueError, OSError):
+                    prev = signal.getsignal(sig)
+
+                    def _on_shutdown_signal(
+                        signum: int,
+                        frame: Any,
+                        _prev: Any = prev,
+                    ) -> None:
+                        manager.request_shutdown()
+                        with suppress(RuntimeError):
+                            loop.call_soon_threadsafe(shutdown_event.set)
+                        if callable(_prev):
+                            _prev(signum, frame)
+                        elif _prev == signal.SIG_DFL and signum == signal.SIGINT:
+                            raise KeyboardInterrupt
+
+                    signal.signal(sig, _on_shutdown_signal)
+                    saved_handlers.append((sig, prev))
         try:
             yield
         finally:
+            for sig, prev in reversed(saved_handlers):
+                with suppress(ValueError, OSError):
+                    signal.signal(sig, prev)
+            shutdown_event.set()
+            manager.request_shutdown()
             await manager.shutdown()
 
     app = FastAPI(
@@ -214,6 +247,8 @@ def create_app(
         openapi_url=None,
         lifespan=lifespan,
     )
+    app.state.job_manager = manager
+    app.state.shutdown_event = shutdown_event
 
     @app.exception_handler(ScanNotFoundError)
     @app.exception_handler(JobNotFoundError)
@@ -415,11 +450,53 @@ def create_app(
         manager.get_snapshot(job_id)
 
         async def _event_stream() -> AsyncIterator[str]:
-            async for event_name, payload in manager.subscribe(job_id):
-                if event_name == "keepalive":
-                    yield ": keepalive\n\n"
-                else:
-                    yield f"event: {event_name}\ndata: {payload}\n\n"
+            if shutdown_event.is_set() or manager.is_shutting_down:
+                return
+            sub_iter = manager.subscribe(job_id).__aiter__()
+            shutdown_waiter: asyncio.Task[bool] | None = None
+            next_item_task: asyncio.Task[tuple[str, str]] | None = None
+            try:
+                while not (shutdown_event.is_set() or manager.is_shutting_down):
+                    if shutdown_waiter is None:
+                        shutdown_waiter = asyncio.create_task(shutdown_event.wait())
+                    next_item_task = asyncio.create_task(sub_iter.__anext__())
+                    done, _ = await asyncio.wait(
+                        {next_item_task, shutdown_waiter},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if (
+                        shutdown_waiter in done
+                        or shutdown_event.is_set()
+                        or manager.is_shutting_down
+                    ):
+                        next_item_task.cancel()
+                        with suppress(asyncio.CancelledError, StopAsyncIteration):
+                            await next_item_task
+                        next_item_task = None
+                        return
+                    try:
+                        event_name, payload = next_item_task.result()
+                    except StopAsyncIteration:
+                        next_item_task = None
+                        return
+                    next_item_task = None
+                    if event_name == "keepalive":
+                        yield ": keepalive\n\n"
+                    else:
+                        yield f"event: {event_name}\ndata: {payload}\n\n"
+            finally:
+                if next_item_task is not None and not next_item_task.done():
+                    next_item_task.cancel()
+                    with suppress(asyncio.CancelledError, StopAsyncIteration):
+                        await next_item_task
+                if shutdown_waiter is not None and not shutdown_waiter.done():
+                    shutdown_waiter.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await shutdown_waiter
+                aclose = getattr(sub_iter, "aclose", None)
+                if callable(aclose):
+                    with suppress(Exception):
+                        await aclose()
 
         return StreamingResponse(
             _event_stream(),
