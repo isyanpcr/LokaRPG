@@ -28,13 +28,9 @@ from lokarpg.engines.rm_json.inspector import (
     _reject_non_standard_json_constant,
 )
 
-_DEFAULT_BOX_WIDTH = 816
-_DEFAULT_PADDING = 36
 _DEFAULT_SAFETY_MARGIN = 0.85
 _CONSERVATIVE_SAFETY_MARGIN = 0.82
 _DEFAULT_ROWS = 4
-_DEFAULT_FONT_SIZE = 28
-_DEFAULT_FACE_INDENT = 168
 _DEFAULT_CHOICE_MARGIN = 72
 _MIN_FONT_SIZE = 12
 _MAX_FONT_SIZE = 108
@@ -263,7 +259,7 @@ def resolve_layout_config(
     box_width = profile.ui_area_width or spec.default_box_width
     font_size = profile.system_font_size or spec.default_font_size
     default_rows = _DEFAULT_ROWS
-    face_indent = _DEFAULT_FACE_INDENT
+    face_indent = spec.default_face_indent
     yep_word_wrap = False
     visumz_word_wrap = False
 
@@ -439,7 +435,7 @@ def resolve_layout_config(
 
     return LayoutConfig(
         box_width=box_width,
-        padding=_DEFAULT_PADDING,
+        padding=spec.default_padding,
         safety_margin=safety_margin,
         default_rows=default_rows,
         font_size=font_size,
@@ -1233,7 +1229,7 @@ def paginate_dialogue_lines(
         for raw_line in page_lines:
             for tok in tokenize_mv_escapes(raw_line):
                 if tok.kind == "ESCAPE_COLOR":
-                    active_color = None if tok.code_key == "\\c[0]" else tok.raw
+                    active_color = None if tok.code_key in ("\\c[0]", "\\c") else tok.raw
                 elif tok.kind == "ESCAPE_SIZE":
                     size_steps += 1 if tok.raw == "\\{" else -1
                 elif tok.kind == "ESCAPE_YANFLY":
@@ -1274,7 +1270,6 @@ def _check_lines_overflow(
     warnings: list[LayoutWarning],
 ) -> None:
     cur_size = measurer.config.font_size
-    base_size = measurer.config.font_size
     for line in lines:
         if line == "":
             continue
@@ -1295,7 +1290,6 @@ def _check_lines_overflow(
                 )
             )
             return
-        cur_size = _advance_font_size(line, cur_size, base_size)
 
 
 def _is_eligible_unit(unit: TextUnit | None) -> bool:

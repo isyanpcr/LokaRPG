@@ -32,6 +32,7 @@ from lokarpg.core.models import (
 )
 from lokarpg.core.shield import (
     STAT_ACRONYMS,
+    is_common_english_term,
     is_expressive_vocalization,
     make_dedup_key,
     normalize_for_translation,
@@ -375,6 +376,82 @@ def _has_partial_english_first_sentence(
     return len(_ALPHA_WORD_RE.findall(s1_probe)) >= 4
 
 
+_CASUAL_SHORT_PHRASE_RE = re.compile(r"\b(?:banget|nggak|gak|nih|tuh)\b", re.IGNORECASE)
+_NEUTRAL_SHORT_PHRASE_BUCKETS: frozenset[str] = frozenset({"SCROLL", "UI_MENU", "BATTLE_LOG"})
+_FREE_STRIP_DOT_BUCKETS: frozenset[str] = frozenset({"UI_MENU", "BATTLE_LOG", "CHOICE"})
+_TERMINAL_PUNCT_TOKENS: tuple[str, ...] = ("...", "…", "?!", "!?", ".", "!", "?", ":")
+_RESTORABLE_TERMINAL_PUNCTS: frozenset[str] = frozenset({".", "!", "?", "...", "…"})
+_INTERNAL_SENTENCE_BREAK_RE = re.compile(r"[.!?…]\s+\S")
+_TERMINAL_ABBR_OR_VER_RE = re.compile(
+    r"(?:\b(?:lv|no|hp|mp|etc|dkk|dll)|\bv?\d+(?:\.\d+)+)\.$",
+    re.IGNORECASE,
+)
+
+
+def _split_trailing_wrapper(text: str) -> tuple[str, str]:
+    """Peel trailing spaces, closing quotes/brackets, and trailing MV escapes."""
+    tokens = list(tokenize_mv_escapes(text))
+    wrapper_parts: list[str] = []
+    while tokens:
+        last = tokens[-1]
+        if last.kind != "TEXT":
+            wrapper_parts.append(last.raw)
+            tokens.pop()
+            continue
+        raw = last.raw
+        idx = len(raw)
+        while idx > 0 and (raw[idx - 1].isspace() or raw[idx - 1] in "\"'”’)]"):
+            idx -= 1
+        if idx < len(raw):
+            wrapper_parts.append(raw[idx:])
+            if idx == 0:
+                tokens.pop()
+                continue
+            tokens[-1] = EscapeToken(kind="TEXT", raw=raw[:idx])
+        break
+    return "".join(t.raw for t in tokens), "".join(reversed(wrapper_parts))
+
+
+def _extract_terminal_punct(core: str) -> str:
+    for token in _TERMINAL_PUNCT_TOKENS:
+        if core.endswith(token):
+            return token
+    return ""
+
+
+def _recover_free_mt_terminal_punctuation(
+    source_text: str,
+    translated_text: str,
+    *,
+    bucket: UnitBucket,
+) -> str:
+    """Conservatively strip spurious MT period or restore missing source terminal punctuation."""
+    if not source_text or not translated_text:
+        return translated_text
+    src_core, _ = _split_trailing_wrapper(source_text)
+    dst_core, dst_wrapper = _split_trailing_wrapper(translated_text)
+    if not src_core or not dst_core:
+        return translated_text
+
+    src_punct = _extract_terminal_punct(src_core)
+    dst_punct = _extract_terminal_punct(dst_core)
+
+    if (
+        src_punct == ""
+        and dst_punct == "."
+        and bucket.strip().upper() in _FREE_STRIP_DOT_BUCKETS
+        and not _TERMINAL_ABBR_OR_VER_RE.search(dst_core)
+    ):
+        body_no_dot = dst_core[:-1]
+        if body_no_dot and not _INTERNAL_SENTENCE_BREAK_RE.search(body_no_dot):
+            return f"{body_no_dot}{dst_wrapper}"
+
+    if src_punct in _RESTORABLE_TERMINAL_PUNCTS and dst_punct == "" and dst_core[-1].isalnum():
+        return f"{dst_core}{src_punct}{dst_wrapper}"
+
+    return translated_text
+
+
 class _NeedsBisectionError(Exception):
     """Internal signal to split an oversized or misaligned batch."""
 
@@ -497,6 +574,7 @@ class FreeGoogleTranslator:
         max_rate_limit_retries: int = 1,
         prompt_ver: str | None = None,
         glossary_hash: str = "none",
+        glossary_keep_terms: Sequence[str] = (),
         pronoun_matrix_hash: str = "none",
         style_guide_hash: str = "none",
         request_timeout: float = 10.0,
@@ -540,6 +618,13 @@ class FreeGoogleTranslator:
         else:
             self.prompt_ver = prompt_ver
         self.glossary_hash = glossary_hash
+        self._glossary_keep_terms: tuple[str, ...] = tuple(
+            dict.fromkeys(
+                t.strip()
+                for t in glossary_keep_terms
+                if t and t.strip() and not is_common_english_term(t.strip())
+            )
+        )
         self.pronoun_matrix_hash = pronoun_matrix_hash
         self.style_guide_hash = style_guide_hash
 
@@ -555,6 +640,11 @@ class FreeGoogleTranslator:
     async def aclose(self) -> None:
         if self._owns_client:
             await self._client.aclose()
+
+    def _effective_protected_terms(self, item: TranslationItem) -> tuple[str, ...]:
+        if not self._glossary_keep_terms:
+            return item.protected_terms
+        return tuple(dict.fromkeys((*item.protected_terms, *self._glossary_keep_terms)))
 
     def _build_key(self, item: TranslationItem, mode: str) -> str:
         return build_cache_key(
@@ -806,14 +896,29 @@ class FreeGoogleTranslator:
         self,
         item: TranslationItem,
         raw_unshielded: str,
+        *,
+        state: NormalizationState | None = None,
     ) -> str:
-        return self.post_editor.postedit(
+        edited = self.post_editor.postedit(
             raw_unshielded,
             bucket=item.bucket,
             speaker=item.speaker,
             speaker_style=item.speaker_style,
-            protected_terms=item.protected_terms,
+            protected_terms=self._effective_protected_terms(item),
             source_text=item.source_text,
+        )
+        eff_state = (
+            state
+            if state is not None
+            else normalize_for_translation(item.source_text, bucket=item.bucket)
+        )
+        punct_source = (
+            eff_state.normalized_body if not eff_state.skip_translation else item.source_text
+        )
+        return _recover_free_mt_terminal_punctuation(
+            punct_source,
+            edited,
+            bucket=item.bucket,
         )
 
     def _localize_expressive_vocalization(
@@ -822,7 +927,7 @@ class FreeGoogleTranslator:
         state: NormalizationState,
     ) -> str | None:
         """Localize known interjections via ShortPhraseDict while preserving vocalizations."""
-        sorted_terms = _sort_protected_terms(item.protected_terms)
+        sorted_terms = _sort_protected_terms(self._effective_protected_terms(item))
         items = split_text_with_terms(
             tokenize_mv_escapes(state.normalized_body),
             sorted_terms,
@@ -855,7 +960,9 @@ class FreeGoogleTranslator:
         candidate = restore_normalization(
             "".join(parts),
             state,
-            postedit_fn=lambda body, cur=item: self._finalize_candidate(cur, body),
+            postedit_fn=lambda body, cur=item, st=state: self._finalize_candidate(
+                cur, body, state=st
+            ),
         )
         if validate_translation(item.source_text, candidate, bucket=item.bucket).valid:
             return candidate
@@ -868,7 +975,8 @@ class FreeGoogleTranslator:
         stats: dict[str, int],
     ) -> tuple[TranslatedItemResult | None, tuple[ValidationIssue, ...]]:
         """Translate only unprotected alphabetic TEXT spans between escapes and DB terms."""
-        sorted_terms = _sort_protected_terms(item.protected_terms)
+        effective_terms = self._effective_protected_terms(item)
+        sorted_terms = _sort_protected_terms(effective_terms)
         tokens = tokenize_mv_escapes(state.normalized_body)
         expanded = split_text_with_terms(
             tokens,
@@ -926,7 +1034,7 @@ class FreeGoogleTranslator:
                 reassembled_parts.append(payload.raw)  # type: ignore[union-attr]
 
         reassembled_body = "".join(reassembled_parts)
-        if _has_partial_english_first_sentence(state, reassembled_body, item.protected_terms):
+        if _has_partial_english_first_sentence(state, reassembled_body, effective_terms):
             return None, (
                 ValidationIssue(
                     layer=1,
@@ -938,7 +1046,9 @@ class FreeGoogleTranslator:
         final_text = restore_normalization(
             reassembled_body,
             state,
-            postedit_fn=lambda body: self._finalize_candidate(item, body),
+            postedit_fn=lambda body, cur=item, st=state: self._finalize_candidate(
+                cur, body, state=st
+            ),
         )
         validation = validate_translation(item.source_text, final_text, bucket=item.bucket)
         if not validation.valid:
@@ -1013,7 +1123,7 @@ class FreeGoogleTranslator:
                     if not cached_val.valid or _has_partial_english_first_sentence(
                         state,
                         cached_body,
-                        item.protected_terms,
+                        self._effective_protected_terms(item),
                     ):
                         cached = None
                 if cached is not None:
@@ -1029,11 +1139,22 @@ class FreeGoogleTranslator:
                     continue
 
             static_hit = self.short_phrases.lookup(state.normalized_body, item.bucket)
+            if (
+                static_hit is not None
+                and (
+                    item.speaker.strip().upper() == "NARRATOR"
+                    or item.bucket.strip().upper() in _NEUTRAL_SHORT_PHRASE_BUCKETS
+                )
+                and _CASUAL_SHORT_PHRASE_RE.search(static_hit) is not None
+            ):
+                static_hit = None
             if static_hit is not None:
                 final_static = restore_normalization(
                     static_hit,
                     state,
-                    postedit_fn=lambda body, cur=item: self._finalize_candidate(cur, body),
+                    postedit_fn=lambda body, cur=item, st=state: self._finalize_candidate(
+                        cur, body, state=st
+                    ),
                 )
                 stats["short_phrase_hits"] += 1
                 short_phrase_items.append(item)
@@ -1076,7 +1197,7 @@ class FreeGoogleTranslator:
                 state.normalized_body,
                 speaker_style=item.speaker_style,
             )
-            terms_key = tuple(sorted(item.protected_terms))
+            terms_key = tuple(sorted(self._effective_protected_terms(item)))
             dedup_groups.setdefault((*base_key, terms_key), []).append(item)
 
         unique_reps = [group[0] for group in dedup_groups.values()]
@@ -1084,7 +1205,7 @@ class FreeGoogleTranslator:
             shield_text(
                 states_by_unit[rep.unit_id].normalized_body,
                 mode="free_html",
-                protected_terms=rep.protected_terms,
+                protected_terms=self._effective_protected_terms(rep),
                 normalize=False,
                 ignore_case=states_by_unit[rep.unit_id].was_all_caps,
             )
@@ -1121,7 +1242,7 @@ class FreeGoogleTranslator:
                     elif _has_partial_english_first_sentence(
                         member_state,
                         unshielded_body,
-                        member.protected_terms,
+                        self._effective_protected_terms(member),
                     ):
                         last_issues = (
                             ValidationIssue(
@@ -1134,8 +1255,8 @@ class FreeGoogleTranslator:
                         candidate = restore_normalization(
                             unshielded_body,
                             member_state,
-                            postedit_fn=lambda body, cur=member: self._finalize_candidate(
-                                cur, body
+                            postedit_fn=lambda body, cur=member, st=member_state: (
+                                self._finalize_candidate(cur, body, state=st)
                             ),
                         )
                         validation = validate_translation(
@@ -1158,7 +1279,7 @@ class FreeGoogleTranslator:
                     plain_payload = shield_text(
                         member_state.normalized_body,
                         mode="free_plain",
-                        protected_terms=member.protected_terms,
+                        protected_terms=self._effective_protected_terms(member),
                         normalize=False,
                         ignore_case=member_state.was_all_caps,
                     )
@@ -1198,7 +1319,7 @@ class FreeGoogleTranslator:
                     elif _has_partial_english_first_sentence(
                         member_state,
                         unshielded_body,
-                        member.protected_terms,
+                        self._effective_protected_terms(member),
                     ):
                         last_issues = (
                             ValidationIssue(
@@ -1211,8 +1332,8 @@ class FreeGoogleTranslator:
                         candidate = restore_normalization(
                             unshielded_body,
                             member_state,
-                            postedit_fn=lambda body, cur=member: self._finalize_candidate(
-                                cur, body
+                            postedit_fn=lambda body, cur=member, st=member_state: (
+                                self._finalize_candidate(cur, body, state=st)
                             ),
                         )
                         validation = validate_translation(

@@ -158,7 +158,7 @@ Lihat metodologi uji, contoh keluaran `www/data/`, **Feature Comparison Matrix**
 ## Developer
 
 <details>
-<summary>Untuk Developer & Testing (372 tests passed)</summary>
+<summary>Untuk Developer & Testing (440 tests passed)</summary>
 
 Suite pengujian berjalan 100% offline di Python `3.11`, `3.12`, dan `3.13`:
 

@@ -169,8 +169,7 @@ async def test_hybrid_macro_batching_and_concurrent_execution(
 
     class _ConcurrentBarrierTransport(httpx.AsyncBaseTransport):
         async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-            url = str(request.url)
-            if "clients5.google.com" in url:
+            if request.url.host == "clients5.google.com":
                 queries = parse_qs(request.content.decode("utf-8"))["q"]
                 clients5_batch_sizes.append(len(queries))
                 free_entered.set()
@@ -262,7 +261,7 @@ async def test_free_and_ai_modes_use_160_macro_chunks(
     monkeypatch.setattr(AITranslator, "translate_batch", spy_ai_translate)
 
     def handler(request: httpx.Request) -> httpx.Response:
-        if "clients5.google.com" in str(request.url):
+        if request.url.host == "clients5.google.com":
             queries = parse_qs(request.content.decode("utf-8"))["q"]
             return httpx.Response(200, json=[f"Gratis: {q}" for q in queries])
         body = json.loads(request.content.decode("utf-8"))
@@ -324,8 +323,7 @@ async def test_hybrid_parallel_cooperative_pause_and_resume(
 
     class _FirstChunkGatedTransport(httpx.AsyncBaseTransport):
         async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-            url = str(request.url)
-            if "clients5.google.com" in url:
+            if request.url.host == "clients5.google.com":
                 first_free_started.set()
                 await release_first_chunks.wait()
                 queries = parse_qs(request.content.decode("utf-8"))["q"]
@@ -403,7 +401,7 @@ async def test_hybrid_parallel_fast_mid_flight_cancel(
 
     class _HangingBothTransport(httpx.AsyncBaseTransport):
         async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-            if "clients5.google.com" in str(request.url):
+            if request.url.host == "clients5.google.com":
                 free_started.set()
             else:
                 ai_started.set()
@@ -472,8 +470,7 @@ async def test_hybrid_parallel_402_partial_progress_preserves_cache_keys_on_resu
     class _Ordered402Transport(httpx.AsyncBaseTransport):
         async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
             nonlocal free_batches_seen
-            url = str(request.url)
-            if "clients5.google.com" in url:
+            if request.url.host == "clients5.google.com":
                 free_batches_seen += 1
                 # Wait until AI hits 402 so we prove in-flight free batch is NOT aborted.
                 await asyncio.wait_for(ai_hit_402.wait(), timeout=2.0)
@@ -576,14 +573,13 @@ async def test_hybrid_parallel_free_cooldown_retry_concurrent_with_ai(
 
     def handler(request: httpx.Request) -> httpx.Response:
         nonlocal clients5_calls
-        url = str(request.url)
-        if "clients5.google.com" in url:
+        if request.url.host == "clients5.google.com":
             clients5_calls += 1
             if clients5_calls <= 2:
                 return httpx.Response(429, text="Transient rate limit")
             queries = parse_qs(request.content.decode("utf-8"))["q"]
             return httpx.Response(200, json=[f"Gratis: {q}" for q in queries])
-        if "translate.googleapis.com" in url:
+        if request.url.host == "translate.googleapis.com":
             return httpx.Response(429, text="gtx blocked")
         body = json.loads(request.content.decode("utf-8"))
         return _gemini_translation_response(body)
@@ -647,7 +643,7 @@ async def test_job_manager_billing_tier_wiring_and_resume_override(
     state = {"fail_402": True}
 
     def handler(request: httpx.Request) -> httpx.Response:
-        if "clients5.google.com" in str(request.url):
+        if request.url.host == "clients5.google.com":
             queries = parse_qs(request.content.decode("utf-8"))["q"]
             return httpx.Response(200, json=[f"Gratis: {q}" for q in queries])
         body = json.loads(request.content.decode("utf-8"))
@@ -750,7 +746,7 @@ async def test_job_manager_shares_token_bucket_pacer_between_stage1_and_stage2(
     monkeypatch.setattr(AIClient, "__init__", spy_client_init)
 
     def handler(request: httpx.Request) -> httpx.Response:
-        if "clients5.google.com" in str(request.url):
+        if request.url.host == "clients5.google.com":
             queries = parse_qs(request.content.decode("utf-8"))["q"]
             return httpx.Response(200, json=[f"Gratis: {q}" for q in queries])
         body = json.loads(request.content.decode("utf-8"))
@@ -817,7 +813,7 @@ async def test_hybrid_ai_chunks_use_175_while_free_chunks_stay_160(
     monkeypatch.setattr(AITranslator, "translate_batch", spy_ai)
 
     def handler(request: httpx.Request) -> httpx.Response:
-        if "clients5.google.com" in str(request.url):
+        if request.url.host == "clients5.google.com":
             queries = parse_qs(request.content.decode("utf-8"))["q"]
             return httpx.Response(200, json=[f"Gratis: {q}" for q in queries])
         body = json.loads(request.content.decode("utf-8"))
@@ -842,3 +838,185 @@ async def test_hybrid_ai_chunks_use_175_while_free_chunks_stay_160(
     assert jm.get_snapshot(snap.job_id).status == "completed"
     assert free_chunk_sizes == [160, 11]
     assert ai_chunk_sizes == [170]
+
+
+@pytest.mark.anyio
+async def test_ai_subbatch_sse_progress_streams_mid_chunk_without_double_count(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(DEFAULT_RATE_LIMITS_BY_PROVIDER, "gemini", (60000, None))
+    # 105 events * 1 dialogue + 1 displayName = 106 units -> single outer AI chunk (<=175)
+    # containing multiple ~35-item sub-batches.
+    game_root = _build_synthetic_mv_game(
+        tmp_path / "ai_subbatch_sse_game",
+        num_events=105,
+        choices_per_event=0,
+        dialogues_per_event=1,
+    )
+    store = _make_gemini_cred_store()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        return _gemini_translation_response(body)
+
+    jm = JobManager(
+        credential_store=store,
+        transport=httpx.MockTransport(handler),
+        keepalive_interval=0.05,
+    )
+    progress_completed: list[int] = []
+    orig_update = jm._update_snapshot
+
+    def spy_update(job: Any, *, event_name: str | None = None, **changes: Any) -> Any:
+        snap_out = orig_update(job, event_name=event_name, **changes)
+        if event_name == "progress" and "completed_units" in changes:
+            progress_completed.append(int(changes["completed_units"]))
+        return snap_out
+
+    monkeypatch.setattr(jm, "_update_snapshot", spy_update)
+
+    scan = await jm.register_scan(project_path=game_root, provider="gemini")
+    snap = await jm.start_job(
+        scan_id=scan.scan_id,
+        mode="ai",
+        provider="gemini",
+        model_id="gemini-3.5-flash-lite",
+        profile_yaml=GameStyleProfile(genre_and_tone="Fantasi Netral").to_yaml(),
+    )
+    job = jm._get_job(snap.job_id)
+    assert job.task is not None
+    await asyncio.wait_for(job.task, timeout=15.0)
+
+    final_snap = jm.get_snapshot(snap.job_id)
+    assert final_snap.status == "completed"
+    assert final_snap.completed_units == final_snap.total_units == 106
+
+    # Must emit intermediate sub-batch progress BEFORE the single outer chunk completes.
+    mid_chunk_points = [c for c in progress_completed if 0 < c < final_snap.total_units]
+    assert len(mid_chunk_points) >= 2
+    assert max(progress_completed) == final_snap.total_units
+
+    # Guardrail anti double-count: remaining == 0 and work_units <= total_units.
+    ai_lane = job.telemetry.lane_rates["ai"]
+    assert ai_lane.remaining == 0
+    assert ai_lane.work_units <= final_snap.total_units
+
+
+@pytest.mark.anyio
+async def test_hybrid_subbatch_sse_progress_and_anti_double_count(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(DEFAULT_RATE_LIMITS_BY_PROVIDER, "gemini", (60000, None))
+    # 105 events * (1 choice + 1 dialogue) + 1 displayName = 211 units:
+    # 106 free units + 105 AI units (single outer AI chunk <= 175).
+    game_root = _build_synthetic_mv_game(
+        tmp_path / "hybrid_subbatch_sse_game",
+        num_events=105,
+        choices_per_event=1,
+        dialogues_per_event=1,
+    )
+    store = _make_gemini_cred_store()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "clients5.google.com":
+            queries = parse_qs(request.content.decode("utf-8"))["q"]
+            return httpx.Response(200, json=[f"Gratis: {q}" for q in queries])
+        body = json.loads(request.content.decode("utf-8"))
+        return _gemini_translation_response(body)
+
+    jm = JobManager(
+        credential_store=store,
+        transport=httpx.MockTransport(handler),
+        keepalive_interval=0.05,
+    )
+    progress_completed: list[int] = []
+    orig_update = jm._update_snapshot
+
+    def spy_update(job: Any, *, event_name: str | None = None, **changes: Any) -> Any:
+        snap_out = orig_update(job, event_name=event_name, **changes)
+        if event_name == "progress" and "completed_units" in changes:
+            progress_completed.append(int(changes["completed_units"]))
+        return snap_out
+
+    monkeypatch.setattr(jm, "_update_snapshot", spy_update)
+
+    scan = await jm.register_scan(project_path=game_root, provider="gemini")
+    snap = await jm.start_job(
+        scan_id=scan.scan_id,
+        mode="hybrid",
+        provider="gemini",
+        model_id="gemini-3.5-flash-lite",
+        profile_yaml=GameStyleProfile(genre_and_tone="Fantasi Netral").to_yaml(),
+    )
+    job = jm._get_job(snap.job_id)
+    assert job.task is not None
+    await asyncio.wait_for(job.task, timeout=15.0)
+
+    final_snap = jm.get_snapshot(snap.job_id)
+    assert final_snap.status == "completed"
+    assert final_snap.completed_units == final_snap.total_units == 211
+    assert max(progress_completed) == final_snap.total_units
+    # Monotonic non-decreasing progress across concurrent free + AI sub-batches.
+    assert progress_completed == sorted(progress_completed)
+    # At least 3 distinct progress updates (free chunk + AI sub-batches + final).
+    assert len(set(progress_completed)) >= 3
+    assert job.telemetry.lane_rates["ai"].remaining == 0
+    assert job.telemetry.lane_rates["ai"].work_units <= 105
+    assert job.telemetry.lane_rates["free"].remaining == 0
+
+
+@pytest.mark.anyio
+async def test_ai_subbatch_cancel_mid_chunk_no_error_or_state_corruption(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(DEFAULT_RATE_LIMITS_BY_PROVIDER, "gemini", (60000, None))
+    game_root = _build_synthetic_mv_game(
+        tmp_path / "ai_subbatch_cancel_game",
+        num_events=105,
+        choices_per_event=0,
+        dialogues_per_event=1,
+    )
+    store = _make_gemini_cred_store()
+    gate = asyncio.Event()
+    subbatch_calls = 0
+
+    async def async_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal subbatch_calls
+        subbatch_calls += 1
+        if subbatch_calls >= 2:
+            await gate.wait()
+        body = json.loads(request.content.decode("utf-8"))
+        return _gemini_translation_response(body)
+
+    jm = JobManager(
+        credential_store=store,
+        transport=httpx.MockTransport(async_handler),
+        keepalive_interval=0.05,
+    )
+    scan = await jm.register_scan(project_path=game_root, provider="gemini")
+    snap = await jm.start_job(
+        scan_id=scan.scan_id,
+        mode="ai",
+        provider="gemini",
+        model_id="gemini-3.5-flash-lite",
+        profile_yaml=GameStyleProfile(genre_and_tone="Fantasi Netral").to_yaml(),
+    )
+    job = jm._get_job(snap.job_id)
+    assert job.task is not None
+
+    # Wait until at least one sub-batch has emitted mid-chunk progress, then cancel.
+    deadline = asyncio.get_running_loop().time() + 10.0
+    while jm.get_snapshot(snap.job_id).completed_units == 0:
+        assert asyncio.get_running_loop().time() < deadline
+        await asyncio.sleep(0.02)
+
+    jm.cancel_job(snap.job_id)
+    gate.set()
+    await asyncio.wait_for(job.task, timeout=10.0)
+
+    final_snap = jm.get_snapshot(snap.job_id)
+    assert final_snap.status == "cancelled"
+    assert 0 <= final_snap.completed_units <= final_snap.total_units

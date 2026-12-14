@@ -16,6 +16,8 @@ class EngineSpec:
     display_name: str
     default_font_size: int
     default_box_width: int
+    default_padding: int
+    default_face_indent: int
     default_data_prefix: str
     encrypted_img_exts: tuple[str, ...]
     supports_101_speaker_name: bool
@@ -27,6 +29,8 @@ ENGINE_SPECS: dict[EngineType, EngineSpec] = {
         display_name="RPG Maker MV",
         default_font_size=28,
         default_box_width=816,
+        default_padding=36,
+        default_face_indent=168,
         default_data_prefix="www/data",
         encrypted_img_exts=(".rpgmvp",),
         supports_101_speaker_name=False,
@@ -36,6 +40,8 @@ ENGINE_SPECS: dict[EngineType, EngineSpec] = {
         display_name="RPG Maker MZ",
         default_font_size=26,
         default_box_width=816,
+        default_padding=40,
+        default_face_indent=160,
         default_data_prefix="data",
         encrypted_img_exts=(".png_",),
         supports_101_speaker_name=True,

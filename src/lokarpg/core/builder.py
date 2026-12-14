@@ -679,6 +679,31 @@ _XLSX_HEADERS: tuple[str, ...] = (
     "qa_flags",
     "status",
 )
+_QUARANTINED_XLSX_HEADERS: tuple[str, ...] = (
+    *_XLSX_HEADERS,
+    "quarantine_reason",
+    "candidate_id",
+)
+
+
+def _build_unit_manual_xlsx_key(
+    unit_id: str,
+    speaker_id: str,
+    context_bucket: str,
+    source_text: str,
+) -> str:
+    return build_cache_key(
+        mode="human",
+        provider="manual",
+        model_id="xlsx",
+        prompt_ver=f"v1:unit:{unit_id}",
+        glossary_hash="none",
+        pronoun_matrix_hash="none",
+        style_guide_hash="none",
+        speaker_id=speaker_id,
+        context_bucket=context_bucket,
+        normalized_source=source_text,
+    )
 
 
 def export_review_xlsx(
@@ -688,20 +713,55 @@ def export_review_xlsx(
     *,
     qa_report: QAReport | None = None,
     quarantined_unit_ids: Sequence[str] | set[str] | frozenset[str] = (),
+    quarantined_items: Sequence[CoverageQuarantinedItem | QuarantinedUnit] = (),
+    quarantine_reasons: Mapping[str, str] | None = None,
+    quarantine_candidates: Mapping[str, str] | None = None,
 ) -> Path:
-    """Export formula-safe `.xlsx` review sheet sorted with quarantined and flagged rows first."""
+    """Export formula-safe `.xlsx` with exclusive `Review` and `Quarantined` sheets."""
+    reason_map: dict[str, str] = {}
+    candidate_map: dict[str, str] = {}
     q_set = set(quarantined_unit_ids)
+    for q_item in quarantined_items:
+        q_set.add(q_item.unit_id)
+        if isinstance(q_item, CoverageQuarantinedItem):
+            if q_item.reason:
+                reason_map[q_item.unit_id] = q_item.reason
+        else:
+            issue_codes = "; ".join(iss.code for iss in q_item.issues)
+            reason_map[q_item.unit_id] = issue_codes or "quarantined"
+            if q_item.candidate_text:
+                candidate_map[q_item.unit_id] = q_item.candidate_text
+    if quarantine_reasons:
+        reason_map.update(quarantine_reasons)
+    if quarantine_candidates:
+        candidate_map.update(quarantine_candidates)
+
     eligible = [u for u in parsed.units if not u.protected_logic and not u.unsupported]
 
-    indexed_rows: list[tuple[tuple[int, int], tuple[str, ...]]] = []
+    review_rows: list[tuple[tuple[int, int], tuple[str, ...]]] = []
+    quarantined_rows: list[tuple[int, tuple[str, ...]]] = []
     for idx, unit in enumerate(eligible):
         flags = qa_report.unit_flags.get(unit.unit_id, ()) if qa_report else ()
         is_q = unit.unit_id in q_set
         has_flags = bool(flags)
         if is_q:
-            priority = 0
-            status = "quarantined"
-        elif has_flags:
+            q_row = (
+                unit.unit_id,
+                unit.file_name,
+                unit.location,
+                unit.bucket,
+                unit.speaker,
+                unit.source_text,
+                translations.get(unit.unit_id, ""),
+                ",".join(flags),
+                "quarantined",
+                reason_map.get(unit.unit_id, "quarantined"),
+                candidate_map.get(unit.unit_id, ""),
+            )
+            quarantined_rows.append((idx, q_row))
+            continue
+
+        if has_flags:
             priority = 1
             status = "flagged"
         elif unit.unit_id in translations:
@@ -722,17 +782,22 @@ def export_review_xlsx(
             ",".join(flags),
             status,
         )
-        indexed_rows.append(((priority, idx), row_vals))
+        review_rows.append(((priority, idx), row_vals))
 
-    indexed_rows.sort(key=lambda pair: pair[0])
+    review_rows.sort(key=lambda pair: pair[0])
+    quarantined_rows.sort(key=lambda pair: pair[0])
 
     wb = openpyxl.Workbook(write_only=True)
     try:
-        ws = wb.create_sheet(title="Review")
-        ws.append([_make_str_cell(ws, header) for header in _XLSX_HEADERS])
+        ws_review = wb.create_sheet(title="Review")
+        ws_review.append([_make_str_cell(ws_review, header) for header in _XLSX_HEADERS])
+        for _, vals in review_rows:
+            ws_review.append([_make_str_cell(ws_review, val) for val in vals])
 
-        for _, vals in indexed_rows:
-            ws.append([_make_str_cell(ws, val) for val in vals])
+        ws_quar = wb.create_sheet(title="Quarantined")
+        ws_quar.append([_make_str_cell(ws_quar, header) for header in _QUARANTINED_XLSX_HEADERS])
+        for _, vals in quarantined_rows:
+            ws_quar.append([_make_str_cell(ws_quar, val) for val in vals])
 
         out = output_path.resolve()
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -759,7 +824,15 @@ def _should_skip_existing_import(
     existing_entries: Mapping[str, CacheEntry],
     human_tm: Mapping[tuple[str, str], CacheEntry],
     non_human_texts: Mapping[tuple[str, str], set[str]],
+    unit_manual_key: str | None = None,
+    is_shared_collision: bool = False,
 ) -> bool:
+    if unit_manual_key is not None:
+        existing_unit_manual = existing_entries.get(unit_manual_key)
+        if existing_unit_manual is not None:
+            return existing_unit_manual.translated_text == dst_str
+    if is_shared_collision:
+        return False
     existing_manual = existing_entries.get(manual_key)
     if existing_manual is not None:
         return existing_manual.translated_text == dst_str
@@ -780,23 +853,15 @@ def import_review_xlsx(
     job_id: str | None = None,
     allow_overwrite_human: bool = True,
 ) -> int:
-    """Import human translations from `.xlsx` into SQLite cache as `human_edit`."""
+    """Import human translations from `.xlsx` (`Review` + `Quarantined` or v0.3.1 1-sheet)."""
     wb = openpyxl.load_workbook(xlsx_path, data_only=False)
     try:
-        ws = wb.active
-        if ws is None:
+        if "Review" in wb.sheetnames or "Quarantined" in wb.sheetnames:
+            sheets = [wb[name] for name in ("Review", "Quarantined") if name in wb.sheetnames]
+        elif wb.active is not None:
+            sheets = [wb.active]
+        else:
             return 0
-
-        rows_iter = ws.iter_rows(values_only=True)
-        header_row = next(rows_iter, None)
-        if header_row is None:
-            return 0
-        col_map = {
-            str(name).strip(): idx for idx, name in enumerate(header_row) if name is not None
-        }
-        required = ("unit_id", "bucket", "speaker", "source_en", "translation_id")
-        if any(req not in col_map for req in required):
-            raise ValueError(f"Missing required XLSX columns in {xlsx_path}")
 
         prog_map = {}
         if job_id is not None:
@@ -809,26 +874,65 @@ def import_review_xlsx(
             if latest_job is not None:
                 prog_map = cache.get_unit_progress_map(latest_job.job_id)
 
-        candidates: list[tuple[str, str, str, str, str, str, str | None]] = []
+        required = ("unit_id", "bucket", "speaker", "source_en", "translation_id")
+        seen_by_uid: dict[str, tuple[str, tuple[str, str, str, str, str]]] = {}
+        conflicted_uids: set[str] = set()
+        for ws in sheets:
+            rows_iter = ws.iter_rows(values_only=True)
+            header_row = next(rows_iter, None)
+            if header_row is None:
+                continue
+            col_map = {
+                str(name).strip(): idx for idx, name in enumerate(header_row) if name is not None
+            }
+            if any(req not in col_map for req in required):
+                raise ValueError(f"Missing required XLSX columns in {xlsx_path} ({ws.title})")
+
+            for row in rows_iter:
+                uid = row[col_map["unit_id"]] if col_map["unit_id"] < len(row) else None
+                bucket = row[col_map["bucket"]] if col_map["bucket"] < len(row) else None
+                speaker = row[col_map["speaker"]] if col_map["speaker"] < len(row) else None
+                src_en = row[col_map["source_en"]] if col_map["source_en"] < len(row) else None
+                dst_id = (
+                    row[col_map["translation_id"]] if col_map["translation_id"] < len(row) else None
+                )
+
+                if not uid or not src_en or dst_id is None:
+                    continue
+                dst_str = str(dst_id)
+                if not dst_str.strip():
+                    continue
+
+                uid_str = str(uid)
+                bucket_str = str(bucket or "DIALOGUE")
+                speaker_str = str(speaker or "NARRATOR")
+                src_str = str(src_en)
+
+                prev = seen_by_uid.get(uid_str)
+                if prev is not None:
+                    prev_sheet, prev_tuple = prev
+                    if prev_tuple[4] != dst_str:
+                        logger.warning(
+                            "Conflicting translations for unit_id %s across sheets "
+                            "(%s vs %s); skipping conflicted unit",
+                            uid_str,
+                            prev_sheet,
+                            ws.title,
+                        )
+                        conflicted_uids.add(uid_str)
+                    continue
+                seen_by_uid[uid_str] = (
+                    ws.title,
+                    (uid_str, bucket_str, speaker_str, src_str, dst_str),
+                )
+
+        candidates: list[tuple[str, str, str, str, str, str, str, str | None]] = []
         lookup_keys: list[str] = []
-        for row in rows_iter:
-            uid = row[col_map["unit_id"]]
-            bucket = row[col_map["bucket"]]
-            speaker = row[col_map["speaker"]]
-            src_en = row[col_map["source_en"]]
-            dst_id = row[col_map["translation_id"]]
-
-            if not uid or not src_en or dst_id is None:
+        sig_distinct_dsts: dict[tuple[str, str, str], set[str]] = defaultdict(set)
+        for uid_str, (_sheet_title, row_tuple) in seen_by_uid.items():
+            if uid_str in conflicted_uids:
                 continue
-            dst_str = str(dst_id)
-            if not dst_str.strip():
-                continue
-
-            uid_str = str(uid)
-            bucket_str = str(bucket or "DIALOGUE")
-            speaker_str = str(speaker or "NARRATOR")
-            src_str = str(src_en)
-
+            uid_str, bucket_str, speaker_str, src_str, dst_str = row_tuple
             validation = validate_translation(
                 src_str,
                 dst_str,
@@ -842,6 +946,12 @@ def import_review_xlsx(
                 )
                 continue
 
+            unit_manual_key = _build_unit_manual_xlsx_key(
+                uid_str,
+                speaker_str,
+                bucket_str,
+                src_str,
+            )
             manual_key = build_cache_key(
                 mode="human",
                 provider="manual",
@@ -859,11 +969,22 @@ def import_review_xlsx(
                 if uid_str in prog_map and prog_map[uid_str].cache_key
                 else None
             )
+            lookup_keys.append(unit_manual_key)
             lookup_keys.append(manual_key)
-            if job_key is not None and job_key != manual_key:
+            if job_key is not None and job_key not in (unit_manual_key, manual_key):
                 lookup_keys.append(job_key)
+            sig_distinct_dsts[(speaker_str, bucket_str, src_str)].add(dst_str)
             candidates.append(
-                (uid_str, bucket_str, speaker_str, src_str, dst_str, manual_key, job_key)
+                (
+                    uid_str,
+                    bucket_str,
+                    speaker_str,
+                    src_str,
+                    dst_str,
+                    unit_manual_key,
+                    manual_key,
+                    job_key,
+                )
             )
     finally:
         wb.close()
@@ -877,23 +998,38 @@ def import_review_xlsx(
 
     to_upsert: list[CacheEntry] = []
     imported_units = 0
-    for _uid, bucket_str, speaker_str, src_str, dst_str, manual_key, job_key in candidates:
+    for (
+        _uid,
+        bucket_str,
+        speaker_str,
+        src_str,
+        dst_str,
+        unit_manual_key,
+        manual_key,
+        job_key,
+    ) in candidates:
         src_hash = hash_source_text(src_str)
+        is_shared_collision = len(sig_distinct_dsts[(speaker_str, bucket_str, src_str)]) > 1
         if _should_skip_existing_import(
             dst_str,
             src_hash=src_hash,
             bucket_str=bucket_str,
+            unit_manual_key=unit_manual_key,
             manual_key=manual_key,
             job_key=job_key,
+            is_shared_collision=is_shared_collision,
             existing_entries=existing_entries,
             human_tm=human_tm,
             non_human_texts=non_human_texts,
         ):
             continue
 
-        keys_to_write = [manual_key]
-        if job_key is not None and job_key not in keys_to_write:
-            keys_to_write.append(job_key)
+        keys_to_write = [unit_manual_key]
+        if not is_shared_collision:
+            if manual_key not in keys_to_write:
+                keys_to_write.append(manual_key)
+            if job_key is not None and job_key not in keys_to_write:
+                keys_to_write.append(job_key)
 
         for key in keys_to_write:
             to_upsert.append(
@@ -1057,10 +1193,16 @@ def resolve_cached_translations(
     translations: dict[str, str] = {}
     quarantined_items: list[CoverageQuarantinedItem] = []
 
-    manual_keys: dict[str, tuple[str, str]] = {}
+    manual_keys: dict[str, tuple[str, str, str]] = {}
     for unit in parsed.units:
         if unit.protected_logic or unit.unsupported:
             continue
+        k_unit_xlsx = _build_unit_manual_xlsx_key(
+            unit.unit_id,
+            unit.speaker,
+            unit.bucket,
+            unit.source_text,
+        )
         k_xlsx = build_cache_key(
             mode="human",
             provider="manual",
@@ -1085,22 +1227,27 @@ def resolve_cached_translations(
             context_bucket=unit.bucket,
             normalized_source=unit.source_text,
         )
-        manual_keys[unit.unit_id] = (k_xlsx, k_mtool)
+        manual_keys[unit.unit_id] = (k_unit_xlsx, k_xlsx, k_mtool)
 
     manual_batch = cache.get_translations_batch(
-        [key for pair in manual_keys.values() for key in pair]
+        [key for triple in manual_keys.values() for key in triple]
     )
 
     for unit in parsed.units:
         if unit.protected_logic or unit.unsupported:
             continue
+        k_unit_xlsx, k_xlsx, k_mtool = manual_keys[unit.unit_id]
+        unit_xlsx_hit = manual_batch.get(k_unit_xlsx)
+        if unit_xlsx_hit is not None:
+            translations[unit.unit_id] = unit_xlsx_hit.translated_text
+            continue
+
         prog = prog_map.get(unit.unit_id)
         job_entry: CacheEntry | None = job_entries.get(prog.cache_key) if prog else None
         if job_entry is not None and job_entry.origin == "human_edit":
             translations[unit.unit_id] = job_entry.translated_text
             continue
 
-        k_xlsx, k_mtool = manual_keys[unit.unit_id]
         manual_hit = manual_batch.get(k_xlsx) or manual_batch.get(k_mtool)
         if manual_hit is not None:
             translations[unit.unit_id] = manual_hit.translated_text

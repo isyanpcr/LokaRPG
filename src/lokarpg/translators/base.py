@@ -211,9 +211,13 @@ class TokenBucketPacer:
         self._tpm_capacity = float(self.tpm) if self.tpm is not None else 0.0
         self._tpm_tokens = self._tpm_capacity
         self._last_refill = clock()
+        self._initial_rpm = self.rpm
+        self._initial_rpm_burst = self._rpm_capacity
+        self._success_streak = 0
 
     def throttle_on_rate_limit(self, *, factor: float = 0.5, min_rpm: float = 6.0) -> None:
         """Adaptively reduce RPM and collapse burst capacity after an upstream 429."""
+        self._success_streak = 0
         if self.rpm is None:
             return
         safe_factor = max(0.1, min(1.0, factor))
@@ -223,6 +227,31 @@ class TokenBucketPacer:
             self.rpm = max(min_rpm, self.rpm * safe_factor)
         self._rpm_capacity = 1.0
         self._rpm_tokens = min(self._rpm_tokens, 1.0)
+
+    def record_success(self, step_rpm: float = 1.0, streak_threshold: int = 5) -> float:
+        """AIMD recovery: gradually restore RPM and burst capacity after sustained successes."""
+        if self.rpm is None or self._initial_rpm is None:
+            return 0.0
+        if self.rpm >= self._initial_rpm:
+            self._success_streak = 0
+            return self.rpm
+        self._success_streak += 1
+        threshold = max(1, int(streak_threshold))
+        if self._success_streak >= threshold:
+            self._success_streak = 0
+            self.rpm = min(self._initial_rpm, self.rpm + max(0.0, float(step_rpm)))
+            if self.rpm >= self._initial_rpm:
+                self._rpm_capacity = self._initial_rpm_burst
+        return self.rpm
+
+    def reconcile_tokens(self, delta_tokens: int) -> None:
+        """Adjust TPM bucket by (actual - estimated) tokens, clamped to [0, capacity]."""
+        if self.tpm is None or delta_tokens == 0:
+            return
+        self._tpm_tokens = max(
+            0.0,
+            min(self._tpm_capacity, self._tpm_tokens - float(delta_tokens)),
+        )
 
     def record_rate_limit(self, *, factor: float = 0.5, min_rpm: float = 6.0) -> None:
         """Alias for throttle_on_rate_limit()."""

@@ -658,6 +658,7 @@ class GameStyleProfile(BaseModel):
     genre_guard: str = ""
     pronoun_matrix: dict[str, PronounRule] = Field(default_factory=dict)
     glossary: dict[str, GlossaryTerm] = Field(default_factory=dict)
+    prompt_avoid_words: tuple[str, ...] = ()
 
     @field_validator("default_casualness_tier", mode="before")
     @classmethod
@@ -740,12 +741,16 @@ class GameStyleProfile(BaseModel):
     def glossary_hash(self) -> str:
         """Deterministic SHA-256 digest of glossary entries for cache keying."""
         items = tuple(self.glossary.items())
+        avoid = tuple(self.prompt_avoid_words)
+        cache_key = (items, avoid)
 
         def _compute() -> str:
-            payload = {k: v.model_dump(mode="json") for k, v in sorted(items)}
+            payload: dict[str, Any] = {k: v.model_dump(mode="json") for k, v in sorted(items)}
+            if avoid:
+                payload["__prompt_avoid_words__"] = list(avoid)
             return canonical_json_sha256(payload)
 
-        return _profile_cached_digest(self, "glossary", items, _compute)
+        return _profile_cached_digest(self, "glossary", cache_key, _compute)
 
     def pronoun_matrix_hash(self) -> str:
         """Deterministic SHA-256 digest of pronoun matrix for cache keying."""
@@ -789,6 +794,7 @@ class GameStyleProfile(BaseModel):
             (k, v, tuple(v.addressee_overrides.items())) for k, v in self.pronoun_matrix.items()
         )
         glossary_items = tuple(self.glossary.items())
+        avoid_words = tuple(self.prompt_avoid_words)
         snapshot = (
             self.version,
             self.game_title,
@@ -797,10 +803,11 @@ class GameStyleProfile(BaseModel):
             self.genre_guard,
             pronoun_items,
             glossary_items,
+            avoid_words,
         )
 
         def _compute() -> str:
-            data = {
+            data: dict[str, Any] = {
                 "version": self.version,
                 "game_title": self.game_title,
                 "genre_and_tone": self.genre_and_tone,
@@ -809,6 +816,8 @@ class GameStyleProfile(BaseModel):
                 "pronoun_matrix": {k: v.model_dump(mode="json") for k, v, _ in pronoun_items},
                 "glossary": {k: v.model_dump(mode="json") for k, v in glossary_items},
             }
+            if avoid_words:
+                data["prompt_avoid_words"] = list(avoid_words)
             return canonical_json_sha256(data)
 
         return _profile_cached_digest(self, "profile", snapshot, _compute)
@@ -905,6 +914,13 @@ QAFlagCode = Literal[
     "qa_glued_entity",
     "qa_lowercase_pronoun_boundary",
     "qa_tag_leak",
+    "qa_script_leak",
+    "qa_pronoun_mix",
+    "qa_midword_truncation",
+    "qa_adj_sekali_warning",
+    "qa_stiff_dialogue_formal_words_warning",
+    "qa_cek_kata_warning",
+    "qa_narrator_slang_warning",
 ]
 
 
@@ -916,6 +932,7 @@ class QAIssue(BaseModel):
     unit_id: str
     code: QAFlagCode
     detail: str
+    severity: Literal["error", "warning"] = "error"
 
 
 class QAReport(BaseModel):
@@ -928,6 +945,7 @@ class QAReport(BaseModel):
     total_checked: int = 0
     total_flagged: int = 0
     flag_counts: dict[str, int] = Field(default_factory=dict)
+    unique_flag_counts: dict[str, int] = Field(default_factory=dict)
 
 
 class DeltaPatchEntry(BaseModel):

@@ -23,6 +23,7 @@ from lokarpg.core.builder import (
     export_review_xlsx,
     import_mtool_json,
     import_review_xlsx,
+    resolve_cached_translations,
 )
 from lokarpg.core.cache import TranslationCache, build_cache_key, hash_source_text
 from lokarpg.core.layout import apply_layout
@@ -321,11 +322,12 @@ def test_xlsx_formula_safety_priority_sort_and_human_edit_cache_roundtrip(tmp_pa
     )
 
     wb = openpyxl.load_workbook(xlsx_path, data_only=False)
-    ws = wb.active
-    assert ws is not None
-    rows = list(ws.iter_rows(values_only=False))
-    headers = [c.value for c in rows[0]]
-    assert headers == [
+    assert wb.sheetnames == ["Review", "Quarantined"]
+    ws_rev = wb["Review"]
+    ws_quar = wb["Quarantined"]
+
+    rev_rows = list(ws_rev.iter_rows(values_only=False))
+    assert [c.value for c in rev_rows[0]] == [
         "unit_id",
         "file_name",
         "location",
@@ -336,17 +338,39 @@ def test_xlsx_formula_safety_priority_sort_and_human_edit_cache_roundtrip(tmp_pa
         "qa_flags",
         "status",
     ]
-    data_rows = rows[1:]
-    # Priority sorting puts quarantined u1 first, and formula-like strings stay type 's'.
-    assert data_rows[0][0].value == u1.unit_id
-    by_uid = {r[0].value: r for r in data_rows}
-    assert by_uid[u0.unit_id][6].value == "-50 HP"
-    assert by_uid[u0.unit_id][6].data_type == "s"
-    assert by_uid[u1.unit_id][6].value == "=BOSS= +10 ATK"
-    assert by_uid[u1.unit_id][6].data_type == "s"
+    quar_rows = list(ws_quar.iter_rows(values_only=False))
+    assert [c.value for c in quar_rows[0]] == [
+        "unit_id",
+        "file_name",
+        "location",
+        "bucket",
+        "speaker",
+        "source_en",
+        "translation_id",
+        "qa_flags",
+        "status",
+        "quarantine_reason",
+        "candidate_id",
+    ]
+
+    rev_data = rev_rows[1:]
+    quar_data = quar_rows[1:]
+    by_uid_rev = {r[0].value: r for r in rev_data}
+    by_uid_quar = {r[0].value: r for r in quar_data}
+    # Exclusive partition: quarantined u1 lives ONLY in Quarantined, non-quarantined ONLY in Review.
+    assert u1.unit_id in by_uid_quar
+    assert u1.unit_id not in by_uid_rev
+    assert u0.unit_id in by_uid_rev and u0.unit_id not in by_uid_quar
+    assert u2.unit_id in by_uid_rev and u2.unit_id not in by_uid_quar
+    assert not (set(by_uid_rev) & set(by_uid_quar))
+    # Formula-like strings stay type 's' across both sheets.
+    assert by_uid_rev[u0.unit_id][6].value == "-50 HP"
+    assert by_uid_rev[u0.unit_id][6].data_type == "s"
+    assert by_uid_quar[u1.unit_id][6].value == "=BOSS= +10 ATK"
+    assert by_uid_quar[u1.unit_id][6].data_type == "s"
 
     # Simulate translator editing u2 in Excel, importing, then overwriting that human edit again.
-    by_uid[u2.unit_id][6].value = "Suntingan manusia 1"
+    by_uid_rev[u2.unit_id][6].value = "Suntingan manusia 1"
     wb.save(xlsx_path)
 
     db_path = tmp_path / "review.db"
@@ -357,7 +381,7 @@ def test_xlsx_formula_safety_priority_sort_and_human_edit_cache_roundtrip(tmp_pa
         assert hit1 is not None
         assert hit1.translated_text == "Suntingan manusia 1"
 
-        by_uid[u2.unit_id][6].value = "Suntingan manusia 2"
+        by_uid_rev[u2.unit_id][6].value = "Suntingan manusia 2"
         wb.save(xlsx_path)
         count2 = import_review_xlsx(xlsx_path, cache, parsed=parsed, allow_overwrite_human=True)
         assert count2 >= 1
@@ -429,7 +453,7 @@ def test_cli_mv_id_end_to_end_scan_translate_export_import_delta(
     mtool_path = tmp_path / "ManualTransFile.json"
 
     def free_handler(request: httpx.Request) -> httpx.Response:
-        if "clients5.google.com" in str(request.url):
+        if request.url.host == "clients5.google.com":
             queries = parse_qs(request.content.decode("utf-8"))["q"]
             return httpx.Response(200, json=[f"ID: {q}" for q in queries])
         return httpx.Response(200, json=[[["ID fallback", "x", None, None]], None, "en"])
@@ -934,7 +958,6 @@ def test_qa_v02_forbidden_words_formats_end_punct_emoji_and_hapax_audit() -> Non
     # 1. qa_forbidden_word catches KBBI calques and artifact words, skipping protected terms.
     for bad_phrase in (
         "Dia mengalami kelekatan aneh.",
-        "Tanganku terasa baal sekali.",
         "Bau selerang itu menyengat.",
         "Aku tidak bisa tetemu dengannya.",
         "Dia berjalan cepat sekali.",
@@ -944,6 +967,18 @@ def test_qa_v02_forbidden_words_formats_end_punct_emoji_and_hapax_audit() -> Non
         u = _make_unit("fw_1", "Check this natural fantasy dialogue line right now.")
         flags = {i.code for i in check_unit_qa(u, bad_phrase, style_profile=profile)}
         assert "qa_forbidden_word" in flags, bad_phrase
+
+    # Lowercase "baal" emits qa_cek_kata_warning; capitalized "Baal" passes without glossary.
+    u_baal_warn = _make_unit("fw_baal_low", "My hand feels numb right now.")
+    baal_issues = check_unit_qa(u_baal_warn, "Tanganku terasa baal.")
+    assert any(i.code == "qa_cek_kata_warning" and i.severity == "warning" for i in baal_issues)
+    assert (
+        check_unit_qa(
+            _make_unit("fw_boss_no_glos", "Baal waits inside the dark altar!"),
+            "Baal menunggu di altar gelap!",
+        )
+        == []
+    )
 
     # Protected boss name "Baal" must NOT false-trigger qa_forbidden_word.
     u_boss = _make_unit("fw_boss", "Baal waits inside the dark altar!")
@@ -1094,14 +1129,25 @@ def test_qa_rulebook_expanded_forbidden_words_and_hyphen_formats() -> None:
         == []
     )
 
-    for eyd_ok_fmt in (
+    for clean_non_strip in (
+        "Buka HPmu dulu sekarang.",
+        "Lihat HPku di meja.",
+        "Cek HPnya cepat!",
+    ):
+        u_eyd = _make_unit("ff_ok_nonstrip", "Check your phone message right now.")
+        eyd_flags = {i.code for i in check_unit_qa(u_eyd, clean_non_strip, style_profile=profile)}
+        assert "qa_forbidden_format" not in eyd_flags, clean_non_strip
+
+    for bad_hyphen_acronym in (
         "Buka HP-mu dulu sekarang.",
         "Lihat HP-ku di meja.",
         "Cek HP-nya cepat!",
     ):
-        u_eyd = _make_unit("ff_eyd", "Check your phone message right now.")
-        eyd_flags = {i.code for i in check_unit_qa(u_eyd, eyd_ok_fmt, style_profile=profile)}
-        assert "qa_forbidden_format" not in eyd_flags, eyd_ok_fmt
+        u_bad_acro = _make_unit("ff_bad_acro", "Check your phone message right now.")
+        bad_flags = {
+            i.code for i in check_unit_qa(u_bad_acro, bad_hyphen_acronym, style_profile=profile)
+        }
+        assert "qa_forbidden_format" in bad_flags, bad_hyphen_acronym
 
     for bad_fmt in (
         "Sudah ku-chat dia barusan.",
@@ -1511,9 +1557,24 @@ def test_qa_nonverbal_interjections_exempted_in_unit_and_hapax_checks() -> None:
 
 
 def test_qa_deity_nya_whitelist_exempt_and_sp_loanword() -> None:
-    # Whitelisted deity -Nya stems stay clean while non-whitelisted or lowercase -nya still flag.
-    u_deity = _make_unit("deity_ok", "May His will and blessing guide your path.")
-    assert check_unit_qa(u_deity, "Semoga kehendak-Nya dan berkat-Nya membimbing langkahmu.") == []
+    # Exclusive deity -Nya and context-gated ambiguous stems stay clean; ungrounded -Nya flags.
+    u_deity = _make_unit("deity_ok", "May His mercy and word guide your path.")
+    assert check_unit_qa(u_deity, "Semoga rahmat-Nya dan firman-Nya membimbing langkahmu.") == []
+    assert (
+        check_unit_qa(
+            _make_unit("deity_ctx_ok", "May God bless your path."),
+            r"Tuhan \C[1]memberkati jalan-Nya\C[0].",
+        )
+        == []
+    )
+    ambig_no_ctx_flags = {
+        i.code
+        for i in check_unit_qa(
+            _make_unit("deity_ambig_bad", "By his own will alone."),
+            "Sesuai kehendak-Nya sendiri.",
+        )
+    }
+    assert "qa_forbidden_format" in ambig_no_ctx_flags
 
     u_bad_nya = _make_unit("deity_bad", "She longed for his warm embrace tonight.")
     bad_nya_flags = {
@@ -1921,8 +1982,7 @@ def test_cli_hybrid_mode_routing_and_pause_resume_cross_mode(
     stats_seen = {"free_calls": 0, "ai_calls": 0, "profiler_calls": 0}
 
     def hybrid_pause_handler(request: httpx.Request) -> httpx.Response:
-        url = str(request.url)
-        if "clients5.google.com" in url or "translate.googleapis.com" in url:
+        if request.url.host in {"clients5.google.com", "translate.googleapis.com"}:
             stats_seen["free_calls"] += 1
             queries = parse_qs(request.content.decode("utf-8"))["q"]
             return httpx.Response(200, json=[f"Gratis: {q}" for q in queries])
@@ -2499,3 +2559,759 @@ def test_qa_expressive_vocalizations_and_repetition_guards() -> None:
         assert uid not in report.unit_flags
     assert "qa_repetition" in report.unit_flags.get("voc_rep", ())
     assert "qa_tag_leak" in report.unit_flags.get("voc_leak", ())
+
+
+def test_qa_v032_sfw_forbidden_words_contextual_warnings_and_register_guards() -> None:
+    """Verify 7 new SFW forbidden words, severity=warning rules, and contextual CEK-KATA."""
+    from lokarpg.l10n.en_id.postedit import PostEditor
+    from lokarpg.translators.ai_translator import _QA_RETRY_CODES
+
+    for warn_code in (
+        "qa_adj_sekali_warning",
+        "qa_stiff_dialogue_formal_words_warning",
+        "qa_cek_kata_warning",
+    ):
+        assert warn_code not in _QA_RETRY_CODES
+
+    # 1. 7 new SFW forbidden words + bakal sudi flag qa_forbidden_word; terdungu passes.
+    for bad_sfw in (
+        "Membahas ihwal masalah itu.",
+        "Kami semua sudah mafhum.",
+        "Hasil latihan itu paripurna.",
+        "Dia senantiasa menjaga kota.",
+        "Berlatih agar supaya kuat.",
+        "Dia sangat amat lelah.",
+        "Apakah kamu okay sekarang?",
+        "Aku tidak bakal sudi mundur.",
+    ):
+        u_err = _make_unit("sfw_err", "Check this natural RPG dialogue line right now.")
+        issues = check_unit_qa(u_err, bad_sfw, force_no_lingua=True)
+        assert any(i.code == "qa_forbidden_word" and i.severity == "error" for i in issues), bad_sfw
+
+    assert (
+        check_unit_qa(
+            _make_unit("sfw_terdungu", "What a foolish thing to say."),
+            "Ucapan terdungu hari ini.",
+            force_no_lingua=True,
+        )
+        == []
+    )
+
+    # 2. Contextual CEK-KATA warnings (baal, bujur, daring, standalone tuhanku).
+    assert (
+        check_unit_qa(_make_unit("ck_baal_cap", "Baal waits ahead."), "Baal menunggu di depan.")
+        == []
+    )
+    baal_low = check_unit_qa(_make_unit("ck_baal_low", "Hand feels numb."), "Tanganku baal.")
+    assert [(i.code, i.severity) for i in baal_low] == [("qa_cek_kata_warning", "warning")]
+
+    for bujur_src, bujur_ok in (
+        ("The east longitude line is clear.", "Garis bujur timur terlihat jelas."),
+        ("The room forms a square shape.", "Ruangan berbentuk bujur sangkar."),
+        ("Longitude 120 degrees north latitude.", "Koordinat bujur 120 derajat lintang utara."),
+    ):
+        assert check_unit_qa(_make_unit("ck_bujur_ok", bujur_src), bujur_ok) == []
+    bujur_warn = check_unit_qa(_make_unit("ck_bujur_bad", "Hit him now!"), "Pukul bujur dia!")
+    assert [(i.code, i.severity) for i in bujur_warn] == [("qa_cek_kata_warning", "warning")]
+
+    daring_warn = check_unit_qa(_make_unit("ck_daring", "Class starts now."), "Kelas daring mulai.")
+    assert [(i.code, i.severity) for i in daring_warn] == [("qa_cek_kata_warning", "warning")]
+    assert PostEditor().postedit("Kelas daring mulai.", bucket="DIALOGUE") == "Kelas daring mulai."
+
+    assert (
+        check_unit_qa(
+            _make_unit("ck_tuhan_pray", "I pray to my God."),
+            "Aku berdoa kepada Tuhanku di gereja.",
+        )
+        == []
+    )
+    tuhan_warn = check_unit_qa(
+        _make_unit("ck_tuhan_stand", "Why did this happen?"),
+        "Tuhanku, kenapa begini?",
+    )
+    assert [(i.code, i.severity) for i in tuhan_warn] == [("qa_cek_kata_warning", "warning")]
+    ya_tuhan_err = check_unit_qa(
+        _make_unit("ck_ya_tuhan", "My goodness!"),
+        "Ya tuhanku, kenapa begini!",
+    )
+    assert any(i.code == "qa_forbidden_word" for i in ya_tuhan_err)
+    assert all(i.code != "qa_cek_kata_warning" for i in ya_tuhan_err)
+
+    # 3. Adjective + sekali and stiff formal dialogue warnings respect bucket and register.
+    u_dlg = _make_unit("warn_dlg", "That castle looks very big today.")
+    adj_issues = check_unit_qa(u_dlg, "Kastil itu besar sekali hari ini.", register="santai")
+    assert [(i.code, i.severity) for i in adj_issues] == [("qa_adj_sekali_warning", "warning")]
+
+    stiff_issues = check_unit_qa(
+        _make_unit("warn_stiff", "However, that blade is sharp."),
+        "Namun pedang tersebut tajam.",
+        register="netral",
+    )
+    assert [(i.code, i.severity) for i in stiff_issues] == [
+        ("qa_stiff_dialogue_formal_words_warning", "warning")
+    ]
+
+    # Formal register / formal speaker / UI_MENU must not trigger casual-dialogue warnings.
+    assert (
+        check_unit_qa(
+            _make_unit("warn_formal_reg", "However, that castle is very big."),
+            "Namun kastil tersebut besar sekali.",
+            register="formal",
+        )
+        == []
+    )
+    assert (
+        check_unit_qa(
+            _make_unit("warn_formal_sp", "However, that castle is very big.", speaker="King"),
+            "Namun kastil tersebut besar sekali.",
+        )
+        == []
+    )
+    assert (
+        check_unit_qa(
+            _make_unit("warn_ui", "However, very big.", bucket="UI_MENU"),
+            "Namun besar sekali.",
+        )
+        == []
+    )
+
+
+def test_qa_script_leak_uts39_and_source_exemptions() -> None:
+    """Detect foreign non-Latin & mixed-script Cyrillic leaks while sparing source chars."""
+    leaks = (
+        ("He arrived at the town.", "Dia पहुँचा ke kota."),
+        ("I was shocked today.", "Aku 쌌 sekali hari ini."),
+        ("Hello my friend.", "Halo привет temanku."),
+        ("He dragged it away.", "Dia menyer\u0441\u0438etnya pergi."),
+    )
+    for src, dst in leaks:
+        issues = check_unit_qa(_make_unit("sl_bad", src), dst, force_no_lingua=True)
+        assert any(i.code == "qa_script_leak" and i.severity == "error" for i in issues), dst
+
+    # Source-present Japanese/CJK, symbols (♥, ♪, ★, …, —), and kaomoji must pass cleanly.
+    safe_cases = (
+        ("Her name is 桜 ♥ ♪ ★.", "Namanya adalah 桜 ♥ ♪ ★."),
+        ("Wait… — (・_・;) (^▽^)", "Tunggu… — (・_・;) (^▽^)"),
+        (r"Use \C[2]桜\C[0] now!", r"Pakai \C[2]桜\C[0] sekarang!"),
+    )
+    for src, dst in safe_cases:
+        issues = check_unit_qa(_make_unit("sl_ok", src), dst, force_no_lingua=True)
+        assert all(i.code != "qa_script_leak" for i in issues), (src, dst)
+
+
+def test_qa_pronoun_mix_hard_collisions_vs_quotes_and_saya_kamu() -> None:
+    """Flag aku+Anda and Anda+-mu/kamu; spare quoted speech, base -mu words, and saya+kamu."""
+    bad_cases = (
+        ("I will help you now.", "Aku akan membantu Anda sekarang."),
+        ("You forgot your bag.", "Anda lupa membawa tasmu."),
+        ("You should come with me.", "Anda dan kamu harus ikut."),
+    )
+    for src, dst in bad_cases:
+        issues = check_unit_qa(_make_unit("pm_bad", src), dst, force_no_lingua=True)
+        assert any(i.code == "qa_pronoun_mix" and i.severity == "error" for i in issues), dst
+
+    safe_cases = (
+        ("I will help you now.", "Saya akan membantumu sekarang."),
+        ("I want to talk to you.", "Saya mau bicara sama kamu."),
+        ('I said, "You must leave."', 'Aku bilang, "Anda harus pergi."'),
+        ("You met that guest.", "Anda bertemu dengan tamu itu."),
+    )
+    for src, dst in safe_cases:
+        issues = check_unit_qa(_make_unit("pm_ok", src), dst, force_no_lingua=True)
+        assert all(i.code != "qa_pronoun_mix" for i in issues), dst
+
+
+def test_review_xlsx_two_sheet_export_and_quarantined_reimport(tmp_path: Path) -> None:
+    """Export partitions Review vs Quarantined with reason/candidate and re-imports edits."""
+    from lokarpg.core.models import CoverageQuarantinedItem
+
+    game_root = _copy_fixture_game(tmp_path / "two_sheet")
+    profile = inspect_project(game_root)
+    parsed = extract_project(profile)
+    plain_eligible = [
+        u
+        for u in parsed.units
+        if not u.protected_logic and not u.unsupported and "\\" not in u.source_text
+    ]
+    u_ok, u_q = plain_eligible[0], plain_eligible[1]
+
+    xlsx_path = tmp_path / "review_two_sheet.xlsx"
+    q_item = CoverageQuarantinedItem(
+        unit_id=u_q.unit_id,
+        file_name=u_q.file_name,
+        location=u_q.location,
+        reason="escape_mismatch",
+    )
+    export_review_xlsx(
+        parsed,
+        {u_ok.unit_id: "Halo dari Review."},
+        xlsx_path,
+        quarantined_unit_ids={u_q.unit_id},
+        quarantined_items=[q_item],
+        quarantine_candidates={u_q.unit_id: "Kandidat gagal"},
+    )
+
+    wb = openpyxl.load_workbook(xlsx_path, data_only=False)
+    try:
+        assert wb.sheetnames == ["Review", "Quarantined"]
+        ws_q = wb["Quarantined"]
+        q_headers = [cell.value for cell in ws_q[1]]
+        assert q_headers[-2:] == ["quarantine_reason", "candidate_id"]
+        q_rows = list(ws_q.iter_rows(min_row=2, values_only=False))
+        assert len(q_rows) == 1
+        assert q_rows[0][0].value == u_q.unit_id
+        assert q_rows[0][9].value == "escape_mismatch"
+        assert q_rows[0][10].value == "Kandidat gagal"
+
+        # User fills in a valid translation on the Quarantined sheet.
+        q_rows[0][6].value = "Perbaikan manual karantina."
+        wb.save(xlsx_path)
+    finally:
+        wb.close()
+
+    db_path = tmp_path / "two_sheet.db"
+    with TranslationCache(db_path) as cache:
+        imported = import_review_xlsx(xlsx_path, cache, parsed=parsed)
+        assert imported >= 1
+        resolved, remaining_q = resolve_cached_translations(parsed, cache)
+        assert resolved[u_q.unit_id] == "Perbaikan manual karantina."
+        assert resolved[u_ok.unit_id] == "Halo dari Review."
+        assert all(q.unit_id != u_q.unit_id for q in remaining_q)
+
+
+def test_import_review_xlsx_v031_single_sheet_backwards_compat(tmp_path: Path) -> None:
+    """Legacy single-sheet review.xlsx from v0.3.1 (active sheet only) imports cleanly."""
+    game_root = _copy_fixture_game(tmp_path / "legacy_xlsx")
+    profile = inspect_project(game_root)
+    parsed = extract_project(profile)
+    u0 = next(u for u in parsed.units if not u.protected_logic and not u.unsupported)
+
+    xlsx_path = tmp_path / "legacy_v031.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "Sheet"
+    ws.append(
+        [
+            "unit_id",
+            "file_name",
+            "location",
+            "bucket",
+            "speaker",
+            "source_en",
+            "translation_id",
+            "qa_flags",
+            "status",
+        ]
+    )
+    ws.append(
+        [
+            u0.unit_id,
+            u0.file_name,
+            u0.location,
+            u0.bucket,
+            u0.speaker,
+            u0.source_text,
+            "Terjemahan format lama v0.3.1.",
+            "",
+            "translated",
+        ]
+    )
+    wb.save(xlsx_path)
+    wb.close()
+
+    db_path = tmp_path / "legacy.db"
+    with TranslationCache(db_path) as cache:
+        imported = import_review_xlsx(xlsx_path, cache, parsed=parsed)
+        assert imported == 1
+        resolved, _ = resolve_cached_translations(parsed, cache)
+        assert resolved[u0.unit_id] == "Terjemahan format lama v0.3.1."
+
+
+def test_import_review_xlsx_cross_sheet_unit_id_conflict_detection(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Conflicting translation_id for the same unit_id across Review & Quarantined is skipped."""
+    game_root = _copy_fixture_game(tmp_path / "conflict_xlsx")
+    profile = inspect_project(game_root)
+    parsed = extract_project(profile)
+    plain_eligible = [
+        u
+        for u in parsed.units
+        if not u.protected_logic and not u.unsupported and "\\" not in u.source_text
+    ]
+    u_conflict, u_filled_one = plain_eligible[0], plain_eligible[1]
+
+    xlsx_path = tmp_path / "conflict.xlsx"
+    wb = openpyxl.Workbook()
+    ws_rev = wb.active
+    assert ws_rev is not None
+    ws_rev.title = "Review"
+    headers = [
+        "unit_id",
+        "file_name",
+        "location",
+        "bucket",
+        "speaker",
+        "source_en",
+        "translation_id",
+        "qa_flags",
+        "status",
+    ]
+    ws_rev.append(headers)
+    ws_rev.append(
+        [
+            u_conflict.unit_id,
+            u_conflict.file_name,
+            u_conflict.location,
+            u_conflict.bucket,
+            u_conflict.speaker,
+            u_conflict.source_text,
+            "Versi Review",
+            "",
+            "translated",
+        ]
+    )
+    ws_rev.append(
+        [
+            u_filled_one.unit_id,
+            u_filled_one.file_name,
+            u_filled_one.location,
+            u_filled_one.bucket,
+            u_filled_one.speaker,
+            u_filled_one.source_text,
+            "",
+            "",
+            "pending",
+        ]
+    )
+    ws_q = wb.create_sheet(title="Quarantined")
+    ws_q.append([*headers, "quarantine_reason", "candidate_id"])
+    ws_q.append(
+        [
+            u_conflict.unit_id,
+            u_conflict.file_name,
+            u_conflict.location,
+            u_conflict.bucket,
+            u_conflict.speaker,
+            u_conflict.source_text,
+            "Versi Karantina Berbeda",
+            "",
+            "quarantined",
+            "refusal",
+            "",
+        ]
+    )
+    ws_q.append(
+        [
+            u_filled_one.unit_id,
+            u_filled_one.file_name,
+            u_filled_one.location,
+            u_filled_one.bucket,
+            u_filled_one.speaker,
+            u_filled_one.source_text,
+            "Hanya diisi di Karantina",
+            "",
+            "quarantined",
+            "refusal",
+            "",
+        ]
+    )
+    wb.save(xlsx_path)
+    wb.close()
+
+    db_path = tmp_path / "conflict.db"
+    with caplog.at_level("WARNING"), TranslationCache(db_path) as cache:
+        imported = import_review_xlsx(xlsx_path, cache, parsed=parsed)
+        assert imported == 1
+        assert any(u_conflict.unit_id in rec.message for rec in caplog.records)
+        resolved, _ = resolve_cached_translations(parsed, cache)
+        assert u_conflict.unit_id not in resolved
+        assert resolved[u_filled_one.unit_id] == "Hanya diisi di Karantina"
+
+
+def test_import_review_xlsx_unit_manual_key_isolates_identical_source_units(
+    tmp_path: Path,
+) -> None:
+    """Two distinct unit_ids with identical (speaker, bucket, source_en) keep separate edits."""
+    game_root = _copy_fixture_game(tmp_path / "dup_source")
+    profile = inspect_project(game_root)
+    parsed = extract_project(profile)
+
+    dup_a = TextUnit(
+        unit_id="Map001.json:ev1:p0:0",
+        file_name="Map001.json",
+        location="events[1].pages[0].list[0]",
+        bucket="DIALOGUE",
+        speaker="Hero",
+        source_text="I see.",
+    )
+    dup_b = TextUnit(
+        unit_id="Map001.json:ev2:p0:0",
+        file_name="Map001.json",
+        location="events[2].pages[0].list[0]",
+        bucket="DIALOGUE",
+        speaker="Hero",
+        source_text="I see.",
+    )
+    custom_parsed = parsed.model_copy(update={"units": (dup_a, dup_b)})
+
+    xlsx_path = tmp_path / "dup_review.xlsx"
+    export_review_xlsx(
+        custom_parsed,
+        {dup_a.unit_id: "Oh begitu.", dup_b.unit_id: "Aku mengerti."},
+        xlsx_path,
+    )
+
+    db_path = tmp_path / "dup_source.db"
+    with TranslationCache(db_path) as cache:
+        imported = import_review_xlsx(xlsx_path, cache, parsed=custom_parsed)
+        assert imported == 2
+        resolved, _ = resolve_cached_translations(custom_parsed, cache)
+        assert resolved[dup_a.unit_id] == "Oh begitu."
+        assert resolved[dup_b.unit_id] == "Aku mengerti."
+
+        # Re-importing the exact same XLSX is idempotent (0 new writes).
+        assert import_review_xlsx(xlsx_path, cache, parsed=custom_parsed) == 0
+
+
+def test_custom_glossary_and_qa_rules_loaders_postedit_qa_and_cli(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from lokarpg.cli import build_parser
+    from lokarpg.cli import main as cli_main
+    from lokarpg.core.custom_rules import load_custom_glossary, load_custom_qa_rules
+    from lokarpg.l10n.en_id.postedit import PostEditor
+
+    # 1. JSON list format for glossary + YAML format for QA rules (100% SFW).
+    gloss_json = tmp_path / "glossary.json"
+    gloss_json.write_text(
+        json.dumps([{"source": "potion", "target": "ramuan"}]),
+        encoding="utf-8",
+    )
+    loaded_gloss = load_custom_glossary(gloss_json)
+    assert loaded_gloss["potion"].target == "ramuan"
+    assert loaded_gloss["potion"].mode == "translate"
+
+    qa_yaml = tmp_path / "qa_rules.yaml"
+    qa_yaml.write_text(
+        "prompt_avoid_words:\n"
+        "  - bahwasanya\n"
+        "replacements:\n"
+        "  - pattern: 'bahwasanya'\n"
+        "    replacement: 'bahwa'\n"
+        "qa_forbidden_words:\n"
+        r"  - '\bbahwasanya\b'"
+        "\n",
+        encoding="utf-8",
+    )
+    rules = load_custom_qa_rules(qa_yaml)
+    assert rules.prompt_avoid_words == ("bahwasanya",)
+    assert len(rules.replacements) == 1
+    assert len(rules.qa_forbidden_words) == 1
+
+    # 2. Deterministic 0-RPD replacement in PostEditor.
+    editor = PostEditor(extra_replacements=rules.replacements)
+    edited = editor.postedit("Dia bilang bahwasanya ramuan itu manjur.", bucket="DIALOGUE")
+    assert "bahwasanya" not in edited.lower()
+    assert "bahwa" in edited.lower()
+
+    # 3. Extra forbidden words detected in check_unit_qa().
+    unit = TextUnit(
+        unit_id="Map001:ev1:0",
+        file_name="Map001.json",
+        bucket="DIALOGUE",
+        source_text="He said that the potion works well.",
+        speaker="Hero",
+        location="ev1",
+    )
+    issues_default = check_unit_qa(
+        unit,
+        "Dia bilang bahwasanya ramuan itu manjur.",
+        force_no_lingua=True,
+    )
+    assert not any(i.code == "qa_forbidden_word" for i in issues_default)
+    issues_custom = check_unit_qa(
+        unit,
+        "Dia bilang bahwasanya ramuan itu manjur.",
+        force_no_lingua=True,
+        extra_forbidden_words=rules.qa_forbidden_words,
+    )
+    assert any(i.code == "qa_forbidden_word" for i in issues_custom)
+
+    # 4. Missing / invalid file produces clear errors.
+    with pytest.raises(FileNotFoundError):
+        load_custom_glossary(tmp_path / "does_not_exist.yaml")
+    bad_yaml = tmp_path / "bad.yaml"
+    bad_yaml.write_text("prompt_avoid_words: [unclosed", encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_custom_qa_rules(bad_yaml)
+
+    # 5. CLI parser accepts --glossary and --qa-rules and rejects missing files cleanly.
+    parser = build_parser()
+    parsed_tr = parser.parse_args(
+        [
+            "translate",
+            str(FIXTURE_ROOT),
+            "--glossary",
+            str(gloss_json),
+            "--qa-rules",
+            str(qa_yaml),
+        ]
+    )
+    assert parsed_tr.glossary == str(gloss_json)
+    assert parsed_tr.qa_rules == str(qa_yaml)
+
+    parsed_exp = parser.parse_args(["export", str(FIXTURE_ROOT), "--qa-rules", str(qa_yaml)])
+    assert parsed_exp.qa_rules == str(qa_yaml)
+
+    rc = cli_main(
+        [
+            "translate",
+            str(FIXTURE_ROOT),
+            "--mode",
+            "free",
+            "--glossary",
+            str(tmp_path / "missing_glossary.yaml"),
+        ]
+    )
+    assert rc != 0
+    err = capsys.readouterr().err
+    assert "missing_glossary.yaml" in err
+
+
+def test_hotfix_d2_qa_bodo_amat_popstar_hapax_unique_counts_and_narrator_slang() -> None:
+    """Hotfix D2: Bodo amat exempt, Popstar hapax exempt, unique_flag_counts, narrator slang."""
+    from lokarpg.core.models import (
+        GameStyleProfile,
+        LogicScanReport,
+        ParsedProject,
+        PronounRule,
+    )
+    from lokarpg.core.qa import audit_hapax_legomena, run_qa
+
+    # 1. "Bodo amat" / "bodoh amat" must NOT trigger qa_stiff_dialogue_formal_words_warning.
+    u_bodo = TextUnit(
+        unit_id="u_bodo",
+        file_name="Map001.json",
+        bucket="DIALOGUE",
+        source_text="Whatever, I don't care.",
+        speaker="Hero",
+        location="ev1",
+    )
+    assert (
+        check_unit_qa(
+            u_bodo,
+            "Bodo amat, aku nggak peduli.",
+            force_no_lingua=True,
+            only_codes={"qa_stiff_dialogue_formal_words_warning"},
+        )
+        == []
+    )
+    assert (
+        check_unit_qa(
+            u_bodo,
+            "Bodoh amat, aku nggak peduli.",
+            force_no_lingua=True,
+            only_codes={"qa_stiff_dialogue_formal_words_warning"},
+        )
+        == []
+    )
+    # Standalone stiff "amat" still warns.
+    stiff_amat = check_unit_qa(
+        u_bodo,
+        "Tempat ini amat gelap.",
+        force_no_lingua=True,
+        only_codes={"qa_stiff_dialogue_formal_words_warning"},
+    )
+    assert len(stiff_amat) == 1
+
+    # 2. Source word "Popstar" / "Popstarnya" exempted from hapax consonant anomaly.
+    u_pop = TextUnit(
+        unit_id="u_pop",
+        file_name="Map001.json",
+        bucket="DIALOGUE",
+        source_text="Welcome to Planet Popstar!",
+        speaker="Hero",
+        location="ev1",
+    )
+    assert audit_hapax_legomena([u_pop], {"u_pop": "Selamat datang di Popstarnya!"}) == []
+
+    # 3. Duplicate units: run_qa deduplicates unique_flag_counts and hapax catches dup anomaly.
+    u_dup1 = TextUnit(
+        unit_id="u_dup1",
+        file_name="Map001.json",
+        bucket="DIALOGUE",
+        source_text="Look at the strange stone.",
+        speaker="Hero",
+        location="ev1",
+    )
+    u_dup2 = TextUnit(
+        unit_id="u_dup2",
+        file_name="Map002.json",
+        bucket="DIALOGUE",
+        source_text="Look at the strange stone.",
+        speaker="Hero",
+        location="ev2",
+    )
+    parsed = ParsedProject(
+        profile=inspect_project(FIXTURE_ROOT),
+        logic_scan=LogicScanReport(),
+        units=(u_dup1, u_dup2),
+    )
+    report = run_qa(
+        parsed,
+        {
+            "u_dup1": "Lihat batu xzqtrp itu.",
+            "u_dup2": "Lihat batu xzqtrp itu.",
+        },
+        force_no_lingua=True,
+    )
+    assert report.flag_counts.get("qa_hapax_consonant_anomaly") == 2
+    assert report.unique_flag_counts.get("qa_hapax_consonant_anomaly") == 1
+
+    # 4. qa_narrator_slang_warning flags NARRATOR slang, exempts quotes and tier_3 NARRATOR.
+    u_narr = TextUnit(
+        unit_id="u_narr",
+        file_name="Map001.json",
+        bucket="DIALOGUE",
+        source_text="The room was very quiet.",
+        speaker="NARRATOR",
+        location="ev1",
+    )
+    narr_warn = check_unit_qa(
+        u_narr,
+        "Ruangan itu sepi banget nih.",
+        force_no_lingua=True,
+        only_codes={"qa_narrator_slang_warning"},
+    )
+    assert len(narr_warn) == 1
+    assert narr_warn[0].code == "qa_narrator_slang_warning"
+    assert narr_warn[0].severity == "warning"
+
+    # Quoted dialogue inside narration is exempt.
+    assert (
+        check_unit_qa(
+            u_narr,
+            'Dia berbisik, "Nggak usah takut banget deh."',
+            force_no_lingua=True,
+            only_codes={"qa_narrator_slang_warning"},
+        )
+        == []
+    )
+
+    # NARRATOR profiled as tier_3_sangat_gaul is exempt.
+    gaul_profile = GameStyleProfile(
+        genre_and_tone="Comedy",
+        pronoun_matrix={
+            "NARRATOR": PronounRule(
+                self_pronoun="gue",
+                other_pronoun="lu",
+                casualness_tier="tier_3_sangat_gaul",
+            )
+        },
+    )
+    assert (
+        check_unit_qa(
+            u_narr,
+            "Ruangan itu sepi banget nih.",
+            style_profile=gaul_profile,
+            force_no_lingua=True,
+            only_codes={"qa_narrator_slang_warning"},
+        )
+        == []
+    )
+
+
+def test_colliding_job_key_xlsx_isolation_and_qa_safety_regressions(tmp_path: Path) -> None:
+    """Colliding job_key keeps unit XLSX edits isolated; protected -mu and custom regexes safe."""
+    from lokarpg.core.custom_rules import load_custom_qa_rules
+    from lokarpg.core.models import UnitProgressRecord
+    from lokarpg.l10n.en_id.postedit import PostEditor
+
+    # 1. Colliding units sharing a job_key must still resolve to their own unit_manual_key.
+    game_root = _copy_fixture_game(tmp_path / "colliding_job")
+    parsed = extract_project(inspect_project(game_root))
+    dup_a = TextUnit(
+        unit_id="Map001.json:ev10:p0:0",
+        file_name="Map001.json",
+        location="events[10].pages[0].list[0]",
+        bucket="DIALOGUE",
+        speaker="Hero",
+        source_text="Wait here.",
+    )
+    dup_b = TextUnit(
+        unit_id="Map001.json:ev11:p0:0",
+        file_name="Map001.json",
+        location="events[11].pages[0].list[0]",
+        bucket="DIALOGUE",
+        speaker="Hero",
+        source_text="Wait here.",
+    )
+    custom_parsed = parsed.model_copy(update={"units": (dup_a, dup_b)})
+    xlsx_path = tmp_path / "colliding.xlsx"
+    export_review_xlsx(
+        custom_parsed,
+        {dup_a.unit_id: "Tunggu di sini dulu.", dup_b.unit_id: "Tetaplah di sini."},
+        xlsx_path,
+    )
+    with TranslationCache(tmp_path / "colliding.db") as cache:
+        cache.create_job(
+            "job-col",
+            custom_parsed.profile.project_root,
+            mode="ai_cerdas",
+            provider="gemini",
+            model_id="m1",
+            total_units=2,
+        )
+        shared_job_key = "shared-job-key-wait-here"
+        cache.register_job_units(
+            "job-col",
+            [
+                UnitProgressRecord(
+                    job_id="job-col",
+                    unit_id=dup_a.unit_id,
+                    file_name=dup_a.file_name,
+                    cache_key=shared_job_key,
+                    status="translated",
+                ),
+                UnitProgressRecord(
+                    job_id="job-col",
+                    unit_id=dup_b.unit_id,
+                    file_name=dup_b.file_name,
+                    cache_key=shared_job_key,
+                    status="translated",
+                ),
+            ],
+        )
+        assert import_review_xlsx(xlsx_path, cache, parsed=custom_parsed, job_id="job-col") == 2
+        resolved, _ = resolve_cached_translations(custom_parsed, cache, job_id="job-col")
+        assert resolved[dup_a.unit_id] == "Tunggu di sini dulu."
+        assert resolved[dup_b.unit_id] == "Tetaplah di sini."
+
+    # 2. Protected -mu names do not trigger qa_pronoun_mix; sangat amat is not rewritten.
+    osamu_unit = _make_unit("u_osamu", "You met Osamu.", speaker="Butler")
+    assert (
+        check_unit_qa(
+            osamu_unit,
+            "Anda bertemu Osamu.",
+            protected_terms=("Osamu",),
+            only_codes={"qa_pronoun_mix"},
+        )
+        == []
+    )
+    editor = PostEditor(default_register="santai")
+    assert editor.postedit("Dia sangat amat lelah.", bucket="DIALOGUE") == "Dia sangat amat lelah."
+
+    # 3. load_custom_qa_rules validates invalid regexes and non-string prompt_avoid_words.
+    bad_regex_yaml = tmp_path / "bad_regex.yaml"
+    bad_regex_yaml.write_text("qa_forbidden_words:\n  - '[unclosed'\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid regex"):
+        load_custom_qa_rules(bad_regex_yaml)
+
+    bad_avoid_yaml = tmp_path / "bad_avoid.yaml"
+    bad_avoid_yaml.write_text("prompt_avoid_words:\n  - 123\n", encoding="utf-8")
+    with pytest.raises(TypeError, match="must be a string"):
+        load_custom_qa_rules(bad_avoid_yaml)

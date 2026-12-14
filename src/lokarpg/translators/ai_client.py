@@ -46,7 +46,8 @@ AIStage = Literal["profiler", "translator"]
 AIOutputFormat = Literal["auto", "json_schema", "jsonl", "plain_text"]
 
 PRICING_TABLE_DATE = "2026-12"
-_RATE_LIMIT_STATUSES = frozenset({429, 503})
+_RATE_LIMIT_STATUSES = frozenset({429})
+_TRANSIENT_SERVER_STATUSES = frozenset({500, 502, 503, 504})
 DEFAULT_RATE_LIMITS_BY_PROVIDER: dict[AIProviderKind, tuple[int | None, int | None]] = {
     "gemini": (12, 200_000),
     "groq": (25, 8_000),
@@ -767,6 +768,7 @@ class AIChatResult(BaseModel):
 
     text: str
     refused: bool = False
+    truncated: bool = False
     refusal_reason: str | None = None
     refusal_detail: str = ""
     input_tokens: int = 0
@@ -1289,6 +1291,10 @@ class AIClient:
     def _thinking_model_key(self) -> tuple[str, str]:
         return (self.config.provider, self.config.model_id.strip().lower())
 
+    def remaining_cooldown_seconds(self) -> float:
+        """Return remaining circuit-breaker cooldown seconds, or 0.0 when not open."""
+        return self.circuit_breaker.remaining_cooldown_seconds()
+
     async def __aenter__(self) -> Self:
         return self
 
@@ -1311,11 +1317,15 @@ class AIClient:
         stage: AIStage,
         json_schema: dict[str, Any] | None,
         schema_name: str,
+        temperature_override: float | None = None,
     ) -> tuple[str, dict[str, str], dict[str, Any]]:
         base_url = self.config.resolved_base_url()
         headers: dict[str, str] = {"Content-Type": "application/json"}
         secret = self._secret_value()
         allow_thinking_param = self._thinking_model_key() not in self._thinking_param_unsupported
+        effective_temp = (
+            self.config.temperature if temperature_override is None else temperature_override
+        )
 
         if self.config.provider == "gemini":
             if secret:
@@ -1323,7 +1333,7 @@ class AIClient:
             url = f"{base_url}/models/{self.config.model_id}:generateContent"
             gen_cfg: dict[str, Any] = {}
             if not is_gemini_3_or_4(self.config.model_id):
-                gen_cfg["temperature"] = self.config.temperature
+                gen_cfg["temperature"] = effective_temp
             if allow_thinking_param:
                 thinking_cfg = _gemini_thinking_config(self.config.model_id)
                 if thinking_cfg is not None:
@@ -1354,7 +1364,7 @@ class AIClient:
                 "keep_alive": "10m",
                 "options": {
                     "num_ctx": num_ctx,
-                    "temperature": self.config.temperature,
+                    "temperature": effective_temp,
                 },
             }
             if allow_thinking_param and is_thinking_ollama_model(self.config.model_id):
@@ -1379,7 +1389,7 @@ class AIClient:
             "messages": messages,
         }
         if not is_gemini_3_or_4(self.config.model_id):
-            body["temperature"] = self.config.temperature
+            body["temperature"] = effective_temp
         lower_model = self.config.model_id.strip().lower()
         if allow_thinking_param:
             if "deepseek-flash" in lower_model:
@@ -1449,7 +1459,9 @@ class AIClient:
             usage = data.get("usageMetadata") if isinstance(data.get("usageMetadata"), dict) else {}
             in_toks = int(usage.get("promptTokenCount", 0) or 0)
             out_toks = int(usage.get("candidatesTokenCount", 0) or 0)
-            return self._finalize_parsed_text(joined, in_toks, out_toks)
+            return self._finalize_parsed_text(
+                joined, in_toks, out_toks, truncated=(finish_reason == "MAX_TOKENS")
+            )
 
         if self.config.provider == "ollama":
             msg = data.get("message") if isinstance(data.get("message"), dict) else {}
@@ -1457,7 +1469,8 @@ class AIClient:
             text = strip_think_blocks(raw_content) if isinstance(raw_content, str) else ""
             in_toks = int(data.get("prompt_eval_count", 0) or 0)
             out_toks = int(data.get("eval_count", 0) or 0)
-            return self._finalize_parsed_text(text, in_toks, out_toks)
+            is_truncated = str(data.get("done_reason", "")) == "length"
+            return self._finalize_parsed_text(text, in_toks, out_toks, truncated=is_truncated)
 
         # OpenAI-compatible (plus Anthropic stop_reason proxy normalization).
         if data.get("stop_reason") == "refusal":
@@ -1505,10 +1518,30 @@ class AIClient:
         usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
         in_toks = int(usage.get("prompt_tokens", 0) or 0)
         out_toks = int(usage.get("completion_tokens", 0) or 0)
-        return self._finalize_parsed_text(text, in_toks, out_toks)
+        is_truncated = (
+            finish_reason == "length"
+            or data.get("stop_reason") == "max_tokens"
+            or choice.get("stop_reason") == "max_tokens"
+        )
+        return self._finalize_parsed_text(text, in_toks, out_toks, truncated=is_truncated)
 
-    def _finalize_parsed_text(self, text: str, in_toks: int, out_toks: int) -> AIChatResult:
+    def _finalize_parsed_text(
+        self,
+        text: str,
+        in_toks: int,
+        out_toks: int,
+        *,
+        truncated: bool = False,
+    ) -> AIChatResult:
         if not text.strip():
+            if truncated:
+                return AIChatResult(
+                    text="",
+                    refused=False,
+                    truncated=True,
+                    input_tokens=in_toks,
+                    output_tokens=out_toks,
+                )
             return AIChatResult(
                 text="",
                 refused=True,
@@ -1530,6 +1563,7 @@ class AIClient:
         return AIChatResult(
             text=text,
             refused=False,
+            truncated=truncated,
             input_tokens=in_toks,
             output_tokens=out_toks,
         )
@@ -1542,6 +1576,8 @@ class AIClient:
         stage: AIStage,
         json_schema: dict[str, Any] | None = None,
         schema_name: str = "translation_batch",
+        temperature_override: float | None = None,
+        max_retries_override: int | None = None,
     ) -> AIChatResult:
         """Execute one chat completion request with circuit breaking and secret redaction."""
         if (
@@ -1559,28 +1595,51 @@ class AIClient:
             stage=stage,
             json_schema=json_schema,
             schema_name=schema_name,
+            temperature_override=temperature_override,
         )
         secret = self._secret_value()
-        est_tokens, _ = count_tokens_estimate(
+        est_in_tokens, _ = count_tokens_estimate(
             f"{system_prompt}\n{user_prompt}",
             self.config.model_id,
         )
-        probed_after_cooldown = False
-        rate_attempt = 0
+        user_tokens, _ = count_tokens_estimate(user_prompt, self.config.model_id)
+        est_out_tokens = (
+            int(user_tokens * 1.25) if stage == "translator" else int(user_tokens * 0.5)
+        )
+        est_tokens = est_in_tokens + est_out_tokens
+        eff_max_retries = (
+            self.max_retries if max_retries_override is None else max(0, max_retries_override)
+        )
+        attempt = 0
         thinking_retried = False
+        skip_pacer_once = False
 
-        while rate_attempt <= self.max_retries + 1:
-            if self.circuit_breaker.state == "open":
-                if self.max_retries > 0 and not probed_after_cooldown:
-                    remaining = self.circuit_breaker.remaining_cooldown_seconds()
-                    if remaining > 0:
-                        self.telemetry.retry_backoff_seconds += remaining
-                        await self._sleep_fn(remaining)
-                    probed_after_cooldown = True
-                else:
-                    self.circuit_breaker.ensure_closed()
+        async def _backoff_and_sleep(
+            status_code: int,
+            parsed_delay: float | None,
+            rpm_after: float | None,
+        ) -> None:
+            delay = (
+                parsed_delay
+                if parsed_delay is not None
+                else min(8.0, 1.0 * (2**attempt)) + 0.25 * self._rng()
+            )
+            self.telemetry.retry_count += 1
+            self.telemetry.retry_backoff_seconds += delay
+            if self.telemetry.on_rate_limit is not None:
+                self.telemetry.on_rate_limit(status_code, delay, rpm_after)
+            await self._sleep_fn(delay)
 
-            self.telemetry.pacer_wait_seconds += await self.pacer.acquire(est_tokens)
+        while attempt <= eff_max_retries:
+            self.circuit_breaker.ensure_closed()
+
+            if skip_pacer_once:
+                skip_pacer_once = False
+                self.pacer.reconcile_tokens(est_tokens)
+            else:
+                self.telemetry.pacer_wait_seconds += await self.pacer.acquire(est_tokens)
+            transport_exc: httpx.TransportError | None = None
+            resp: httpx.Response | None = None
             async with self.rate_limiter:
                 self.telemetry.requests_count += 1
                 net_start = self._clock()
@@ -1597,8 +1656,18 @@ class AIClient:
                             retryable=False,
                             fail_fast=True,
                         ) from None
-                    msg = sanitize_error_text(str(exc), secret)
-                    raise TranslationBackendError(f"AI transport error: {msg}") from None
+                    transport_exc = exc
+                except httpx.TransportError as exc:
+                    if self.config.provider == "ollama":
+                        base = sanitize_error_text(self.config.resolved_base_url(), secret)
+                        raise TranslationBackendError(
+                            f"Ollama belum terpasang atau belum berjalan di {base}. Buka "
+                            "aplikasi Ollama atau unduh di https://ollama.com/download.",
+                            status_code=None,
+                            retryable=False,
+                            fail_fast=True,
+                        ) from None
+                    transport_exc = exc
                 except httpx.HTTPError as exc:
                     if self.config.provider == "ollama":
                         base = sanitize_error_text(self.config.resolved_base_url(), secret)
@@ -1609,10 +1678,27 @@ class AIClient:
                             retryable=False,
                             fail_fast=True,
                         ) from None
+                    self.pacer.reconcile_tokens(-est_tokens)
                     msg = sanitize_error_text(str(exc), secret)
                     raise TranslationBackendError(f"AI transport error: {msg}") from None
                 finally:
                     self.telemetry.api_network_seconds += max(0.0, self._clock() - net_start)
+
+            if transport_exc is not None:
+                self.pacer.reconcile_tokens(-est_tokens)
+                if attempt < eff_max_retries:
+                    await _backoff_and_sleep(0, None, None)
+                    attempt += 1
+                    continue
+                self.circuit_breaker.record_failure()
+                msg = sanitize_error_text(str(transport_exc), secret)
+                raise TranslationBackendError(
+                    f"AI transport error: {msg}",
+                    status_code=None,
+                    retryable=True,
+                ) from None
+
+            assert resp is not None
 
             if (
                 not thinking_retried
@@ -1621,11 +1707,13 @@ class AIClient:
                 and _strip_thinking_param(body, self.config.provider)
             ):
                 # Remember unsupported thinking params per (provider, model) for this session.
+                self.pacer.reconcile_tokens(-est_tokens)
                 thinking_retried = True
                 self._thinking_param_unsupported.add(self._thinking_model_key())
                 continue
 
             if _is_daily_quota_exhausted(resp):
+                self.pacer.reconcile_tokens(-est_tokens)
                 raise DailyQuotaExhaustedError(
                     (
                         "Kuota harian AI (RPD) habis. Progres tersimpan di cache "
@@ -1635,6 +1723,7 @@ class AIClient:
                 )
 
             if _is_payment_or_quota_exhausted(resp):
+                self.pacer.reconcile_tokens(-est_tokens)
                 detail = sanitize_error_text(resp.text, secret)[:160].strip()
                 msg = (
                     f"Kredit atau kuota berbayar AI habis / memerlukan pembayaran "
@@ -1646,55 +1735,45 @@ class AIClient:
                 raise PaymentRequiredError(msg, status_code=resp.status_code)
 
             if resp.status_code in _RATE_LIMIT_STATUSES:
-                if resp.status_code == 429:
-                    self.telemetry.rate_limit_429_count += 1
-                    self.pacer.throttle_on_rate_limit()
-                    self.telemetry.current_rpm = self.pacer.rpm
-                was_half_open = self.circuit_breaker.state == "half_open"
-                self.circuit_breaker.record_failure()
-                if was_half_open or (
-                    self.circuit_breaker.state == "open"
-                    and (self.max_retries == 0 or probed_after_cooldown)
-                ):
-                    raise TranslationBackendError(
-                        f"AI provider rate limited (HTTP {resp.status_code})",
-                        status_code=resp.status_code,
-                        retryable=True,
+                self.telemetry.rate_limit_429_count += 1
+                self.pacer.reconcile_tokens(-est_tokens)
+                self.pacer.throttle_on_rate_limit()
+                self.telemetry.current_rpm = self.pacer.rpm
+                if attempt < eff_max_retries:
+                    await _backoff_and_sleep(
+                        resp.status_code,
+                        _parse_retry_delay_seconds(resp),
+                        self.pacer.rpm,
                     )
-                if self.circuit_breaker.state == "open" and self.max_retries > 0:
-                    remaining = self.circuit_breaker.remaining_cooldown_seconds()
-                    self.telemetry.retry_count += 1
-                    if remaining > 0:
-                        self.telemetry.retry_backoff_seconds += remaining
-                        if self.telemetry.on_rate_limit is not None:
-                            self.telemetry.on_rate_limit(
-                                resp.status_code, remaining, self.pacer.rpm
-                            )
-                        await self._sleep_fn(remaining)
-                    probed_after_cooldown = True
-                    rate_attempt += 1
+                    attempt += 1
+                    skip_pacer_once = True
                     continue
-                if rate_attempt >= self.max_retries:
-                    raise TranslationBackendError(
-                        f"AI provider rate limited (HTTP {resp.status_code})",
-                        status_code=resp.status_code,
-                        retryable=True,
-                    )
-                parsed_delay = _parse_retry_delay_seconds(resp)
-                delay = (
-                    parsed_delay
-                    if parsed_delay is not None
-                    else min(8.0, 1.0 * (2**rate_attempt)) + 0.25 * self._rng()
+                self.circuit_breaker.record_failure()
+                raise TranslationBackendError(
+                    f"AI provider rate limited (HTTP {resp.status_code})",
+                    status_code=resp.status_code,
+                    retryable=True,
                 )
-                rate_attempt += 1
-                self.telemetry.retry_count += 1
-                self.telemetry.retry_backoff_seconds += delay
-                if self.telemetry.on_rate_limit is not None:
-                    self.telemetry.on_rate_limit(resp.status_code, delay, self.pacer.rpm)
-                await self._sleep_fn(delay)
-                continue
+
+            if resp.status_code in _TRANSIENT_SERVER_STATUSES:
+                self.pacer.reconcile_tokens(-est_tokens)
+                if attempt < eff_max_retries:
+                    await _backoff_and_sleep(
+                        resp.status_code,
+                        _parse_retry_delay_seconds(resp),
+                        None,
+                    )
+                    attempt += 1
+                    continue
+                self.circuit_breaker.record_failure()
+                raise TranslationBackendError(
+                    f"AI provider temporarily unavailable (HTTP {resp.status_code})",
+                    status_code=resp.status_code,
+                    retryable=True,
+                )
 
             if self.config.provider == "ollama" and resp.status_code == 404:
+                self.pacer.reconcile_tokens(-est_tokens)
                 err_payload = _unwrap_error_payload(resp)
                 err_parts = [resp.text]
                 if isinstance(err_payload, dict):
@@ -1719,6 +1798,7 @@ class AIClient:
                 )
 
             if resp.status_code >= 500 or resp.status_code != 200:
+                self.pacer.reconcile_tokens(-est_tokens)
                 snippet = sanitize_error_text(resp.text, secret)[:200]
                 raise TranslationBackendError(
                     f"AI provider HTTP {resp.status_code}: {snippet}",
@@ -1729,9 +1809,16 @@ class AIClient:
             try:
                 payload = resp.json()
             except ValueError as exc:
+                self.pacer.reconcile_tokens(-est_tokens)
                 raise TranslationBackendError("AI provider returned non-JSON HTTP body") from exc
 
             self.circuit_breaker.record_success()
-            return self._parse_response(payload)
+            result = self._parse_response(payload)
+            self.pacer.record_success()
+            self.telemetry.current_rpm = self.pacer.rpm
+            actual_tokens = result.input_tokens + result.output_tokens
+            if actual_tokens > 0:
+                self.pacer.reconcile_tokens(actual_tokens - est_tokens)
+            return result
 
         raise TranslationBackendError("Exhausted AI provider retries", retryable=True)

@@ -648,3 +648,214 @@ def test_gemma4_tpm_limit_recommended_batch_sizing_and_rpd_limit() -> None:
         )
         is None
     )
+
+
+def test_pacer_aimd_recovery_restores_initial_rpm_and_burst() -> None:
+    from lokarpg.translators.base import TokenBucketPacer
+
+    pacer = TokenBucketPacer(rpm=12, tpm=8000, rpm_burst=6)
+    assert pacer.rpm == pytest.approx(12.0)
+    assert pacer._rpm_capacity == pytest.approx(6.0)
+
+    pacer.throttle_on_rate_limit()
+    assert pacer.rpm == pytest.approx(6.0)
+    assert pacer._rpm_capacity == pytest.approx(1.0)
+
+    for _ in range(4):
+        assert pacer.record_success() == pytest.approx(6.0)
+    assert pacer.record_success() == pytest.approx(7.0)
+    assert pacer._rpm_capacity == pytest.approx(1.0)
+
+    for _ in range(25):
+        pacer.record_success()
+    assert pacer.rpm == pytest.approx(12.0)
+    assert pacer._rpm_capacity == pytest.approx(6.0)
+    assert pacer.record_success() == pytest.approx(12.0)
+
+    # Another 429 resets any partial success streak.
+    pacer.throttle_on_rate_limit()
+    assert pacer.rpm == pytest.approx(6.0)
+    for _ in range(4):
+        pacer.record_success()
+    pacer.throttle_on_rate_limit()
+    assert pacer.rpm == pytest.approx(3.0)
+    assert pacer.record_success() == pytest.approx(3.0)
+
+
+def test_pacer_reconcile_tokens_clamps_and_refunds() -> None:
+    from lokarpg.translators.base import TokenBucketPacer
+
+    async def exercise() -> None:
+        pacer = TokenBucketPacer(rpm=60, tpm=8000)
+        await pacer.acquire(3000)
+        assert pacer._tpm_tokens == pytest.approx(5000.0)
+
+        pacer.reconcile_tokens(-1200)
+        assert pacer._tpm_tokens == pytest.approx(6200.0)
+
+        pacer.reconcile_tokens(1500)
+        assert pacer._tpm_tokens == pytest.approx(4700.0)
+
+        pacer.reconcile_tokens(-10_000)
+        assert pacer._tpm_tokens == pytest.approx(8000.0)
+
+        pacer.reconcile_tokens(20_000)
+        assert pacer._tpm_tokens == pytest.approx(0.0)
+
+    asyncio.run(exercise())
+
+
+def test_ai_client_tpm_output_aware_estimate_and_token_reconciliation() -> None:
+    from lokarpg.translators.ai_client import count_tokens_estimate
+
+    now = 0.0
+    sleeps: list[float] = []
+
+    def clock() -> float:
+        return now
+
+    async def sleep_fn(delay: float) -> None:
+        nonlocal now
+        sleeps.append(delay)
+        now += delay
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"finish_reason": "stop", "message": {"content": "Halo pahlawan!"}}],
+                "usage": {"prompt_tokens": 300, "completion_tokens": 200},
+            },
+        )
+
+    system_prompt = "Translate RPG dialogue to natural Indonesian."
+    user_prompt = "Hello hero, welcome to the village square! " * 40
+    in_toks, _ = count_tokens_estimate(f"{system_prompt}\n{user_prompt}", "openai/gpt-oss-20b")
+    user_toks, _ = count_tokens_estimate(user_prompt, "openai/gpt-oss-20b")
+    expected_est = in_toks + int(user_toks * 1.25)
+
+    acquired: list[int] = []
+
+    async def exercise() -> tuple[float, int]:
+        cfg = AIProviderConfig(
+            provider="groq",
+            model_id="openai/gpt-oss-20b",
+            api_key=SecretStr("gsk_test_tpm_reconcile_12345"),
+            rpm_limit=60,
+            tpm_limit=8000,
+        )
+        async with AIClient(
+            cfg,
+            transport=httpx.MockTransport(handler),
+            sleep_fn=sleep_fn,
+            clock=clock,
+            max_retries=1,
+        ) as client:
+            orig_acquire = client.pacer.acquire
+
+            async def wrapped_acquire(estimated_tokens: int = 0) -> float:
+                acquired.append(estimated_tokens)
+                return await orig_acquire(estimated_tokens)
+
+            client.pacer.acquire = wrapped_acquire  # type: ignore[method-assign]
+            res = await client.complete(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                stage="translator",
+            )
+            assert res.input_tokens == 300
+            assert res.output_tokens == 200
+            return client.pacer._tpm_tokens, acquired[0]
+
+    remaining_tpm, first_est = asyncio.run(exercise())
+    assert first_est == expected_est
+    assert first_est > in_toks
+    assert remaining_tpm == pytest.approx(8000.0 - 500.0)
+
+
+def test_ai_client_429_no_double_wait_no_double_debit_and_aimd_recovery() -> None:
+    now = 0.0
+    sleeps: list[float] = []
+
+    def clock() -> float:
+        return now
+
+    async def sleep_fn(delay: float) -> None:
+        nonlocal now
+        sleeps.append(delay)
+        now += delay
+
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(429, headers={"Retry-After": "1"}, text="Rate limited")
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [{"content": {"parts": [{"text": "Oke."}]}}],
+                "usageMetadata": {"promptTokenCount": 400, "candidatesTokenCount": 200},
+            },
+        )
+
+    async def exercise() -> tuple[list[float], float, float, float, float | None, float | None]:
+        cfg = AIProviderConfig(
+            provider="gemini",
+            model_id="gemini-3.5-flash-lite",
+            api_key=SecretStr("AIzaNoDoubleWaitTestKey12345"),
+            rpm_limit=12,
+            tpm_limit=8000,
+        )
+        async with AIClient(
+            cfg,
+            transport=httpx.MockTransport(handler),
+            sleep_fn=sleep_fn,
+            clock=clock,
+            max_retries=2,
+        ) as client:
+            res = await client.complete(
+                system_prompt="sys",
+                user_prompt="Hello hero! " * 30,
+                stage="translator",
+            )
+            assert res.text == "Oke."
+            first_sleeps = list(sleeps)
+            first_pacer_wait = client.telemetry.pacer_wait_seconds
+            first_backoff = client.telemetry.retry_backoff_seconds
+            post_retry_tpm = client.pacer._tpm_tokens
+            assert client.pacer.rpm == pytest.approx(6.0)
+            assert client.telemetry.current_rpm == pytest.approx(6.0)
+
+            for _ in range(29):
+                await client.complete(
+                    system_prompt="sys",
+                    user_prompt="Hi",
+                    stage="translator",
+                )
+            return (
+                first_sleeps,
+                first_pacer_wait,
+                first_backoff,
+                post_retry_tpm,
+                client.pacer.rpm,
+                client.telemetry.current_rpm,
+            )
+
+    (
+        first_sleeps,
+        first_pacer_wait,
+        first_backoff,
+        post_retry_tpm,
+        recovered_rpm,
+        telemetry_rpm,
+    ) = asyncio.run(exercise())
+    assert calls == 31
+    assert len(first_sleeps) == 1
+    assert first_sleeps[0] == pytest.approx(1.0)
+    assert first_pacer_wait == pytest.approx(0.0)
+    assert first_backoff == pytest.approx(1.0)
+    assert post_retry_tpm == pytest.approx(8000.0 - 600.0)
+    assert recovered_rpm == pytest.approx(12.0)
+    assert telemetry_rpm == pytest.approx(12.0)

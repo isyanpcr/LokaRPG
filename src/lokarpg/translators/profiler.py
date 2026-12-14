@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import random
 import re
@@ -439,9 +440,11 @@ def _build_profiler_prompts(
         "before translating it into natural Indonesian. Return ONLY valid JSON matching the "
         "schema using ONLY evidence from the dialogue sample and speaker/role clues (never "
         "invent unstated lore). Determine genre_and_tone, default_casualness_tier "
-        "(tier_1_sopan_santai for elders/mentors/nobles preferring polite -kan/-i verbs like "
-        "lupakan/memberikan, tier_2_santai_natural for everyday conversational peers mixing "
-        "natural -in verbs, or tier_3_sangat_gaul for street/buddy/modern slang), genre_guard "
+        "(use tier_1_sopan_santai ONLY when the majority of the game's dialogue is formal, "
+        "noble, archaic, or historical preferring polite -kan/-i verbs like lupakan/memberikan; "
+        "when everyday conversational/casual dialogue dominates—even if there are 1-2 elders, "
+        "mentors, or neutral narration lines—choose tier_2_santai_natural mixing natural -in "
+        "verbs; or tier_3_sangat_gaul for street/buddy/modern slang), genre_guard "
         "(register/slang style limits only, e.g. forbid modern internet slang in serious "
         "medieval fantasy; NEVER create rules that replace explicit modern objects, tech, or "
         "eras from the source text—such as phone, smartphone, selfie, email, 90s, mouse, or "
@@ -452,10 +455,12 @@ def _build_profiler_prompts(
         "trigger ends, plus addressee_overrides when status/relationship differs, "
         "including age/relationship "
         "context for terms of endearment like sweetheart, kiddo, or buddy), and "
-        "glossary entries. Focus mode='keep' on unique proper nouns, character names (Actors), "
-        "factions, and unique lore/locations (never lock common single English words such as star, "
-        "candy, key, book, cake, or water into 'keep'), applying natural Indonesian D-M noun order "
-        "for translated items, and mark uncertain invented lore terms as confidence='low'."
+        "glossary entries. Focus mode='keep' ONLY on unique proper nouns, character names "
+        "(Actors), factions, unique fictional locations, and quoted song or minigame titles "
+        "(never lock common English words or descriptive item/room/object names such as "
+        "Empty Plate, Mentor's Letter, Bonus Room, or My Diary into 'keep'—mark descriptive "
+        "items, rooms, and objects as mode='translate' into natural Indonesian with D-M noun "
+        "order), and mark uncertain invented lore terms as confidence='low'."
         f"{shape_hint}"
     )
 
@@ -544,13 +549,23 @@ class GameStyleProfiler:
         )
 
         if self._client is not None:
-            res = await self._client.complete(
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
-                stage="profiler",
-                json_schema=schema,
-                schema_name="game_style_profile",
-            )
+            complete_kwargs: dict[str, Any] = {
+                "system_prompt": system_prompt,
+                "user_prompt": user_prompt,
+                "stage": "profiler",
+                "json_schema": schema,
+                "schema_name": "game_style_profile",
+            }
+            try:
+                sig = inspect.signature(self._client.complete)
+                params = sig.parameters
+                if "temperature_override" in params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                ):
+                    complete_kwargs["temperature_override"] = 0.0
+            except (TypeError, ValueError):
+                pass
+            res = await self._client.complete(**complete_kwargs)
         else:
             async with AIClient(
                 self.config,
@@ -566,6 +581,7 @@ class GameStyleProfiler:
                     stage="profiler",
                     json_schema=schema,
                     schema_name="game_style_profile",
+                    temperature_override=0.0,
                 )
 
         if res.refused:

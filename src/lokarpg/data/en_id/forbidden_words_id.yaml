@@ -35,9 +35,6 @@ replacements:
   - pattern: "aplikasi percakapan"
     replacement: "aplikasi chat"
     preserve_initial_case: true
-  - pattern: "daring"
-    replacement: "online"
-    preserve_initial_case: true
   - pattern: "luring"
     replacement: "offline"
     preserve_initial_case: true
@@ -78,15 +75,23 @@ replacements:
   - pattern: "kecil sekali"
     replacement: "kecil banget"
     preserve_initial_case: true
+    buckets: ["DIALOGUE", "CHOICE"]
+    registers: ["santai"]
   - pattern: "lama sekali"
     replacement: "lama banget"
     preserve_initial_case: true
+    buckets: ["DIALOGUE", "CHOICE"]
+    registers: ["santai"]
   - pattern: "cepat sekali"
     replacement: "cepat banget"
     preserve_initial_case: true
+    buckets: ["DIALOGUE", "CHOICE"]
+    registers: ["santai"]
   - pattern: "bodoh sekali"
     replacement: "bodoh banget"
     preserve_initial_case: true
+    buckets: ["DIALOGUE", "CHOICE"]
+    registers: ["santai"]
   - pattern: "make-up"
     replacement: "makeup"
     preserve_initial_case: true
@@ -161,7 +166,6 @@ decade_fix: true
 
 qa_forbidden_words:
   - '\bkelekatan\b'
-  - '\bbaal\b'
   - '\bselerang\b'
   - '\bselarang\b'
   - '\btetemu\b'
@@ -169,6 +173,7 @@ qa_forbidden_words:
   - '\b(?:seksi|kecil|lama|cepat|bodoh)\s+sekali\b'
   - '\bdungu\b'
   - '\bnggak\s+bakal\s+sudi\b'
+  - '\bbakal\s+sudi\b'
   - '\b(?:ya|oh)\s+tuhanku\b'
   - '\bswafoto\b'
   - '\bgawai\b'
@@ -179,14 +184,36 @@ qa_forbidden_words:
   - '\bsurel\b'
   - '\bpos-?el\b'
   - '\baplikasi\s+percakapan\b'
-  - '\bdaring\b'
   - '\bluring\b'
   - '\blaman\b'
   - '\bpranala\b'
   - '\btetikus\b'
   - '\bpapan\s+(?:ketik|tombol)\b'
+  - '\bihwal\b'
+  - '\bmafhum\b'
+  - '\bparipurna\b'
+  - '\bsenantiasa\b'
+  - '\bagar\s+supaya\b'
+  - '\bsangat\s+amat\b'
+  - '\bkamu\s+okay\b'
   - '\bp3nis(?:nya|ku|mu)?\b'
   - '\bv4gina(?:nya|ku|mu|l)?\b'
+
+qa_contextual_warnings:
+  - name: baal
+    pattern: '\bbaal\b'
+    case_sensitive: true
+  - name: bujur
+    pattern: '\bbujur\b'
+    exclude_if_any:
+      - '\bgaris\s+bujur\b'
+      - '\bbujur\s+sangkar\b'
+      - '\b(?:derajat|lintang)\b'
+  - name: daring
+    pattern: '\bdaring\b'
+  - name: tuhanku
+    pattern: '(?<!\bya\s)(?<!\boh\s)\btuhanku\b'
+    require_no_deity_context: true
 
 qa_forbidden_formats:
   plain:
@@ -206,4 +233,4 @@ qa_forbidden_formats:
       regex: '\bnon-stop\b'
   raw:
     - name: glued_escape_clitic
-      regex: '\](?:ku|mu|nya)\b'
+      regex: '\\(?:[npvi]|i[iwast])\[[^\]\r\n]*(?:\[[^\]\r\n]*\][^\]\r\n]*)?\](?:ku|mu|nya)\b'

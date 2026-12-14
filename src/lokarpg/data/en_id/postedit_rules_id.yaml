@@ -93,6 +93,17 @@ possessive_clitics:
     - anime
     - browser
     - outfit
+    - lemari pakaian
+    - lemari
+    - pakaian
+    - mentor
+    - guru
+    - pelatih
+    - bos
+    - ibu
+    - ayah
+    - meja
+    - bacaan
     - vibes
     - kunci
     - nyawa
@@ -144,14 +155,6 @@ casual_dialogue_rules:
     replacement: "sayang"
     preserve_initial_case: true
     buckets: ["DIALOGUE", "CHOICE"]
-  - pattern: "Ya Tuhanku"
-    replacement: "ya Tuhan"
-    preserve_initial_case: true
-    buckets: ["DIALOGUE", "CHOICE"]
-  - pattern: "Oh Tuhanku"
-    replacement: "Ya Tuhan"
-    preserve_initial_case: false
-    buckets: ["DIALOGUE", "CHOICE"]
 
 registers:
   santai:
@@ -183,6 +186,55 @@ registers:
       buckets: ["DIALOGUE", "CHOICE", "SCROLL"]
     - pattern: ", bukan?"
       replacement: ", kan?"
+      buckets: ["DIALOGUE", "CHOICE"]
+    - pattern: '(?<![\w-])dengan[ \t]+aku(?![\w-])(?![ \t]+(?:dan|atau|serta|maupun)[ \t]+(?:aku|kamu|dia|mereka|kita|kami|saya|anda)\b)'
+      replacement: "denganku"
+      regex: true
+      preserve_initial_case: true
+      buckets: ["DIALOGUE", "CHOICE"]
+    - pattern: '(?<![\w-])kepada[ \t]+aku(?![\w-])(?![ \t]+(?:dan|atau|serta|maupun)[ \t]+(?:aku|kamu|dia|mereka|kita|kami|saya|anda)\b)'
+      replacement: "kepadaku"
+      regex: true
+      preserve_initial_case: true
+      buckets: ["DIALOGUE", "CHOICE"]
+    - pattern: '(?<![\w-])untuk[ \t]+aku(?![\w-])(?![ \t]+(?:dan|atau|serta|maupun)[ \t]+(?:aku|kamu|dia|mereka|kita|kami|saya|anda)\b)'
+      replacement: "untukku"
+      regex: true
+      preserve_initial_case: true
+      buckets: ["DIALOGUE", "CHOICE"]
+    - pattern: '(?<![\w-])memberitahu[ \t]+aku(?![\w-])(?![ \t]+(?:dan|atau|serta|maupun)[ \t]+(?:aku|kamu|dia|mereka|kita|kami|saya|anda)\b)'
+      replacement: "memberitahuku"
+      regex: true
+      preserve_initial_case: true
+      buckets: ["DIALOGUE", "CHOICE"]
+    - pattern: '(?<![\w-])memberitahu[ \t]+kamu(?![\w-])(?![ \t]+(?:dan|atau|serta|maupun)[ \t]+(?:aku|kamu|dia|mereka|kita|kami|saya|anda)\b)'
+      replacement: "memberitahumu"
+      regex: true
+      preserve_initial_case: true
+      buckets: ["DIALOGUE", "CHOICE"]
+    - pattern: "namun"
+      replacement: "tapi"
+      preserve_initial_case: true
+      buckets: ["DIALOGUE", "CHOICE"]
+    - pattern: "yakni"
+      replacement: "yaitu"
+      preserve_initial_case: true
+      buckets: ["DIALOGUE", "CHOICE"]
+    - pattern: '(?<![\w-])hendak(?=[ \t]+(?:(?-i:(?:ke|pergi|pulang|datang|kembali|balik|masuk|keluar|naik|turun|tidur|makan|minum|lari|kabur|ikut|lewat|maju|mundur|duduk|bangun|mandi|istirahat|belajar|bekerja|main|coba|tanya|bilang|bicara|ngomong|serang|lawan|bantu|tolong|cari|lihat|ambil|beli|jual|buka|tutup|buat|bikin|kasih|beri|mulai|berhenti|tinggal|pindah|sampai|tiba|tunggu|jalan|me(?:m[bp]|n[cdjt]|ng[ghk]?|ny|[lrwy])[a-z]{2,}|ber[a-z]{3,}|di[a-z]{4,}|memper[a-z]{3,}))|(?-i:(?:KE|PERGI|PULANG|DATANG|KEMBALI|BALIK|MASUK|KELUAR|NAIK|TURUN|TIDUR|MAKAN|MINUM|LARI|KABUR|IKUT|LEWAT|MAJU|MUNDUR|DUDUK|BANGUN|MANDI|ISTIRAHAT|BELAJAR|BEKERJA|MAIN|COBA|TANYA|BILANG|BICARA|NGOMONG|SERANG|LAWAN|BANTU|TOLONG|CARI|LIHAT|AMBIL|BELI|JUAL|BUKA|TUTUP|BUAT|BIKIN|KASIH|BERI|MULAI|BERHENTI|TINGGAL|PINDAH|SAMPAI|TIBA|TUNGGU|JALAN|ME(?:M[BP]|N[CDJT]|NG[GHK]?|NY|[LRWY])[A-Z]{2,}|BER[A-Z]{3,}|DI[A-Z]{4,}|MEMPER[A-Z]{3,})))(?![\w-]))'
+      replacement: "mau"
+      regex: true
+      preserve_initial_case: true
+      buckets: ["DIALOGUE", "CHOICE"]
+    - pattern: '(?<![\w-])(?:bilang|berkata|mengatakan|katakan|katanya|pikir|berpikir|kupikir|pikirku|pikirmu|kira|kukira|mengira|tahu|kutahu|mengetahui|rasa|merasa|kurasa|rasanya|percaya|mempercayai|yakin|dengar|mendengar|kudengar|terdengar|ingat|mengingat|lupa|sadar|menyadari|mengerti|paham|mengaku|berharap|berjanji|curiga|memberitahu(?:ku|mu|nya)?)(?:[ \t]+(?:padaku|padamu|kepadaku|kepadamu|kepadanya))?[ \t]+(bahwa)(?![\w-])'
+      replacement: "kalau"
+      regex: true
+      replace_group: 1
+      preserve_initial_case: true
+      buckets: ["DIALOGUE", "CHOICE"]
+    - pattern: '(?<!\bsangat\s)(?<!\bbodo\s)(?<!\bbodoh\s)(?<!\bpeduli\s)(?<![\w-])amat(?![\w-])(?![ \t]+(?:sangat|banget)\b)'
+      replacement: "sangat"
+      regex: true
+      preserve_initial_case: true
       buckets: ["DIALOGUE", "CHOICE"]
   netral:
     - pattern: "diri Anda"

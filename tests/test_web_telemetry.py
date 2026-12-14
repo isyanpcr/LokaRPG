@@ -270,11 +270,10 @@ async def test_job_manager_hybrid_telemetry_parallel_phases_and_api_endpoints(
 
     def handler(request: httpx.Request) -> httpx.Response:
         nonlocal both_running_observed
-        url = str(request.url)
-        if "clients5.google.com" in url:
+        if request.url.host == "clients5.google.com":
             qs = parse_qs(request.content.decode("utf-8")).get("q", [])
             return httpx.Response(200, json=[f"ID:{q}" for q in qs])
-        if "generativelanguage.googleapis.com" in url:
+        if request.url.host == "generativelanguage.googleapis.com":
             payload = json.loads(request.content.decode("utf-8"))
             user_txt = payload["contents"][0]["parts"][0]["text"]
             rows = []
@@ -390,7 +389,7 @@ async def test_job_manager_pause_excludes_paused_seconds_and_caps_events(
     first_call = asyncio.Event()
 
     def handler(request: httpx.Request) -> httpx.Response:
-        if "clients5.google.com" in str(request.url):
+        if request.url.host == "clients5.google.com":
             first_call.set()
             qs = parse_qs(request.content.decode("utf-8")).get("q", [])
             return httpx.Response(200, json=[f"ID:{q}" for q in qs])

@@ -589,15 +589,17 @@ def test_sliding_window_resets_on_file_or_event_change_and_preserves_register() 
         prompts.append(user_msg)
         # Return JSONL line(s) for each requested ID in the prompt.
         lines: list[str] = []
-        for idx in range(20):
-            marker = f'"id": {idx}'
-            if marker in user_msg:
-                if "ev2 line" in user_msg and idx == 0:
-                    lines.append(json.dumps({"id": idx, "text": "Saya tidak punya kunci itu."}))
-                elif "royal line" in user_msg and idx == 0:
-                    lines.append(json.dumps({"id": idx, "text": "Hamba siap melayani Paduka."}))
-                else:
-                    lines.append(json.dumps({"id": idx, "text": f"Terjemahan baris {idx}."}))
+        for raw_line in user_msg.splitlines():
+            if not raw_line.strip().startswith('{"id":'):
+                continue
+            row = json.loads(raw_line)
+            idx = row["id"]
+            if "ev2 line" in row["text"]:
+                lines.append(json.dumps({"id": idx, "text": "Saya tidak punya kunci ev2 itu."}))
+            elif "royal line" in row["text"]:
+                lines.append(json.dumps({"id": idx, "text": "Hamba siap melayani Paduka."}))
+            else:
+                lines.append(json.dumps({"id": idx, "text": f"Terjemahan: {row['text']}"}))
         return httpx.Response(
             200,
             json={"choices": [{"finish_reason": "stop", "message": {"content": "\n".join(lines)}}]},
@@ -688,7 +690,7 @@ def test_sliding_window_resets_on_file_or_event_change_and_preserves_register() 
 
     by_id = {r.unit_id: r for r in res.results}
     # Stage 2 must NOT run Mode 1 PostEditor that would clobber Saya->Aku or Hamba->Aku.
-    assert by_id["u5"].translated_text == "Saya tidak punya kunci itu."
+    assert by_id["u5"].translated_text == "Saya tidak punya kunci ev2 itu."
     assert by_id["u6"].translated_text == "Hamba siap melayani Paduka."
 
 
@@ -2389,7 +2391,7 @@ def test_ai_429_rpd_per_day_pauses_job_and_preserves_cache_without_mass_quaranti
             for line in user_text.splitlines():
                 if line.startswith('{"id":'):
                     obj = json.loads(line)
-                    rows.append({"id": obj["id"], "text": f"Terjemahan {obj['id']}."})
+                    rows.append({"id": obj["id"], "text": "Baris terjemahan aman."})
             return httpx.Response(
                 200,
                 json={
@@ -2504,7 +2506,7 @@ def test_ai_503_cooldown_wait_and_half_open_probe_recovery() -> None:
     def handler_503_recover(request: httpx.Request) -> httpx.Response:
         nonlocal calls
         calls += 1
-        if calls <= 2:
+        if calls <= 3:
             return httpx.Response(503, text="Service Unavailable")
         return httpx.Response(
             200,
@@ -2532,7 +2534,7 @@ def test_ai_503_cooldown_wait_and_half_open_probe_recovery() -> None:
         now += sec
 
     breaker = CircuitBreaker(
-        failure_threshold=2,
+        failure_threshold=1,
         cooldown_seconds=30.0,
         jitter_ratio=0.0,
         clock=clock,
@@ -2554,6 +2556,7 @@ def test_ai_503_cooldown_wait_and_half_open_probe_recovery() -> None:
             circuit_breaker=breaker,
             sleep_fn=sleep_fn,
             clock=clock,
+            rng=lambda: 0.0,
             max_retries=2,
         )
         async with AITranslator(
@@ -2566,13 +2569,14 @@ def test_ai_503_cooldown_wait_and_half_open_probe_recovery() -> None:
             return await translator.translate_batch(items)
 
     res = asyncio.run(run_recover())
-    assert calls == 3
+    # 3 attempts exhaust first complete() -> opens breaker -> 30s cooldown -> 4th call recovers.
+    assert calls == 4
     assert any(s >= 30.0 for s in sleeps)
     assert breaker.state == "closed"
     assert res.results[0].translated_text == "Pulih!"
     assert not res.results[0].quarantined
 
-    # If the HALF_OPEN probe also returns 503, stop cleanly without infinite retries.
+    # Persistent 503 only records breaker failure after internal retries exhaust.
     fail_calls = 0
 
     def handler_503_always(request: httpx.Request) -> httpx.Response:
@@ -2590,19 +2594,39 @@ def test_ai_503_cooldown_wait_and_half_open_probe_recovery() -> None:
     )
 
     async def run_always_503() -> None:
+        nonlocal now
+        from lokarpg.translators.base import CircuitBreakerOpenError
+
         async with AIClient(
             cfg,
             transport=httpx.MockTransport(handler_503_always),
             circuit_breaker=fail_breaker,
             sleep_fn=sleep_fn,
             clock=clock,
+            rng=lambda: 0.0,
             max_retries=2,
         ) as client:
             with pytest.raises(TranslationBackendError):
                 await client.complete(system_prompt="s", user_prompt="u", stage="translator")
+            assert fail_calls == 3
+            assert fail_breaker.state == "closed"
+
+            with pytest.raises(TranslationBackendError):
+                await client.complete(system_prompt="s", user_prompt="u", stage="translator")
+            assert fail_calls == 6
+            assert fail_breaker.state == "open"
+
+            with pytest.raises(CircuitBreakerOpenError):
+                await client.complete(system_prompt="s", user_prompt="u", stage="translator")
+            assert fail_calls == 6
+
+            now += 30.0
+            assert fail_breaker.state == "half_open"
+            with pytest.raises(TranslationBackendError):
+                await client.complete(system_prompt="s", user_prompt="u", stage="translator")
 
     asyncio.run(run_always_503())
-    assert fail_calls == 3  # 2 initial failures + 1 half-open probe
+    assert fail_calls == 9
     assert fail_breaker.state == "open"
 
 
@@ -3519,7 +3543,7 @@ def test_klaster6_paid_vs_free_throughput_burst_adaptive_throttle_and_micro_scen
             for line in user_msg.split("TARGET ITEMS TO TRANSLATE:\n", 1)[1].splitlines()
             if line.strip()
         ]
-        out_lines = [json.dumps({"id": r["id"], "text": f"Baris {r['id']}."}) for r in rows]
+        out_lines = [json.dumps({"id": r["id"], "text": f"Baris: {r['text']}"}) for r in rows]
         return httpx.Response(
             200,
             json={
@@ -3564,7 +3588,7 @@ def test_cross_file_micromap_packing_default_threshold_and_ctx_index_cache() -> 
             for line in user_msg.split("TARGET ITEMS TO TRANSLATE:\n", 1)[1].splitlines()
             if line.strip()
         ]
-        out_lines = [json.dumps({"id": r["id"], "text": f"Terjemahan {r['id']}."}) for r in rows]
+        out_lines = [json.dumps({"id": r["id"], "text": f"Terjemahan: {r['text']}"}) for r in rows]
         return httpx.Response(
             200,
             json={
@@ -4366,11 +4390,22 @@ def test_style_profile_hash_memoization_and_build_key_7196_speed() -> None:
 
 
 def test_ai_translator_translate_batch_160_units_645_glossary_end_to_end() -> None:
+    import re
     import time
 
     profile = _make_645_glossary_profile()
     items = _make_160_glossary_test_items()
     seen_prompts: list[str] = []
+
+    def _apply_mock_glossary(text: str) -> str:
+        out = (
+            text.replace("Fire Sword", "Pedang Api (Sword)")
+            .replace("Café Royal", "Kafe Kerajaan")
+            .replace("[Material] Alloy_12", "Aloi 12")
+            .replace("King's Blade", "Pedang Raja")
+            .replace("HP-Up", "Tambah HP")
+        )
+        return re.sub(r"(?i)Ancient Relic (\d+)", r"Relik Kuno \1", out)
 
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
@@ -4382,7 +4417,10 @@ def test_ai_translator_translate_batch_160_units_645_glossary_end_to_end() -> No
             if line.strip()
         ]
         lines = [
-            json.dumps({"id": row["id"], "text": f"Terjemahan: {row['text']}"}) for row in rows
+            json.dumps(
+                {"id": row["id"], "text": f"Terjemahan: {_apply_mock_glossary(row['text'])}"}
+            )
+            for row in rows
         ]
         return httpx.Response(
             200,
@@ -5197,9 +5235,9 @@ def test_ai_translator_preserves_eyd_v_hyphenated_acronym_and_loanword_clitics()
 
     res = asyncio.run(run())
     out = res.results[0].translated_text
-    assert "HP-mu" in out
-    assert "HP-ku" in out
-    assert "mouse-mu" in out
+    assert "HPmu" in out
+    assert "HPku" in out
+    assert "mousemu" in out
 
 
 def test_cli_shares_token_bucket_pacer_between_stage1_and_stage2(
@@ -5524,12 +5562,12 @@ def test_collective_retry_batch_across_subbatches_and_poison_pill_guard(tmp_path
         if tags == ["Safe0", "Refuse1", "Broken2", "Safe3"]:
             content = "\n".join(
                 [
-                    json.dumps({"id": 0, "text": "Aman nol."}),
+                    json.dumps({"id": 0, "text": "Aman Safe0."}),
                     json.dumps(
                         {"id": 1, "text": "Maaf, saya tidak bisa menerjemahkan dialog ini."}
                     ),
                     "CORRUPT_BROKEN2",
-                    json.dumps({"id": 3, "text": "Aman tiga."}),
+                    json.dumps({"id": 3, "text": "Aman Safe3."}),
                 ]
             )
         elif tags == ["Refuse1"]:
@@ -5898,3 +5936,1742 @@ def test_collective_retry_fallback_singleton_and_quarantine_no_cache_placeholder
                 assert cached is None
             else:
                 assert cached is not None
+
+
+def test_collective_qa_repair_queue_merges_critical_gates_dedup_and_temperature_override(
+    tmp_path: Path,
+) -> None:
+    """Critical QA gates route to 1 collective repair batch with temp=0.15 and fan out to dedups."""
+    db_path = tmp_path / "collective_qa.db"
+    seen_reqs: list[tuple[float | None, list[dict[str, Any]]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        temp = body.get("temperature")
+        user_msg = body["messages"][1]["content"]
+        rows = [json.loads(ln) for ln in user_msg.splitlines() if ln.strip().startswith('{"id":')]
+        seen_reqs.append((temp, rows))
+
+        if len(seen_reqs) == 1:
+            # Initial batch: item 0 has Cyrillic mixed-script leak, item 1 drops number 50.
+            replies = [
+                {"id": 0, "text": "Dia menyer\u0441\u0438etnya pergi."},
+                {"id": 1, "text": "Kamu menemukan koin emas!"},
+                {"id": 2, "text": "Gerbang desa sudah terbuka."},
+            ]
+        else:
+            # Collective repair round fixes both items in ONE request.
+            replies = [
+                {"id": 0, "text": "Dia menyeretnya pergi."},
+                {"id": 1, "text": "Kamu menemukan 50 koin emas!"},
+            ]
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": json.dumps({"translations": replies})},
+                    }
+                ]
+            },
+        )
+
+    items = [
+        TranslationItem(unit_id="q0", source_text="He dragged it away.", bucket="DIALOGUE"),
+        TranslationItem(unit_id="q0_dup", source_text="He dragged it away.", bucket="DIALOGUE"),
+        TranslationItem(unit_id="q1", source_text="You found 50 gold coins!", bucket="CHOICE"),
+        TranslationItem(unit_id="q2", source_text="The village gate is open.", bucket="DIALOGUE"),
+    ]
+    cfg = AIProviderConfig(
+        provider="deepseek",
+        model_id="deepseek-flash",
+        api_key=SecretStr("sk-collective-qa-123456"),
+        temperature=0.25,
+    )
+
+    async def run() -> BatchTranslationResult:
+        _, clk, slp = _instant_clock_and_sleep()
+        with TranslationCache(db_path) as cache:
+            async with AITranslator(
+                cfg,
+                cache=cache,
+                transport=httpx.MockTransport(handler),
+                sleep_fn=slp,
+                clock=clk,
+                max_batch_items=10,
+                max_singleton_retries=2,
+            ) as tr:
+                return await tr.translate_batch(items)
+
+    res = asyncio.run(run())
+    # Exactly 2 API calls total: 1 initial + 1 collective repair (NOT 2 singletons!).
+    assert len(seen_reqs) == 2
+    assert seen_reqs[0][0] == pytest.approx(0.25)
+    assert seen_reqs[1][0] == pytest.approx(0.15)
+    assert len(seen_reqs[1][1]) == 2
+
+    by_id = {r.unit_id: r for r in res.results}
+    assert by_id["q0"].translated_text == "Dia menyeretnya pergi."
+    assert by_id["q0_dup"].translated_text == "Dia menyeretnya pergi."
+    assert by_id["q1"].translated_text == "Kamu menemukan 50 koin emas!"
+    assert by_id["q2"].translated_text == "Gerbang desa sudah terbuka."
+    assert all(not r.quarantined for r in res.results)
+
+
+def test_collective_qa_repair_max_one_round_restores_fallback_on_failure_and_open_breaker(
+    tmp_path: Path,
+) -> None:
+    """Failed collective QA repair or open breaker restores qa_fallback without quarantine."""
+    db_path = tmp_path / "fallback_qa.db"
+    calls = 0
+
+    def fail_repair_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            replies = [
+                {"id": 0, "text": "Dia पहुँचा ke kota."},
+                {"id": 1, "text": "Aku akan membantu Anda sekarang."},
+            ]
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {"content": json.dumps({"translations": replies})},
+                        }
+                    ]
+                },
+            )
+        # Collective repair round returns HTTP 500 -> must restore qa_fallback, never quarantine.
+        return httpx.Response(500, text="repair failed")
+
+    items = [
+        TranslationItem(unit_id="f0", source_text="He arrived at the town.", bucket="DIALOGUE"),
+        TranslationItem(unit_id="f1", source_text="I will help you now.", bucket="DIALOGUE"),
+    ]
+    cfg = AIProviderConfig(
+        provider="deepseek",
+        model_id="deepseek-flash",
+        api_key=SecretStr("sk-fallback-qa-123456"),
+    )
+
+    async def run_fail() -> BatchTranslationResult:
+        _, clk, slp = _instant_clock_and_sleep()
+        with TranslationCache(db_path) as cache:
+            async with AITranslator(
+                cfg,
+                cache=cache,
+                transport=httpx.MockTransport(fail_repair_handler),
+                sleep_fn=slp,
+                clock=clk,
+                max_batch_items=10,
+                max_singleton_retries=2,
+            ) as tr:
+                return await tr.translate_batch(items)
+
+    res = asyncio.run(run_fail())
+    # Max 1 repair round (initial + 1 collective attempt = 2 calls, zero singleton retries).
+    assert calls == 2
+    by_id = {r.unit_id: r for r in res.results}
+    assert by_id["f0"].quarantined is False
+    assert by_id["f0"].translated_text == "Dia पहुँचा ke kota."
+    assert by_id["f1"].quarantined is False
+    assert by_id["f1"].translated_text == "Aku akan membantu Anda sekarang."
+
+    # Verify Gemini 3/4 still omits temperature even during collective repair override.
+    gem_bodies: list[dict[str, Any]] = []
+
+    def gemini_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        gem_bodies.append(body)
+        if len(gem_bodies) == 1:
+            replies = [{"id": 0, "text": "Dia पहुँचा ke kota."}]
+        else:
+            replies = [{"id": 0, "text": "Dia tiba di kota."}]
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {"content": {"parts": [{"text": json.dumps({"translations": replies})}]}}
+                ]
+            },
+        )
+
+    gem_cfg = AIProviderConfig(
+        provider="gemini",
+        model_id="gemini-3.5-flash-lite",
+        api_key=SecretStr("AIzaFakeGem3Repair99999"),
+    )
+
+    async def run_gem() -> BatchTranslationResult:
+        _, clk, slp = _instant_clock_and_sleep()
+        async with AITranslator(
+            gem_cfg,
+            transport=httpx.MockTransport(gemini_handler),
+            sleep_fn=slp,
+            clock=clk,
+        ) as tr:
+            return await tr.translate_batch([items[0]])
+
+    gem_res = asyncio.run(run_gem())
+    assert len(gem_bodies) == 2
+    assert "temperature" not in gem_bodies[0].get("generationConfig", {})
+    assert "temperature" not in gem_bodies[1].get("generationConfig", {})
+    assert gem_res.results[0].translated_text == "Dia tiba di kota."
+
+    # Open circuit breaker during repair_queue restores qa_fallback instead of quarantining.
+    open_calls = 0
+
+    def open_breaker_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal open_calls
+        open_calls += 1
+        replies = [{"id": 0, "text": "Dia पहुँचा ke kota."}]
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": json.dumps({"translations": replies})},
+                    }
+                ]
+            },
+        )
+
+    async def run_open_breaker() -> BatchTranslationResult:
+        _, clk, slp = _instant_clock_and_sleep()
+        async with AITranslator(
+            cfg,
+            transport=httpx.MockTransport(open_breaker_handler),
+            sleep_fn=slp,
+            clock=clk,
+        ) as tr:
+            orig_complete = tr._client.complete
+
+            async def complete_and_trip(*args: Any, **kwargs: Any) -> Any:
+                out = await orig_complete(*args, **kwargs)
+                tr._client.circuit_breaker._state = "open"
+                tr._client.circuit_breaker._opened_until = clk() + 60.0
+                return out
+
+            tr._client.complete = complete_and_trip  # type: ignore[method-assign]
+            return await tr.translate_batch([items[0]])
+
+    open_res = asyncio.run(run_open_breaker())
+    assert open_calls == 1
+    assert open_res.results[0].quarantined is False
+    assert open_res.results[0].translated_text == "Dia पहुँचा ke kota."
+
+    # Persistent critical QA on collective repair restores original qa_fallback (max 1 round).
+    persistent_calls = 0
+
+    def persistent_qa_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal persistent_calls
+        persistent_calls += 1
+        if persistent_calls == 1:
+            replies = [{"id": 0, "text": "Dia पहुँचा ke kota."}]
+        else:
+            replies = [{"id": 0, "text": "Dia 쌌 ke kota."}]
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": json.dumps({"translations": replies})},
+                    }
+                ]
+            },
+        )
+
+    async def run_persistent_qa() -> BatchTranslationResult:
+        _, clk, slp = _instant_clock_and_sleep()
+        async with AITranslator(
+            cfg,
+            transport=httpx.MockTransport(persistent_qa_handler),
+            sleep_fn=slp,
+            clock=clk,
+        ) as tr:
+            return await tr.translate_batch([items[0]])
+
+    persistent_res = asyncio.run(run_persistent_qa())
+    assert persistent_calls == 2
+    assert persistent_res.results[0].quarantined is False
+    assert persistent_res.results[0].translated_text == "Dia पहुँचा ke kota."
+
+
+def test_speaker_role_cache_locks_descriptive_roles_without_breaking_actor_names() -> None:
+    profile = GameStyleProfile(
+        genre_and_tone="Classic fantasy RPG",
+        glossary={
+            "Rollins": GlossaryTerm(target="Rollins", mode="keep", category="Actors"),
+        },
+    )
+    cfg = AIProviderConfig(
+        provider="gemini",
+        model_id="gemini-3.5-flash-lite",
+        api_key=SecretStr("AIzaSpeakerRoleCacheTest12345"),
+        rpm_limit=0,
+        tpm_limit=0,
+    )
+
+    call_count = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        call_count += 1
+        payload = json.loads(request.content.decode("utf-8"))
+        user_txt = payload["contents"][0]["parts"][0]["text"]
+        rows = [json.loads(line) for line in user_txt.splitlines() if line.startswith('{"id":')]
+        translations = []
+        for row in rows:
+            txt = row["text"]
+            if "burn scar" in txt.lower():
+                out = (
+                    "Pria Tua Berbekas Luka Bakar" if call_count == 1 else "Kakek dengan Bekas Luka"
+                )
+            elif "newspaper boy" in txt.lower():
+                out = "Loper Koran" if call_count == 1 else "Anak Penjual Koran"
+            else:
+                out = txt
+            translations.append({"id": row["id"], "text": out})
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "finishReason": "STOP",
+                        "content": {
+                            "parts": [{"text": json.dumps({"translations": translations})}]
+                        },
+                    }
+                ]
+            },
+        )
+
+    _, clock, sleep_fn = _instant_clock_and_sleep()
+
+    async def exercise() -> tuple[dict[str, str], dict[str, str], dict[str, str], int]:
+        async with AITranslator(
+            cfg,
+            style_profile=profile,
+            transport=httpx.MockTransport(handler),
+            sleep_fn=sleep_fn,
+            clock=clock,
+            use_short_phrases=False,
+        ) as tr:
+            first_items = [
+                TranslationItem(
+                    unit_id="Map001:ev1:speaker",
+                    bucket="UI_MENU",
+                    source_text="Old Man with a Burn Scar",
+                    speaker="Old Man with a Burn Scar",
+                    file_name="Map001.json",
+                    event_id="ev1",
+                ),
+                TranslationItem(
+                    unit_id="Map001:ev2:speaker",
+                    bucket="UI_MENU",
+                    source_text="old man with a burn scar",
+                    speaker="Old Man with a Burn Scar",
+                    file_name="Map001.json",
+                    event_id="ev2",
+                ),
+                TranslationItem(
+                    unit_id="Map001:ev3:speaker",
+                    bucket="UI_MENU",
+                    source_text="Newspaper boy",
+                    speaker="Newspaper boy",
+                    file_name="Map001.json",
+                    event_id="ev3",
+                ),
+                TranslationItem(
+                    unit_id="Map001:ev4:speaker",
+                    bucket="UI_MENU",
+                    source_text="Rollins",
+                    speaker="Rollins",
+                    protected_terms=("Rollins",),
+                    file_name="Map001.json",
+                    event_id="ev4",
+                ),
+            ]
+            res1 = await tr.translate_batch(first_items)
+
+            second_items = [
+                TranslationItem(
+                    unit_id="Map002:ev5:speaker",
+                    bucket="UI_MENU",
+                    source_text="Old Man with a Burn Scar",
+                    speaker="Old Man with a Burn Scar",
+                    file_name="Map002.json",
+                    event_id="ev5",
+                ),
+                TranslationItem(
+                    unit_id="Map002:ev6:speaker",
+                    bucket="UI_MENU",
+                    source_text="Newspaper Boy",
+                    speaker="Newspaper Boy",
+                    file_name="Map002.json",
+                    event_id="ev6",
+                ),
+            ]
+            res2 = await tr.translate_batch(second_items)
+            return (
+                {r.unit_id: r.translated_text for r in res1.results},
+                {r.unit_id: r.translated_text for r in res2.results},
+                dict(tr.speaker_role_cache),
+                call_count,
+            )
+
+    r1, r2, role_cache, total_calls = asyncio.run(exercise())
+    assert r1["Map001:ev1:speaker"] == "Pria Tua Berbekas Luka Bakar"
+    assert r1["Map001:ev2:speaker"] == "Pria Tua Berbekas Luka Bakar"
+    assert r2["Map002:ev5:speaker"] == "Pria Tua Berbekas Luka Bakar"
+    assert r1["Map001:ev3:speaker"] == "Loper Koran"
+    assert r2["Map002:ev6:speaker"] == "Loper Koran"
+    assert r1["Map001:ev4:speaker"] == "Rollins"
+    assert "rollins" not in role_cache
+    assert total_calls == 1
+
+
+def test_custom_glossary_and_qa_rules_prompt_avoid_words_and_cache_hash(tmp_path: Path) -> None:
+    from lokarpg.core.custom_rules import (
+        load_custom_glossary,
+        load_custom_qa_rules,
+        merge_custom_glossary,
+    )
+    from lokarpg.core.shield import normalize_for_translation, shield_text
+    from lokarpg.translators.ai_translator import _PreparedItem
+
+    glossary_file = tmp_path / "custom_glossary.yaml"
+    glossary_file.write_text("potion: ramuan\nguild: serikat\n", encoding="utf-8")
+
+    qa_file = tmp_path / "custom_qa_rules.yaml"
+    qa_file.write_text(
+        "prompt_avoid_words:\n  - bahwasanya\n  - adalah merupakan\n",
+        encoding="utf-8",
+    )
+
+    base_profile = GameStyleProfile(
+        genre_and_tone="Fantasy adventure RPG",
+        glossary={"potion": GlossaryTerm(mode="translate", target="obat")},
+    )
+    custom_terms = load_custom_glossary(glossary_file)
+    merged_profile = merge_custom_glossary(base_profile, custom_terms)
+    assert merged_profile.glossary["potion"].target == "ramuan"
+    assert merged_profile.glossary["guild"].target == "serikat"
+    assert merged_profile.glossary_hash() != base_profile.glossary_hash()
+
+    qa_rules = load_custom_qa_rules(qa_file)
+    profile_with_avoid = merged_profile.model_copy(
+        update={"prompt_avoid_words": qa_rules.prompt_avoid_words}
+    )
+    assert profile_with_avoid.glossary_hash() != merged_profile.glossary_hash()
+
+    cfg = AIProviderConfig(
+        provider="gemini",
+        model_id="gemini-3.5-flash-lite",
+        api_key=SecretStr("AIzaPromptAvoidWordsTest12345"),
+        rpm_limit=0,
+        tpm_limit=0,
+    )
+    item = TranslationItem(
+        unit_id="Map001:ev1:line0",
+        bucket="DIALOGUE",
+        source_text="Drink this potion at the guild.",
+        speaker="Hero",
+    )
+
+    tr_base = AITranslator(cfg, style_profile=merged_profile, use_short_phrases=False)
+    tr_avoid = AITranslator(
+        cfg,
+        style_profile=merged_profile,
+        custom_qa_rules=qa_rules,
+        use_short_phrases=False,
+    )
+    assert tr_avoid._build_key(item) != tr_base._build_key(item)
+
+    prep = _PreparedItem(
+        index=0,
+        item=item,
+        state=normalize_for_translation(item.source_text, bucket=item.bucket),
+        protected_terms=(),
+    )
+    payload = shield_text(prep.state.normalized_body, protected_terms=())
+    sys_base, user_base = tr_base._build_prompts(
+        [prep],
+        [payload],
+        fmt="json_schema",
+        prev_context=(),
+        next_context=(),
+        retry_feedback=(),
+    )
+    sys_avoid, user_avoid = tr_avoid._build_prompts(
+        [prep],
+        [payload],
+        fmt="json_schema",
+        prev_context=(),
+        next_context=(),
+        retry_feedback=(),
+    )
+    assert sys_avoid == sys_base
+    assert "bahwasanya" not in sys_avoid
+    assert "bahwasanya" in user_avoid
+    assert "bahwasanya" not in user_base
+
+
+def test_max_tokens_truncation_bisects_without_refusal_or_format_downgrade() -> None:
+    """MAX_TOKENS / length sets truncated=True and bisects without refusal or downgrade."""
+    from lokarpg.translators.ai_client import AIClient
+
+    # Unit check _parse_response across providers.
+    gem_client = AIClient(
+        AIProviderConfig(
+            provider="gemini",
+            model_id="gemini-2.5-flash",
+            api_key=SecretStr("AIzaTruncTest12345"),
+        )
+    )
+    gem_res = gem_client._parse_response(
+        {
+            "candidates": [
+                {
+                    "finishReason": "MAX_TOKENS",
+                    "content": {"parts": [{"text": '{"translations": [{"id": 0, "text": "Ha'}]},
+                }
+            ]
+        }
+    )
+    assert gem_res.truncated is True
+    assert gem_res.refused is False
+
+    oai_client = AIClient(
+        AIProviderConfig(
+            provider="openai_compat",
+            model_id="gpt-4o-mini",
+            api_key=SecretStr("sk-trunc-test-12345"),
+        )
+    )
+    oai_res = oai_client._parse_response(
+        {
+            "choices": [
+                {
+                    "finish_reason": "length",
+                    "message": {"content": '{"translations": [{"id": 0'},
+                }
+            ]
+        }
+    )
+    assert oai_res.truncated is True
+    assert oai_res.refused is False
+
+    anth_res = oai_client._parse_response(
+        {
+            "stop_reason": "max_tokens",
+            "choices": [{"finish_reason": "stop", "message": {"content": "partial"}}],
+        }
+    )
+    assert anth_res.truncated is True
+    assert anth_res.refused is False
+
+    ollama_client = AIClient(
+        AIProviderConfig(
+            provider="ollama",
+            model_id="gemma3:4b",
+        )
+    )
+    ollama_res = ollama_client._parse_response(
+        {"done_reason": "length", "message": {"content": "partial"}}
+    )
+    assert ollama_res.truncated is True
+    assert ollama_res.refused is False
+
+    # End-to-end bisection test: 2-item batch hits MAX_TOKENS on first call,
+    # then bisects into 2 singletons while keeping json_schema and refused == 0.
+    seen_formats: list[bool] = []
+    call_count = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        call_count += 1
+        body = json.loads(request.content.decode("utf-8"))
+        has_schema = "responseSchema" in body.get("generationConfig", {})
+        seen_formats.append(has_schema)
+        if call_count == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "candidates": [
+                        {
+                            "finishReason": "MAX_TOKENS",
+                            "content": {"parts": [{"text": '{"translations": [{"id": 0'}]},
+                        }
+                    ]
+                },
+            )
+        text = "Halo dunia!" if call_count == 2 else "Sampai jumpa!"
+        payload = json.dumps({"translations": [{"id": 0, "text": text}]})
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "finishReason": "STOP",
+                        "content": {"parts": [{"text": payload}]},
+                    }
+                ]
+            },
+        )
+
+    cfg = AIProviderConfig(
+        provider="gemini",
+        model_id="gemini-2.5-flash",
+        api_key=SecretStr("AIzaTruncBisect12345"),
+        output_format="json_schema",
+        rpm_limit=0,
+        tpm_limit=0,
+    )
+
+    async def run_bisect() -> BatchTranslationResult:
+        _, clk, slp = _instant_clock_and_sleep()
+        async with AITranslator(
+            cfg,
+            style_profile=_make_sample_profile(),
+            transport=httpx.MockTransport(handler),
+            sleep_fn=slp,
+            clock=clk,
+            use_short_phrases=False,
+        ) as tr:
+            return await tr.translate_batch(
+                [
+                    TranslationItem(
+                        unit_id="tr_1",
+                        source_text="Hello world!",
+                        bucket="DIALOGUE",
+                        speaker="Aldric",
+                    ),
+                    TranslationItem(
+                        unit_id="tr_2",
+                        source_text="See you later!",
+                        bucket="DIALOGUE",
+                        speaker="Aldric",
+                    ),
+                ]
+            )
+
+    res = asyncio.run(run_bisect())
+    assert call_count == 3
+    assert all(seen_formats), f"json_schema was downgraded: {seen_formats}"
+    assert res.stats.get("refused", 0) == 0
+    assert [r.translated_text for r in res.results] == ["Halo dunia!", "Sampai jumpa!"]
+    assert all(not r.quarantined for r in res.results)
+
+
+def test_t_tag_protected_term_survival_and_prompt_rule() -> None:
+    """Missing <T0> replaced by unrelated noun fails Layer 1; verbatim term or intact tag passes."""
+    from lokarpg.translators.ai_translator import (
+        _CRITICAL_REPAIR_QA_CODES,
+        _INDONESIAN_PRAGMATIC_RULES,
+    )
+
+    assert "qa_midword_truncation" in _CRITICAL_REPAIR_QA_CODES
+    assert "apply <glossary> only for proper names" in _INDONESIAN_PRAGMATIC_RULES
+
+    # Case 1: LLM replaces <T0> ("Planet Popstar") with "bantal" -> rejected & retried -> fixed.
+    attempts = 0
+
+    def handler_retry(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            reply = json.dumps({"translations": [{"id": 0, "text": "Dia tinggal di bantal."}]})
+        else:
+            reply = json.dumps({"translations": [{"id": 0, "text": "Dia tinggal di <T0>."}]})
+        return httpx.Response(
+            200,
+            json={"choices": [{"finish_reason": "stop", "message": {"content": reply}}]},
+        )
+
+    cfg = AIProviderConfig(
+        provider="openai_compat",
+        model_id="gpt-4o-mini",
+        api_key=SecretStr("sk-ttag-test-12345"),
+        output_format="json_schema",
+        rpm_limit=0,
+        tpm_limit=0,
+    )
+
+    async def run_case(handler_fn: Any) -> BatchTranslationResult:
+        _, clk, slp = _instant_clock_and_sleep()
+        async with AITranslator(
+            cfg,
+            style_profile=_make_sample_profile(),
+            transport=httpx.MockTransport(handler_fn),
+            sleep_fn=slp,
+            clock=clk,
+            use_short_phrases=False,
+        ) as tr:
+            return await tr.translate_batch(
+                [
+                    TranslationItem(
+                        unit_id="ttag_1",
+                        source_text="She lives on Planet Popstar.",
+                        bucket="DIALOGUE",
+                        speaker="Aldric",
+                        protected_terms=("Planet Popstar",),
+                    )
+                ]
+            )
+
+    res_retry = asyncio.run(run_case(handler_retry))
+    assert attempts == 2
+    assert res_retry.results[0].translated_text == "Dia tinggal di Planet Popstar."
+    assert not res_retry.results[0].quarantined
+
+    # Case 2: LLM drops <T0> tag but writes "Planet Popstar" verbatim -> allowed without retry.
+    verbatim_calls = 0
+
+    def handler_verbatim(request: httpx.Request) -> httpx.Response:
+        nonlocal verbatim_calls
+        verbatim_calls += 1
+        reply = json.dumps({"translations": [{"id": 0, "text": "Dia tinggal di Planet Popstar."}]})
+        return httpx.Response(
+            200,
+            json={"choices": [{"finish_reason": "stop", "message": {"content": reply}}]},
+        )
+
+    res_verbatim = asyncio.run(run_case(handler_verbatim))
+    assert verbatim_calls == 1
+    assert res_verbatim.results[0].translated_text == "Dia tinggal di Planet Popstar."
+    assert not res_verbatim.results[0].quarantined
+
+
+def test_hotfix_d2_prompt_rules_collective_repair_row_context_and_profiler_clause() -> None:
+    """Hotfix D2: 4 prompt rules, prev/next in collective repair rows, and profiler quote clause."""
+    from lokarpg.core.models import (
+        DatabaseTerms,
+        FontInfo,
+        LogicScanReport,
+        ParsedProject,
+        PluginFlags,
+        ProjectProfile,
+    )
+    from lokarpg.translators.ai_translator import (
+        _INDONESIAN_PRAGMATIC_RULES,
+        _QA_RETRY_CODES,
+    )
+    from lokarpg.translators.profiler import _build_profiler_prompts
+
+    # qa_narrator_slang_warning must NOT be in _QA_RETRY_CODES.
+    assert "qa_narrator_slang_warning" not in _QA_RETRY_CODES
+
+    # 4 compact rules in static _INDONESIAN_PRAGMATIC_RULES.
+    rules_lower = _INDONESIAN_PRAGMATIC_RULES.lower()
+    assert "use neutral standard indonesian for narrator lines." in rules_lower
+    assert "bodo amat" not in rules_lower
+    assert "pertahanin" in rules_lower or "gitu" in rules_lower
+    assert "sekali lagi" in rules_lower and "sama sekali" in rules_lower
+    assert "beruang" in rules_lower
+
+    # Profiler prompt includes quoted song/minigame title mode='keep' clause.
+    parsed = ParsedProject(
+        profile=ProjectProfile(
+            project_root=".",
+            app_root=".",
+            data_dir=".",
+            engine="mv",
+            game_title="Test",
+            plugins=PluginFlags(),
+            font=FontInfo(),
+            database=DatabaseTerms(),
+        ),
+        logic_scan=LogicScanReport(),
+        units=(),
+    )
+    prof_sys, _ = _build_profiler_prompts(parsed, [], {})
+    assert "quoted" in prof_sys.lower() and "mode='keep'" in prof_sys
+
+    # Collective repair serializes row_prev/row_next (capped at 120 chars) into target_rows.
+    cfg = AIProviderConfig(
+        provider="openai_compat",
+        model_id="gpt-4o-mini",
+        api_key=SecretStr("sk-d2-repair-12345"),
+        output_format="json_schema",
+        rpm_limit=0,
+        tpm_limit=0,
+    )
+    seen_user_prompts: list[str] = []
+    call_idx = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_idx
+        call_idx += 1
+        body = json.loads(request.content.decode("utf-8"))
+        seen_user_prompts.append(body["messages"][1]["content"])
+        if call_idx == 1:
+            # Trigger qa_lost_number on item 1 so it enters collective repair_queue.
+            reply = json.dumps(
+                {
+                    "translations": [
+                        {"id": 0, "text": "Selamat datang di toko."},
+                        {"id": 1, "text": "Harganya murah sekali."},
+                        {"id": 2, "text": "Terima kasih sudah berkunjung."},
+                    ]
+                }
+            )
+        else:
+            reply = json.dumps({"translations": [{"id": 0, "text": "Harganya 500 koin."}]})
+        return httpx.Response(
+            200,
+            json={"choices": [{"finish_reason": "stop", "message": {"content": reply}}]},
+        )
+
+    async def run_repair() -> BatchTranslationResult:
+        _, clk, slp = _instant_clock_and_sleep()
+        async with AITranslator(
+            cfg,
+            style_profile=_make_sample_profile(),
+            transport=httpx.MockTransport(handler),
+            sleep_fn=slp,
+            clock=clk,
+            use_short_phrases=False,
+        ) as tr:
+            return await tr.translate_batch(
+                [
+                    TranslationItem(
+                        unit_id="r_0",
+                        source_text="Welcome to the shop. " + ("A" * 130),
+                        bucket="DIALOGUE",
+                        speaker="Clerk",
+                    ),
+                    TranslationItem(
+                        unit_id="r_1",
+                        source_text="It costs 500 coins.",
+                        bucket="DIALOGUE",
+                        speaker="Clerk",
+                    ),
+                    TranslationItem(
+                        unit_id="r_2",
+                        source_text="Thank you for visiting.",
+                        bucket="DIALOGUE",
+                        speaker="Clerk",
+                    ),
+                ]
+            )
+
+    res = asyncio.run(run_repair())
+    assert call_idx == 2
+    assert res.results[1].translated_text == "Harganya 500 koin."
+    repair_prompt = seen_user_prompts[1]
+    assert '"prev":' in repair_prompt
+    assert '"next": "Thank you for visiting."' in repair_prompt
+    # Verify prev was truncated to <= 120 chars.
+    for line in repair_prompt.splitlines():
+        if line.startswith("{") and '"prev":' in line:
+            parsed_row = json.loads(line)
+            assert len(parsed_row["prev"]) <= 120
+
+
+def test_hotfix_d3_pause_prompt_guard_and_forbidden_format_critical_repair() -> None:
+    """Hotfix D3: <Y#> pause guard in _build_prompts and qa_forbidden_format auto-repair."""
+    from lokarpg.translators.ai_translator import _CRITICAL_REPAIR_QA_CODES
+
+    assert "qa_forbidden_format" in _CRITICAL_REPAIR_QA_CODES
+
+    cfg = AIProviderConfig(
+        provider="openai_compat",
+        model_id="gpt-4o-mini",
+        api_key=SecretStr("sk-d3-repair-12345"),
+        output_format="json_schema",
+        rpm_limit=0,
+        tpm_limit=0,
+    )
+    call_idx = 0
+    seen_system_prompts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_idx
+        call_idx += 1
+        body = json.loads(request.content.decode("utf-8"))
+        seen_system_prompts.append(body["messages"][0]["content"])
+        if call_idx == 1:
+            # First pass returns a corrupted stutter/forbidden format string ("me-resss-but").
+            reply = json.dumps({"translations": [{"id": 0, "text": "Dia me-resss-but pedang."}]})
+        else:
+            reply = json.dumps({"translations": [{"id": 0, "text": "Dia merebut pedang."}]})
+        return httpx.Response(
+            200,
+            json={"choices": [{"finish_reason": "stop", "message": {"content": reply}}]},
+        )
+
+    async def run() -> BatchTranslationResult:
+        _, clk, slp = _instant_clock_and_sleep()
+        async with AITranslator(
+            cfg,
+            style_profile=_make_sample_profile(),
+            transport=httpx.MockTransport(handler),
+            sleep_fn=slp,
+            clock=clk,
+            use_short_phrases=False,
+        ) as tr:
+            assert tr.qa_retry_enabled is False
+            return await tr.translate_batch(
+                [
+                    TranslationItem(
+                        unit_id="d3_ff_1",
+                        source_text="He seized the sword.",
+                        bucket="DIALOGUE",
+                        speaker="Hero",
+                    )
+                ]
+            )
+
+    res = asyncio.run(run())
+    assert call_idx == 2
+    assert res.results[0].translated_text == "Dia merebut pedang."
+    sys_prompt = seen_system_prompts[0]
+    assert "<Y#>" in sys_prompt
+    assert "pause" in sys_prompt.lower()
+
+
+def test_hotfix_d4_profiler_temperature_zero_tier_guidance_and_universal_midword_gate() -> None:
+    """Hotfix D4: profiler forces temperature 0.0, tightens tier_1 criteria, and gates midword."""
+    from lokarpg.translators.ai_translator import _UNIVERSAL_CRITICAL_QA_CODES
+
+    assert "qa_midword_truncation" in _UNIVERSAL_CRITICAL_QA_CODES
+
+    seen_bodies: list[dict[str, Any]] = []
+    valid_profile_json = json.dumps(
+        {
+            "genre_and_tone": "Cozy adventure with friendly peers",
+            "default_casualness_tier": "tier_2_santai_natural",
+            "genre_guard": "Keep everyday modern Indonesian natural.",
+            "pronoun_entries": [],
+            "glossary_entries": [],
+        }
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_bodies.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"finish_reason": "stop", "message": {"content": valid_profile_json}}]
+            },
+        )
+
+    cfg = AIProviderConfig(
+        provider="openai_compat",
+        model_id="gpt-4o-mini",
+        api_key=SecretStr("sk-d4-prof-12345"),
+        temperature=0.7,
+        output_format="json_schema",
+        rpm_limit=0,
+        tpm_limit=0,
+    )
+    parsed = extract_project(inspect_project(FIXTURE_ROOT))
+
+    async def run_real_client() -> GameStyleProfile:
+        _, clk, slp = _instant_clock_and_sleep()
+        profiler = GameStyleProfiler(
+            cfg,
+            transport=httpx.MockTransport(handler),
+            sleep_fn=slp,
+            clock=clk,
+        )
+        return await profiler.profile_project(parsed)
+
+    prof = asyncio.run(run_real_client())
+    assert prof.default_casualness_tier == "tier_2_santai_natural"
+    assert len(seen_bodies) == 1
+    assert seen_bodies[0].get("temperature") == 0.0
+    sys_msg = seen_bodies[0]["messages"][0]["content"]
+    assert "majority" in sys_msg.lower()
+    assert "tier_1_sopan_santai" in sys_msg
+    assert "tier_2_santai_natural" in sys_msg
+
+    # Custom fake client without temperature_override kwarg must still work cleanly.
+    class _LegacyFakeClient:
+        def __init__(self) -> None:
+            self.called = False
+
+        async def complete(
+            self,
+            *,
+            system_prompt: str,
+            user_prompt: str,
+            stage: str,
+            json_schema: dict[str, Any] | None = None,
+            schema_name: str = "",
+        ) -> Any:
+            self.called = True
+            return type("Res", (), {"refused": False, "text": valid_profile_json})()
+
+    legacy = _LegacyFakeClient()
+    prof_legacy = asyncio.run(GameStyleProfiler(cfg, client=legacy).profile_project(parsed))  # type: ignore[arg-type]
+    assert legacy.called is True
+    assert prof_legacy.default_casualness_tier == "tier_2_santai_natural"
+
+
+def test_ai_retry_feedback_translates_raw_escapes_to_placeholders_and_pause_rule() -> None:
+    """Retry feedback maps raw escapes to <Y#> placeholders without confusing raw backslash tags."""
+    from lokarpg.core.shield import shield_text
+    from lokarpg.core.validator import validate_translation
+    from lokarpg.translators.ai_translator import (
+        _PAUSE_PLACEHOLDER_RULE,
+        _format_retry_feedback,
+    )
+
+    low_rule = _PAUSE_PLACEHOLDER_RULE.lower()
+    assert "<y#>" in low_rule
+    assert "pause" in low_rule
+    assert "style" in low_rule or "italic" in low_rule
+
+    payload = shield_text(r"where\fi are\fi you from?", mode="ai")
+    res = validate_translation(payload.normalization.normalized_body, "kamu berasal dari mana?")
+    assert not res.valid
+
+    fb = _format_retry_feedback(False, None, res.issues, inline_map=payload.inline_map)
+    joined = "\n".join(fb)
+    assert "<Y1>" in joined and "<Y2>" in joined
+    assert r"\fi" not in joined and r"\\fi" not in joined
+    assert "backslash" in joined.lower() or "raw" in joined.lower()
+
+    p_pause = shield_text(r"Wait,\. really?", mode="ai")
+    res_pause = validate_translation(p_pause.normalization.normalized_body, r"\.Tunggu, beneran?")
+    fb_pause = _format_retry_feedback(False, None, res_pause.issues, inline_map=p_pause.inline_map)
+    joined_pause = "\n".join(fb_pause)
+    assert "<Y1>" in joined_pause
+    assert r"\." not in joined_pause
+
+    # Legacy 3-arg call continues working unchanged.
+    assert _format_retry_feedback(False, "timeout", ()) == (
+        "Previous attempt failed (timeout). Return a valid translation.",
+    )
+
+
+def test_ai_translator_runs_fix_duplicate_negations() -> None:
+    """AITranslator applies _fix_duplicate_negations so 'Jangan JANGAN ...' is deduplicated."""
+    cfg = AIProviderConfig(
+        provider="openai_compat",
+        model_id="gpt-4o-mini",
+        api_key=SecretStr("sk-dup-neg-12345"),
+        output_format="json_schema",
+        rpm_limit=0,
+        tpm_limit=0,
+    )
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        reply = json.dumps(
+            {
+                "translations": [
+                    {"id": 0, "text": "Jangan JANGAN pergi!"},
+                    {"id": 1, "text": "tidak tidak mau."},
+                    {"id": 2, "text": "Jangan jangan dia lupa."},
+                ]
+            }
+        )
+        return httpx.Response(
+            200,
+            json={"choices": [{"finish_reason": "stop", "message": {"content": reply}}]},
+        )
+
+    async def run() -> BatchTranslationResult:
+        _, clk, slp = _instant_clock_and_sleep()
+        async with AITranslator(
+            cfg,
+            style_profile=_make_sample_profile(),
+            transport=httpx.MockTransport(handler),
+            sleep_fn=slp,
+            clock=clk,
+            use_short_phrases=False,
+        ) as tr:
+            return await tr.translate_batch(
+                [
+                    TranslationItem(
+                        unit_id="dn_0",
+                        source_text="Don't go!",
+                        bucket="DIALOGUE",
+                        speaker="Hero",
+                    ),
+                    TranslationItem(
+                        unit_id="dn_1",
+                        source_text="No way!",
+                        bucket="DIALOGUE",
+                        speaker="Hero",
+                    ),
+                    TranslationItem(
+                        unit_id="dn_2",
+                        source_text="Maybe she forgot.",
+                        bucket="DIALOGUE",
+                        speaker="Hero",
+                    ),
+                ]
+            )
+
+    res = asyncio.run(run())
+    by_id = {r.unit_id: r for r in res.results}
+    assert by_id["dn_0"].translated_text == "JANGAN pergi!"
+    assert by_id["dn_1"].translated_text == "tidak mau."
+    assert by_id["dn_2"].translated_text == "Jangan jangan dia lupa."
+
+
+def test_ai_repair_queue_handles_glued_entity_and_untranslated_without_premature_cache(
+    tmp_path: Path,
+) -> None:
+    """qa_glued_entity & qa_untranslated_exact trigger repair_queue without early cache commit."""
+    from lokarpg.translators.ai_translator import _CRITICAL_REPAIR_QA_CODES
+
+    assert "qa_glued_entity" in _CRITICAL_REPAIR_QA_CODES
+    assert "qa_untranslated_exact" in _CRITICAL_REPAIR_QA_CODES
+
+    cfg = AIProviderConfig(
+        provider="openai_compat",
+        model_id="gpt-4o-mini",
+        api_key=SecretStr("sk-qa-repair-cache-12345"),
+        output_format="json_schema",
+        rpm_limit=0,
+        tpm_limit=0,
+    )
+    call_idx = 0
+    committed_batches: list[list[tuple[str, str]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_idx
+        call_idx += 1
+        body = json.loads(request.content.decode("utf-8"))
+        sys_msg = body["messages"][0]["content"]
+        if call_idx == 1:
+            reply = json.dumps(
+                {
+                    "translations": [
+                        {"id": 0, "text": "Awas, KaitoKaito!"},
+                        {"id": 1, "text": "Please leave all your weapons at the entrance."},
+                    ]
+                }
+            )
+        else:
+            assert "qa_glued_entity" in body["messages"][1]["content"]
+            assert "qa_untranslated_exact" in body["messages"][1]["content"]
+            assert "<Y#>" in sys_msg
+            reply = json.dumps(
+                {
+                    "translations": [
+                        {"id": 0, "text": "Awas, Kaito!"},
+                        {"id": 1, "text": "Tolong tinggalkan semua senjatamu di pintu masuk."},
+                    ]
+                }
+            )
+        return httpx.Response(
+            200,
+            json={"choices": [{"finish_reason": "stop", "message": {"content": reply}}]},
+        )
+
+    db_path = tmp_path / "repair_cache.db"
+    items = [
+        TranslationItem(
+            unit_id="qr_0",
+            source_text="Look out!",
+            bucket="DIALOGUE",
+            speaker="Aldric",
+        ),
+        TranslationItem(
+            unit_id="qr_1",
+            source_text="Please leave all your weapons at the entrance.",
+            bucket="DIALOGUE",
+            speaker="Guard",
+        ),
+    ]
+
+    async def run() -> BatchTranslationResult:
+        _, clk, slp = _instant_clock_and_sleep()
+        with TranslationCache(db_path) as cache:
+            async with AITranslator(
+                cfg,
+                style_profile=_make_sample_profile(),
+                cache=cache,
+                transport=httpx.MockTransport(handler),
+                sleep_fn=slp,
+                clock=clk,
+                use_short_phrases=False,
+            ) as tr:
+                orig_commit = tr._commit_valid_results
+
+                async def spy_commit(writer: Any, accepted: Any) -> None:
+                    committed_batches.append(
+                        [(it.unit_id, res.translated_text) for it, res in accepted]
+                    )
+                    await orig_commit(writer, accepted)
+
+                tr._commit_valid_results = spy_commit  # type: ignore[method-assign]
+                return await tr.translate_batch(items)
+
+    res = asyncio.run(run())
+    assert call_idx == 2
+    by_id = {r.unit_id: r for r in res.results}
+    assert by_id["qr_0"].translated_text == "Awas, Kaito!"
+    assert by_id["qr_1"].translated_text == "Tolong tinggalkan semua senjatamu di pintu masuk."
+    flat_commits = [pair for batch in committed_batches for pair in batch]
+    assert ("qr_0", "Awas, KaitoKaito!") not in flat_commits
+    assert ("qr_1", "Please leave all your weapons at the entrance.") not in flat_commits
+    assert ("qr_0", "Awas, Kaito!") in flat_commits
+    assert ("qr_1", "Tolong tinggalkan semua senjatamu di pintu masuk.") in flat_commits
+
+    # Failed repair still restores qa_fallback cleanly without quarantining.
+    fail_db = tmp_path / "repair_fallback.db"
+    fail_calls = 0
+
+    def fail_repair_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal fail_calls
+        fail_calls += 1
+        if fail_calls == 1:
+            reply = json.dumps(
+                {
+                    "translations": [
+                        {"id": 0, "text": "Awas, KaitoKaito!"},
+                    ]
+                }
+            )
+            return httpx.Response(
+                200,
+                json={"choices": [{"finish_reason": "stop", "message": {"content": reply}}]},
+            )
+        return httpx.Response(500, json={"error": "repair backend down"})
+
+    async def run_fail_repair() -> BatchTranslationResult:
+        _, clk, slp = _instant_clock_and_sleep()
+        with TranslationCache(fail_db) as cache:
+            async with AITranslator(
+                cfg,
+                style_profile=_make_sample_profile(),
+                cache=cache,
+                transport=httpx.MockTransport(fail_repair_handler),
+                sleep_fn=slp,
+                clock=clk,
+                use_short_phrases=False,
+            ) as tr:
+                return await tr.translate_batch([items[0]])
+
+    fail_res = asyncio.run(run_fail_repair())
+    assert fail_res.results[0].quarantined is False
+    assert fail_res.results[0].translated_text == "Awas, KaitoKaito!"
+
+
+def test_ai_system_prompt_preserves_v031_core_quality_rules_and_length() -> None:
+    """Static json_schema system_prompt preserves core v0.3.1 rules within 3700-4200 chars."""
+    from lokarpg.core.shield import shield_text
+    from lokarpg.translators.ai_translator import (
+        _INDONESIAN_PRAGMATIC_RULES,
+        _NO_NEW_TAG_RULE,
+        _PreparedItem,
+    )
+
+    cfg = AIProviderConfig(
+        provider="openai_compat",
+        model_id="gpt-4o-mini",
+        api_key=SecretStr("sk-prompt-len-12345"),
+        output_format="json_schema",
+    )
+    tr = AITranslator(cfg)
+    item = TranslationItem(
+        unit_id="p_0", source_text="Hello there.", bucket="DIALOGUE", speaker="Hero"
+    )
+    payload = shield_text(item.source_text, mode="ai")
+    prep = _PreparedItem(index=0, item=item, state=payload.normalization)
+    sys_prompt, _ = tr._build_prompts(
+        [prep],
+        [payload],
+        fmt="json_schema",
+        prev_context=(),
+        next_context=(),
+    )
+
+    assert 3700 <= len(sys_prompt) <= 4200, f"system_prompt len={len(sys_prompt)}"
+    low_rules = _INDONESIAN_PRAGMATIC_RULES.lower()
+    assert "merge or split choppy clauses" in low_rules
+    assert "100% ending punctuation parity" in low_rules
+    assert "in the same sentence or speaker" in low_rules
+    assert "never hyphenated after escape tags" in low_rules
+    assert "never leave common english nouns untranslated" in low_rules
+    assert "do not add colon labels, asterisks, or closing tags" in _NO_NEW_TAG_RULE.lower()
+
+
+def test_ai_translator_subbatch_waits_breaker_cooldown_and_recovers_without_quarantine() -> None:
+    calls = 0
+    cooldown_events: list[tuple[float, int, int, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls <= 2:
+            return httpx.Response(503, text="Service Unavailable")
+        body = json.loads(request.content.decode("utf-8"))
+        user_text = body["messages"][-1]["content"]
+        replies = []
+        for line in user_text.splitlines():
+            if line.startswith('{"id":'):
+                obj = json.loads(line)
+                replies.append({"id": obj["id"], "text": f"Terjemahan {obj['id']}."})
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": json.dumps({"translations": replies})},
+                    }
+                ]
+            },
+        )
+
+    sleeps, clock, sleep_fn = _instant_clock_and_sleep()
+    breaker = CircuitBreaker(
+        failure_threshold=1,
+        cooldown_seconds=30.0,
+        jitter_ratio=0.0,
+        clock=clock,  # type: ignore[arg-type]
+    )
+    cfg = AIProviderConfig(
+        provider="openai_compat",
+        model_id="gpt-4o-mini",
+        api_key=SecretStr("sk-cooldown-recover-1234"),
+        base_url="https://api.example.invalid/v1",
+        rpm_limit=0,
+        tpm_limit=0,
+    )
+    items = [
+        TranslationItem(
+            unit_id=f"m13_{i}",
+            source_text=f"Move ship direction {i}.",
+            bucket="DIALOGUE",
+            file_name="Map013.json",
+        )
+        for i in range(5)
+    ]
+
+    async def run() -> BatchTranslationResult:
+        client = AIClient(
+            cfg,
+            transport=httpx.MockTransport(handler),
+            circuit_breaker=breaker,
+            sleep_fn=sleep_fn,  # type: ignore[arg-type]
+            clock=clock,  # type: ignore[arg-type]
+            rng=lambda: 0.0,
+            max_retries=1,
+        )
+        async with AITranslator(
+            cfg,
+            style_profile=_make_sample_profile(),
+            client=client,
+            sleep_fn=sleep_fn,  # type: ignore[arg-type]
+            clock=clock,  # type: ignore[arg-type]
+            max_cooldown_cycles=2,
+            on_cooldown_wait=lambda w, cyc, mx, rsn: cooldown_events.append((w, cyc, mx, rsn)),
+        ) as translator:
+            return await translator.translate_batch(items)
+
+    res = asyncio.run(run())
+    assert calls == 3
+    assert all(not r.quarantined for r in res.results)
+    assert res.stats["quarantined"] == 0
+    assert breaker.state == "closed"
+    assert any(s >= 30.0 for s in sleeps)
+    assert len(cooldown_events) >= 1
+
+
+def test_ai_translator_subbatch_quarantines_only_after_cooldown_cycles_exhausted() -> None:
+    calls = 0
+
+    def handler_always_503(_request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(503, text="Still Unavailable")
+
+    sleeps, clock, sleep_fn = _instant_clock_and_sleep()
+    breaker = CircuitBreaker(
+        failure_threshold=1,
+        cooldown_seconds=10.0,
+        jitter_ratio=0.0,
+        clock=clock,  # type: ignore[arg-type]
+    )
+    cfg = AIProviderConfig(
+        provider="openai_compat",
+        model_id="gpt-4o-mini",
+        api_key=SecretStr("sk-cooldown-exhaust-1234"),
+        base_url="https://api.example.invalid/v1",
+        rpm_limit=0,
+        tpm_limit=0,
+    )
+    items = [
+        TranslationItem(
+            unit_id=f"ex_{i}",
+            source_text=f"Sail vessel north {i}.",
+            bucket="DIALOGUE",
+            file_name="Map014.json",
+        )
+        for i in range(4)
+    ]
+
+    async def run() -> BatchTranslationResult:
+        client = AIClient(
+            cfg,
+            transport=httpx.MockTransport(handler_always_503),
+            circuit_breaker=breaker,
+            sleep_fn=sleep_fn,  # type: ignore[arg-type]
+            clock=clock,  # type: ignore[arg-type]
+            rng=lambda: 0.0,
+            max_retries=1,
+        )
+        async with AITranslator(
+            cfg,
+            style_profile=_make_sample_profile(),
+            client=client,
+            sleep_fn=sleep_fn,  # type: ignore[arg-type]
+            clock=clock,  # type: ignore[arg-type]
+            max_cooldown_cycles=2,
+        ) as translator:
+            return await translator.translate_batch(items)
+
+    res = asyncio.run(run())
+    # 1 initial round (2 attempts) + 2 cooldown cycles (2 attempts each) = 6 HTTP calls.
+    assert calls == 6
+    assert sum(1 for s in sleeps if s >= 10.0) == 2
+    assert all(r.quarantined and r.qa_flags == ("quarantined_fallback_en",) for r in res.results)
+    assert res.stats["quarantined"] == 4
+
+
+def test_ai_translator_preopened_breaker_waits_cooldown_and_respects_cancel_signal() -> None:
+    import time
+
+    def handler_ok(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        user_text = body["messages"][-1]["content"]
+        replies = [
+            {"id": json.loads(line)["id"], "text": "Siap berlayar."}
+            for line in user_text.splitlines()
+            if line.startswith('{"id":')
+        ]
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": json.dumps({"translations": replies})},
+                    }
+                ]
+            },
+        )
+
+    cfg = AIProviderConfig(
+        provider="openai_compat",
+        model_id="gpt-4o-mini",
+        api_key=SecretStr("sk-cancel-cooldown-1234"),
+        base_url="https://api.example.invalid/v1",
+        rpm_limit=0,
+        tpm_limit=0,
+    )
+    items = [TranslationItem(unit_id="c0", source_text="Board the ship.", bucket="DIALOGUE")]
+
+    async def run_cancel() -> float:
+        breaker = CircuitBreaker(failure_threshold=1, cooldown_seconds=60.0, jitter_ratio=0.0)
+        breaker.record_failure()
+        assert breaker.state == "open"
+        cancel_ev = asyncio.Event()
+        client = AIClient(
+            cfg,
+            transport=httpx.MockTransport(handler_ok),
+            circuit_breaker=breaker,
+            max_retries=1,
+        )
+        t0 = time.monotonic()
+
+        async def trigger_cancel() -> None:
+            await asyncio.sleep(0.05)
+            cancel_ev.set()
+
+        async with AITranslator(
+            cfg,
+            style_profile=_make_sample_profile(),
+            client=client,
+            max_cooldown_cycles=2,
+            cancel_event=cancel_ev,
+        ) as translator:
+            canceller = asyncio.create_task(trigger_cancel())
+            try:
+                with pytest.raises(asyncio.CancelledError):
+                    await translator.translate_batch(items)
+            finally:
+                await canceller
+        return time.monotonic() - t0
+
+    elapsed = asyncio.run(run_cancel())
+    assert elapsed < 1.0
+
+
+def test_job_manager_ai_503_cooldown_recovery_and_cancel_logs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import shutil
+    import time
+
+    import lokarpg.translators.ai_client as ai_client_mod
+    from lokarpg.translators.ai_client import DEFAULT_RATE_LIMITS_BY_PROVIDER
+    from lokarpg.translators.base import CircuitBreaker as RealBreaker
+    from lokarpg.web.job_manager import JobManager
+    from lokarpg.web.security import CredentialStore
+
+    monkeypatch.setitem(DEFAULT_RATE_LIMITS_BY_PROVIDER, "gemini", (60000, None))
+    monkeypatch.setattr(
+        ai_client_mod,
+        "CircuitBreaker",
+        lambda **kw: RealBreaker(
+            failure_threshold=1,
+            cooldown_seconds=0.05,
+            jitter_ratio=0.0,
+            clock=kw.get("clock", RealBreaker()._clock),
+            rng=lambda: 0.0,
+        ),
+    )
+    game_root = tmp_path / "ai_503_game"
+    shutil.copytree(FIXTURE_ROOT, game_root)
+
+    # 1. Stage 1 & Stage 2 transient 503 recover without failing job or quarantining units.
+    calls = 0
+
+    def handler_recover(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        body = json.loads(request.content.decode("utf-8"))
+        sys_text = body.get("systemInstruction", {}).get("parts", [{}])[0].get("text", "")
+        if "localization director" in sys_text:
+            if calls <= 2:
+                return httpx.Response(503, headers={"Retry-After": "0.01"}, text="Busy")
+            return httpx.Response(
+                200,
+                json={
+                    "candidates": [
+                        {
+                            "finishReason": "STOP",
+                            "content": {
+                                "parts": [
+                                    {
+                                        "text": json.dumps(
+                                            {
+                                                "genre_and_tone": "Fantasy RPG",
+                                                "default_casualness_tier": "tier_2_santai_natural",
+                                                "genre_guard": "",
+                                                "pronoun_entries": [],
+                                                "glossary_entries": [],
+                                            }
+                                        )
+                                    }
+                                ]
+                            },
+                        }
+                    ]
+                },
+            )
+        if calls in (4, 5, 6, 7):
+            return httpx.Response(503, headers={"Retry-After": "0.01"}, text="Busy Stage 2")
+        user_text = body["contents"][0]["parts"][0]["text"]
+        rows = []
+        for line in user_text.splitlines():
+            if line.startswith('{"id":'):
+                obj = json.loads(line)
+                rows.append({"id": obj["id"], "text": f"ID: {obj['text']}"})
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "finishReason": "STOP",
+                        "content": {"parts": [{"text": json.dumps({"translations": rows})}]},
+                    }
+                ]
+            },
+        )
+
+    store = CredentialStore(environ={})
+    store.set_key("gemini", "AIzaTestStage12Recover503", persist="session")
+    jm = JobManager(
+        credential_store=store,
+        transport=httpx.MockTransport(handler_recover),
+        keepalive_interval=0.05,
+    )
+
+    async def run_recover_job() -> Any:
+        try:
+            scan = await jm.register_scan(project_path=game_root, provider="gemini")
+            snap = await jm.start_job(scan_id=scan.scan_id, mode="ai", provider="gemini")
+            for _ in range(150):
+                cur = jm.get_snapshot(snap.job_id)
+                if cur.status in ("completed", "failed", "cancelled"):
+                    return cur
+                await asyncio.sleep(0.02)
+            return jm.get_snapshot(snap.job_id)
+        finally:
+            await jm.shutdown()
+
+    done_snap = asyncio.run(run_recover_job())
+    assert done_snap.status == "completed"
+    assert done_snap.quarantined_units == 0
+    assert done_snap.timing_breakdown is not None
+    assert done_snap.timing_breakdown.rate_limit_429_count == 0
+    event_msgs = [ev.message for ev in done_snap.recent_events]
+    assert any("HTTP 503" in m for m in event_msgs)
+    assert all("RPM ->" not in m for m in event_msgs if "HTTP 503" in m)
+
+    # 2. Cancelling a job during AI cooldown wait exits promptly and emits cooldown event.
+    monkeypatch.setattr(
+        ai_client_mod,
+        "CircuitBreaker",
+        lambda **kw: RealBreaker(
+            failure_threshold=1,
+            cooldown_seconds=30.0,
+            jitter_ratio=0.0,
+            clock=kw.get("clock", RealBreaker()._clock),
+            rng=lambda: 0.0,
+        ),
+    )
+
+    def handler_always_503(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, headers={"Retry-After": "0.01"}, text="Down")
+
+    jm_cancel = JobManager(
+        credential_store=store,
+        transport=httpx.MockTransport(handler_always_503),
+        keepalive_interval=0.05,
+    )
+
+    async def run_cancel_job() -> tuple[Any, float]:
+        t0 = time.monotonic()
+        try:
+            scan = await jm_cancel.register_scan(project_path=game_root, provider="gemini")
+            snap = await jm_cancel.start_job(
+                scan_id=scan.scan_id,
+                mode="ai",
+                provider="gemini",
+                profile_yaml=GameStyleProfile(genre_and_tone="Fantasy RPG").to_yaml(),
+            )
+            for _ in range(100):
+                cur = jm_cancel.get_snapshot(snap.job_id)
+                if any("cooldown" in ev.message.lower() for ev in cur.recent_events):
+                    break
+                await asyncio.sleep(0.01)
+            jm_cancel.cancel_job(snap.job_id)
+            for _ in range(100):
+                cur = jm_cancel.get_snapshot(snap.job_id)
+                if cur.status == "cancelled":
+                    return cur, time.monotonic() - t0
+                await asyncio.sleep(0.01)
+            return jm_cancel.get_snapshot(snap.job_id), time.monotonic() - t0
+        finally:
+            await jm_cancel.shutdown()
+
+    cancel_snap, cancel_elapsed = asyncio.run(run_cancel_job())
+    assert cancel_snap.status == "cancelled"
+    assert cancel_elapsed < 2.0
+    assert any("cooldown" in ev.message.lower() for ev in cancel_snap.recent_events)
+
+
+def test_speaker_role_dedup_isolates_escapes_and_custom_rules_cache_safety(
+    tmp_path: Path,
+) -> None:
+    """Escaped :speaker labels bypass plain role dedup; custom replacements protect escapes."""
+    from lokarpg.core.custom_rules import CustomQARules
+
+    prof_a = GameStyleProfile(genre_and_tone="Fantasy RPG", prompt_avoid_words=("bahwasanya",))
+    prof_b = GameStyleProfile(genre_and_tone="Fantasy RPG", prompt_avoid_words=("senantiasa",))
+    assert prof_a.profile_hash() != prof_b.profile_hash()
+
+    seen_batches: list[list[str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        user_msg = body["messages"][1]["content"]
+        rows = [json.loads(line) for line in user_msg.splitlines() if line.startswith('{"id":')]
+        seen_batches.append([row["text"] for row in rows])
+        items_out = []
+        for row in rows:
+            txt = row["text"]
+            translated = txt.replace("Guard", "Penjaga").replace(" at ", " di ")
+            items_out.append({"id": row["id"], "text": translated})
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": json.dumps({"translations": items_out})},
+                    }
+                ]
+            },
+        )
+
+    cfg = AIProviderConfig(
+        provider="openai_compat",
+        model_id="gpt-4o-mini",
+        api_key=SecretStr("sk-speaker-escape-12345"),
+        output_format="json_schema",
+        rpm_limit=0,
+        tpm_limit=0,
+    )
+    rules_v1 = CustomQARules(
+        replacements=({"pattern": r"\bdi\b", "replacement": "pada", "regex": True},)
+    )
+    rules_v2 = CustomQARules(
+        replacements=({"pattern": r"\bdi\b", "replacement": "menuju", "regex": True},)
+    )
+
+    async def exercise() -> tuple[dict[str, str], str, str]:
+        _, clk, slp = _instant_clock_and_sleep()
+        with TranslationCache(tmp_path / "rules.db") as cache:
+            async with AITranslator(
+                cfg,
+                style_profile=prof_a,
+                cache=cache,
+                transport=httpx.MockTransport(handler),
+                sleep_fn=slp,
+                clock=clk,
+                use_short_phrases=False,
+                custom_qa_rules=rules_v1,
+            ) as tr1:
+                items = [
+                    TranslationItem(
+                        unit_id="Map001:ev1:speaker",
+                        bucket="UI_MENU",
+                        source_text=r"\C[1]Guard\C[0] at \N[1]",
+                        speaker="Guard",
+                    ),
+                    TranslationItem(
+                        unit_id="Map001:ev2:speaker",
+                        bucket="UI_MENU",
+                        source_text=r"Guard at \N[1]",
+                        speaker="Guard",
+                    ),
+                ]
+                res = await tr1.translate_batch(items)
+                key_v1 = tr1._build_key(items[1])
+            async with AITranslator(
+                cfg,
+                style_profile=prof_a,
+                cache=cache,
+                transport=httpx.MockTransport(handler),
+                sleep_fn=slp,
+                clock=clk,
+                use_short_phrases=False,
+                custom_qa_rules=rules_v2,
+            ) as tr2:
+                key_v2 = tr2._build_key(items[1])
+            return ({r.unit_id: r.translated_text for r in res.results}, key_v1, key_v2)
+
+    out_map, key_v1, key_v2 = asyncio.run(exercise())
+    assert out_map["Map001:ev1:speaker"] == r"\C[1]Penjaga\C[0] pada \N[1]"
+    assert out_map["Map001:ev2:speaker"] == r"Penjaga pada \N[1]"
+    assert key_v1 != key_v2

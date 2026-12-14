@@ -1092,3 +1092,409 @@ def test_common_english_skill_state_map_terms_not_locked_while_classes_protected
     assert "inside" in payload.masked_text
     assert "Paladin" not in payload.masked_text
     assert "Silver Slash" in payload.masked_text
+
+
+def test_bare_c_color_reset_and_toggle_style_roundtrip() -> None:
+    """Bare \\C resets color without shadowing VisuMZ/letters; \\fi...\\fi toggles cleanly."""
+    from lokarpg.core.shield import tokenize_mv_escapes
+    from lokarpg.l10n.en_id.postedit import PostEditor, _is_zero_width_prefix_code
+
+    tokens = tokenize_mv_escapes(r"\C[18]NOT\C!")
+    assert [(t.kind, t.raw, t.code_key) for t in tokens] == [
+        ("ESCAPE_COLOR", r"\C[18]", r"\c[18]"),
+        ("TEXT", "NOT", ""),
+        ("ESCAPE_COLOR", r"\C", r"\c"),
+        ("TEXT", "!", ""),
+    ]
+
+    # Must not match when followed by a word character (\Cernah) or shadow VisuMZ tags.
+    word_tokens = tokenize_mv_escapes(r"\C[18]P\Cernah")
+    assert [t.kind for t in word_tokens] == ["ESCAPE_COLOR", "TEXT"]
+    assert word_tokens[1].raw == r"P\Cernah"
+
+    visu_tokens = tokenize_mv_escapes(r"\CenterPicture<1> \Class[2]")
+    assert all(t.code_key != r"\c" for t in visu_tokens)
+
+    # Round-trip bare \C across all shield modes.
+    for mode in ("ai", "free_html", "free_plain"):
+        payload = shield_text(r"\C[18]NOT\C!", mode=mode)
+        if mode == "free_html":
+            assert '<b id="' in payload.masked_text
+            assert "</b>" in payload.masked_text
+        restored = unshield_text(payload.masked_text, payload)
+        assert restored == r"\C[18]NOT\C!"
+
+    # Round-trip toggle \fi...\fi and \fb...\fb across all shield modes.
+    for src, expected_tag in ((r"\fi word\fi", "i"), (r"\fb bold\fb", "strong")):
+        for mode in ("ai", "free_html", "free_plain"):
+            payload = shield_text(src, mode=mode)
+            if mode == "free_html":
+                assert f'<{expected_tag} id="' in payload.masked_text
+                assert f"</{expected_tag}>" in payload.masked_text
+            assert unshield_text(payload.masked_text, payload) == src
+
+    # Unclosed \fi and crossing \fb inside \fi must fall back to void tags in free_html.
+    unclosed = shield_text(r"\fi still italic", mode="free_html")
+    assert '<x id="' in unclosed.masked_text
+    assert "<i " not in unclosed.masked_text
+    assert unshield_text(unclosed.masked_text, unclosed) == r"\fi still italic"
+
+    crossing = shield_text(r"\fi one \fb two\fi", mode="free_html")
+    assert "<i " not in crossing.masked_text
+    assert unshield_text(crossing.masked_text, crossing) == r"\fi one \fb two\fi"
+
+    # PostEditor must treat bare \C as reset, not opening color prefix.
+    assert _is_zero_width_prefix_code(r"\C") is False
+    assert _is_zero_width_prefix_code(r"\c") is False
+    editor = PostEditor()
+    edited = editor.postedit(r"\C[2]halo,\C dunia", source_text=r"\C[2]hello,\C world")
+    assert edited == r"\C[2]Halo,\C dunia"
+
+
+def test_validator_midword_closing_tag_rules() -> None:
+    """Mid-word closing tags reject broken splits while allowing valid clitics & source parity."""
+    # Undelimited \C splitting a word is always rejected (even before Indonesian clitic 'mu').
+    res_cernah = validate_translation(r"\C[18]NOT\C", r"\C[18]P\Cernah")
+    assert not res_cernah.valid
+    assert any(iss.code == "midword_closing_tag" for iss in res_cernah.issues)
+
+    res_cmu = validate_translation(r"\C[2]Potion\C", r"\C[2]Ramuan\Cmu")
+    assert not res_cmu.valid
+    assert any(iss.code == "midword_closing_tag" for iss in res_cmu.issues)
+
+    # Delimited \C[0] splitting a non-clitic word is rejected.
+    res_c0_split = validate_translation(r"\C[18]NOT\C[0]", r"\C[18]P\C[0]ernah")
+    assert not res_c0_split.valid
+    assert any(iss.code == "midword_closing_tag" for iss in res_c0_split.issues)
+
+    # Delimited \C[0] followed by valid Indonesian clitic passes.
+    res_c0_clitic = validate_translation(r"\C[2]Potion\C[0]", r"\C[2]Ramuan\C[0]mu")
+    assert res_c0_clitic.valid, res_c0_clitic.issues
+
+    # Source parity: when source itself splits a word, target split is allowed.
+    res_parity = validate_translation(r"\C[2]Super\C[0]hero", r"\C[2]Super\C[0]hero")
+    assert res_parity.valid, res_parity.issues
+
+
+def test_descriptive_multiword_items_and_rooms_not_auto_locked() -> None:
+    """Descriptive multi-word items/rooms stay translatable while proper nouns stay locked."""
+    from lokarpg.core.models import DatabaseTerms
+    from lokarpg.core.shield import is_common_english_term
+
+    for phrase in (
+        "Empty Plate",
+        "Mentor's Letter",
+        "Bonus Room",
+        "My Diary",
+        "Easy Puzzle Medal",
+        "Normal Puzzle Medal",
+        "Hard Puzzle Medal",
+    ):
+        assert is_common_english_term(phrase) is True, phrase
+
+    for proper in ("Planet Popstar", "Velo", "Heru-Isim", "Crystal Cave", "Red Potion"):
+        assert is_common_english_term(proper) is False, proper
+
+    db = DatabaseTerms(
+        terms_by_table={
+            "Items": ("Empty Plate", "Mentor's Letter", "My Diary", "Easy Puzzle Medal"),
+            "MapInfos": ("Bonus Room", "Planet Popstar"),
+            "Actors": ("Velo", "Heru-Isim"),
+        },
+        protected_terms=frozenset({"Planet Popstar", "Velo", "Heru-Isim"}),
+    )
+    shielded = set(collect_shield_terms(db))
+    assert "Planet Popstar" in shielded
+    for phrase in ("Empty Plate", "Mentor's Letter", "My Diary", "Easy Puzzle Medal", "Bonus Room"):
+        assert phrase not in shielded
+
+
+def test_free_html_style_toggle_preserves_boundary_spaces_after_mt() -> None:
+    """Boundary spaces inside \fi...\fi survive when MT strips or shifts inner spaces."""
+    # Case 1: Leading space after opening \fi moved outside by MT or dropped completely.
+    p1 = shield_text(r"Don't I look\fi adorable\fi", mode="free_html")
+    assert ' <i id="0">adorable</i>' in p1.masked_text
+    assert unshield_text(r'Bukankah aku terlihat <i id="0">menggemaskan</i>', p1) == (
+        r"Bukankah aku terlihat\fi menggemaskan\fi"
+    )
+    assert unshield_text(r'Bukankah aku terlihat<i id="0">menggemaskan</i>', p1) == (
+        r"Bukankah aku terlihat\fi menggemaskan\fi"
+    )
+
+    # Case 2: Start-of-line \fi Especially\fi where MT strips leading space completely.
+    p2 = shield_text(r"\fi Especially\fi", mode="free_html")
+    assert unshield_text(r'<i id="0">Apalagi</i>', p2) == r"\fi Apalagi\fi"
+
+    # Case 3: Trailing space before closing \fi moved outside or dropped by MT.
+    p3 = shield_text(r"\fihello \fiworld", mode="free_html")
+    assert unshield_text(r'<i id="0">halo</i> dunia', p3) == r"\fihalo \fidunia"
+    assert unshield_text(r'<i id="0">halo</i>dunia', p3) == r"\fihalo \fidunia"
+
+
+def test_qa_midword_truncation_detection() -> None:
+    """QA flags mid-word hyphen truncation unless source also ends with dash/ellipsis/tilde."""
+    from lokarpg.core.models import TextUnit
+    from lokarpg.core.qa import check_unit_qa
+
+    unit_en = TextUnit(
+        unit_id="u_trunc_1",
+        file_name="Map001.json",
+        bucket="DIALOGUE",
+        source_text="He is a human boy",
+        location="dialogue",
+    )
+    issues = check_unit_qa(
+        unit_en,
+        r"...anak laki-laki manusia se-\^",
+        force_no_lingua=True,
+        only_codes={"qa_midword_truncation"},
+    )
+    assert len(issues) == 1
+    assert issues[0].code == "qa_midword_truncation"
+    assert issues[0].severity == "error"
+
+    # Quoted truncation also caught.
+    issues_quoted = check_unit_qa(
+        unit_en,
+        '"Dia anak manusia se-"',
+        force_no_lingua=True,
+        only_codes={"qa_midword_truncation"},
+    )
+    assert len(issues_quoted) == 1
+    assert issues_quoted[0].code == "qa_midword_truncation"
+
+    # Source ending with explicit dash/em-dash/en-dash/double-dash must NOT be flagged.
+    for src in ("Wait-", "Wait—", "Wait–", "Wait--"):
+        u = TextUnit(
+            unit_id="u_ok",
+            file_name="Map001.json",
+            bucket="DIALOGUE",
+            source_text=src,
+            location="dialogue",
+        )
+        ok_issues = check_unit_qa(
+            u,
+            "Tunggu-",
+            force_no_lingua=True,
+            only_codes={"qa_midword_truncation"},
+        )
+        assert ok_issues == [], f"Unexpected flag for source {src!r}: {ok_issues}"
+
+    # Hotfix D4: Source ending with ellipsis or tilde does NOT excuse mid-word hyphen truncation.
+    for src in ("He is a human...", "He is a human…", "He is a human~"):
+        u_el = TextUnit(
+            unit_id="u_d4_el",
+            file_name="Map001.json",
+            bucket="DIALOGUE",
+            source_text=src,
+            location="dialogue",
+        )
+        for bad_dst in ("…manusia se-", "…manusia se-...", "…manusia se-…"):
+            flagged = check_unit_qa(
+                u_el,
+                bad_dst,
+                force_no_lingua=True,
+                only_codes={"qa_midword_truncation"},
+            )
+            assert len(flagged) == 1, f"Expected truncation flag for {src!r} -> {bad_dst!r}"
+            assert flagged[0].code == "qa_midword_truncation"
+
+
+def test_hotfix_d3_validator_pause_zone_and_midword_guards() -> None:
+    """Hotfix D3: 3-zone pause shift detection (LEADING/INTERIOR/TRAILING) & mid-word pause."""
+    # Shifting an interior/trailing pause to LEADING must fail Layer 3.
+    res_shift = validate_translation(r"Yeah,\. that's true...", r"\.Iya, itu benar...")
+    assert not res_shift.valid
+    assert any(iss.layer == 3 and iss.code == "pause_shifted_to_start" for iss in res_shift.issues)
+
+    # Leading namebox, inline speaker prefix, and zero-width setup codes are ignored for LEADING.
+    res_nb = validate_translation(r"\n<Alice>Yeah,\. right.", r"\n<Alice>\.Iya, benar.")
+    assert not res_nb.valid
+    assert any(iss.code == "pause_shifted_to_start" for iss in res_nb.issues)
+
+    res_sp = validate_translation(r"Alice: Wait,\| what?", r"Alice: \|Tunggu, apa?")
+    assert not res_sp.valid
+    assert any(iss.code == "pause_shifted_to_start" for iss in res_sp.issues)
+
+    res_setup = validate_translation(r"\C[2]Hello,\! friend.", r"\C[2]\!Halo, teman.")
+    assert not res_setup.valid
+    assert any(iss.code == "pause_shifted_to_start" for iss in res_setup.issues)
+
+    # Source that genuinely starts with a pause (with or without setup codes) is allowed.
+    assert validate_translation(r"\.Wait...", r"\.Tunggu...").valid
+    assert validate_translation(r"\C[1]\.Wait...", r"\C[1]\.Tunggu...").valid
+
+    # Reasonable EN->ID clause reordering keeping pause in INTERIOR or TRAILING is allowed.
+    assert validate_translation(r"Wait,\. really?", r"Beneran,\. tunggu dulu?").valid
+    assert validate_translation(r"Wait,\. really?", r"Beneran nih?\. ").valid
+
+    # Mid-word pause between word characters must fail Layer 3.
+    res_mid = validate_translation(r"Yeah,\. true.", r"Iya, be\.nar.")
+    assert not res_mid.valid
+    assert any(iss.layer == 3 and iss.code == "pause_mid_word" for iss in res_mid.issues)
+
+    res_mid_pipe = validate_translation(r"Wait\| now", r"Tung\|gu sekarang")
+    assert not res_mid_pipe.valid
+    assert any(iss.code == "pause_mid_word" for iss in res_mid_pipe.issues)
+
+    # Source parity: if source already has mid-word pause, matching count is allowed.
+    assert validate_translation(r"be\.nar", r"be\.nar").valid
+
+
+def test_hybrid_validator_rejects_midword_fi_fb_clitic_and_preserves_parity() -> None:
+    """Mid-word \\fi/\\fb splits (e.g. favorit\\fimu) fail midword_closing_tag unless in source."""
+    res_clitic_fi = validate_translation(
+        r"tell me\fi your\fi favorite snacks",
+        r"camilan\fi favorit\fimu..!",
+    )
+    assert not res_clitic_fi.valid
+    assert any(iss.code == "midword_closing_tag" for iss in res_clitic_fi.issues)
+
+    res_clitic_fb = validate_translation(
+        r"tell me\fb your\fb favorite snacks",
+        r"camilan\fb favorit\fbmu..!",
+    )
+    assert not res_clitic_fb.valid
+    assert any(iss.code == "midword_closing_tag" for iss in res_clitic_fb.issues)
+
+    res_split = validate_translation(r"word\fi test", r"ka\fita coba")
+    assert not res_split.valid
+    assert any(iss.code == "midword_closing_tag" for iss in res_split.issues)
+
+    # Normal space-delimited style toggles (including trailing space) stay valid.
+    assert validate_translation(
+        r"where\fi are\fi you from?", r"\fi kamu\fi berasal dari mana?"
+    ).valid
+    assert validate_translation(r"where\fi are\fi you from?", r"Dari mana\fi asalmu\fi?").valid
+
+    # Source parity: if source already has mid-word \fi/\fb, matching count is allowed.
+    assert validate_translation(r"be\finar", r"be\finar").valid
+    assert validate_translation(r"te\fbbal", r"te\fbbal").valid
+
+
+def test_hybrid_ai_unshield_restores_fi_fb_boundary_spaces() -> None:
+    """mode='ai' deterministically restores lost boundary spaces around \\fi/\\fb cleanly."""
+    p_barrier = shield_text(r"\fi barrier\fi", mode="ai")
+    assert unshield_text("<Y1>penghalang<Y2>", p_barrier) == r"\fi penghalang\fi"
+
+    p_where = shield_text(r"where\fi are\fi you from?", mode="ai")
+    assert unshield_text("<Y1>dari mana<Y2>kamu berasal?", p_where) == (
+        r"\fi dari mana\fi kamu berasal?"
+    )
+    # Must NOT insert space before punctuation like '?'
+    assert unshield_text("Kamu berasal <Y1>dari mana<Y2>?", p_where) == (
+        r"Kamu berasal \fi dari mana\fi?"
+    )
+
+    p_bold = shield_text(r"\fb bold\fb notice", mode="ai")
+    assert unshield_text("<Y1>tebal<Y2>peringatan", p_bold) == r"\fb tebal\fb peringatan"
+
+    # Source without spaces keeps unspaced output.
+    p_tight = shield_text(r"\fibarrier\fi", mode="ai")
+    assert unshield_text("<Y1>penghalang<Y2>", p_tight) == r"\fipenghalang\fi"
+
+    # True mid-word clitic bug ('favorit<Y2>mu') stays intact so validator rejects it.
+    p_clitic = shield_text(r"tell me\fi your\fi favorite snacks", mode="ai")
+    unshielded_clitic = unshield_text("camilan<Y1> favorit<Y2>mu..!", p_clitic)
+    assert unshielded_clitic == r"camilan\fi favorit\fimu..!"
+    assert any(
+        iss.code == "midword_closing_tag"
+        for iss in validate_translation(
+            p_clitic.normalization.normalized_body, unshielded_clitic
+        ).issues
+    )
+
+
+def test_restore_normalization_deduplicates_ellipsis_inside_outer_closers() -> None:
+    """Ellipsis inside closing quotes/brackets/escapes deduplicates before outer dot restore."""
+    st_quote = normalize_for_translation('"Dad"...')
+    assert restore_normalization('"ayah..."', st_quote) == '"ayah"...'
+
+    st_single_q = normalize_for_translation("'Wait'...")
+    assert restore_normalization("'Tunggu...'", st_single_q) == "'Tunggu'..."
+
+    st_curly_q = normalize_for_translation("”Wait”...")
+    assert restore_normalization("”Tunggu…”", st_curly_q) == "”Tunggu”..."
+
+    st_paren = normalize_for_translation("(Wait)...")
+    assert restore_normalization("(Tunggu...)", st_paren) == "(Tunggu)..."
+
+    st_bracket = normalize_for_translation("[Wait]...")
+    assert restore_normalization("[Tunggu...]", st_bracket) == "[Tunggu]..."
+
+    st_color_bare = normalize_for_translation(r"\C[17]Milky Way\C...")
+    assert restore_normalization(r"\C[17]Bima Sakti...\C", st_color_bare) == (
+        r"\C[17]Bima Sakti\C..."
+    )
+
+    st_color_zero = normalize_for_translation(r"\C[2]Crystal\C[0]...")
+    assert restore_normalization(r"\C[2]Kristal...\C[0]", st_color_zero) == (
+        r"\C[2]Kristal\C[0]..."
+    )
+
+    st_style = normalize_for_translation(r"\fiWait\fi...")
+    assert restore_normalization(r"\fiTunggu...\fi", st_style) == r"\fiTunggu\fi..."
+    assert restore_normalization(
+        r"\fbTunggu...\fr", normalize_for_translation(r"\fbWait\fr...")
+    ) == (r"\fbTunggu\fr...")
+
+    # Preserve genuine abbreviations and 6-dot vocalization ornaments.
+    assert restore_normalization('"Dr."', normalize_for_translation('"Dr."...')) == '"Dr."...'
+    assert restore_normalization("Ugh...", normalize_for_translation("Ugh......")) == "Ugh......"
+
+
+def test_free_html_trims_spurious_outer_spaces_at_quotes_and_punct_without_word_glue() -> None:
+    """Trim MT-inserted outer spaces at quotes/brackets/punct when source had no outer space."""
+    from lokarpg.core.shield import _restore_void_tags_with_spacing
+
+    # Paired color tag inside quotes (had_before=False, had_after=False).
+    p_quote = shield_text(r'"\C[17]Milky Way\C"?', mode="free_html")
+    assert unshield_text(r'" <b id="0">Bima Sakti</b> "?', p_quote) == r'"\C[17]Bima Sakti\C"?'
+
+    # Paired color tag inside parentheses & before exclamation mark.
+    p_paren = shield_text(r"(\C[17]Milky Way\C)!", mode="free_html")
+    assert unshield_text(r'( <b id="0">Bima Sakti</b> )!', p_paren) == r"(\C[17]Bima Sakti\C)!"
+
+    # Unpaired / void color tags inside quotes.
+    void_out = _restore_void_tags_with_spacing(
+        r'" <x id="0"/>Bima Sakti<x id="1"/> "?',
+        {"0": r"\C[17]", "1": r"\C"},
+        {"0": (False, False), "1": (False, False)},
+    )
+    assert void_out == r'"\C[17]Bima Sakti\C"?'
+
+    # Start-of-string leading space and trailing punctuation space on void tag.
+    void_lead = _restore_void_tags_with_spacing(
+        r' <x id="0"/>Bima Sakti<x id="1"/> !',
+        {"0": r"\C[17]", "1": r"\C[0]"},
+        {"0": (False, False), "1": (False, False)},
+    )
+    assert void_lead == r"\C[17]Bima Sakti\C[0]!"
+
+    # Word reordering before/after tag with had_before=False/had_after=False must NOT glue words.
+    p_reorder = shield_text(r"\C[17]Red Potion\C", mode="free_html")
+    assert unshield_text(r'Minuman <b id="0">Ramuan Merah</b> itu', p_reorder) == (
+        r"Minuman \C[17]Ramuan Merah\C itu"
+    )
+
+    # Existing had_before=True / had_after=True spacing and \fi...\fi spacing stay intact.
+    p_normal = shield_text(r"Look at \C[17]Milky Way\C now!", mode="free_html")
+    assert unshield_text(r'Lihat<b id="0">Bima Sakti</b>sekarang!', p_normal) == (
+        r"Lihat \C[17]Bima Sakti\C sekarang!"
+    )
+
+
+def test_strip_stutters_recognizes_english_contractions() -> None:
+    """Contracted English stutters (I-I'm, I-I'll, I-I've, I-I'd, W-We're) strip cleanly."""
+    cases = [
+        ("I-I'm sorry!", "I'm sorry!", "Aku minta maaf!", "A-aku minta maaf!"),
+        ("I-I'll go.", "I'll go.", "Aku akan pergi.", "A-aku akan pergi."),
+        ("I-I've tried.", "I've tried.", "Aku sudah coba.", "A-aku sudah coba."),
+        ("I-I'd run.", "I'd run.", "Aku mau lari.", "A-aku mau lari."),
+        ("W-We're fine.", "We're fine.", "Kita baik-baik saja.", "K-kita baik-baik saja."),
+    ]
+    for src, expected_body, mt_id, expected_restored in cases:
+        state = normalize_for_translation(src)
+        assert state.normalized_body == expected_body, src
+        assert len(state.stutters) == 1, src
+        assert restore_normalization(mt_id, state) == expected_restored, src

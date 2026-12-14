@@ -34,6 +34,11 @@ from lokarpg.core.builder import (
     resolve_cached_translations,
 )
 from lokarpg.core.cache import TranslationCache, hash_source_text
+from lokarpg.core.custom_rules import (
+    load_custom_glossary,
+    load_custom_qa_rules,
+    merge_custom_glossary,
+)
 from lokarpg.core.layout import apply_layout
 from lokarpg.core.models import (
     AIProviderKind,
@@ -50,7 +55,7 @@ from lokarpg.core.models import (
     UnitProgressRecord,
 )
 from lokarpg.core.qa import run_qa
-from lokarpg.core.shield import normalize_for_translation
+from lokarpg.core.shield import is_common_english_term, normalize_for_translation
 from lokarpg.engines.rm_json.inspector import inspect_project
 from lokarpg.engines.rm_json.parser import (
     extract_project,
@@ -243,6 +248,15 @@ async def _run_translate_async(
     *,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> int:
+    custom_glossary_arg = getattr(args, "glossary", None)
+    custom_qa_rules_arg = getattr(args, "qa_rules", None)
+    custom_glossary = (
+        load_custom_glossary(Path(custom_glossary_arg)) if custom_glossary_arg else None
+    )
+    custom_qa_rules = (
+        load_custom_qa_rules(Path(custom_qa_rules_arg)) if custom_qa_rules_arg else None
+    )
+
     game_dir = Path(args.game_dir)
     work_dir = _default_work_dir(game_dir)
     db_path = Path(args.db) if args.db else work_dir / "cache.db"
@@ -362,11 +376,29 @@ async def _run_translate_async(
 
             if mode == "free":
                 free_register: RegisterKind = register or "santai"
-                post_editor = PostEditor(default_register=free_register)
+                free_profile = _load_style_profile(profile_path)
+                if custom_glossary:
+                    free_profile = merge_custom_glossary(free_profile, custom_glossary)
+                free_glossary_hash = free_profile.glossary_hash() if free_profile else "none"
+                free_keep_terms = (
+                    tuple(
+                        term
+                        for term, entry in free_profile.glossary.items()
+                        if entry.mode == "keep" and not is_common_english_term(term)
+                    )
+                    if free_profile
+                    else ()
+                )
+                post_editor = PostEditor(
+                    default_register=free_register,
+                    extra_replacements=custom_qa_rules.replacements if custom_qa_rules else (),
+                )
                 async with FreeGoogleTranslator(
                     cache=cache,
                     transport=transport,
                     post_editor=post_editor,
+                    glossary_hash=free_glossary_hash,
+                    glossary_keep_terms=free_keep_terms,
                     style_guide_hash=hash_source_text(f"register={free_register}"),
                 ) as free_tr:
                     cfg_meta: dict[str, Any] = {"mode": "free", "register": free_register}
@@ -417,6 +449,17 @@ async def _run_translate_async(
                     style_profile = await profiler.profile_project(parsed)
                     profile_path.parent.mkdir(parents=True, exist_ok=True)
                     style_profile.save_yaml(profile_path)
+                if custom_glossary:
+                    style_profile = merge_custom_glossary(style_profile, custom_glossary)
+                if custom_qa_rules and custom_qa_rules.prompt_avoid_words:
+                    merged_avoid = tuple(
+                        dict.fromkeys(
+                            (*style_profile.prompt_avoid_words, *custom_qa_rules.prompt_avoid_words)
+                        )
+                    )
+                    style_profile = style_profile.model_copy(
+                        update={"prompt_avoid_words": merged_avoid}
+                    )
 
                 sizing = recommended_batch_sizing(ai_cfg)
                 async with AITranslator(
@@ -429,6 +472,7 @@ async def _run_translate_async(
                     max_batch_tokens=sizing.max_batch_tokens,
                     micro_scene_max_items=sizing.micro_scene_max_items,
                     register=register,
+                    custom_qa_rules=custom_qa_rules,
                 ) as ai_tr:
                     safe_cfg: dict[str, Any] = ai_cfg.to_safe_config()
                     safe_cfg["mode"] = "ai"
@@ -484,15 +528,45 @@ async def _run_translate_async(
                     style_profile = await profiler.profile_project(parsed)
                     profile_path.parent.mkdir(parents=True, exist_ok=True)
                     style_profile.save_yaml(profile_path)
+                if custom_glossary:
+                    style_profile = merge_custom_glossary(style_profile, custom_glossary)
+                if (
+                    style_profile is not None
+                    and custom_qa_rules
+                    and custom_qa_rules.prompt_avoid_words
+                ):
+                    merged_avoid = tuple(
+                        dict.fromkeys(
+                            (*style_profile.prompt_avoid_words, *custom_qa_rules.prompt_avoid_words)
+                        )
+                    )
+                    style_profile = style_profile.model_copy(
+                        update={"prompt_avoid_words": merged_avoid}
+                    )
 
                 free_register = register or "santai"
-                post_editor = PostEditor(default_register=free_register)
+                hybrid_glossary_hash = style_profile.glossary_hash() if style_profile else "none"
+                hybrid_keep_terms = (
+                    tuple(
+                        term
+                        for term, entry in style_profile.glossary.items()
+                        if entry.mode == "keep" and not is_common_english_term(term)
+                    )
+                    if style_profile
+                    else ()
+                )
+                post_editor = PostEditor(
+                    default_register=free_register,
+                    extra_replacements=custom_qa_rules.replacements if custom_qa_rules else (),
+                )
                 sizing = recommended_batch_sizing(ai_cfg)
                 async with (
                     FreeGoogleTranslator(
                         cache=cache,
                         transport=transport,
                         post_editor=post_editor,
+                        glossary_hash=hybrid_glossary_hash,
+                        glossary_keep_terms=hybrid_keep_terms,
                         style_guide_hash=hash_source_text(f"register={free_register}"),
                     ) as free_tr,
                     AITranslator(
@@ -505,6 +579,7 @@ async def _run_translate_async(
                         max_batch_tokens=sizing.max_batch_tokens,
                         micro_scene_max_items=sizing.micro_scene_max_items,
                         register=register,
+                        custom_qa_rules=custom_qa_rules,
                     ) as ai_tr,
                 ):
                     safe_cfg = ai_cfg.to_safe_config()
@@ -681,6 +756,10 @@ async def _run_translate_async(
 
 
 def _cmd_export(args: argparse.Namespace) -> int:
+    custom_qa_rules_arg = getattr(args, "qa_rules", None)
+    custom_qa_rules = (
+        load_custom_qa_rules(Path(custom_qa_rules_arg)) if custom_qa_rules_arg else None
+    )
     game_dir = Path(args.game_dir)
     work_dir = _default_work_dir(game_dir)
     db_path = Path(args.db) if args.db else work_dir / "cache.db"
@@ -701,7 +780,12 @@ def _cmd_export(args: argparse.Namespace) -> int:
         font_path_override=font_override,
         force_fallback_font=force_fallback,
     )
-    qa_report = run_qa(parsed, plan.translations, style_profile=style_profile)
+    qa_report = run_qa(
+        parsed,
+        plan.translations,
+        style_profile=style_profile,
+        extra_forbidden_words=custom_qa_rules.qa_forbidden_words if custom_qa_rules else (),
+    )
     quarantined_ids = {q.unit_id for q in quarantined_items}
 
     any_explicit = any((args.zip, args.delta, args.xlsx, args.report, args.mtool))
@@ -746,6 +830,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
             xlsx_path,
             qa_report=qa_report,
             quarantined_unit_ids=quarantined_ids,
+            quarantined_items=quarantined_items,
         )
         print(f"Wrote review XLSX: {xlsx_path}")
 
@@ -957,6 +1042,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--base-url", default=None)
     p_tr.add_argument("--db", default=None)
     p_tr.add_argument("--profile", default=None)
+    p_tr.add_argument(
+        "--glossary",
+        default=None,
+        help="Path to external custom glossary YAML/JSON file",
+    )
+    p_tr.add_argument(
+        "--qa-rules",
+        default=None,
+        help="Path to external custom QA/post-edit rules YAML/JSON file",
+    )
 
     p_exp = sub.add_parser(
         "export",
@@ -966,6 +1061,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("game_dir", help="Path to unpacked RPG Maker MV/MZ project root")
     p_exp.add_argument("--db", default=None)
     p_exp.add_argument("--profile", default=None)
+    p_exp.add_argument(
+        "--qa-rules",
+        default=None,
+        help="Path to external custom QA rules YAML/JSON file",
+    )
     p_exp.add_argument("--zip", default=None)
     p_exp.add_argument("--delta", default=None)
     p_exp.add_argument("--xlsx", default=None)
@@ -1059,6 +1159,7 @@ def main(
         TranslationBackendError,
         OutputBuildError,
         ValueError,
+        TypeError,
         OSError,
     ) as exc:
         print(f"Error: {sanitize_error_text(str(exc))}", file=sys.stderr)

@@ -42,7 +42,11 @@ def test_cluster3_santai_pronouns_restricted_to_dialogue_choice_scroll() -> None
 
     for bucket in ("DIALOGUE", "CHOICE", "SCROLL"):
         assert (
-            editor.postedit("Saya melihat Anda di sini.", bucket=bucket)  # type: ignore[arg-type]
+            editor.postedit(
+                "Saya melihat Anda di sini.",
+                bucket=bucket,
+                speaker="Hero",  # type: ignore[arg-type]
+            )
             == "Aku melihat kamu di sini."
         )
 
@@ -70,32 +74,53 @@ def test_cluster3_stutter_pronoun_sync_in_santai() -> None:
     # Sentence-start and mid-sentence stutter sync across DIALOGUE, CHOICE, SCROLL.
     for bucket in ("DIALOGUE", "CHOICE", "SCROLL"):
         assert (
-            editor.postedit("S-saya tidak tahu.", bucket=bucket)  # type: ignore[arg-type]
+            editor.postedit(
+                "S-saya tidak tahu.",
+                bucket=bucket,
+                speaker="Hero",  # type: ignore[arg-type]
+            )
             == "A-aku tidak tahu."
         )
         assert (
-            editor.postedit("A-anda yakin?", bucket=bucket)  # type: ignore[arg-type]
+            editor.postedit(
+                "A-anda yakin?",
+                bucket=bucket,
+                speaker="Hero",  # type: ignore[arg-type]
+            )
             == "K-kamu yakin?"
         )
 
-    assert editor.postedit("s-saya siap.", bucket="DIALOGUE") == "A-aku siap."
-    assert editor.postedit("a-anda di sini?", bucket="DIALOGUE") == "K-kamu di sini?"
-    assert editor.postedit("Tapi S-saya tidak tahu.", bucket="DIALOGUE") == (
+    assert editor.postedit("s-saya siap.", bucket="DIALOGUE", speaker="Hero") == "A-aku siap."
+    assert (
+        editor.postedit("a-anda di sini?", bucket="DIALOGUE", speaker="Hero") == "K-kamu di sini?"
+    )
+    assert editor.postedit("Tapi S-saya tidak tahu.", bucket="DIALOGUE", speaker="Hero") == (
         "Tapi a-aku tidak tahu."
     )
-    assert editor.postedit("Apakah A-anda yakin?", bucket="DIALOGUE") == ("Apakah k-kamu yakin?")
-    assert editor.postedit("Alden: s-saya takut...", bucket="DIALOGUE") == ("Alden: A-aku takut...")
-    assert editor.postedit("Tunggu...s-saya datang!", bucket="DIALOGUE") == (
+    assert editor.postedit("Apakah A-anda yakin?", bucket="DIALOGUE", speaker="Hero") == (
+        "Apakah k-kamu yakin?"
+    )
+    assert editor.postedit("Alden: s-saya takut...", bucket="DIALOGUE", speaker="Alden") == (
+        "Alden: A-aku takut..."
+    )
+    assert editor.postedit("Tunggu...s-saya datang!", bucket="DIALOGUE", speaker="Hero") == (
         "Tunggu... A-aku datang!"
     )
-    assert editor.postedit("—s-saya mengerti.", bucket="DIALOGUE") == "—A-aku mengerti."
+    assert editor.postedit("—s-saya mengerti.", bucket="DIALOGUE", speaker="Hero") == (
+        "—A-aku mengerti."
+    )
 
     # ALL-CAPS shout preserves uppercase stutter.
     assert (
-        editor.postedit("HEY! A-ANDA!", bucket="DIALOGUE", source_text="HEY! Y-YOU!")
+        editor.postedit(
+            "HEY! A-ANDA!", bucket="DIALOGUE", speaker="Hero", source_text="HEY! Y-YOU!"
+        )
         == "HEI! K-KAMU!"
     )
-    assert editor.postedit("S-SAYA!", bucket="DIALOGUE", source_text="I-I!") == "A-AKU!"
+    assert (
+        editor.postedit("S-SAYA!", bucket="DIALOGUE", speaker="Hero", source_text="I-I!")
+        == "A-AKU!"
+    )
 
     # Non-dialogue buckets and formal/netral registers stay untouched.
     assert editor.postedit("S-saya dan A-anda.", bucket="UI_MENU") == "S-saya dan A-anda."
@@ -119,7 +144,10 @@ def test_cluster3_sentence_start_capitalization_colon_ellipsis_openers() -> None
     # Colon speaker prefix capitalizes aku/kamu/Saya/Anda (including across escape token).
     assert editor.postedit("Alden: aku siap.", bucket="DIALOGUE") == "Alden: Aku siap."
     assert editor.postedit("Alden: kamu benar.", bucket="DIALOGUE") == "Alden: Kamu benar."
-    assert editor.postedit("Alden: saya siap.", bucket="DIALOGUE") == "Alden: Aku siap."
+    assert (
+        editor.postedit("Alden: saya siap.", bucket="DIALOGUE", speaker="Alden")
+        == "Alden: Aku siap."
+    )
     assert editor.postedit(r"Alden:\C[1]aku siap.", bucket="DIALOGUE") == r"Alden:\C[1]Aku siap."
 
     # ASCII emoticon ":)" must NOT trigger false sentence-start capitalization.
@@ -389,10 +417,10 @@ def test_cluster4_calques_sp_khawatir_lemme_go_and_terentang() -> None:
     assert editor.postedit("Dia khawatir tentang aku.", bucket="DIALOGUE") == (
         "Dia khawatir tentangku."
     )
-    assert editor.postedit("Aku khawatir tentang Anda.", bucket="DIALOGUE") == (
+    assert editor.postedit("Aku khawatir tentang Anda.", bucket="DIALOGUE", speaker="Hero") == (
         "Aku khawatir tentangmu."
     )
-    assert editor.postedit("Dia khawatir tentang saya.", bucket="DIALOGUE") == (
+    assert editor.postedit("Dia khawatir tentang saya.", bucket="DIALOGUE", speaker="Hero") == (
         "Dia khawatir tentangku."
     )
     assert (
@@ -524,11 +552,12 @@ def test_postedit_capitalizes_after_icon_escape_at_sentence_start_only() -> None
     assert editor.postedit(r"\i[84]aku punya waktu", bucket="DIALOGUE") == (
         r"\i[84]Aku punya waktu"
     )
-    assert editor.postedit(r"\i[84]Saya punya waktu", bucket="DIALOGUE") == (
+    assert editor.postedit(r"\i[84]Saya punya waktu", bucket="DIALOGUE", speaker="Hero") == (
         r"\i[84]Aku punya waktu"
     )
-    assert editor.postedit(r"\c[1]\i[84]Saya punya waktu", bucket="DIALOGUE") == (
-        r"\c[1]\i[84]Aku punya waktu"
+    assert (
+        editor.postedit(r"\c[1]\i[84]Saya punya waktu", bucket="DIALOGUE", speaker="Hero")
+        == r"\c[1]\i[84]Aku punya waktu"
     )
     assert editor.postedit(r'\i[84]"aku punya waktu."', bucket="DIALOGUE") == (
         r'\i[84]"Aku punya waktu."'
@@ -692,27 +721,32 @@ def test_postedit_clitic_hyphen_normalization_with_guards() -> None:
     assert editor.postedit("PARTNER-MU!", bucket="DIALOGUE") == "PARTNERMU!"
     assert editor.postedit("Teman-teman-ku datang.", bucket="DIALOGUE") == "Teman-temanku datang."
 
-    # Reduplication, stutters, se- prefixes, deity -Nya whitelist, and acronym clitics stay intact.
+    # Reduplication, stutters, se-prefixes, and exclusive deity -Nya stay intact.
     for intact in (
         "Hati-hati di jalan.",
         "Berjalan pelan-pelan saja.",
         "Jangan ku-ku di sini.",
         "Itu k-ku sendiri.",
         "Terkenal se-Indonesia.",
-        "Semua atas kehendak-Nya.",
-        "Tunjukkan KTP-mu sekarang.",
-        "Bawa SIM-ku dan ATM-nya.",
+        "Semua atas firman-Nya.",
+        "Semua atas kehendak-Nya, Tuhan.",
     ):
         assert editor.postedit(intact, bucket="DIALOGUE") == intact
 
-    # EYD V hyphenated ALL-CAPS acronym clitics (HP-ku/HP-mu/HP-nya) remain intact.
+    # Non-strip standard attaches ALL-CAPS acronym clitics (HP-ku/HP-mu/HP-nya -> HPku/HPmu/HPnya).
     assert editor.postedit("Cek HP-ku, HP-mu, dan HP-nya!", bucket="DIALOGUE") == (
-        "Cek HP-ku, HP-mu, dan HP-nya!"
+        "Cek HPku, HPmu, dan HPnya!"
+    )
+    assert editor.postedit("Tunjukkan KTP-mu sekarang.", bucket="DIALOGUE") == (
+        "Tunjukkan KTPmu sekarang."
+    )
+    assert editor.postedit("Bawa SIM-ku dan ATM-nya.", bucket="DIALOGUE") == (
+        "Bawa SIMku dan ATMnya."
     )
     assert editor.postedit("HP-nya tidak cukup!", bucket="BATTLE_LOG") == "Tidak cukup HP!"
     assert editor.postedit("Lihat pertunjukan-Nya.", bucket="DIALOGUE") == "Lihat pertunjukannya."
 
-    # Title-case common nouns attach -ku/-mu while ALL-CAPS acronyms (-mu/-ku/-Nya) stay intact.
+    # Title-case common nouns and ALL-CAPS acronyms attach -ku/-mu/-Nya uniformly.
     assert editor.postedit("Tanya Mentor-ku dan Puzzle-ku dulu.", bucket="DIALOGUE") == (
         "Tanya Mentorku dan Puzzleku dulu."
     )
@@ -720,7 +754,7 @@ def test_postedit_clitic_hyphen_normalization_with_guards() -> None:
         "Ikuti saran Mentormu sekarang."
     )
     assert editor.postedit("Cek KTP-Nya dan HP-Nya dulu.", bucket="DIALOGUE") == (
-        "Cek KTP-Nya dan HP-Nya dulu."
+        "Cek KTPnya dan HPnya dulu."
     )
 
 
@@ -781,3 +815,376 @@ def test_short_phrases_exit_casing_and_choice_hard_vs_dialogue() -> None:
     res = asyncio.run(run())
     assert calls == 0
     assert [r.translated_text for r in res.results] == ["Keluar", "KELUAR", "Sulit", "Keluar"]
+
+
+def test_postedit_v032_sp_prefix_interrobang_negation_and_double_clitics() -> None:
+    """Verify sp_prefix single space, interrobang, dup negation, and 2-pass double clitics."""
+    editor = PostEditor()
+
+    # 1. sp_prefix spacing normalization without breaking non-speaker leading indent.
+    assert editor.postedit("Rollins:  Halo semua!", bucket="DIALOGUE") == "Rollins: Halo semua!"
+    assert editor.postedit("Rollins:   Halo semua!", bucket="DIALOGUE") == "Rollins: Halo semua!"
+    assert editor.postedit("  Baris indentasi tetap.", bucket="DIALOGUE") == (
+        "  Baris indentasi tetap."
+    )
+
+    # 2. Interrobang normalization.
+    assert editor.postedit("Kenapa‽", bucket="DIALOGUE") == "Kenapa?!"
+    assert editor.postedit("Apa ‽", bucket="DIALOGUE") == "Apa?!"
+
+    # 3. Cross-case and non-idiomatic negation duplication, protecting idioms/punct/stutter.
+    assert editor.postedit("Jangan JANGAN pergi!", bucket="DIALOGUE") == "JANGAN pergi!"
+    assert editor.postedit("Tidak TIDAK mungkin!", bucket="DIALOGUE") == "TIDAK mungkin!"
+    assert editor.postedit("Aku tidak tidak tahu.", bucket="DIALOGUE") == "Aku tidak tahu."
+    assert editor.postedit("Dia nggak nggak mau.", bucket="DIALOGUE") == "Dia nggak mau."
+    assert editor.postedit("Ini bukan bukan salahku.", bucket="DIALOGUE") == "Ini bukan salahku."
+    for intact_neg in (
+        "Jangan-jangan dia pelakunya.",
+        "Jangan jangan dia pelakunya.",
+        "Jangan! Jangan!",
+        "Aku j-jangan...",
+        "Aku j-jangan jangan pergi.",
+    ):
+        assert editor.postedit(intact_neg, bucket="DIALOGUE") == intact_neg
+
+    # 4. Double clitic 2-pass collapse while sparing ID base words ending in ku/mu/nya.
+    assert editor.postedit("Cek HP-nya-nya dan tas-ku-ku!", bucket="DIALOGUE") == (
+        "Cek HPnya dan tasku!"
+    )
+    assert editor.postedit("Beraninya-nya dia bilang begitu!", bucket="DIALOGUE") == (
+        "Beraninya dia bilang begitu!"
+    )
+    assert editor.postedit("Itu milikmu-mu dan diriku-ku.", bucket="DIALOGUE") == (
+        "Itu milikmu dan diriku."
+    )
+    assert editor.postedit("Bawa buku-ku, tamu-mu, dan ilmu-mu.", bucket="DIALOGUE") == (
+        "Bawa bukuku, tamumu, dan ilmumu."
+    )
+    for intact_guard in (
+        "Jangan ku-ku di sini.",
+        "Tidak apa-apa kok.",
+        "Hati-hati di jalan.",
+        "Aku bener-bener siap.",
+        "T-tunggu sebentar!",
+    ):
+        assert editor.postedit(intact_guard, bucket="DIALOGUE") == intact_guard
+
+
+def test_postedit_v032_ambiguous_deity_nya_context_gate_and_false_positive_guards() -> None:
+    """Ambiguous deity -Nya stems keep -Nya only under unit-level deity context."""
+    editor = PostEditor()
+
+    # Without deity context, ambiguous stems collapse to lowercase -nya.
+    assert editor.postedit("Sesuai kehendak-Nya sendiri.", bucket="DIALOGUE") == (
+        "Sesuai kehendaknya sendiri."
+    )
+    assert editor.postedit("Ikuti jalan-Nya yang lurus.", bucket="DIALOGUE") == (
+        "Ikuti jalannya yang lurus."
+    )
+    # Non-deity words "doang", "disucikan", "dewasa" must NOT trigger deity context.
+    assert editor.postedit("Itu doang kehendak-Nya.", bucket="DIALOGUE") == (
+        "Itu doang kehendaknya."
+    )
+    assert editor.postedit("Tempat ini disucikan atas kuasa-Nya.", bucket="DIALOGUE") == (
+        "Tempat ini disucikan atas kuasanya."
+    )
+    assert editor.postedit("Orang dewasa mengikuti jalan-Nya.", bucket="DIALOGUE") == (
+        "Orang dewasa mengikuti jalannya."
+    )
+
+    # Unit-level deity context across MV escapes preserves -Nya on ambiguous stems.
+    assert editor.postedit(r"Tuhan \C[1]memberkati jalan-Nya\C[0].", bucket="DIALOGUE") == (
+        r"Tuhan \C[1]memberkati jalan-Nya\C[0]."
+    )
+    assert editor.postedit("Semua atas kehendak-Nya, Tuhan.", bucket="DIALOGUE") == (
+        "Semua atas kehendak-Nya, Tuhan."
+    )
+    assert editor.postedit("Mereka berdoa memohon berkat-Nya di gereja.", bucket="DIALOGUE") == (
+        "Mereka berdoa memohon berkat-Nya di gereja."
+    )
+
+
+def test_hotfix_d2_postedit_clitics_curved_quotes_and_mid_sentence_pronouns() -> None:
+    """Hotfix D2: expanded clitic nouns, curved quote normalization, mid-sentence Aku/Kamu."""
+    editor = PostEditor()
+
+    # Expanded possessive clitic nouns without touching vocative "Ibu, aku pulang!".
+    assert editor.postedit("Itu lemari pakaian aku.", bucket="DIALOGUE") == "Itu lemari pakaianku."
+    assert (
+        editor.postedit("Mentor aku sangat sabar.", bucket="DIALOGUE") == "Mentorku sangat sabar."
+    )
+    assert editor.postedit("Ibu, aku pulang!", bucket="DIALOGUE") == "Ibu, aku pulang!"
+
+    # Curved quotes normalized to straight ASCII quotes in post-edit.
+    assert (
+        editor.postedit("“Halo,” katanya ‘pelan’.", bucket="DIALOGUE")
+        == "\"Halo,\" katanya 'pelan'."
+    )
+
+    # Mid-sentence Aku/Kamu lowercased while preserving sentence start, direct quotes, and ALL-CAPS.
+    assert (
+        editor.postedit("Dia bilang Aku dan Kamu harus pergi.", bucket="DIALOGUE")
+        == "Dia bilang aku dan kamu harus pergi."
+    )
+    assert (
+        editor.postedit('Dia tersenyum, "Aku siap."', bucket="DIALOGUE")
+        == 'Dia tersenyum, "Aku siap."'
+    )
+    assert (
+        editor.postedit("AKU DAN KAMU!", source_text="ME AND YOU!", bucket="DIALOGUE")
+        == "AKU DAN KAMU!"
+    )
+
+
+def test_hotfix_d3_narrator_register_isolation_and_colloquial_bucket_guards() -> None:
+    """Hotfix D3/D4: NARRATOR uses default register in DIALOGUE, netral in SCROLL/UI/BATTLE."""
+    from lokarpg.core.models import GameStyleProfile, PronounRule
+
+    editor = PostEditor()
+
+    # In DIALOGUE (default bucket), NARRATOR keeps default santai so MV 101 lines without
+    # face_name still normalize Saya -> Aku. Non-dialogue narrative buckets stay netral.
+    assert editor.resolve_register("NARRATOR") == "santai"
+    assert editor.resolve_register("narrator") == "santai"
+    assert editor.resolve_register("NARRATOR", bucket="DIALOGUE") == "santai"
+    assert editor.resolve_register("NARRATOR", bucket="CHOICE") == "santai"
+    assert editor.resolve_register("NARRATOR", bucket="SCROLL") == "netral"
+    assert editor.resolve_register("narrator", bucket="UI_MENU") == "netral"
+    assert editor.resolve_register("NARRATOR", bucket="BATTLE_LOG") == "netral"
+    assert editor.resolve_register("Hero") == "santai"
+
+    # Style profile override for NARRATOR with tier_3_sangat_gaul permits santai in SCROLL.
+    tier3_profile = GameStyleProfile(
+        genre_and_tone="Modern comedy",
+        pronoun_matrix={
+            "NARRATOR": PronounRule(
+                self_pronoun="aku",
+                other_pronoun="kamu",
+                tone="santai",
+                casualness_tier="tier_3_sangat_gaul",
+            )
+        },
+    )
+    assert (
+        editor.resolve_register("NARRATOR", bucket="SCROLL", style_profile=tier3_profile)
+        == "santai"
+    )
+
+    # Explicit tier_1_sopan_santai override for NARRATOR forces netral even in DIALOGUE.
+    tier1_profile = GameStyleProfile(
+        genre_and_tone="Royal chronicle",
+        pronoun_matrix={
+            "NARRATOR": PronounRule(
+                self_pronoun="saya",
+                other_pronoun="Anda",
+                tone="sopan",
+                casualness_tier="tier_1_sopan_santai",
+            )
+        },
+    )
+    assert (
+        editor.resolve_register("NARRATOR", bucket="DIALOGUE", style_profile=tier1_profile)
+        == "netral"
+    )
+
+    # Colloquial "... sekali" -> "... banget" applies in DIALOGUE/CHOICE for santai speakers only.
+    assert (
+        editor.postedit("Rumah ini kecil sekali.", bucket="DIALOGUE", speaker="Hero")
+        == "Rumah ini kecil banget."
+    )
+    assert (
+        editor.postedit("Rumah ini kecil sekali.", bucket="DIALOGUE", speaker="NARRATOR")
+        == "Rumah ini kecil sekali."
+    )
+    assert (
+        editor.postedit(
+            "Rumah ini kecil sekali.", bucket="DIALOGUE", speaker="Hero", speaker_style="netral"
+        )
+        == "Rumah ini kecil sekali."
+    )
+    assert (
+        editor.postedit(
+            "Rumah ini kecil sekali.", bucket="DIALOGUE", speaker="Hero", speaker_style="formal"
+        )
+        == "Rumah ini kecil sekali."
+    )
+    for neutral_bucket in ("SCROLL", "UI_MENU", "BATTLE_LOG"):
+        assert (
+            editor.postedit(
+                "Proses ini lama sekali.",
+                bucket=neutral_bucket,  # type: ignore[arg-type]
+                speaker="Hero",
+            )
+            == "Proses ini lama sekali."
+        )
+
+
+def test_hotfix_d4_narrator_dialogue_pronoun_normalization_without_slang() -> None:
+    """Hotfix D4: NARRATOR DIALOGUE normalizes Saya->Aku (no pronoun_mix) while keeping no slang."""
+    from lokarpg.core.models import TextUnit
+    from lokarpg.core.qa import check_unit_qa
+
+    editor = PostEditor(default_register="santai")
+
+    # MV 101 monologue without face_name gets speaker="NARRATOR"; Saya must become Aku.
+    edited = editor.postedit(
+        "Saya harus kembali sekarang. Saat aku tidak ada, tolong jaga rumah ini.",
+        bucket="DIALOGUE",
+        speaker="NARRATOR",
+    )
+    assert edited == "Aku harus kembali sekarang. Saat aku tidak ada, tolong jaga rumah ini."
+
+    unit = TextUnit(
+        unit_id="u_d4_pronoun",
+        file_name="Map001.json",
+        bucket="DIALOGUE",
+        source_text="I have to go back now. While I am away, please watch the house.",
+        speaker="NARRATOR",
+        location="dialogue",
+    )
+    qa_issues = check_unit_qa(unit, edited, force_no_lingua=True, only_codes={"qa_pronoun_mix"})
+    assert qa_issues == []
+
+    # SCROLL stays netral: Saya is preserved and colloquial banget does not trigger.
+    scroll_edited = editor.postedit(
+        "Saya melihat istana yang besar sekali.",
+        bucket="SCROLL",
+        speaker="NARRATOR",
+    )
+    assert scroll_edited == "Saya melihat istana yang besar sekali."
+
+    # DIALOGUE NARRATOR still blocks colloquial "... sekali" -> "... banget".
+    narr_dlg = editor.postedit(
+        "Saya merasa tempat ini luas sekali.",
+        bucket="DIALOGUE",
+        speaker="NARRATOR",
+    )
+    assert narr_dlg == "Aku merasa tempat ini luas sekali."
+
+
+def test_cross_letter_stutter_normalization_and_compound_protection() -> None:
+    """PostEditor aligns mismatched X-Word stutters while protecting compounds and valid hits."""
+    editor = PostEditor(default_register="santai")
+
+    assert editor.postedit("A-Senang bertemu denganmu!", bucket="DIALOGUE", speaker="Hero") == (
+        "S-Senang bertemu denganmu!"
+    )
+    assert editor.postedit("I-Aku tidak tahu...", bucket="DIALOGUE", speaker="Hero") == (
+        "A-Aku tidak tahu..."
+    )
+    assert editor.postedit("W-Kita harus pergi!", bucket="DIALOGUE", speaker="Hero") == (
+        "K-Kita harus pergi!"
+    )
+    assert editor.postedit("a-senang rasanya.", bucket="CHOICE", speaker="Hero") == (
+        "s-senang rasanya."
+    )
+    assert editor.postedit("I-AKU!", bucket="SCROLL", speaker="Hero") == "A-AKU!"
+
+    # Matching stutters stay intact.
+    assert editor.postedit("T-tunggu sebentar, b-baik kan?", bucket="DIALOGUE", speaker="Hero") == (
+        "T-tunggu sebentar, b-baik kan?"
+    )
+
+    # Legitimate single-letter hyphenated compounds/terms must NEVER be altered.
+    compounds = (
+        "Cek e-mail kamu, jangan pakai X-ray atau T-shirt.",
+        "Nilainya A-rank, S-rank, B-rank, dan C-rank.",
+        "Tekan D-pad lalu buat U-turn sambil dengar K-pop.",
+        "Ada jack-o-lantern dan will-o-wisp di sana.",
+    )
+    for line in compounds:
+        assert editor.postedit(line, bucket="DIALOGUE", speaker="Hero") == line
+
+
+def test_santai_zero_rpd_rules_strict_scope_and_guards() -> None:
+    """Conservative santai rules reduce stiff MT without touching netral/formal or non-dialogue."""
+    editor = PostEditor(default_register="santai")
+
+    for bucket in ("DIALOGUE", "CHOICE"):
+        assert (
+            editor.postedit(
+                "Dengan aku, pergi kepada aku, untuk aku!", bucket=bucket, speaker="Hero"
+            )  # type: ignore[arg-type]
+            == "Denganku, pergi kepadaku, untukku!"
+        )
+        assert (
+            editor.postedit(
+                "Jangan memberitahu aku atau memberitahu kamu.", bucket=bucket, speaker="Hero"
+            )  # type: ignore[arg-type]
+            == "Jangan memberitahuku atau memberitahumu."
+        )
+        assert (
+            editor.postedit("Memberitahu aku dan Memberitahu kamu.", bucket=bucket, speaker="Hero")  # type: ignore[arg-type]
+            == "Memberitahuku dan Memberitahumu."
+        )
+        assert (
+            editor.postedit("Namun, aku yakin yakni itu benar.", bucket=bucket, speaker="Hero")  # type: ignore[arg-type]
+            == "Tapi, aku yakin yaitu itu benar."
+        )
+        assert (
+            editor.postedit("Aku hendak pergi ke kota.", bucket=bucket, speaker="Hero")  # type: ignore[arg-type]
+            == "Aku mau pergi ke kota."
+        )
+        assert (
+            editor.postedit("Dia hendak menyerang sekarang.", bucket=bucket, speaker="Hero")  # type: ignore[arg-type]
+            == "Dia mau menyerang sekarang."
+        )
+        assert (
+            editor.postedit(
+                "Dia bilang bahwa kamu pikir bahwa mereka tahu bahwa ini aman.",
+                bucket=bucket,  # type: ignore[arg-type]
+                speaker="Hero",
+            )
+            == "Dia bilang kalau kamu pikir kalau mereka tahu kalau ini aman."
+        )
+        assert (
+            editor.postedit(
+                "Aku rasa bahwa dia percaya bahwa kita dengar bahwa itu amat besar.",
+                bucket=bucket,  # type: ignore[arg-type]
+                speaker="Hero",
+            )
+            == "Aku rasa kalau dia percaya kalau kita dengar kalau itu sangat besar."
+        )
+
+    # Contextual guards: proper names after hendak, non-verb bahwa, bodo amat, coordinated aku.
+    assert (
+        editor.postedit("Itu hendak Aldric dan hendak pedang.", bucket="DIALOGUE", speaker="Hero")
+        == "Itu hendak Aldric dan hendak pedang."
+    )
+    assert (
+        editor.postedit("Fakta bahwa dia pergi itu jelas.", bucket="DIALOGUE", speaker="Hero")
+        == "Fakta bahwa dia pergi itu jelas."
+    )
+    assert (
+        editor.postedit("Bodo amat! Bodoh amat lah!", bucket="DIALOGUE", speaker="Hero")
+        == "Bodo amat! Bodoh amat lah!"
+    )
+    assert (
+        editor.postedit("Pergi dengan aku dan kamu!", bucket="DIALOGUE", speaker="Hero")
+        == "Pergi dengan aku dan kamu!"
+    )
+    assert (
+        editor.postedit("Jangan memberitahu aku dan kamu!", bucket="DIALOGUE", speaker="Hero")
+        == "Jangan memberitahu aku dan kamu!"
+    )
+    # Must NOT blindly replace tidak -> nggak or telah -> sudah.
+    assert (
+        editor.postedit("Aku tidak tahu apakah dia telah tiba.", bucket="DIALOGUE", speaker="Hero")
+        == "Aku tidak tahu apakah dia telah tiba."
+    )
+
+    # Strict scope: netral, formal, and SCROLL/UI_MENU/BATTLE_LOG stay completely untouched.
+    stiff_sample = (
+        "Dengan aku, kepada aku, untuk aku, memberitahu aku, memberitahu kamu, "
+        "namun yakni dia hendak pergi karena bilang bahwa itu amat sulit."
+    )
+    assert (
+        editor.postedit(stiff_sample, bucket="DIALOGUE", speaker="Hero", speaker_style="netral")
+        == stiff_sample
+    )
+    assert editor.postedit(stiff_sample, bucket="DIALOGUE", speaker="King") == stiff_sample
+    for other_bucket in ("SCROLL", "UI_MENU", "BATTLE_LOG"):
+        assert (
+            editor.postedit(stiff_sample, bucket=other_bucket, speaker="Hero")  # type: ignore[arg-type]
+            == stiff_sample
+        )

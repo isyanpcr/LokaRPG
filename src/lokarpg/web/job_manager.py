@@ -60,7 +60,7 @@ from lokarpg.core.models import (
     WebScanSummary,
 )
 from lokarpg.core.qa import run_qa
-from lokarpg.core.shield import normalize_for_translation
+from lokarpg.core.shield import is_common_english_term, normalize_for_translation
 from lokarpg.engines.rm_json.inspector import inspect_project
 from lokarpg.engines.rm_json.parser import extract_project
 from lokarpg.l10n.en_id.postedit import PostEditor, RegisterKind
@@ -80,6 +80,7 @@ from lokarpg.translators.ai_translator import (
 )
 from lokarpg.translators.base import (
     BackendTelemetry,
+    CircuitBreakerOpenError,
     DailyQuotaExhaustedError,
     PauseableBackendError,
     PaymentRequiredError,
@@ -380,6 +381,7 @@ class _JobProgressState:
     active_chunk: list[TranslationItem] | None = None
     active_free_chunk: list[TranslationItem] | None = None
     active_ai_chunk: list[TranslationItem] | None = None
+    in_flight_ai_completed: int = 0
 
 
 @dataclass
@@ -1231,24 +1233,49 @@ class JobManager:
         )
         return completed, translated, quarantined, skipped
 
+    @staticmethod
+    def _invoke_ai_translate_batch(
+        ai_tr: AITranslator,
+        chunk: Sequence[TranslationItem],
+        *,
+        context_items: Sequence[TranslationItem],
+        on_subbatch_done: Callable[[int, str | None], Awaitable[None] | None] | None = None,
+    ) -> Awaitable[Any]:
+        if (
+            on_subbatch_done is not None
+            and "on_subbatch_done" in inspect.signature(ai_tr.translate_batch).parameters
+        ):
+            return ai_tr.translate_batch(
+                chunk,
+                context_items=context_items,
+                on_subbatch_done=on_subbatch_done,
+            )
+        return ai_tr.translate_batch(chunk, context_items=context_items)
+
     def _emit_translating_progress(
         self,
         job: _ManagedJob,
         state: _JobProgressState,
         *,
         current_file: str | None = None,
+        phase_detail: str | None = None,
     ) -> None:
         total_count = job.snapshot.total_units
-        pct = _compute_progress_pct(state.completed, total_count)
-        phase_code = "finalizing" if state.completed >= total_count else "translating"
-        phase_msg = (
+        in_flight = max(0, state.in_flight_ai_completed)
+        display_completed = min(total_count, state.completed + in_flight)
+        display_translated = min(total_count, state.translated + in_flight)
+        pct = _compute_progress_pct(display_completed, total_count)
+        is_done = state.completed >= total_count and in_flight == 0
+        phase_code = "finalizing" if is_done else "translating"
+        default_msg = (
             "Penerjemahan unit selesai — menyiapkan penyusunan patch..."
-            if state.completed >= total_count
+            if is_done
             else "Menerjemahkan unit dialog..."
         )
+        phase_msg = phase_detail if (phase_detail is not None and not is_done) else default_msg
         changes: dict[str, Any] = {
-            "completed_units": state.completed,
-            "translated_units": state.translated,
+            "completed_units": display_completed,
+            "translated_units": display_translated,
             "quarantined_units": state.quarantined,
             "skipped_units": state.skipped,
             "cache_hits": state.cache_hits,
@@ -1308,6 +1335,7 @@ class JobManager:
                 state.active_free_chunk = remaining_active
             else:
                 state.active_ai_chunk = remaining_active
+                state.in_flight_ai_completed = 0
             state.cache_hits += d_cache_hits
             state.retries += d_retries
             if target_chunk:
@@ -1476,16 +1504,48 @@ class JobManager:
         for chunk in chunks:
             if self._hybrid_workers_stopping(job, sync):
                 break
+            in_flight_reported = 0
+
+            async def _on_subbatch_done(
+                delta: int,
+                current_file: str | None,
+                *,
+                _chunk_len: int = len(chunk),
+            ) -> None:
+                nonlocal in_flight_reported
+                if delta <= 0 or self._hybrid_workers_stopping(job, sync):
+                    return
+                async with sync.progress_lock:
+                    if self._hybrid_workers_stopping(job, sync):
+                        return
+                    allowed = min(delta, max(0, _chunk_len - in_flight_reported))
+                    if allowed <= 0:
+                        return
+                    in_flight_reported += allowed
+                    state.in_flight_ai_completed = in_flight_reported
+                    self._emit_translating_progress(job, state, current_file=current_file)
+
             async with sync.progress_lock:
                 state.active_ai_chunk = chunk
+                state.in_flight_ai_completed = 0
             try:
                 chunk_res = await self._await_cancellable(
                     job,
-                    ai_tr.translate_batch(chunk, context_items=context_items),
+                    self._invoke_ai_translate_batch(
+                        ai_tr,
+                        chunk,
+                        context_items=context_items,
+                        on_subbatch_done=_on_subbatch_done,
+                    ),
                 )
             except (PauseableBackendError, TranslationBackendError) as exc:
+                async with sync.progress_lock:
+                    state.in_flight_ai_completed = 0
                 await self._record_hybrid_pause_exc(sync, exc)
                 return
+            except BaseException:
+                state.in_flight_ai_completed = 0
+                raise
 
             await self._commit_hybrid_chunk(
                 job,
@@ -1548,6 +1608,25 @@ class JobManager:
             state.active_chunk = chunk
             chunk_cache_hits = 0
             chunk_instant_hits = 0
+            in_flight_reported = 0
+            state.in_flight_ai_completed = 0
+
+            def _on_seq_subbatch_done(
+                delta: int,
+                current_file: str | None,
+                *,
+                _chunk_len: int = len(chunk),
+            ) -> None:
+                nonlocal in_flight_reported
+                if delta <= 0 or self._should_abort_job(job):
+                    return
+                allowed = min(delta, max(0, _chunk_len - in_flight_reported))
+                if allowed <= 0:
+                    return
+                in_flight_reported += allowed
+                state.in_flight_ai_completed = in_flight_reported
+                self._emit_translating_progress(job, state, current_file=current_file)
+
             try:
                 if job.mode == "free":
                     assert free_tr is not None
@@ -1556,7 +1635,12 @@ class JobManager:
                     assert ai_tr is not None
                     chunk_res = await self._await_cancellable(
                         job,
-                        ai_tr.translate_batch(chunk, context_items=items),
+                        self._invoke_ai_translate_batch(
+                            ai_tr,
+                            chunk,
+                            context_items=items,
+                            on_subbatch_done=_on_seq_subbatch_done,
+                        ),
                     )
                 chunk_cache_hits = chunk_res.stats.get("cache_hits", 0)
                 chunk_instant_hits = _extract_instant_hits(chunk_res.stats)
@@ -1566,6 +1650,7 @@ class JobManager:
                 state.active_chunk = None
             except (PauseableBackendError, TranslationBackendError) as exc:
                 state.active_chunk = None
+                state.in_flight_ai_completed = 0
                 reason = _classify_pause_reason(exc)
                 if reason is None:
                     raise
@@ -1612,6 +1697,7 @@ class JobManager:
                     for retry_item_res in retry_res.results:
                         merged_results[retry_item_res.unit_id] = retry_item_res
 
+            state.in_flight_ai_completed = 0
             updates, d_tr, d_qa, d_sk = _build_progress_updates(
                 job_id, chunk, merged_results, key_for_item
             )
@@ -1910,6 +1996,7 @@ class JobManager:
             xlsx_path,
             qa_report=qa_report,
             quarantined_unit_ids=quarantined_ids,
+            quarantined_items=quarantined_items,
         )
         export_mtool_json(ws.parsed, raw_translations, mtool_path)
         cov = build_coverage_report(
@@ -2057,10 +2144,30 @@ class JobManager:
 
             def _on_ai_rate_limit(status_code: int, backoff: float, new_rpm: float | None) -> None:
                 rpm_note = f" (RPM -> {new_rpm:.0f})" if new_rpm is not None else ""
+                if status_code > 0:
+                    msg = f"Jalur AI HTTP {status_code} — backoff {backoff:.1f}s{rpm_note}"
+                else:
+                    msg = f"Jalur AI timeout/gangguan jaringan — backoff {backoff:.1f}s{rpm_note}"
+                self._append_job_event(job, msg, level="warn")
+
+            def _on_ai_cooldown_wait(
+                wait_sec: float,
+                cycle: int,
+                max_cycles: int,
+                reason: str,
+            ) -> None:
+                if self._should_abort_job(job):
+                    return
                 self._append_job_event(
                     job,
-                    f"Jalur AI HTTP {status_code} — backoff {backoff:.1f}s{rpm_note}",
+                    f"Jalur AI menunggu cooldown {wait_sec:.1f}s "
+                    f"(percobaan {cycle}/{max_cycles}, {reason})",
                     level="warn",
+                )
+                self._emit_translating_progress(
+                    job,
+                    state,
+                    phase_detail=f"Jalur AI menunggu pemulihan server ({wait_sec:.1f}s)...",
                 )
 
             job.telemetry.free_telemetry.on_rate_limit = _on_free_rate_limit
@@ -2118,62 +2225,128 @@ class JobManager:
                         phase="profiling",
                         phase_detail="Menganalisis gaya bahasa & Pronoun Matrix...",
                     )
-                    try:
-                        async with AIClient(
-                            ai_cfg,
-                            transport=self.transport,
-                            pacer=shared_pacer,
-                            telemetry=job.telemetry.ai_telemetry,
-                        ) as profiler_client:
-                            profiler = GameStyleProfiler(ai_cfg, client=profiler_client)
-                            job.style_profile = await self._await_cancellable(
-                                job,
-                                profiler.profile_project(ws.parsed),
-                            )
-                    except (PauseableBackendError, TranslationBackendError) as exc:
-                        reason = _classify_pause_reason(exc)
-                        if reason is None:
-                            raise
-                        if not created_in_db:
-                            init_meta = ai_cfg.to_safe_config()
-                            init_meta["mode"] = job.mode
-                            init_meta["register"] = job.register or "profile"
-                            if job.mode == "hybrid":
-                                init_meta["free_register"] = free_reg
-                            init_db_mode = "hybrid" if job.mode == "hybrid" else "ai_cerdas"
-
-                            def _init_paused_db(
-                                _mode: str = init_db_mode,
-                                _meta: dict[str, Any] = init_meta,
-                            ) -> None:
-                                cache.create_job(
-                                    job_id,
-                                    ws.project_root,
-                                    mode=_mode,
-                                    provider=job.snapshot.provider,
-                                    model_id=job.snapshot.model_id,
-                                    config=_meta,
-                                    status="paused",
-                                    total_units=len(items),
+                    stage1_paused_resume = False
+                    stage1_cooldown_cycle = 0
+                    max_stage1_cooldown = 2
+                    async with AIClient(
+                        ai_cfg,
+                        transport=self.transport,
+                        pacer=shared_pacer,
+                        telemetry=job.telemetry.ai_telemetry,
+                    ) as profiler_client:
+                        profiler = GameStyleProfiler(ai_cfg, client=profiler_client)
+                        while True:
+                            try:
+                                job.style_profile = await self._await_cancellable(
+                                    job,
+                                    profiler.profile_project(ws.parsed),
                                 )
-                                cache.register_job_units(
-                                    job_id,
-                                    [
-                                        UnitProgressRecord(
-                                            job_id=job_id,
-                                            unit_id=it.unit_id,
-                                            file_name=it.file_name,
-                                            cache_key=f"pending:{it.unit_id}",
-                                            status="pending",
+                                break
+                            except (
+                                PauseableBackendError,
+                                TranslationBackendError,
+                                CircuitBreakerOpenError,
+                            ) as exc:
+                                reason = _classify_pause_reason(exc)
+                                if reason is None:
+                                    if (
+                                        isinstance(exc, CircuitBreakerOpenError)
+                                        or (
+                                            isinstance(exc, TranslationBackendError)
+                                            and exc.retryable
+                                            and not getattr(exc, "fail_fast", False)
+                                            and exc.status_code != 401
                                         )
-                                        for it in items
-                                    ],
-                                )
+                                    ) and stage1_cooldown_cycle < max_stage1_cooldown:
+                                        rem = (
+                                            exc.retry_after_seconds
+                                            if isinstance(exc, CircuitBreakerOpenError)
+                                            else profiler_client.remaining_cooldown_seconds()
+                                        )
+                                        base_cd = profiler_client.circuit_breaker.cooldown_seconds
+                                        wait_sec = (
+                                            rem
+                                            if rem > 0.0
+                                            else (
+                                                min(
+                                                    base_cd,
+                                                    max(0.01, base_cd * 0.5)
+                                                    * (stage1_cooldown_cycle + 1),
+                                                )
+                                                if base_cd > 0.0
+                                                else 0.0
+                                            )
+                                        )
+                                        stage1_cooldown_cycle += 1
+                                        job.telemetry.ai_telemetry.retry_count += 1
+                                        job.telemetry.ai_telemetry.retry_backoff_seconds += max(
+                                            0.0, wait_sec
+                                        )
+                                        self._append_job_event(
+                                            job,
+                                            f"Jalur AI Stage 1 menunggu cooldown {wait_sec:.1f}s "
+                                            f"(percobaan {stage1_cooldown_cycle}/"
+                                            f"{max_stage1_cooldown})",
+                                            level="warn",
+                                        )
+                                        self._update_snapshot(
+                                            job,
+                                            event_name="progress",
+                                            phase="profiling",
+                                            phase_detail=(
+                                                "Stage 1 menunggu pemulihan server AI "
+                                                f"({wait_sec:.1f}s)..."
+                                            ),
+                                        )
+                                        if wait_sec > 0.0:
+                                            await self._await_cancellable(
+                                                job, asyncio.sleep(wait_sec)
+                                            )
+                                        continue
+                                    raise
+                                if not created_in_db:
+                                    init_meta = ai_cfg.to_safe_config()
+                                    init_meta["mode"] = job.mode
+                                    init_meta["register"] = job.register or "profile"
+                                    if job.mode == "hybrid":
+                                        init_meta["free_register"] = free_reg
+                                    init_db_mode = "hybrid" if job.mode == "hybrid" else "ai_cerdas"
 
-                            await self._run_job_sync(job, _init_paused_db)
-                            created_in_db = True
-                        if await _pause_on_error(exc, reason):
-                            return
+                                    def _init_paused_db(
+                                        _mode: str = init_db_mode,
+                                        _meta: dict[str, Any] = init_meta,
+                                    ) -> None:
+                                        cache.create_job(
+                                            job_id,
+                                            ws.project_root,
+                                            mode=_mode,
+                                            provider=job.snapshot.provider,
+                                            model_id=job.snapshot.model_id,
+                                            config=_meta,
+                                            status="paused",
+                                            total_units=len(items),
+                                        )
+                                        cache.register_job_units(
+                                            job_id,
+                                            [
+                                                UnitProgressRecord(
+                                                    job_id=job_id,
+                                                    unit_id=it.unit_id,
+                                                    file_name=it.file_name,
+                                                    cache_key=f"pending:{it.unit_id}",
+                                                    status="pending",
+                                                )
+                                                for it in items
+                                            ],
+                                        )
+
+                                    await self._run_job_sync(job, _init_paused_db)
+                                    created_in_db = True
+                                if await _pause_on_error(exc, reason):
+                                    return
+                                stage1_paused_resume = True
+                                break
+                    if stage1_paused_resume:
                         continue
 
                     if self._should_abort_job(job):
@@ -2212,11 +2385,27 @@ class JobManager:
                     free_tr: FreeGoogleTranslator | None = None
                     ai_tr: AITranslator | None = None
                     if job.mode in ("free", "hybrid"):
+                        free_glossary_hash = (
+                            job.style_profile.glossary_hash()
+                            if job.style_profile is not None
+                            else "none"
+                        )
+                        free_keep_terms = (
+                            tuple(
+                                term
+                                for term, entry in job.style_profile.glossary.items()
+                                if entry.mode == "keep" and not is_common_english_term(term)
+                            )
+                            if job.style_profile is not None
+                            else ()
+                        )
                         free_tr = await stack.enter_async_context(
                             FreeGoogleTranslator(
                                 cache=cache,
                                 transport=self.transport,
                                 post_editor=PostEditor(default_register=free_reg),
+                                glossary_hash=free_glossary_hash,
+                                glossary_keep_terms=free_keep_terms,
                                 style_guide_hash=hash_source_text(f"register={free_reg}"),
                                 telemetry=job.telemetry.free_telemetry,
                             )
@@ -2236,6 +2425,8 @@ class JobManager:
                                 micro_scene_max_items=sizing.micro_scene_max_items,
                                 register=job.register,
                                 telemetry=job.telemetry.ai_telemetry,
+                                cancel_event=job.cancel_event,
+                                on_cooldown_wait=_on_ai_cooldown_wait,
                             )
                         )
 

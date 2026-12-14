@@ -20,7 +20,12 @@ from lokarpg.core.models import (
     TextUnit,
     TranslationItem,
 )
-from lokarpg.core.qa import audit_hapax_legomena, check_unit_qa
+from lokarpg.core.qa import (
+    _mask_kaomoji,
+    audit_hapax_legomena,
+    check_unit_qa,
+    strip_escapes_to_plain,
+)
 from lokarpg.core.shield import (
     SHIELD_TERM_TABLES,
     collect_shield_terms,
@@ -219,7 +224,7 @@ def test_translate_batch_passes_bucket_to_normalize_for_translation() -> None:
 
 
 def test_deity_nya_whitelist_and_ai_output_fixes_misused_nya() -> None:
-    expected_terms = {"tuhan", "allah", "hamba", "umat", "sabda", "jalan", "sisi", "surga"}
+    expected_terms = {"tuhan", "allah", "hamba", "umat", "sabda", "firman", "rahmat", "surga"}
     assert expected_terms <= DEFAULT_DEITY_NYA_WHITELIST
 
     editor = PostEditor()
@@ -283,8 +288,10 @@ def test_deity_nya_whitelist_and_ai_output_fixes_misused_nya() -> None:
     assert "Hero-Nya" not in out
     assert "Tuhan-Nya" in out
     assert "Allah-Nya" in out
-    assert "HP-ku" in out
-    assert "HP-mu" in out
+    assert "HPku" in out
+    assert "HPmu" in out
+    assert "HP-ku" not in out
+    assert "HP-mu" not in out
     assert r"\C[2]Lunar Crest\C[0]" in out
 
 
@@ -371,12 +378,185 @@ def test_qa_lost_number_still_flags_wrong_hour_or_dropped_or_extra_numbers() -> 
 def test_eyd_v_hyphenated_acronyms_allowed_by_postedit_and_qa() -> None:
     editor = PostEditor()
     assert editor.postedit("Cek HP-ku, HP-mu, dan HP-nya!", bucket="DIALOGUE") == (
-        "Cek HP-ku, HP-mu, dan HP-nya!"
+        "Cek HPku, HPmu, dan HPnya!"
     )
 
-    u_eyd = _make_unit("eyd_ok", "Check your HP, my MP, and his EXP!")
-    assert check_unit_qa(u_eyd, "Cek HP-mu, MP-ku, dan EXP-nya!") == []
+    u_clean = _make_unit("eyd_ok", "Check your HP, my MP, and his EXP!")
+    assert check_unit_qa(u_clean, "Cek HPmu, MPku, dan EXPnya!") == []
 
-    u_bad = _make_unit("eyd_bad", "Check the vibes!")
-    bad_flags = {i.code for i in check_unit_qa(u_bad, "Lihat vibes-nya!")}
-    assert "qa_forbidden_format" in bad_flags
+    for bad_hyphen in ("Cek HP-mu!", "Lihat vibes-nya!"):
+        u_bad = _make_unit("eyd_bad", "Check your HP now!")
+        bad_flags = {i.code for i in check_unit_qa(u_bad, bad_hyphen)}
+        assert "qa_forbidden_format" in bad_flags, bad_hyphen
+
+
+def test_asterisk_sfx_expanded_symbols_and_english_monologue_guard() -> None:
+    """Repeated/punctuated SFX pass while English clause monologues stay non-SFX."""
+    assert is_expressive_vocalization("*Squish♥, squish♥, squish♥!*") is True
+    assert is_expressive_vocalization("*sigh!*") is True
+    assert is_expressive_vocalization("*huff, huff...*") is True
+    assert is_expressive_vocalization("*I need to leave now.*") is False
+    assert is_expressive_vocalization("*She runs!*") is False
+    assert is_expressive_vocalization("*In silence*") is False
+    for non_sfx in (
+        "*Run!*",
+        "*Help!*",
+        "*Wait...*",
+        "*Stop!*",
+        "*Impossible!*",
+        "*Silence.*",
+        "*I need to leave now.*",
+    ):
+        assert is_expressive_vocalization(non_sfx) is False, non_sfx
+
+    u_sfx = _make_unit("sfx_heart", "*Squish♥, squish♥, squish♥!*")
+    assert check_unit_qa(u_sfx, "*Squish♥, squish♥, squish♥!*") == []
+
+    u_mono = _make_unit("sfx_mono", "*I need to leave now.*")
+    mono_flags = {i.code for i in check_unit_qa(u_mono, "*I need to leave now.*")}
+    assert "qa_untranslated_exact" in mono_flags
+
+
+def test_strip_escapes_formatting_vs_printing_and_glued_escape_clitic() -> None:
+    """Zero-width formatting escapes do not split words or trigger glued_escape_clitic."""
+    assert strip_escapes_to_plain(r"\C[2]Ramuan\C[0]mu") == "Ramuanmu"
+    assert strip_escapes_to_plain(r"\fs[24]Ramuan\frmu") == "Ramuanmu"
+    assert strip_escapes_to_plain(r"\fiKata\fbnya") == "Katanya"
+    assert strip_escapes_to_plain(r"Ka\.ta\|dan\!mu\^") == "Katadanmu"
+    assert strip_escapes_to_plain(r"\>Kata\<mu") == "Katamu"
+    assert strip_escapes_to_plain(r"<b>Kata</b>mu <i>itu</i>") == "Katamu itu"
+    assert strip_escapes_to_plain(r"Milik\N[1]ku") == "Milik ku"
+    assert strip_escapes_to_plain(r"Harga\Gnya") == "Harga nya"
+    assert strip_escapes_to_plain(r"Skor\V[1]ku") == "Skor ku"
+    assert strip_escapes_to_plain(r"Pesan%1nya") == "Pesan nya"
+    assert strip_escapes_to_plain(r"A\N[\V[1]]B") == "A B"
+
+    # Formatting escapes with attached clitics are allowed.
+    u_fmt_ok = _make_unit("fmt_ok", r"Use \C[2]Potion\C[0] now!")
+    assert check_unit_qa(u_fmt_ok, r"Pakai \C[2]Ramuan\C[0]mu sekarang!") == []
+
+    u_fs_ok = _make_unit("fs_ok", r"Use \fs[24]Potion\fr now!")
+    assert check_unit_qa(u_fs_ok, r"Pakai \fs[24]mu sekarang!") == []
+
+    # Text-printing escapes with glued clitics still flag qa_forbidden_format.
+    for bad_text in (
+        r"Itu milik \N[1]mu sekarang.",
+        r"Itu milik \P[1]ku sekarang.",
+        r"Skor \V[1]nya tinggi.",
+        r"Milik \N[\V[1]]mu dulu.",
+        r"Milik \C[2]\N[1]\C[0]nya dulu.",
+        r"Skor %1mu dulu.",
+        r"Harga \Gnya mahal.",
+    ):
+        u_bad = _make_unit("prt_bad", "Check your item status right now.")
+        flags = {i.code for i in check_unit_qa(u_bad, bad_text)}
+        assert "qa_forbidden_format" in flags, bad_text
+
+
+def test_kaomoji_mask_prevents_qa_false_positives() -> None:
+    """Common kaomoji must be masked before language/word/hapax/punctuation QA checks."""
+    cases = [
+        ("Wait... (>_<)", "Tunggu... (>_<)"),
+        ("Sorry (T_T)", "Maaf (T_T)"),
+        ("Yay! (^▽^)", "Hore! (^▽^)"),
+        ("Huh? (・_・;)", "Hah? (・_・;)"),
+        ("Oh o_O", "Oh o_O"),
+        ("Oops >.<", "Aduh >.<"),
+        ("Wait! (>_<)", "Tunggu (>_<)!"),
+        ("(T_T)", "(T_T)"),
+    ]
+    for src, dst in cases:
+        assert check_unit_qa(_make_unit("kao_ok", src), dst) == [], (src, dst)
+
+    hapax = audit_hapax_legomena(
+        [_make_unit("kao_hapax", "Feeling sad (QwQ)")],
+        {"kao_hapax": "Merasa sedih (QwQ)"},
+    )
+    assert hapax == []
+
+    # Normal RPG parentheticals must NOT be masked as kaomoji.
+    for normal_paren in (
+        "(HP: 50/100)",
+        "(Lv. 5)",
+        "(+10 ATK)",
+        "(1/3)",
+        "(???)",
+        "(!)",
+        "(...)",
+        "(*item*)",
+    ):
+        assert _mask_kaomoji(f"Status {normal_paren} aktif") == f"Status {normal_paren} aktif"
+
+
+def test_digit_2_reduplication_exempts_common_game_and_tech_terms() -> None:
+    """Common -2 terms (PS2, Stage2, etc.) pass without glossary while jalan2 still flags."""
+    for term in (
+        "PS2",
+        "ps2",
+        "MK2",
+        "MP2",
+        "CO2",
+        "Stage2",
+        "stage2",
+        "Boss2",
+        "Area2",
+        "Room2",
+        "Chapter2",
+        "Act2",
+        "Part2",
+        "Level2",
+        "Floor2",
+        "Tier2",
+        "Phase2",
+    ):
+        u_ok = _make_unit("d2_ok", f"Enter {term} carefully.")
+        flags = {
+            i.code
+            for i in check_unit_qa(u_ok, f"Masuk {term} dengan hati-hati.", force_no_lingua=True)
+        }
+        assert "qa_forbidden_format" not in flags, term
+
+    for slang in ("jalan2", "teman2", "tiba2"):
+        u_bad = _make_unit("d2_bad", "Let us walk together with friends.")
+        flags = {i.code for i in check_unit_qa(u_bad, f"Ayo {slang} dulu.", force_no_lingua=True)}
+        assert "qa_forbidden_format" in flags, slang
+
+    u_mix = _make_unit("d2_mix", "Defeat Boss2 with friends.")
+    mix_flags = {
+        i.code for i in check_unit_qa(u_mix, "Kalahkan Boss2 bersama teman2.", force_no_lingua=True)
+    }
+    assert "qa_forbidden_format" in mix_flags
+
+    u_stage_monster = _make_unit("d2_stage_m", "There are many monsters in Stage2.")
+    stage_m_flags = {
+        i.code
+        for i in check_unit_qa(
+            u_stage_monster,
+            "Di Stage2 ada banyak monster2.",
+            force_no_lingua=True,
+        )
+    }
+    assert "qa_forbidden_format" in stage_m_flags
+
+    u_src_echo = _make_unit("d2_src_echo", "Enter LV2, Map2, and DLC2 now!")
+    assert (
+        check_unit_qa(
+            u_src_echo,
+            "Masuk lv2, map2, dan dlc2 sekarang!",
+            force_no_lingua=True,
+        )
+        == []
+    )
+
+
+def test_extract_inline_speaker_prefix_denylist_non_speaker() -> None:
+    from lokarpg.core.shield import extract_inline_speaker_prefix
+
+    assert extract_inline_speaker_prefix("WARNING: Save now") == ("", "")
+    assert extract_inline_speaker_prefix("NOTE: Check your equipment") == ("", "")
+    assert extract_inline_speaker_prefix("TIP: Visit the inn") == ("", "")
+    assert extract_inline_speaker_prefix("HINT: Look behind the statue") == ("", "")
+    assert extract_inline_speaker_prefix("Controls: Use arrow keys to move") == ("", "")
+    assert extract_inline_speaker_prefix("Left / Right: Move") == ("", "")
+    assert extract_inline_speaker_prefix("Points needed to learn: 5") == ("", "")
+    assert extract_inline_speaker_prefix("Rollins: Hello there!") == ("Rollins: ", "Rollins")

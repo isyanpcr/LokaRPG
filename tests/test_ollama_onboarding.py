@@ -373,7 +373,7 @@ async def test_ollama_job_manager_stage1_and_stage2_ai_and_hybrid_fail_fast(
 
     # 3. Stage 2 Hybrid mode where free_tr succeeds on choices but Ollama times out must FAIL.
     def hybrid_timeout_handler(request: httpx.Request) -> httpx.Response:
-        if "clients5.google.com" in str(request.url):
+        if request.url.host == "clients5.google.com":
             queries = parse_qs(request.content.decode("utf-8"))["q"]
             return httpx.Response(200, json=[f"Gratis: {q}" for q in queries])
         raise httpx.ReadTimeout("Ollama timed out", request=request)
@@ -415,7 +415,7 @@ async def test_ollama_job_manager_stage1_and_stage2_ai_and_hybrid_fail_fast(
     class _SlowFreeAndFailingOllamaTransport(httpx.AsyncBaseTransport):
         async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
             nonlocal free_cancelled
-            if "clients5.google.com" in str(request.url):
+            if request.url.host == "clients5.google.com":
                 free_entered.set()
                 try:
                     await never_released.wait()

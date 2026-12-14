@@ -81,7 +81,7 @@ def test_clients5_post_multi_q_mapping_html_unescape_and_char_budget_split() -> 
 
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.method == "POST"
-        assert "clients5.google.com" in str(request.url)
+        assert request.url.host == "clients5.google.com"
         assert request.url.params["client"] == "dict-chrome-ex"
         assert request.url.params["sl"] == "en"
         assert request.url.params["tl"] == "id"
@@ -131,7 +131,7 @@ def test_gtx_fallback_joins_all_segments_and_bisects_on_mismatch_or_414() -> Non
     calls: list[tuple[str, int]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        if "clients5.google.com" in str(request.url):
+        if request.url.host == "clients5.google.com":
             form = parse_qs(request.content.decode("utf-8"))
             queries = form["q"]
             calls.append(("clients5", len(queries)))
@@ -203,7 +203,7 @@ def test_shared_circuit_breaker_opens_on_429_without_binary_bisection() -> None:
     requested_batch_sizes: list[tuple[str, int]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        host = "clients5" if "clients5.google.com" in str(request.url) else "gtx"
+        host = "clients5" if request.url.host == "clients5.google.com" else "gtx"
         if host == "clients5":
             q_count = len(parse_qs(request.content.decode("utf-8"))["q"])
         else:
@@ -361,6 +361,7 @@ def test_postedit_yaml_rules_pronouns_calques_honorifics_and_token_safety() -> N
     db_safe = editor.postedit(
         "Gunakan Poin kesehatan untuk Anda.",
         bucket="DIALOGUE",
+        speaker="Lyra",
         protected_terms=("Poin kesehatan",),
     )
     assert db_safe == "Gunakan Poin kesehatan untuk kamu."
@@ -628,9 +629,15 @@ def test_postedit_edge_cases_register_face_case_cleanup_and_escapes(tmp_path: Pa
 
     assert editor.postedit("I miss you.", bucket="DIALOGUE") == "I miss you."
     assert editor.postedit("Don't miss the train.", bucket="DIALOGUE") == "Don't miss the train."
-    assert editor.postedit("Pedang ini milik Anda.", bucket="DIALOGUE") == "Pedang ini milikmu."
-    assert editor.postedit("Milik Anda! MILIK ANDA!", bucket="DIALOGUE") == "Milikmu! MILIKMU!"
-    assert editor.postedit("HEY! ANDA!", bucket="DIALOGUE") == "HEI! KAMU!"
+    assert (
+        editor.postedit("Pedang ini milik Anda.", bucket="DIALOGUE", speaker="Hero")
+        == "Pedang ini milikmu."
+    )
+    assert (
+        editor.postedit("Milik Anda! MILIK ANDA!", bucket="DIALOGUE", speaker="Hero")
+        == "Milikmu! MILIKMU!"
+    )
+    assert editor.postedit("HEY! ANDA!", bucket="DIALOGUE", speaker="Hero") == "HEI! KAMU!"
     assert editor.postedit("Tidak ada efek.", bucket="BATTLE_LOG") == "Tidak mempan."
     assert editor.postedit("Tidak ada efek.", bucket="DIALOGUE") == "Tidak ada efek."
 
@@ -711,7 +718,7 @@ def test_postedit_edge_cases_register_face_case_cleanup_and_escapes(tmp_path: Pa
             bucket="DIALOGUE",
             speaker="face:People1_4",
         )
-        == "Aku percaya kepada Kamu."
+        == "Aku percaya kepada kamu."
     )
 
 
@@ -783,7 +790,7 @@ def test_clients5_5xx_falls_back_directly_to_gtx_and_isolates_item_failure() -> 
     calls: list[tuple[str, int, str]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        if "clients5.google.com" in str(request.url):
+        if request.url.host == "clients5.google.com":
             queries = parse_qs(request.content.decode("utf-8"))["q"]
             calls.append(("clients5", len(queries), queries[0]))
             return httpx.Response(502, text="Bad Gateway")
@@ -979,7 +986,7 @@ def test_clients5_puts_metadata_in_url_params_not_only_form_body() -> None:
     seen: list[tuple[str, dict[str, str], list[str]]] = []
 
     def live_contract_handler(request: httpx.Request) -> httpx.Response:
-        if "clients5.google.com" in str(request.url):
+        if request.url.host == "clients5.google.com":
             params = dict(request.url.params)
             body_form = parse_qs(request.content.decode("utf-8"))
             seen.append(("clients5", params, body_form.get("q", [])))
@@ -1026,15 +1033,19 @@ def test_postedit_mid_sentence_pronouns_natural_possessives_and_i_do_short_phras
 
     # Mid-sentence Anda/Saya -> lowercase kamu/aku; sentence-start -> capitalized Kamu/Aku.
     assert (
-        editor.postedit("Apakah itu keputusan Anda?", bucket="DIALOGUE")
+        editor.postedit("Apakah itu keputusan Anda?", bucket="DIALOGUE", speaker="Hero")
         == "Apakah itu keputusan kamu?"
     )
     assert (
-        editor.postedit("Bantu \\C[2]Saya\\C[0] dulu! Anda siap?", bucket="DIALOGUE")
+        editor.postedit(
+            "Bantu \\C[2]Saya\\C[0] dulu! Anda siap?", bucket="DIALOGUE", speaker="Hero"
+        )
         == "Bantu \\C[2]aku\\C[0] dulu! Kamu siap?"
     )
     assert (
-        editor.postedit("\\n<Lyra>Saya siap! Mereka menunggu Anda.", bucket="DIALOGUE")
+        editor.postedit(
+            "\\n<Lyra>Saya siap! Mereka menunggu Anda.", bucket="DIALOGUE", speaker="Lyra"
+        )
         == "\\n<Lyra>Aku siap! Mereka menunggu kamu."
     )
 
@@ -1043,6 +1054,7 @@ def test_postedit_mid_sentence_pronouns_natural_possessives_and_i_do_short_phras
         "Maafkan pertanyaan Anda tentang studi saya, hidup saya, rumah saya, nama saya, "
         "teman saya, tangan saya, hati saya, keluarga saya, suara saya, dan mata saya.",
         bucket="DIALOGUE",
+        speaker="Hero",
     )
     assert possessives == (
         "Maafkan pertanyaanmu tentang studiku, hidupku, rumahku, namaku, "
@@ -1090,7 +1102,7 @@ def test_gtx_rate_limit_does_not_trip_clients5_breaker() -> None:
     batch_num = 0
 
     def handler(request: httpx.Request) -> httpx.Response:
-        if "clients5.google.com" in str(request.url):
+        if request.url.host == "clients5.google.com":
             queries = parse_qs(request.content.decode("utf-8"))["q"]
             if batch_num == 1:
                 return httpx.Response(502, text="transient clients5 error")
@@ -1260,7 +1272,9 @@ def test_free_mode_cache_invalidates_when_postedit_or_short_phrases_change(
         calls += 1
         return httpx.Response(200, json=["Aku dapat mencoba lagi."])
 
-    item = TranslationItem(unit_id="r1", source_text="I can try again.", bucket="DIALOGUE")
+    item = TranslationItem(
+        unit_id="r1", source_text="I can try again.", bucket="DIALOGUE", speaker="Hero"
+    )
     human_item = TranslationItem(unit_id="h1", source_text="Keep human edit.", bucket="DIALOGUE")
     _, clock, sleep_fn = _instant_clock_and_sleep()
 
@@ -1342,7 +1356,7 @@ def test_postedit_replaces_forbidden_tech_words_decades_and_busts_cache(
     )
     cleaned = editor.postedit(raw, bucket="DIALOGUE")
     assert cleaned == (
-        "Cek HP dan HP untuk email online atau offline lewat link, "
+        "Cek HP dan HP untuk email daring atau offline lewat link, "
         "pakai mouse, keyboard, lalu selfie lagu tahun 90an dan film tahun 90an, ya Tuhan!"
     )
 
@@ -1451,6 +1465,7 @@ def test_postedit_deep_indonesian_naturalization_from_rulebooks() -> None:
         "Aku nggak bakal sudi menunggu lama sekali di ruangan kecil sekali ini, cepat sekali! "
         "Mereka bilang itu bodoh sekali.",
         bucket="DIALOGUE",
+        speaker="Hero",
     ) == (
         "Aku ogah banget menunggu lama banget di ruangan kecil banget ini, cepat banget! "
         "Mereka bilang itu bodoh banget."
@@ -1460,7 +1475,7 @@ def test_postedit_deep_indonesian_naturalization_from_rulebooks() -> None:
         "pakai make-up, nanti di-ban loh!",
         bucket="DIALOGUE",
     ) == (
-        "Jangan dighosting atau ngechat HP-mu dengan vibesnya dan outfitnya saat nonstop "
+        "Jangan dighosting atau ngechat HPmu dengan vibesnya dan outfitnya saat nonstop "
         "pakai makeup, nanti diban lho!"
     )
 
@@ -1510,10 +1525,21 @@ def test_postedit_deep_indonesian_naturalization_from_rulebooks() -> None:
         ) as tr:
             return await tr.translate_batch(
                 [
-                    TranslationItem(unit_id="sp1", source_text="Don't worry.", bucket="DIALOGUE"),
-                    TranslationItem(unit_id="sp2", source_text="Amazing!", bucket="DIALOGUE"),
-                    TranslationItem(unit_id="sp3", source_text="How awful", bucket="DIALOGUE"),
-                    TranslationItem(unit_id="sp4", source_text="I see.", bucket="DIALOGUE"),
+                    TranslationItem(
+                        unit_id="sp1",
+                        source_text="Don't worry.",
+                        bucket="DIALOGUE",
+                        speaker="Hero",
+                    ),
+                    TranslationItem(
+                        unit_id="sp2", source_text="Amazing!", bucket="DIALOGUE", speaker="Hero"
+                    ),
+                    TranslationItem(
+                        unit_id="sp3", source_text="How awful", bucket="DIALOGUE", speaker="Hero"
+                    ),
+                    TranslationItem(
+                        unit_id="sp4", source_text="I see.", bucket="DIALOGUE", speaker="Hero"
+                    ),
                 ]
             )
 
@@ -1730,6 +1756,7 @@ def test_dummy_name_survival_triggers_tier1_and_tier2_fallback_and_masks_possess
             unit_id="obj",
             source_text="Wait, you lost to Logan.",
             bucket="DIALOGUE",
+            speaker="Hero",
             protected_terms=("Logan",),
         ),
         TranslationItem(
@@ -1802,7 +1829,9 @@ def test_bucket_normalization_and_postedit_before_stutter_restoration() -> None:
         return httpx.Response(200, json=outs)
 
     items = [
-        TranslationItem(unit_id="st1", source_text="I-I am sorry.", bucket="DIALOGUE"),
+        TranslationItem(
+            unit_id="st1", source_text="I-I am sorry.", bucket="DIALOGUE", speaker="Hero"
+        ),
         TranslationItem(
             unit_id="st2",
             source_text="Aldric: I-I am sorry.",
@@ -1830,11 +1859,13 @@ def test_bucket_normalization_and_postedit_before_stutter_restoration() -> None:
             unit_id="t2_stut",
             source_text=r"I-I found \V[1] coins.",
             bucket="DIALOGUE",
+            speaker="Hero",
         ),
         TranslationItem(
             unit_id="t3_stut",
             source_text=r"I-I took \V[2] gems.",
             bucket="DIALOGUE",
+            speaker="Hero",
         ),
     ]
 
@@ -3121,3 +3152,309 @@ def test_expressive_vocalizations_avoid_empty_quarantine_and_ornament_doubling(
     cached_res = asyncio.run(run_cached())
     assert all(r.from_cache is True and not r.quarantined for r in cached_res.results)
     assert cached_res.results[0].translated_text == "Haah, haah, haah, haah... Huft......"
+
+
+def test_hotfix_d2_free_google_glossary_keep_terms_and_glossary_hash() -> None:
+    """FreeGoogleTranslator shields mode='keep' glossary terms (excluding common EN) & hashes."""
+    from urllib.parse import parse_qsl
+
+    seen_q: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        q_vals = [v for k, v in parse_qsl(request.content.decode("utf-8")) if k == "q"]
+        seen_q.extend(q_vals)
+        return httpx.Response(200, json=q_vals)
+
+    item = TranslationItem(
+        unit_id="fg_gloss_1",
+        source_text="Visit Zephyria and buy a star.",
+        bucket="DIALOGUE",
+        speaker="Hero",
+    )
+
+    async def run_free(
+        keep_terms: tuple[str, ...], g_hash: str
+    ) -> tuple[str, BatchTranslationResult]:
+        _, clock, sleep_fn = _instant_clock_and_sleep()
+        async with FreeGoogleTranslator(
+            transport=httpx.MockTransport(handler),
+            sleep_fn=sleep_fn,
+            clock=clock,
+            glossary_keep_terms=keep_terms,
+            glossary_hash=g_hash,
+        ) as tr:
+            key = tr._build_key(item, "free_html")
+            res = await tr.translate_batch([item])
+            return key, res
+
+    key_a, res_a = asyncio.run(run_free(("Zephyria", "star"), "hash_v1"))
+    key_b, _ = asyncio.run(run_free(("Zephyria", "star"), "hash_v2"))
+    assert key_a != key_b
+    # "Zephyria" must be masked before hitting Google; common word "star" must NOT be masked.
+    assert seen_q
+    assert "Zephyria" not in seen_q[0]
+    assert "star" in seen_q[0]
+    assert "Zephyria" in res_a.results[0].translated_text
+
+
+def test_hotfix_d3_short_phrase_casual_skip_for_narrator_and_neutral_buckets(
+    tmp_path: Path,
+) -> None:
+    """Hotfix D3: ShortPhraseDict skips casual slang hits for NARRATOR and neutral buckets."""
+    from urllib.parse import parse_qsl
+
+    sp_file = tmp_path / "short_phrases_d3.json"
+    sp_file.write_text(
+        json.dumps(
+            {
+                "by_bucket": {
+                    "DIALOGUE": {"That is great!": "Keren banget!"},
+                    "SCROLL": {"That is great!": "Keren banget!"},
+                    "UI_MENU": {"Not ready": "Nggak siap"},
+                },
+                "shared": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    mt_calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        q_vals = [v for k, v in parse_qsl(request.content.decode("utf-8")) if k == "q"]
+        mt_calls.extend(q_vals)
+        return httpx.Response(
+            200, json=["Sangat hebat!" if "great" in q else "Belum siap" for q in q_vals]
+        )
+
+    items = [
+        TranslationItem(
+            unit_id="sp_hero",
+            source_text="That is great!",
+            bucket="DIALOGUE",
+            speaker="Hero",
+        ),
+        TranslationItem(
+            unit_id="sp_narr",
+            source_text="That is great!",
+            bucket="DIALOGUE",
+            speaker="NARRATOR",
+        ),
+        TranslationItem(
+            unit_id="sp_scroll",
+            source_text="That is great!",
+            bucket="SCROLL",
+            speaker="Hero",
+        ),
+        TranslationItem(
+            unit_id="sp_ui",
+            source_text="Not ready",
+            bucket="UI_MENU",
+            speaker="Hero",
+        ),
+    ]
+
+    async def run() -> BatchTranslationResult:
+        _, clock, sleep_fn = _instant_clock_and_sleep()
+        async with FreeGoogleTranslator(
+            transport=httpx.MockTransport(handler),
+            sleep_fn=sleep_fn,
+            clock=clock,
+            short_phrases_path=sp_file,
+        ) as tr:
+            return await tr.translate_batch(items)
+
+    res = asyncio.run(run())
+    by_id = {r.unit_id: r for r in res.results}
+    assert by_id["sp_hero"].translated_text == "Keren banget!"
+    assert "short_phrase_dict" in by_id["sp_hero"].qa_flags
+    assert by_id["sp_narr"].translated_text == "Sangat hebat!"
+    assert "short_phrase_dict" not in by_id["sp_narr"].qa_flags
+    assert by_id["sp_scroll"].translated_text == "Sangat hebat!"
+    assert by_id["sp_ui"].translated_text == "Belum siap"
+    assert len(mt_calls) == 3
+
+
+def test_hotfix_d3_free_mt_terminal_punctuation_recovery() -> None:
+    """Hotfix D3: deterministic terminal punctuation strip/restore without overwriting mismatch."""
+    from urllib.parse import parse_qsl
+
+    mt_map = {
+        "Start Game": "Mulai Permainan.",
+        "Lv. 5": "Lv.",
+        "Watch out!": "Awas",
+        '"Watch out!"': '"Awas"',
+        "Wait...": "Tunggu",
+        "Hold the gate!": "Tahan gerbangnya.",
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        q_vals = [v for k, v in parse_qsl(request.content.decode("utf-8")) if k == "q"]
+        return httpx.Response(200, json=[mt_map.get(q, q) for q in q_vals])
+
+    items = [
+        TranslationItem(
+            unit_id="p_strip_ui",
+            source_text="Start Game",
+            bucket="UI_MENU",
+            speaker="NARRATOR",
+        ),
+        TranslationItem(
+            unit_id="p_keep_abbr",
+            source_text="Lv. 5",
+            bucket="UI_MENU",
+            speaker="NARRATOR",
+        ),
+        TranslationItem(
+            unit_id="p_restore_excl",
+            source_text="Watch out!",
+            bucket="DIALOGUE",
+            speaker="Hero",
+        ),
+        TranslationItem(
+            unit_id="p_restore_wrap",
+            source_text=r'"Watch out!"\^',
+            bucket="DIALOGUE",
+            speaker="Hero",
+        ),
+        TranslationItem(
+            unit_id="p_restore_dots",
+            source_text="Wait...",
+            bucket="DIALOGUE",
+            speaker="Hero",
+        ),
+        TranslationItem(
+            unit_id="p_keep_mismatch",
+            source_text="Hold the gate!",
+            bucket="DIALOGUE",
+            speaker="Hero",
+        ),
+    ]
+
+    async def run() -> BatchTranslationResult:
+        _, clock, sleep_fn = _instant_clock_and_sleep()
+        async with FreeGoogleTranslator(
+            transport=httpx.MockTransport(handler),
+            sleep_fn=sleep_fn,
+            clock=clock,
+        ) as tr:
+            return await tr.translate_batch(items)
+
+    res = asyncio.run(run())
+    by_id = {r.unit_id: r.translated_text for r in res.results}
+    assert by_id["p_strip_ui"] == "Mulai Permainan"
+    assert by_id["p_keep_abbr"] == "Lv."
+    assert by_id["p_restore_excl"] == "Awas!"
+    assert by_id["p_restore_wrap"] == r'"Awas!"\^'
+    assert by_id["p_restore_dots"] == "Tunggu..."
+    # Cross-mismatch (! vs .) must NOT be overwritten.
+    assert by_id["p_keep_mismatch"] == "Tahan gerbangnya."
+
+
+def test_hotfix_d3_glossary_keep_terms_parity_in_finalize_and_tier3() -> None:
+    """Hotfix D3: _finalize_candidate and _try_tier3_per_segment respect glossary_keep_terms."""
+    from urllib.parse import parse_qsl
+
+    from lokarpg.core.models import TranslatedItemResult
+    from lokarpg.core.shield import normalize_for_translation
+
+    seen_tier3_q: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        q_vals = [v for k, v in parse_qsl(request.content.decode("utf-8")) if k == "q"]
+        seen_tier3_q.extend(q_vals)
+        return httpx.Response(
+            200, json=["Kunjungi" if "Visit" in q else "hari ini." for q in q_vals]
+        )
+
+    item_fin = TranslationItem(
+        unit_id="d3_fin_keep",
+        source_text="Check the Gawai now.",
+        bucket="DIALOGUE",
+        speaker="Hero",
+    )
+    item_t3 = TranslationItem(
+        unit_id="d3_t3_keep",
+        source_text=r"Visit Zephyria \N[1] today.",
+        bucket="DIALOGUE",
+        speaker="Hero",
+    )
+
+    async def run() -> tuple[str, TranslatedItemResult | None]:
+        _, clock, sleep_fn = _instant_clock_and_sleep()
+        async with FreeGoogleTranslator(
+            transport=httpx.MockTransport(handler),
+            sleep_fn=sleep_fn,
+            clock=clock,
+            glossary_keep_terms=("Gawai", "Zephyria"),
+            glossary_hash="d3_keep_hash",
+        ) as tr:
+            finalized = tr._finalize_candidate(item_fin, "Periksa Gawai sekarang.")
+            state = normalize_for_translation(item_t3.source_text, bucket=item_t3.bucket)
+            t3_res, _issues = await tr._try_tier3_per_segment(item_t3, state, {})
+            return finalized, t3_res
+
+    finalized, t3_res = asyncio.run(run())
+    # Without glossary_keep_terms parity, forbidden_words_id.yaml replaces "Gawai" -> "HP".
+    assert finalized == "Periksa Gawai sekarang."
+    assert t3_res is not None
+    assert "Zephyria" in t3_res.translated_text
+    assert all("Zephyria" not in q for q in seen_tier3_q)
+
+
+def test_free_google_prevents_double_ellipsis_quote_space_and_contracted_stutter() -> None:
+    """FreeGoogleTranslator avoids double ellipsis, quote/color space leaks, and stutter bugs."""
+    from urllib.parse import parse_qsl
+
+    seen_queries: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        q_vals = [v for k, v in parse_qsl(request.content.decode("utf-8")) if k == "q"]
+        seen_queries.extend(q_vals)
+        outs: list[str] = []
+        for q in q_vals:
+            if q in ('"Dad"', '"Dad..."'):
+                outs.append('"ayah"')
+            elif q == '<b id="0">Milky Way</b>':
+                outs.append('<b id="0">Bima Sakti</b>')
+            elif q == '"<b id="0">Milky Way</b>"?':
+                outs.append('" <b id="0">Bima Sakti</b> "?')
+            elif q == "I'm glad":
+                outs.append("Aku senang")
+            else:
+                outs.append(q)
+        return httpx.Response(200, json=outs)
+
+    items = [
+        TranslationItem(unit_id="ce1_cmd21", source_text='"Dad"...', bucket="DIALOGUE"),
+        TranslationItem(unit_id="ce1_inner", source_text='"Dad..."', bucket="DIALOGUE"),
+        TranslationItem(
+            unit_id="map6_cmd82",
+            source_text=r"\C[17]Milky Way\C...",
+            bucket="DIALOGUE",
+        ),
+        TranslationItem(
+            unit_id="map6_cmd85",
+            source_text=r'"\C[17]Milky Way\C"?',
+            bucket="DIALOGUE",
+        ),
+        TranslationItem(unit_id="stutter_1", source_text="I-I'm glad...", bucket="DIALOGUE"),
+    ]
+
+    async def run() -> BatchTranslationResult:
+        _, clock, sleep_fn = _instant_clock_and_sleep()
+        async with FreeGoogleTranslator(
+            transport=httpx.MockTransport(handler),
+            sleep_fn=sleep_fn,
+            clock=clock,
+        ) as tr:
+            return await tr.translate_batch(items)
+
+    res = asyncio.run(run())
+    by_id = {r.unit_id: r.translated_text for r in res.results}
+    assert by_id["ce1_cmd21"] == '"Ayah"...'
+    assert by_id["ce1_inner"] == '"Ayah..."'
+    assert by_id["map6_cmd82"] == r"\C[17]Bima Sakti\C..."
+    assert by_id["map6_cmd85"] == r'"\C[17]Bima Sakti\C"?'
+    assert by_id["stutter_1"] == "A-aku senang..."
+    assert "I'm glad" in seen_queries

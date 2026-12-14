@@ -429,12 +429,143 @@ COMMON_ENGLISH_TERMS: frozenset[str] = frozenset(
 )
 
 
-def is_common_english_term(term: str) -> bool:
-    """Return True for single everyday English nouns/adjectives that shouldn't auto-lock."""
-    cleaned = term.strip()
-    if not cleaned or any(ch.isspace() for ch in cleaned):
-        return False
-    lower = cleaned.lower()
+_DESCRIPTIVE_PHRASE_MODIFIERS: frozenset[str] = frozenset(
+    {
+        "a",
+        "an",
+        "ancient",
+        "art",
+        "back",
+        "bath",
+        "bed",
+        "big",
+        "blank",
+        "bonus",
+        "boss",
+        "broken",
+        "bronze",
+        "clean",
+        "closed",
+        "cold",
+        "common",
+        "copper",
+        "corridor",
+        "cute",
+        "dining",
+        "dirty",
+        "doctor",
+        "dry",
+        "dusty",
+        "east",
+        "elder",
+        "empty",
+        "extra",
+        "fancy",
+        "final",
+        "first",
+        "found",
+        "free",
+        "fresh",
+        "friend",
+        "front",
+        "full",
+        "game",
+        "golden",
+        "grand",
+        "great",
+        "guest",
+        "half",
+        "hall",
+        "her",
+        "hidden",
+        "his",
+        "hot",
+        "huge",
+        "iron",
+        "its",
+        "king",
+        "kitchen",
+        "large",
+        "last",
+        "left",
+        "little",
+        "living",
+        "locked",
+        "long",
+        "lost",
+        "lower",
+        "lucky",
+        "magical",
+        "main",
+        "master",
+        "mentor",
+        "mini",
+        "mom",
+        "mother",
+        "music",
+        "my",
+        "mysterious",
+        "new",
+        "next",
+        "nice",
+        "north",
+        "old",
+        "open",
+        "our",
+        "plain",
+        "plastic",
+        "practice",
+        "pretty",
+        "prince",
+        "princess",
+        "private",
+        "puzzle",
+        "queen",
+        "quiet",
+        "rare",
+        "rest",
+        "right",
+        "royal",
+        "rusty",
+        "safe",
+        "second",
+        "shiny",
+        "short",
+        "side",
+        "simple",
+        "small",
+        "soft",
+        "south",
+        "spare",
+        "special",
+        "steel",
+        "storage",
+        "strange",
+        "study",
+        "sweet",
+        "teacher",
+        "the",
+        "their",
+        "third",
+        "tiny",
+        "training",
+        "treasure",
+        "trophy",
+        "upper",
+        "used",
+        "waiting",
+        "warm",
+        "west",
+        "wet",
+        "wooden",
+        "worn",
+        "your",
+    }
+)
+
+
+def _is_common_single_word(word: str) -> bool:
+    lower = word.lower()
     if lower in COMMON_ENGLISH_TERMS:
         return True
     if len(lower) >= 4 and lower.endswith("s") and not lower.endswith("ss"):
@@ -445,6 +576,54 @@ def is_common_english_term(term: str) -> bool:
         if len(lower) > 5 and lower.endswith("ies"):
             return f"{lower[:-3]}y" in COMMON_ENGLISH_TERMS
     return False
+
+
+def _strip_possessive(word: str) -> str:
+    lower = word.lower()
+    if lower.endswith(("'s", "’s")) and len(lower) > 2:
+        return lower[:-2]
+    return lower
+
+
+_RPG_PROPER_HEAD_NOUNS: frozenset[str] = frozenset(
+    {
+        "crown",
+        "crystal",
+        "fire",
+        "gem",
+        "heart",
+        "magic",
+        "potion",
+        "ring",
+        "shield",
+        "soul",
+        "spirit",
+        "star",
+        "stone",
+        "sword",
+        "world",
+    }
+)
+
+
+def is_common_english_term(term: str) -> bool:
+    """Return True for common English words or descriptive non-RPG phrases."""
+    cleaned = term.strip()
+    if not cleaned:
+        return False
+    if not any(ch.isspace() for ch in cleaned):
+        return _is_common_single_word(cleaned)
+
+    tokens = cleaned.split()
+    if len(tokens) > 5:
+        return False
+    bases = [_strip_possessive(tok) for tok in tokens]
+    if any(not b or not b.isalpha() for b in bases):
+        return False
+    # Exclude multi-word RPG gear/fantasy titles (e.g. "Iron Sword", "Fire Sword").
+    if bases[-1] in _RPG_PROPER_HEAD_NOUNS or not _is_common_single_word(bases[-1]):
+        return False
+    return all(_is_common_single_word(b) or b in _DESCRIPTIVE_PHRASE_MODIFIERS for b in bases[:-1])
 
 
 _DUMMY_NAMES: tuple[str, ...] = (
@@ -537,11 +716,26 @@ _INLINE_SPEAKER_BLOCKLIST: frozenset[str] = frozenset(
         "episode",
         "area",
         "sector",
+        "control",
+        "controls",
+        "caution",
+        "alert",
+        "important",
+        "reminder",
+        "tutorial",
+        "instruction",
+        "instructions",
+        "requirement",
+        "requirements",
+        "tips",
+        "notes",
+        "hints",
+        "warnings",
     }
 )
 
 _COLOR_OR_STYLE_ESC_PAT = (
-    r"(?:\\(?:c|C)\[(?:\d+|#[0-9A-Fa-f]{3}(?:[0-9A-Fa-f]{3})?)\]|\\(?:fb|fi|fr))"
+    r"(?:\\(?:c|C)(?:\[(?:\d+|#[0-9A-Fa-f]{3}(?:[0-9A-Fa-f]{3})?)\]|(?!\[|\w))|\\(?:fb|fi|fr))"
 )
 _TITLE_WORD_PAT = r"[A-Z][a-z]+(?:[-'][A-Za-z][a-z]*)*\.?"
 _INLINE_SPEAKER_LABEL_PAT = (
@@ -906,6 +1100,7 @@ _BRACKET_NUM_ARG_RE = re.compile(r"[-+]?\d+\]")
 _BRACKET_HEX_ARG_RE = re.compile(r"#[0-9A-Fa-f]{3}(?:[0-9A-Fa-f]{3})?\]")
 _YANFLY_ANGLE_RE = re.compile(r"\\(?:nd[cr]?|nt[cr]?|n[cr]?|fn)<[^>]+>", re.IGNORECASE)
 _YANFLY_FLAG_RE = re.compile(r"\\(?:fi|fb|fr)", re.IGNORECASE)
+_BARE_COLOR_RESET_RE = re.compile(r"\\[cC](?!\[|\w)")
 _HTML_LAYOUT_RE = re.compile(r"</?WordWrap>|<br>", re.IGNORECASE)
 _VISUMZ_ANGLE_RE = re.compile(
     r"\\(?:FontChange|HexColor|CenterPicture|ChangeFace|picture)<[^>\r\n]+>",
@@ -984,7 +1179,90 @@ _HONORIFIC_PROSE_STOPWORDS: frozenset[str] = frozenset(
     }
 )
 _ALPHA_APOS_WORD_RE = re.compile(r"[A-Za-z]+(?:['’][A-Za-z]+)*")
-_ASTERISK_SFX_RE = re.compile(r"\*[A-Za-z]+(?:[-'][A-Za-z]+)*(?:\s+[A-Za-z]+)?\*")
+_ASTERISK_SFX_CANDIDATE_RE = re.compile(r"\*([^*\r\n]{1,120})\*")
+_ASTERISK_SFX_WORD_RE = re.compile(r"[A-Za-z]+")
+_ASTERISK_SFX_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "i",
+        "you",
+        "he",
+        "she",
+        "we",
+        "they",
+        "is",
+        "are",
+        "was",
+        "were",
+        "the",
+        "that",
+        "this",
+        "have",
+        "has",
+        "not",
+        "to",
+        "of",
+        "in",
+        "for",
+        "with",
+        "and",
+        "but",
+    }
+)
+_ASTERISK_SFX_STEMS: frozenset[str] = frozenset(
+    {
+        "squish",
+        "splurt",
+        "splish",
+        "tap",
+        "thud",
+        "thump",
+        "clang",
+        "creak",
+        "sigh",
+        "gasp",
+        "gulp",
+        "sniff",
+        "sob",
+        "cough",
+        "pant",
+        "groan",
+        "moan",
+        "growl",
+        "hiss",
+        "click",
+        "boom",
+        "bang",
+        "splash",
+        "drip",
+        "rustle",
+        "swoosh",
+        "slash",
+        "huff",
+        "puff",
+        "wheeze",
+        "giggle",
+        "chuckle",
+        "snicker",
+        "snort",
+        "yawn",
+        "hic",
+        "hiccup",
+        "slurp",
+        "smack",
+        "clap",
+        "knock",
+        "ding",
+        "buzz",
+        "beep",
+        "ring",
+        "crack",
+        "snap",
+        "pop",
+        "crunch",
+        "squelch",
+        "plop",
+    }
+)
 _EXPRESSIVE_STUTTER_STRIP_RE = re.compile(r"\b([A-Za-z])-(?:\1-)*(?=\1[A-Za-z]*)", re.IGNORECASE)
 _EXPRESSIVE_VOCALIZATION_RE = re.compile(
     r"^(?:"
@@ -1983,7 +2261,10 @@ _COMMON_NON_NAME_WORDS: frozenset[str] = frozenset(
         "watchwoman",
     }
 )
-_STUTTER_RE = re.compile(r"\b([A-Za-z])(?:-\1)+([A-Za-z]*)\b", re.IGNORECASE)
+_STUTTER_RE = re.compile(
+    r"\b([A-Za-z])(?:-\1)+([A-Za-z]*(?:['’][A-Za-z]+)?)\b",
+    re.IGNORECASE,
+)
 _ACRONYM_SPLIT_RE = re.compile(
     r"(\b(?:" + "|".join(sorted(STAT_ACRONYMS, key=len, reverse=True)) + r")\b)"
 )
@@ -2089,6 +2370,11 @@ def _match_escape_at(text: str, pos: int) -> EscapeToken | None:
         if flag_match is not None:
             raw = flag_match.group(0)
             return EscapeToken(kind="ESCAPE_YANFLY", raw=raw, code_key=raw.lower())
+
+        bare_color_match = _BARE_COLOR_RESET_RE.match(text, pos)
+        if bare_color_match is not None:
+            raw = bare_color_match.group(0)
+            return EscapeToken(kind="ESCAPE_COLOR", raw=raw, code_key="\\c")
 
         if pos + 1 < len(text):
             nxt = text[pos + 1]
@@ -2399,10 +2685,17 @@ def extract_inline_speaker_prefix(text: str) -> tuple[str, str]:
         return "", ""
 
     label = match.group("label").strip()
+    if "/" in label:
+        return "", ""
     if not label.startswith("?") and not label.startswith("\\"):
         norm_label = label.lower().replace(".", "")
         raw_words = [w.rstrip(".") for w in label.split()]
         words = [w.lower() for w in raw_words]
+        if len(words) > 4 and any(
+            phrase in norm_label
+            for phrase in ("needed to", "required to", "used to", "press ", "hold ", "click ")
+        ):
+            return "", ""
         has_single_suffix = len(raw_words) >= 2 and (
             raw_words[-1].isdigit() or (len(raw_words[-1]) == 1 and raw_words[-1].isupper())
         )
@@ -2520,6 +2813,37 @@ def normalize_for_translation(
     )
 
 
+_CLOSING_ORNAMENT_ESCAPES: frozenset[str] = frozenset(
+    {"\\c", "\\c[0]", "\\fi", "\\fb", "\\fr", "\\resetcolor", "\\resetfont", "\\}"}
+)
+
+
+def _split_trailing_closers_for_ornament(text: str) -> tuple[str, str]:
+    """Peel outer closing quotes, brackets, and closing MV escapes before dot deduplication."""
+    tokens = list(tokenize_mv_escapes(text))
+    closers: list[str] = []
+    while tokens:
+        last = tokens[-1]
+        if last.kind != "TEXT":
+            if last.code_key in _CLOSING_ORNAMENT_ESCAPES:
+                closers.append(last.raw)
+                tokens.pop()
+                continue
+            break
+        raw = last.raw
+        idx = len(raw)
+        while idx > 0 and raw[idx - 1] in " \t\"'”’»)]":
+            idx -= 1
+        if idx < len(raw):
+            closers.append(raw[idx:])
+            if idx == 0:
+                tokens.pop()
+                continue
+            tokens[-1] = EscapeToken(kind="TEXT", raw=raw[:idx])
+        break
+    return "".join(t.raw for t in tokens), "".join(reversed(closers))
+
+
 def restore_normalization(
     translated_body: str,
     state: NormalizationState,
@@ -2540,11 +2864,15 @@ def restore_normalization(
     if state.leading_ornaments and state.leading_ornaments.rstrip().endswith(("...", "…")):
         body = _LEADING_DOT_ORNAMENT_RE.sub("", body)
     if state.trailing_ornaments and state.trailing_ornaments.lstrip().startswith(("..", "…")):
-        norm_tail = state.normalized_body.rstrip()
-        if not norm_tail.endswith(("..", "…")):
-            body = _TRAILING_DOT_ORNAMENT_RE.sub("", body)
-        if state.trailing_ornaments.startswith((".", "…")) and not norm_tail.endswith("."):
-            body = _TRAILING_SINGLE_DOT_RE.sub("", body)
+        norm_core, _ = _split_trailing_closers_for_ornament(state.normalized_body)
+        body_core, body_closers = _split_trailing_closers_for_ornament(body)
+        if not norm_core.endswith(("..", "…")) or (
+            bool(body_closers) and body_core.rstrip().endswith(("..", "…"))
+        ):
+            body_core = _TRAILING_DOT_ORNAMENT_RE.sub("", body_core)
+        if state.trailing_ornaments.startswith((".", "…")) and not norm_core.endswith("."):
+            body_core = _TRAILING_SINGLE_DOT_RE.sub("", body_core)
+        body = f"{body_core}{body_closers}"
 
     return (
         f"{state.leading_spaces}"
@@ -2589,6 +2917,40 @@ def _is_expressive_vocalization_token(tok: str) -> bool:
     return _EXPRESSIVE_VOCALIZATION_RE.fullmatch(tok) is not None
 
 
+def _is_asterisk_sfx_block(inner: str) -> bool:
+    if not inner or inner[0].isspace() or inner[-1].isspace():
+        return False
+    if any(ch.isdigit() or (ch.isalpha() and not ch.isascii()) for ch in inner):
+        return False
+    words = _ASTERISK_SFX_WORD_RE.findall(inner)
+    if not words:
+        return False
+    stems = {w.lower() for w in words}
+    if len(stems) > 2 or (stems & _ASTERISK_SFX_STOPWORDS):
+        return False
+    if all(_is_expressive_vocalization_token(w) for w in words):
+        return True
+    if stems.issubset(_ASTERISK_SFX_STEMS):
+        return True
+    return len(words) >= 2 and len(stems) == 1
+
+
+def strip_asterisk_sfx(text: str) -> tuple[str, bool]:
+    """Strip valid `*...*` SFX blocks and return `(cleaned_text, had_sfx)`."""
+    if "*" not in text:
+        return text, False
+    had_sfx = False
+
+    def _repl(match: re.Match[str]) -> str:
+        nonlocal had_sfx
+        if _is_asterisk_sfx_block(match.group(1)):
+            had_sfx = True
+            return " "
+        return match.group(0)
+
+    return _ASTERISK_SFX_CANDIDATE_RE.sub(_repl, text), had_sfx
+
+
 def is_expressive_vocalization(text: str) -> bool:
     """Return True when prose (after speaker/stutter/escape strip) is solely vocalizations."""
     work = text.lstrip()
@@ -2602,11 +2964,9 @@ def is_expressive_vocalization(text: str) -> bool:
     if any(ch.isdigit() or (ch.isalpha() and not ch.isascii()) for ch in plain):
         return False
     plain = _EXPRESSIVE_STUTTER_STRIP_RE.sub("", plain)
-    has_sfx = _ASTERISK_SFX_RE.search(plain) is not None
-    if has_sfx:
-        plain = _ASTERISK_SFX_RE.sub(" ", plain)
-        if "*" in plain:
-            return False
+    plain, has_sfx = strip_asterisk_sfx(plain)
+    if has_sfx and "*" in plain:
+        return False
     words = _ALPHA_APOS_WORD_RE.findall(plain)
     if not words:
         return has_sfx
@@ -2874,7 +3234,7 @@ def _find_matching_color_reset(
             continue
         assert isinstance(payload, EscapeToken)
         if payload.kind == "ESCAPE_COLOR":
-            if payload.code_key == "\\c[0]":
+            if payload.code_key in ("\\c[0]", "\\c"):
                 return j
             return None
     return None
@@ -2885,7 +3245,10 @@ def _find_matching_style_reset(
     open_idx: int,
     close_indices: Mapping[int, tuple[str, str]],
 ) -> int | None:
-    r"""Find matching `\fr` for `\fi`/`\fb` without intervening styles or crossing tags."""
+    r"""Find matching `\fr` or same-tag toggle for `\fi`/`\fb` without crossing styles."""
+    _, open_payload = items[open_idx]
+    assert isinstance(open_payload, EscapeToken)
+    open_code_key = open_payload.code_key
     for j in range(open_idx + 1, len(items)):
         if j in close_indices:
             return None
@@ -2894,7 +3257,7 @@ def _find_matching_style_reset(
             continue
         assert isinstance(payload, EscapeToken)
         if payload.kind == "ESCAPE_YANFLY":
-            if payload.code_key == "\\fr":
+            if payload.code_key in (open_code_key, "\\fr"):
                 return j
             if payload.code_key in ("\\fi", "\\fb"):
                 return None
@@ -3004,7 +3367,9 @@ def _mask_free_html(
     void_spacing: dict[str, tuple[bool, bool]] = {}
     pair_outer_spacing: dict[str, tuple[bool, bool]] = {}
     close_indices: dict[int, tuple[str, str]] = {}
-    open_stack: list[tuple[str, str]] = []
+    outer_trail_close_indices: set[int] = set()
+    strip_leading_space_indices: set[int] = set()
+    strip_trailing_space_indices: set[int] = set()
     allocator = _DummyNameAllocator(source_text)
     possessive_targets = _collect_trailing_possessive_targets(items)
     out: list[str] = []
@@ -3022,8 +3387,10 @@ def _mask_free_html(
 
     for idx, (is_term, payload) in enumerate(items):
         if idx in close_indices:
-            _, html_tag = open_stack.pop()
+            _, html_tag = close_indices[idx]
             out.append(f"</{html_tag}>")
+            if idx in outer_trail_close_indices:
+                out.append(" ")
             continue
 
         if is_term:
@@ -3037,7 +3404,12 @@ def _mask_free_html(
 
         assert isinstance(payload, EscapeToken)
         if payload.kind == "TEXT":
-            out.append(payload.raw)
+            text_val = payload.raw
+            if idx in strip_leading_space_indices and text_val.startswith(" "):
+                text_val = text_val[1:]
+            if idx in strip_trailing_space_indices and text_val.endswith(" "):
+                text_val = text_val[:-1]
+            out.append(text_val)
             continue
 
         if payload.code_key.startswith(("\\n[", "\\p[")):
@@ -3053,7 +3425,7 @@ def _mask_free_html(
 
         close_idx: int | None = None
         html_tag: str | None = None
-        if payload.kind == "ESCAPE_COLOR" and payload.code_key != "\\c[0]":
+        if payload.kind == "ESCAPE_COLOR" and payload.code_key not in ("\\c[0]", "\\c"):
             close_idx = _find_matching_color_reset(items, idx, close_indices)
             html_tag = "b"
         elif payload.kind == "ESCAPE_YANFLY" and payload.code_key in ("\\fi", "\\fb"):
@@ -3072,15 +3444,46 @@ def _mask_free_html(
             inner_joined = "".join(inner_parts)
             had_lead = inner_joined.startswith(" ")
             had_trail = inner_joined.endswith(" ")
-            pair_map[tag_id] = (payload.raw, close_tok.raw, had_lead, had_trail)
-            pair_outer_spacing[tag_id] = (
-                _item_ends_with_space(items[idx - 1]) if idx > 0 else False,
+            had_before = _item_ends_with_space(items[idx - 1]) if idx > 0 else False
+            had_after = (
                 _item_starts_with_space(items[close_idx + 1])
                 if close_idx + 1 < len(items)
-                else False,
+                else False
             )
+            pair_map[tag_id] = (payload.raw, close_tok.raw, had_lead, had_trail)
+            pair_outer_spacing[tag_id] = (had_before, had_after)
+            # Move boundary spaces inside style tags (\fi/\fb) outside HTML before MT so
+            # Google Translate doesn't swallow leading/trailing spaces inside <i>...</i>.
+            emit_outer_lead = False
+            emit_outer_trail = False
+            if html_tag in ("i", "strong") and idx + 1 < close_idx:
+                first_is_term, first_tok = items[idx + 1]
+                if (
+                    had_lead
+                    and not first_is_term
+                    and isinstance(first_tok, EscapeToken)
+                    and first_tok.kind == "TEXT"
+                    and first_tok.raw.startswith(" ")
+                ):
+                    strip_leading_space_indices.add(idx + 1)
+                    if not had_before:
+                        emit_outer_lead = True
+                last_is_term, last_tok = items[close_idx - 1]
+                if (
+                    had_trail
+                    and not last_is_term
+                    and isinstance(last_tok, EscapeToken)
+                    and last_tok.kind == "TEXT"
+                    and last_tok.raw.endswith(" ")
+                ):
+                    strip_trailing_space_indices.add(close_idx - 1)
+                    if not had_after:
+                        emit_outer_trail = True
             close_indices[close_idx] = (tag_id, html_tag)
-            open_stack.append((tag_id, html_tag))
+            if emit_outer_trail:
+                outer_trail_close_indices.add(close_idx)
+            if emit_outer_lead:
+                out.append(" ")
             out.append(f'<{html_tag} id="{tag_id}">')
             continue
 
@@ -3214,9 +3617,15 @@ def _ai_tag_prefix(tok: EscapeToken) -> str:
     return "Y"
 
 
+_AI_SPACE_RESTORE_KEYS: frozenset[str] = frozenset({"\\fi", "\\fb"})
+_AI_MIDWORD_CLITIC_RE = re.compile(r"^(?:ku|mu|nya|lah|kah|pun)(?![A-Za-z])", re.IGNORECASE)
+
+
 def _mask_ai(
     items: Sequence[tuple[bool, EscapeToken | str]],
     source_text: str,
+    *,
+    void_spacing: dict[str, tuple[bool, bool]] | None = None,
 ) -> tuple[str, dict[str, str]]:
     inline_map: dict[str, str] = {}
     counters: dict[str, int] = {}
@@ -3232,7 +3641,7 @@ def _mask_ai(
                 counters[prefix] = idx
                 return tag
 
-    for is_term, payload in items:
+    for idx, (is_term, payload) in enumerate(items):
         if is_term:
             assert isinstance(payload, str)
             tag = alloc_tag("T", term_idx)
@@ -3248,6 +3657,11 @@ def _mask_ai(
 
         tag = alloc_tag(_ai_tag_prefix(payload), 1)
         inline_map[tag] = payload.raw
+        if void_spacing is not None and payload.raw.lower() in _AI_SPACE_RESTORE_KEYS:
+            had_before = idx > 0 and _item_ends_with_space(items[idx - 1])
+            had_after = idx + 1 < len(items) and _item_starts_with_space(items[idx + 1])
+            if had_before or had_after:
+                void_spacing[tag] = (had_before, had_after)
         out.append(tag)
 
     return "".join(out), inline_map
@@ -3305,7 +3719,11 @@ def shield_text(
             state.normalized_body,
         )
     elif mode == "ai":
-        masked, inline_map = _mask_ai(items, state.normalized_body)
+        masked, inline_map = _mask_ai(
+            items,
+            state.normalized_body,
+            void_spacing=void_spacing,
+        )
     else:
         raise ValueError(f"Unsupported shield mode: {mode}")
 
@@ -3320,6 +3738,56 @@ def shield_text(
         void_spacing=void_spacing,
         pair_outer_spacing=pair_outer_spacing,
     )
+
+
+def _restore_ai_tags_with_spacing(
+    body: str,
+    lookup: dict[str, str],
+    spacing_lookup: dict[str, tuple[bool, bool]],
+) -> str:
+    """Restore <X#> AI placeholders while recovering lost boundary spaces around \\fi/\\fb."""
+    matches = list(_AI_TAG_RE.finditer(body))
+    if not matches:
+        return body
+
+    rebuilt: list[str] = []
+    pos = 0
+    for m_idx, match in enumerate(matches):
+        if match.start() > pos:
+            rebuilt.append(body[pos : match.start()])
+        pos = match.end()
+        tag_id = f"<{match.group(1).upper()}>"
+        orig = lookup.get(tag_id)
+        if orig is None:
+            rebuilt.append(match.group(0))
+            continue
+
+        had_before, had_after = spacing_lookup.get(tag_id, (False, False))
+        prev_txt = "".join(rebuilt)
+        if had_before and _needs_leading_space(prev_txt, had_before):
+            rebuilt.append(" ")
+        rebuilt.append(orig)
+
+        next_end = matches[m_idx + 1].start() if m_idx + 1 < len(matches) else len(body)
+        next_part = body[match.end() : next_end]
+        effective_next = next_part
+        if not effective_next and m_idx + 1 < len(matches):
+            next_tag = f"<{matches[m_idx + 1].group(1).upper()}>"
+            effective_next = lookup.get(next_tag, "")
+        if (
+            had_after
+            and _needs_trailing_space(effective_next, had_after)
+            and not (
+                bool(prev_txt)
+                and prev_txt[-1].isalpha()
+                and bool(_AI_MIDWORD_CLITIC_RE.match(next_part))
+            )
+        ):
+            rebuilt.append(" ")
+
+    if pos < len(body):
+        rebuilt.append(body[pos:])
+    return "".join(rebuilt)
 
 
 def _needs_leading_space(prev_txt: str, had_before: bool) -> bool:
@@ -3344,6 +3812,31 @@ def _split_html_paired_tags(body: str) -> list[str]:
         last = match.end()
     parts.append(body[last:])
     return parts
+
+
+_SPURIOUS_TAG_LEAD_SPACE_RE = re.compile(r'(?:(?<=^)|(?<=["\'(\[{“‘«]))[ \t]+$')
+_SPURIOUS_TAG_TRAIL_SPACE_RE = re.compile(r'^[ \t]+(?=["\')\]}”’».,!?:;]|$)')
+
+
+def _trim_rebuilt_trailing_spurious_space(rebuilt: list[str]) -> None:
+    """Trim MT-inserted space right after string start or opening quote/bracket."""
+    prev_txt = "".join(rebuilt)
+    match = _SPURIOUS_TAG_LEAD_SPACE_RE.search(prev_txt)
+    if match is None:
+        return
+    remaining = len(match.group(0))
+    for r_idx in range(len(rebuilt) - 1, -1, -1):
+        if remaining <= 0:
+            break
+        chunk = rebuilt[r_idx]
+        if not chunk:
+            continue
+        if len(chunk) <= remaining:
+            remaining -= len(chunk)
+            rebuilt[r_idx] = ""
+        else:
+            rebuilt[r_idx] = chunk[:-remaining]
+            remaining = 0
 
 
 def _restore_bold_tags_with_spacing(
@@ -3372,14 +3865,29 @@ def _restore_bold_tags_with_spacing(
                 rebuilt.append(inner)
                 continue
             open_code, close_code, had_lead, had_trail = entry
+            had_before, had_after = pair_outer_spacing.get(tag_id, (False, False))
             if not had_lead:
                 inner = inner.lstrip(" ")
+            elif not inner.startswith(" "):
+                if not had_before:
+                    for r_idx in range(len(rebuilt) - 1, -1, -1):
+                        if rebuilt[r_idx]:
+                            rebuilt[r_idx] = rebuilt[r_idx].removesuffix(" ")
+                            break
+                inner = f" {inner}"
             if not had_trail:
                 inner = inner.rstrip(" ")
-            had_before, had_after = pair_outer_spacing.get(tag_id, (False, False))
+            elif not inner.endswith(" "):
+                if not had_after and idx + 1 < len(parts) and parts[idx + 1].startswith(" "):
+                    parts[idx + 1] = parts[idx + 1][1:]
+                inner = f"{inner} "
+            if not had_before:
+                _trim_rebuilt_trailing_spurious_space(rebuilt)
             if _needs_leading_space("".join(rebuilt), had_before):
                 rebuilt.append(" ")
             rebuilt.append(f"{open_code}{inner}{close_code}")
+            if not had_after and idx + 1 < len(parts):
+                parts[idx + 1] = _SPURIOUS_TAG_TRAIL_SPACE_RE.sub("", parts[idx + 1])
             next_part = parts[idx + 1] if idx + 1 < len(parts) else ""
             if _needs_trailing_space(next_part, had_after):
                 rebuilt.append(" ")
@@ -3409,7 +3917,7 @@ _TIGHT_PREFIX_CODES: tuple[str, ...] = (
 
 def _is_tight_prefix_escape(orig: str) -> bool:
     lower = orig.lower()
-    if lower == "\\c[0]":
+    if lower in ("\\c[0]", "\\c"):
         return False
     return lower.startswith(_TIGHT_PREFIX_CODES)
 
@@ -3441,7 +3949,8 @@ def _restore_void_tags_with_spacing(
 
     rebuilt: list[str] = []
     strip_next_leading_space = False
-    for idx, part in enumerate(parts):
+    for idx in range(len(parts)):
+        part = parts[idx]
         if idx % 2 == 0:
             if strip_next_leading_space:
                 strip_next_leading_space = False
@@ -3461,12 +3970,16 @@ def _restore_void_tags_with_spacing(
             rebuilt.append(part)
             continue
         had_before, had_after = void_spacing.get(tag_id, (False, False))
+        if not had_before:
+            _trim_rebuilt_trailing_spurious_space(rebuilt)
         prev_txt = "".join(rebuilt)
         if _needs_leading_space(prev_txt, had_before) or _needs_void_word_guard_before(
             prev_txt, orig
         ):
             rebuilt.append(" ")
         rebuilt.append(orig)
+        if not had_after and idx + 1 < len(parts):
+            parts[idx + 1] = _SPURIOUS_TAG_TRAIL_SPACE_RE.sub("", parts[idx + 1])
         next_part = parts[idx + 1] if idx + 1 < len(parts) else ""
         if _needs_trailing_space(next_part, had_after) or _needs_void_word_guard_after(
             next_part, orig
@@ -3555,10 +4068,14 @@ def unshield_text(
         body = _restore_name_map(body, merged_name_map)
     elif payload.mode == "ai":
         lookup = {k.upper(): v for k, v in payload.inline_map.items()}
-        body = _AI_TAG_RE.sub(
-            lambda m: lookup.get(f"<{m.group(1).upper()}>", m.group(0)),
-            body,
-        )
+        if payload.void_spacing:
+            spacing_lookup = {k.upper(): v for k, v in payload.void_spacing.items()}
+            body = _restore_ai_tags_with_spacing(body, lookup, spacing_lookup)
+        else:
+            body = _AI_TAG_RE.sub(
+                lambda m: lookup.get(f"<{m.group(1).upper()}>", m.group(0)),
+                body,
+            )
     else:
         raise ValueError(f"Unsupported shield mode: {payload.mode}")
 

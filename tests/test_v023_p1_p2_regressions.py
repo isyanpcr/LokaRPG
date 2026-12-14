@@ -160,15 +160,24 @@ def test_shield_sentence_split_honorifics_common_terms_and_actors(tmp_path: Path
 def test_postedit_caps_non_printing_escapes_quotes_ellipsis_and_short_phrases() -> None:
     editor = PostEditor()
 
-    assert editor.postedit("SAYA memang tahu.", source_text="I do know.") == "Aku memang tahu."
-    assert editor.postedit("SAYA!", source_text="I!") == "Aku!"
-    assert editor.postedit("HEY! ANDA!", source_text="HEY! YOU!") == "HEI! KAMU!"
-    assert editor.postedit("Ya! aku datang.") == "Ya! Aku datang."
-    assert editor.postedit(r"\{Anda yakin?\}") == r"\{Kamu yakin?\}"
-    assert editor.postedit("“Anda benar.”") == "“Kamu benar.”"
-    assert editor.postedit("Tunggu...Anda di sini?") == "Tunggu... Kamu di sini?"
-    assert editor.postedit("Ini milik saya dan diri saya.") == "Ini milikku dan diriku."
-    assert postedit_indonesian("SAYA memang tahu.", source_text="I do know.") == "Aku memang tahu."
+    assert (
+        editor.postedit("SAYA memang tahu.", speaker="Hero", source_text="I do know.")
+        == "Aku memang tahu."
+    )
+    assert editor.postedit("SAYA!", speaker="Hero", source_text="I!") == "Aku!"
+    assert editor.postedit("HEY! ANDA!", speaker="Hero", source_text="HEY! YOU!") == "HEI! KAMU!"
+    assert editor.postedit("Ya! aku datang.", speaker="Hero") == "Ya! Aku datang."
+    assert editor.postedit(r"\{Anda yakin?\}", speaker="Hero") == r"\{Kamu yakin?\}"
+    assert editor.postedit("“Anda benar.”", speaker="Hero") == '"Kamu benar."'
+    assert editor.postedit("Tunggu...Anda di sini?", speaker="Hero") == "Tunggu... Kamu di sini?"
+    assert (
+        editor.postedit("Ini milik saya dan diri saya.", speaker="Hero")
+        == "Ini milikku dan diriku."
+    )
+    assert (
+        postedit_indonesian("SAYA memang tahu.", speaker="Hero", source_text="I do know.")
+        == "Aku memang tahu."
+    )
 
     phrases = ShortPhraseDict()
     assert phrases.lookup("You haven't.", "DIALOGUE") == "Kamu belum."

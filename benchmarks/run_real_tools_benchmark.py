@@ -1407,8 +1407,7 @@ def _create_offline_benchmark_transport() -> httpx.MockTransport:
     free_transport = _create_offline_transport()
 
     async def _handle(request: httpx.Request) -> httpx.Response:
-        url = str(request.url)
-        if "clients5.google.com" in url or "translate.googleapis.com" in url:
+        if request.url.host in {"clients5.google.com", "translate.googleapis.com"}:
             return free_transport.handle_request(request)
         body = json.loads(request.content.decode("utf-8"))
         sys_text = body.get("systemInstruction", {}).get("parts", [{}])[0].get("text", "")

@@ -724,3 +724,88 @@ def test_apply_layout_identical_with_and_without_measure_cache(
 
     assert plan_cached_font.model_dump() == plan_uncached_font.model_dump()
     assert plan_cached_fallback.model_dump() == plan_uncached_fallback.model_dump()
+
+
+def test_check_lines_overflow_no_double_step_on_multiline_braces() -> None:
+    """Multi-line \\{ scaling must step font size once per token, not twice."""
+    from lokarpg.core.layout import _check_lines_overflow
+    from lokarpg.core.models import LayoutWarning
+
+    profile = inspect_project(FIXTURE_ROOT)
+    measurer = TextWidthMeasurer(profile, force_fallback=True)
+    # Base font_size=28; line 1 steps \{ once -> 40px.
+    # Line 2 "MMMMM" = 5 * 0.82 * 40 = 164.0px (vs buggy double-step 52px -> 213.2px).
+    warnings_ok: list[LayoutWarning] = []
+    _check_lines_overflow(
+        [r"\{A", "MMMMM"],
+        max_width=180.0,
+        measurer=measurer,
+        unit_id="u_step_ok",
+        file_name="Map001.json",
+        location="ev1:p0/401[0]",
+        warnings=warnings_ok,
+    )
+    assert warnings_ok == []
+
+    # True overflow at single-step 40px (164.0px > 150.0px) must still warn.
+    warnings_over: list[LayoutWarning] = []
+    _check_lines_overflow(
+        [r"\{A", "MMMMM"],
+        max_width=150.0,
+        measurer=measurer,
+        unit_id="u_step_over",
+        file_name="Map001.json",
+        location="ev1:p0/401[0]",
+        warnings=warnings_over,
+    )
+    assert len(warnings_over) == 1
+    assert warnings_over[0].code == "line_overflow"
+    assert warnings_over[0].measured_px == pytest.approx(164.0)
+
+
+def test_resolve_layout_config_mv_vs_mz_defaults_and_plugin_override() -> None:
+    """MZ uses padding=40, face_indent=160 (776/616) while MV keeps 36/168 (780/612)."""
+    mv_profile = inspect_project(FIXTURE_ROOT)
+    mv_cfg = resolve_layout_config(mv_profile)
+    assert mv_cfg.padding == 36
+    assert mv_cfg.face_indent == 168
+    assert mv_cfg.effective_width(has_face=False) == pytest.approx(780 * 0.85)
+    assert mv_cfg.effective_width(has_face=True) == pytest.approx(612 * 0.85)
+
+    mz_fixture = Path(__file__).resolve().parent / "fixtures" / "sample_mz_game"
+    mz_profile = inspect_project(mz_fixture)
+    mz_cfg = resolve_layout_config(mz_profile)
+    assert mz_cfg.padding == 40
+    assert mz_cfg.face_indent == 160
+    assert mz_cfg.effective_width(has_face=False) == pytest.approx(776 * 0.85)
+    assert mz_cfg.effective_width(has_face=True) == pytest.approx(616 * 0.85)
+
+    # Plugin override on MZ (e.g. GALV_MessageBustsMZ) still overrides default_face_indent.
+    galv_mz_plugins = mz_profile.plugins.model_copy(
+        update={
+            "galv_message_busts_mz": True,
+            "plugin_params": {
+                **mz_profile.plugins.plugin_params,
+                "GALV_MessageBustsMZ": {"Text X Offset": "210"},
+            },
+        }
+    )
+    galv_mz_cfg = resolve_layout_config(mz_profile.model_copy(update={"plugins": galv_mz_plugins}))
+    assert galv_mz_cfg.padding == 40
+    assert galv_mz_cfg.face_indent == 210
+
+
+def test_bare_c_color_reset_does_not_carry_over_to_next_page() -> None:
+    """Bare \\C resets active_color so page 2 does not inherit page 1's color."""
+    reset_lines = [
+        r"\n<Aldric>\C[18]PERINGATAN\C kembali normal.",
+        "Baris dua.",
+        "Baris tiga.",
+        "Baris empat.",
+        "Baris lima halaman dua.",
+    ]
+    pages = paginate_dialogue_lines(reset_lines, max_rows=4, allow_pagination=True)
+    assert len(pages) == 2
+    assert pages[1][0].startswith(r"\n<Aldric>Baris lima")
+    assert r"\C[18]" not in pages[1][0]
+    assert r"\C" not in pages[1][0]

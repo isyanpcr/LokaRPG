@@ -40,6 +40,17 @@ _INTERNAL_TAG_RE = re.compile(
 )
 _UNEXPECTED_ANGLE_TAG_RE = re.compile(r"</?[A-Za-z][^<>\r\n]{0,60}>")
 _SPACED_MATH_RHS_RE = re.compile(r"\s+(?:\d+(?:[.,]\d+)?|[A-Za-z]\b)")
+_DELIMITED_CLOSING_KEYS: frozenset[str] = frozenset({"\\c[0]", "\\}"})
+_UNDELIMITED_CLOSING_KEYS: frozenset[str] = frozenset(
+    {"\\c", "\\fr", "\\resetcolor", "\\resetfont", "\\fi", "\\fb"}
+)
+_ID_RIGHT_CLITIC_RE = re.compile(r"^(?:ku|mu|nya|lah|kah|pun)(?![A-Za-z])", re.IGNORECASE)
+_MIDWORD_RAW_UNDELIMITED_RE = re.compile(
+    r"[A-Za-z](\\(?:c(?!\[)|fr|resetcolor|resetfont|fi|fb))(?=[A-Za-z])",
+    re.IGNORECASE,
+)
+_PAUSE_CODE_KEYS: frozenset[str] = frozenset({r"\.", r"\|", r"\!"})
+_WORD_CHAR_RE = re.compile(r"\w")
 
 
 def _is_spaced_math_comparison(text: str, start: int, end: int) -> bool:
@@ -178,6 +189,45 @@ def _is_layer2_token(tok: EscapeToken) -> bool:
     return tok.kind in ("ESCAPE_COLOR", "ESCAPE_SIZE", "ESCAPE_YANFLY", "ESCAPE_LITERAL")
 
 
+def _count_midword_closing_tags(
+    tokens: Sequence[EscapeToken],
+    *,
+    allow_id_clitic: bool,
+) -> Counter[str]:
+    counts: Counter[str] = Counter()
+    for idx, tok in enumerate(tokens):
+        if tok.kind == "TEXT":
+            if "\\" in tok.raw:
+                for hit in _MIDWORD_RAW_UNDELIMITED_RE.finditer(tok.raw):
+                    counts[hit.group(1).lower()] += 1
+            continue
+        if (
+            tok.code_key not in _DELIMITED_CLOSING_KEYS
+            and tok.code_key not in _UNDELIMITED_CLOSING_KEYS
+        ):
+            continue
+        if idx == 0 or idx + 1 >= len(tokens):
+            continue
+        prev_tok = tokens[idx - 1]
+        next_tok = tokens[idx + 1]
+        if prev_tok.kind != "TEXT" or next_tok.kind != "TEXT":
+            continue
+        if not prev_tok.raw or not next_tok.raw:
+            continue
+        if not (prev_tok.raw[-1].isascii() and prev_tok.raw[-1].isalpha()):
+            continue
+        if not (next_tok.raw[0].isascii() and next_tok.raw[0].isalpha()):
+            continue
+        if (
+            allow_id_clitic
+            and tok.code_key in _DELIMITED_CLOSING_KEYS
+            and _ID_RIGHT_CLITIC_RE.match(next_tok.raw) is not None
+        ):
+            continue
+        counts[tok.code_key] += 1
+    return counts
+
+
 def _is_wait_pair_balanced(tokens: Sequence[EscapeToken]) -> bool:
     depth = 0
     for tok in tokens:
@@ -190,6 +240,59 @@ def _is_wait_pair_balanced(tokens: Sequence[EscapeToken]) -> bool:
             if depth < 0:
                 return False
     return depth == 0
+
+
+def _is_visible_token_for_pause(tok: EscapeToken) -> bool:
+    if tok.kind == "TEXT":
+        return bool(tok.raw.strip())
+    if tok.kind in ("ESCAPE_PRINTF", "ESCAPE_NESTED", "ESCAPE_LITERAL"):
+        return True
+    if tok.kind == "ESCAPE_CORE":
+        return not tok.code_key.startswith("\\i[")
+    return False
+
+
+def _classify_pause_zones(text: str, *, bucket: UnitBucket = "DIALOGUE") -> Counter[str]:
+    work = text.lstrip()
+    nb_match = _LEADING_NAMEBOX_RE.match(work)
+    if nb_match is not None:
+        work = work[len(nb_match.group(0)) :].lstrip()
+    if bucket == "DIALOGUE":
+        _, work = strip_inline_speaker_for_check(work)
+        work = work.lstrip()
+    tokens = tokenize_mv_escapes(work)
+    visible = [_is_visible_token_for_pause(tok) for tok in tokens]
+    zones: Counter[str] = Counter()
+    for idx, tok in enumerate(tokens):
+        if tok.kind != "ESCAPE_YANFLY" or tok.raw not in _PAUSE_CODE_KEYS:
+            continue
+        has_before = any(visible[:idx])
+        has_after = any(visible[idx + 1 :])
+        if not has_before:
+            zones["LEADING"] += 1
+        elif not has_after:
+            zones["TRAILING"] += 1
+        else:
+            zones["INTERIOR"] += 1
+    return zones
+
+
+def _count_midword_pauses(tokens: Sequence[EscapeToken]) -> int:
+    count = 0
+    for idx, tok in enumerate(tokens):
+        if tok.kind != "ESCAPE_YANFLY" or tok.raw not in _PAUSE_CODE_KEYS:
+            continue
+        if idx == 0 or idx + 1 >= len(tokens):
+            continue
+        prev_tok = tokens[idx - 1]
+        next_tok = tokens[idx + 1]
+        if prev_tok.kind != "TEXT" or next_tok.kind != "TEXT":
+            continue
+        if not prev_tok.raw or not next_tok.raw:
+            continue
+        if _WORD_CHAR_RE.match(prev_tok.raw[-1]) and _WORD_CHAR_RE.match(next_tok.raw[0]):
+            count += 1
+    return count
 
 
 def validate_translation(
@@ -251,6 +354,19 @@ def validate_translation(
             )
         )
 
+    src_midword = _count_midword_closing_tags(src_tokens, allow_id_clitic=False)
+    dst_midword = _count_midword_closing_tags(dst_tokens, allow_id_clitic=True)
+    excess_midword = dst_midword - src_midword
+    if excess_midword:
+        bad_tags = ", ".join(repr(tag) for tag in excess_midword)
+        issues.append(
+            ValidationIssue(
+                layer=2,
+                code="midword_closing_tag",
+                message=f"Closing/reset escape tag splits a Latin word: {bad_tags}",
+            )
+        )
+
     # Layer 3: trailing \^ position, raw newline prohibition, and \>...\< pairing.
     src_carets = sum(1 for t in src_tokens if t.kind == "ESCAPE_CARET")
     dst_caret_indices = [i for i, t in enumerate(dst_tokens) if t.kind == "ESCAPE_CARET"]
@@ -308,6 +424,35 @@ def validate_translation(
                 layer=3,
                 code="wait_pair_unbalanced",
                 message=r"Paired '\>...\<' markers became unbalanced or inverted",
+            )
+        )
+
+    src_pause_zones = _classify_pause_zones(source_text, bucket=bucket)
+    dst_pause_zones = _classify_pause_zones(translated_text, bucket=bucket)
+    if dst_pause_zones["LEADING"] > src_pause_zones["LEADING"]:
+        issues.append(
+            ValidationIssue(
+                layer=3,
+                code="pause_shifted_to_start",
+                message=(
+                    "Pause marker (\\., \\|, \\!) shifted to sentence start "
+                    f"(expected <= {src_pause_zones['LEADING']} leading, "
+                    f"got {dst_pause_zones['LEADING']})"
+                ),
+            )
+        )
+
+    src_midword_pauses = _count_midword_pauses(src_tokens)
+    dst_midword_pauses = _count_midword_pauses(dst_tokens)
+    if dst_midword_pauses > src_midword_pauses:
+        issues.append(
+            ValidationIssue(
+                layer=3,
+                code="pause_mid_word",
+                message=(
+                    "Pause marker (\\., \\|, \\!) splits a word "
+                    f"(expected <= {src_midword_pauses}, got {dst_midword_pauses})"
+                ),
             )
         )
 
