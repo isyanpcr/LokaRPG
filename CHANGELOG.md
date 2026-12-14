@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1](https://github.com/isyanpcr/LokaRPG/compare/v0.3.0...v0.3.1) (2026-12-14)
+
+
+### Bug Fixes
+
+* stabilize ETA, harden DNT/QA filters, reduce RPD usage, and update README ([2022080](https://github.com/isyanpcr/LokaRPG/commit/2022080dc688aaf2bf8f58491b078c8c760b4763))
+
 ## [0.3.0](https://github.com/isyanpcr/LokaRPG/compare/v0.2.3...v0.3.0) (2026-12-13)
 
 
