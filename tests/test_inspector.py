@@ -81,12 +81,12 @@ def test_inspect_sample_mv_fixture() -> None:
         "Aldric",
         "Lyra",
         "Red Potion",
-        "Attack",
         "Fireball",
         "Knockout",
-        "Poison",
         "Silverbrook Village",
     }.issubset(profile.database.protected_terms)
+    assert "Attack" not in profile.database.protected_terms
+    assert "Poison" not in profile.database.protected_terms
     assert profile.data_files == (
         "Actors.json",
         "CommonEvents.json",
@@ -427,10 +427,10 @@ def test_load_database_terms_handles_all_tables_nulls_and_ambiguous_faces(tmp_pa
             "Leather Shield",
             "Goblin",
             "Paladin",
-            "Burn",
             "Crystal Cave",
         }
     )
+    assert "Burn" not in terms.protected_terms
 
 
 def test_load_database_terms_rejects_non_list_table(tmp_path: Path) -> None:

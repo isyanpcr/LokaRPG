@@ -557,6 +557,8 @@ class CostEstimate(BaseModel):
     ai_units: int = Field(default=0, ge=0)
     free_units: int = Field(default=0, ge=0)
     skipped_units: int = Field(default=0, ge=0)
+    estimated_requests: int | None = Field(default=None, ge=0)
+    rpd_limit: int | None = Field(default=None, ge=0)
 
 
 class DirectedPronounRule(BaseModel):

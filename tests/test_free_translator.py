@@ -1460,7 +1460,7 @@ def test_postedit_deep_indonesian_naturalization_from_rulebooks() -> None:
         "pakai make-up, nanti di-ban loh!",
         bucket="DIALOGUE",
     ) == (
-        "Jangan dighosting atau ngechat HPmu dengan vibesnya dan outfitnya saat nonstop "
+        "Jangan dighosting atau ngechat HP-mu dengan vibesnya dan outfitnya saat nonstop "
         "pakai makeup, nanti diban lho!"
     )
 

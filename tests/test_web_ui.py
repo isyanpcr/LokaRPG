@@ -141,6 +141,7 @@ async def test_web_ui_html_csp_static_assets_and_zero_external_cdns() -> None:
         assert 'id="btn-start-free-label"' in step2_html
         assert 'id="btn-start-ai"' in step2_html
         assert 'id="btn-start-ai-label"' in step2_html
+        assert 'id="ai-cost-rpd"' in step2_html
 
         # Step 3 (Proses) displays phase detail, duration strip, and telemetry panel.
         assert 'id="live-phase-detail"' in html
@@ -198,6 +199,11 @@ async def test_web_ui_html_csp_static_assets_and_zero_external_cdns() -> None:
         assert "AbortController" in js.text
         assert "aria-disabled" in js.text
         assert "Memindai…" in js.text
+        assert "ai-cost-rpd" in js.text
+        assert "estimated_requests" in js.text
+        assert "rpd_limit" in js.text
+        assert "billing_tier" in js.text
+        assert "is-warn" in js.text
         assert "Menyiapkan terjemahan…" in js.text
         assert "isStartingJob" in js.text
         assert "Game berukuran besar" in js.text
@@ -1013,6 +1019,46 @@ eval(code);
     ],
   };
 
+  // Warmup & non-running ETA placeholder states before numeric ETA arrives.
+  nextJobSnap = {
+    ...runningSnap,
+    phase: "preparing",
+    units_per_minute: null,
+    eta_seconds: null,
+  };
+  await ids["btn-start-ai"].click();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.strictEqual(ids["live-speed"].textContent, "— unit/mnt");
+  assert.strictEqual(ids["live-eta"].textContent, "—");
+
+  for (const buildPhase of ["finalizing", "layout", "qa", "packaging", "exporting"]) {
+    for (const etaVal of [null, 0]) {
+      nextJobSnap = {
+        ...runningSnap,
+        phase: buildPhase,
+        units_per_minute: 350,
+        eta_seconds: etaVal,
+      };
+      await ids["btn-start-ai"].click();
+      await new Promise((r) => setTimeout(r, 10));
+      assert.strictEqual(ids["live-eta"].textContent, "—", `Expected dash for ${buildPhase}`);
+      assert.notStrictEqual(ids["live-eta"].textContent, "00m 00d");
+    }
+  }
+
+  for (const etaVal of [null, 0]) {
+    nextJobSnap = {
+      ...runningSnap,
+      phase: "translating",
+      units_per_minute: null,
+      eta_seconds: etaVal,
+    };
+    await ids["btn-start-ai"].click();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.strictEqual(ids["live-eta"].textContent, "Menghitung…");
+    assert.notStrictEqual(ids["live-eta"].textContent, "00m 00d");
+  }
+
   nextJobSnap = runningSnap;
   await ids["btn-start-ai"].click();
   await new Promise((r) => setTimeout(r, 15));
@@ -1050,12 +1096,32 @@ eval(code);
   assert(evText.includes("+00:45"));
   assert(evText.includes("Rate limit 429"));
 
-  // 1s ticker increments elapsed_seconds cleanly while running.
+  // 1s ticker increments elapsed_seconds and counts down ETA smoothly while running.
   assert(activeIntervals.size >= 1, "Expected live ticker interval to be active");
   fakeNow += 3000;
   for (const entry of activeIntervals.values()) entry.fn();
   assert.strictEqual(ids["live-elapsed"].textContent, "01m 08d");
+  assert.strictEqual(ids["live-eta"].textContent, "01m 57d");
   assert(ids["live-telemetry-summary"].textContent.includes("01m 08d"));
+
+  // Countdown shows concise finishing label when local timer reaches 0 before next SSE chunk.
+  fakeNow += 200000;
+  for (const entry of activeIntervals.values()) entry.fn();
+  assert.strictEqual(ids["live-eta"].textContent, "Hampir selesai…");
+
+  // New SSE snapshot with eta_seconds > 0 resumes normal countdown.
+  nextJobSnap = { ...runningSnap, eta_seconds: 15 };
+  await ids["btn-start-ai"].click();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.strictEqual(ids["live-eta"].textContent, "00m 15d");
+  fakeNow += 3000;
+  for (const entry of activeIntervals.values()) entry.fn();
+  assert.strictEqual(ids["live-eta"].textContent, "00m 12d");
+  fakeNow -= 3000;
+
+  // Re-anchor elapsed back to +3s before paused check.
+  fakeNow -= 200000;
+  for (const entry of activeIntervals.values()) entry.fn();
 
   // Paused status stops the ticker cleanly.
   const pausedSnap = { ...runningSnap, status: "paused", elapsed_seconds: 68 };

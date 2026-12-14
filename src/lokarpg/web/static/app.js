@@ -129,6 +129,7 @@
     jobTickerTimer: null,
     jobElapsedBase: 0,
     jobElapsedAnchorMs: 0,
+    jobEtaBase: null,
     lastJobSnap: null,
   };
 
@@ -360,6 +361,19 @@
     if (elapsedEl) {
       elapsedEl.textContent = formatClockDuration(elapsedSec);
     }
+    const etaEl = byId("live-eta");
+    if (
+      etaEl &&
+      snap &&
+      snap.status === "running" &&
+      typeof state.jobEtaBase === "number" &&
+      state.jobElapsedAnchorMs > 0
+    ) {
+      const deltaSec = Math.max(0, Math.floor((Date.now() - state.jobElapsedAnchorMs) / 1000));
+      const rawRemaining = Math.floor(state.jobEtaBase) - deltaSec;
+      etaEl.textContent =
+        rawRemaining <= 0 ? "Hampir selesai…" : formatClockDuration(rawRemaining);
+    }
     const summaryEl = byId("live-telemetry-summary");
     if (summaryEl) {
       summaryEl.textContent = formatTelemetrySummary("live", snap, elapsedSec);
@@ -412,6 +426,7 @@
     state.lastJobSnap = null;
     state.jobElapsedBase = 0;
     state.jobElapsedAnchorMs = 0;
+    state.jobEtaBase = null;
     state.isCancellingJob = false;
     state.isPausingJob = false;
     state.isResumingJob = false;
@@ -798,6 +813,30 @@
     byId("ai-cost-note").textContent = hasHybridBreakdown
       ? `${formatNumber(aiUnits)} unit AI · ${formatNumber(freeUnits)} unit gratis $0 · ${baseNote}`
       : baseNote;
+
+    const rpdEl = byId("ai-cost-rpd");
+    if (rpdEl) {
+      const reqs = est.estimated_requests;
+      const limit = est.rpd_limit;
+      if (reqs !== null && reqs !== undefined && Number(reqs) > 0) {
+        const reqNum = Number(reqs);
+        const hasLimit = limit !== null && limit !== undefined && Number(limit) > 0;
+        const overLimit = hasLimit && reqNum > Number(limit);
+        if (overLimit) {
+          rpdEl.textContent = `~${formatNumber(reqNum)} / ${formatNumber(limit)} RPD — Melebihi kuota harian; gunakan Mode Hybrid atau cicil lewat Resume.`;
+        } else if (hasLimit) {
+          rpdEl.textContent = `~${formatNumber(reqNum)} / ${formatNumber(limit)} RPD`;
+        } else {
+          rpdEl.textContent = `~${formatNumber(reqNum)} request AI`;
+        }
+        rpdEl.classList.toggle("is-warn", overLimit);
+        rpdEl.classList.remove("hidden");
+      } else {
+        rpdEl.textContent = "";
+        rpdEl.classList.remove("is-warn");
+        rpdEl.classList.add("hidden");
+      }
+    }
   }
 
   async function refreshEstimate() {
@@ -807,11 +846,12 @@
     const provider = byId("ai-provider").value;
     const model = byId("ai-model").value.trim() || null;
     const mode = state.mode === "hybrid" ? "hybrid" : "ai";
+    const billing_tier = provider === "gemini" ? state.geminiBillingTier : "free";
     try {
       const resp = await apiFetch("/api/estimate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ scan_id: state.scanId, provider, model, mode }),
+        body: JSON.stringify({ scan_id: state.scanId, provider, model, mode, billing_tier }),
       });
       renderCost(await resp.json());
     } catch (err) {
@@ -1081,12 +1121,26 @@
           ? `${snap.units_per_minute.toLocaleString("id-ID", { maximumFractionDigits: 1 })} unit/mnt`
           : "— unit/mnt";
     }
+    const hasNumericEta =
+      snap.status === "running" &&
+      typeof snap.eta_seconds === "number" &&
+      Number.isFinite(snap.eta_seconds) &&
+      snap.eta_seconds > 0;
+    state.jobEtaBase = hasNumericEta ? snap.eta_seconds : null;
     const etaEl = byId("live-eta");
     if (etaEl) {
-      etaEl.textContent =
-        typeof snap.eta_seconds === "number" && snap.eta_seconds >= 0 && snap.status === "running"
-          ? formatClockDuration(snap.eta_seconds)
-          : "—";
+      if (hasNumericEta) {
+        etaEl.textContent = formatClockDuration(snap.eta_seconds);
+      } else if (
+        snap.status === "running" &&
+        !isBuildPhase &&
+        snap.phase === "translating" &&
+        (snap.eta_seconds == null || snap.eta_seconds <= 0)
+      ) {
+        etaEl.textContent = "Menghitung…";
+      } else {
+        etaEl.textContent = "—";
+      }
     }
     const elapsedNow = getLiveElapsedSeconds(snap);
     const elapsedEl = byId("live-elapsed");
@@ -2113,6 +2167,9 @@
     document.querySelectorAll(".billing-tier-pill, .resume-billing-tier-pill").forEach((btn) => {
       btn.addEventListener("click", () => {
         setGeminiBillingTier(btn.dataset.billingTier || "free");
+        if (btn.classList.contains("billing-tier-pill")) {
+          refreshEstimate();
+        }
       });
     });
 

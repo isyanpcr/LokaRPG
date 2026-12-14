@@ -19,10 +19,8 @@ from lokarpg.core.models import (
 
 SHIELD_TERM_TABLES: tuple[str, ...] = (
     "Items",
-    "Skills",
     "Enemies",
     "Classes",
-    "States",
     "MapInfos",
 )
 
@@ -406,6 +404,27 @@ COMMON_ENGLISH_TERMS: frozenset[str] = frozenset(
         "witness",
         "woodsman",
         "worker",
+        "attack",
+        "barrier",
+        "bleed",
+        "blind",
+        "burn",
+        "charm",
+        "counter",
+        "curse",
+        "drain",
+        "fear",
+        "focus",
+        "freeze",
+        "heal",
+        "poison",
+        "rage",
+        "recover",
+        "revive",
+        "shock",
+        "silence",
+        "strike",
+        "stun",
     }
 )
 
@@ -965,6 +984,7 @@ _HONORIFIC_PROSE_STOPWORDS: frozenset[str] = frozenset(
     }
 )
 _ALPHA_APOS_WORD_RE = re.compile(r"[A-Za-z]+(?:['’][A-Za-z]+)*")
+_ASTERISK_SFX_RE = re.compile(r"\*[A-Za-z]+(?:[-'][A-Za-z]+)*(?:\s+[A-Za-z]+)?\*")
 _EXPRESSIVE_STUTTER_STRIP_RE = re.compile(r"\b([A-Za-z])-(?:\1-)*(?=\1[A-Za-z]*)", re.IGNORECASE)
 _EXPRESSIVE_VOCALIZATION_RE = re.compile(
     r"^(?:"
@@ -2582,8 +2602,15 @@ def is_expressive_vocalization(text: str) -> bool:
     if any(ch.isdigit() or (ch.isalpha() and not ch.isascii()) for ch in plain):
         return False
     plain = _EXPRESSIVE_STUTTER_STRIP_RE.sub("", plain)
+    has_sfx = _ASTERISK_SFX_RE.search(plain) is not None
+    if has_sfx:
+        plain = _ASTERISK_SFX_RE.sub(" ", plain)
+        if "*" in plain:
+            return False
     words = _ALPHA_APOS_WORD_RE.findall(plain)
-    return bool(words) and all(_is_expressive_vocalization_token(w) for w in words)
+    if not words:
+        return has_sfx
+    return all(_is_expressive_vocalization_token(w) for w in words)
 
 
 def _is_honorific_prose_stopword(captured: str) -> bool:
@@ -3553,3 +3580,26 @@ def make_dedup_key(
     else:
         register = speaker_style if speaker_style else "neutral"
     return (bucket, register, normalized_source)
+
+
+_FIRST_SECOND_PERSON_PRONOUN_RE = re.compile(
+    r"\b(?:i|me|my|mine|myself|i'm|i've|i'd|i'll|you|your|yours|yourself|you're|you've|you'd|you'll|we|us|our|ours|we're)\b",
+    re.IGNORECASE,
+)
+
+
+def is_neutral_cross_speaker_dialogue(
+    normalized_source: str,
+    *,
+    speaker: str,
+    speaker_style: str | None,
+    pronoun_speakers: set[str] | None = None,
+) -> bool:
+    """Return True when a short dialogue line is safe to deduplicate across speakers."""
+    if speaker_style:
+        return False
+    if pronoun_speakers and speaker in pronoun_speakers:
+        return False
+    if not normalized_source or len(normalized_source) > 80:
+        return False
+    return not _FIRST_SECOND_PERSON_PRONOUN_RE.search(normalized_source)

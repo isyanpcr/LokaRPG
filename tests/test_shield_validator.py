@@ -153,7 +153,7 @@ def test_shield_free_plain_avoids_collisions_and_protects_db_terms_not_stats() -
     profile = inspect_project(FIXTURE_ROOT)
     db_terms = collect_shield_terms(profile.database)
     assert "Red Potion" in db_terms
-    assert "Fireball" in db_terms
+    assert "Fireball" not in db_terms
     assert "Aldric" not in db_terms
 
     src = r"Alex gave \N[2] the Red Potion, NOT HP or attack, with \V[1]\G and 7391 gold."
@@ -206,6 +206,95 @@ def test_context_scoped_dedup_key_separates_buckets_and_styles() -> None:
     }
     assert len(keys) == 7
     assert make_dedup_key("UI_MENU", "Aldric", "Save") == make_dedup_key("UI_MENU", "Lyra", "Save")
+
+
+def test_is_neutral_cross_speaker_dialogue_guards() -> None:
+    from lokarpg.core.shield import is_neutral_cross_speaker_dialogue
+
+    assert (
+        is_neutral_cross_speaker_dialogue(
+            "The northern gate is closed.",
+            speaker="Guard",
+            speaker_style=None,
+            pronoun_speakers={"Aldric"},
+        )
+        is True
+    )
+    assert (
+        is_neutral_cross_speaker_dialogue(
+            "He arrived before dawn.",
+            speaker="Guard",
+            speaker_style="",
+            pronoun_speakers={"Aldric"},
+        )
+        is True
+    )
+    # Word boundaries: "Inside" and "Youthful" must not match "i" or "you".
+    assert (
+        is_neutral_cross_speaker_dialogue(
+            "Inside the youthful guild hall.",
+            speaker="Guard",
+            speaker_style=None,
+        )
+        is True
+    )
+    # Guards that must return False:
+    assert (
+        is_neutral_cross_speaker_dialogue(
+            "The northern gate is closed.",
+            speaker="Guard",
+            speaker_style="gruff",
+        )
+        is False
+    )
+    assert (
+        is_neutral_cross_speaker_dialogue(
+            "The northern gate is closed.",
+            speaker="Aldric",
+            speaker_style=None,
+            pronoun_speakers={"Aldric"},
+        )
+        is False
+    )
+    assert (
+        is_neutral_cross_speaker_dialogue(
+            "A" * 81,
+            speaker="Guard",
+            speaker_style=None,
+        )
+        is False
+    )
+    for line_with_pronoun in (
+        "I am ready.",
+        "Give it to me.",
+        "My sword is dull.",
+        "That shield is mine.",
+        "I'll protect myself.",
+        "I'm heading out.",
+        "I've seen enough.",
+        "I'd wait here.",
+        "You should leave.",
+        "Your pack is full.",
+        "Is this yours?",
+        "Watch yourself.",
+        "You're late.",
+        "You've got this.",
+        "You'd better hurry.",
+        "You'll see soon.",
+        "We must move.",
+        "Follow us now.",
+        "Our supplies are low.",
+        "The victory is ours.",
+        "We're almost there.",
+    ):
+        assert (
+            is_neutral_cross_speaker_dialogue(
+                line_with_pronoun,
+                speaker="Guard",
+                speaker_style=None,
+            )
+            is False
+        ), line_with_pronoun
 
 
 def test_validator_3_layers_accept_dm_flips_and_unbalanced_valid_codes() -> None:
@@ -987,7 +1076,8 @@ def test_common_english_skill_state_map_terms_not_locked_while_classes_protected
         protected_terms=frozenset({"Aldric", "Paladin", "Silver Slash", "Crystal Cave"}),
     )
     shielded = set(collect_shield_terms(db))
-    assert {"Paladin", "Silver Slash", "Crystal Cave"} <= shielded
+    assert {"Paladin", "Crystal Cave"} <= shielded
+    assert "Silver Slash" not in shielded
     for w in common_words:
         assert w.capitalize() not in shielded
 
@@ -1001,4 +1091,4 @@ def test_common_english_skill_state_map_terms_not_locked_while_classes_protected
     assert "escape" in payload.masked_text
     assert "inside" in payload.masked_text
     assert "Paladin" not in payload.masked_text
-    assert "Silver Slash" not in payload.masked_text
+    assert "Silver Slash" in payload.masked_text

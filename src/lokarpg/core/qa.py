@@ -23,6 +23,7 @@ from lokarpg.core.models import (
     TextUnit,
 )
 from lokarpg.core.shield import (
+    _ASTERISK_SFX_RE,
     is_common_english_term,
     is_expressive_vocalization,
     match_choice_directive_at,
@@ -101,6 +102,9 @@ _HAPAX_CONSONANT_CLUSTER_WHITELIST: frozenset[str] = frozenset(
     }
 )
 _CONSONANT_RUN_RE = re.compile(r"[bcdfghjklmnpqrstvwxz]{3,}")
+_REPEATED_CONSONANT_RE = re.compile(r"([bcdfghjklmnpqrstvwxz])\1{2,}")
+_CLOCK_AMPM_RE = re.compile(r"\b(1[0-2]|0?[1-9])(?::([0-5]\d))?\s*(AM|PM)\b", re.IGNORECASE)
+_SINGULAR_ARTICLE_RE = re.compile(r"\b(?:a|an|one|single)\b", re.IGNORECASE)
 _CLITIC_SUFFIX_RE = re.compile(r"(?:ku|mu|nya|lah|kah|pun)$")
 _VALID_ID_CLITICS: frozenset[str] = frozenset({"ku", "mu", "nya", "lah", "kah", "pun"})
 _TRAILING_ALPHA_RE = re.compile(r"[A-Za-z]+$")
@@ -481,6 +485,39 @@ def _normalize_number_token(raw: str) -> str:
     if match_single is not None and match_single.group(1) != "0":
         return match_single.group(1) + match_single.group(2)
     return raw.replace(",", ".")
+
+
+def _reconcile_clock_numbers(
+    plain_src: str,
+    src_nums: Counter[str],
+    dst_nums: Counter[str],
+) -> tuple[Counter[str], Counter[str]]:
+    rem_src = Counter(src_nums)
+    rem_dst = Counter(dst_nums)
+    for match in _CLOCK_AMPM_RE.finditer(plain_src):
+        raw_h = match.group(1)
+        mm = match.group(2)
+        ampm = match.group(3).upper()
+        hour = int(raw_h)
+        src_tokens = [raw_h] if mm is None else [raw_h, mm]
+        if not all(rem_src[tok] > 0 for tok in src_tokens):
+            continue
+        suffix = "00" if mm is None else mm
+        candidates = [f"{hour}.{suffix}", f"{hour:02d}.{suffix}"]
+        if ampm == "PM" and 1 <= hour <= 11:
+            candidates.append(f"{hour + 12}.{suffix}")
+        elif ampm == "AM" and hour == 12:
+            candidates.extend((f"00.{suffix}", f"0.{suffix}"))
+        matched_dst = next((cand for cand in candidates if rem_dst[cand] > 0), None)
+        if matched_dst is not None:
+            for tok in src_tokens:
+                rem_src[tok] -= 1
+                if rem_src[tok] <= 0:
+                    del rem_src[tok]
+            rem_dst[matched_dst] -= 1
+            if rem_dst[matched_dst] <= 0:
+                del rem_dst[matched_dst]
+    return rem_src, rem_dst
 
 
 def _extract_prose_numbers(text: str) -> list[str]:
@@ -1250,7 +1287,7 @@ def check_unit_qa(
     )
 
     # 1. Untranslated / still English detection.
-    src_words = _strip_loanwords(_WORD_RE.findall(src_check_masked))
+    src_words = _strip_loanwords(_WORD_RE.findall(_ASTERISK_SFX_RE.sub(" ", src_check_masked)))
     dst_words_raw = _WORD_RE.findall(plain_dst)
     dst_masked_words = _WORD_RE.findall(dst_check_masked)
     dst_words = _strip_loanwords(dst_masked_words)
@@ -1353,11 +1390,20 @@ def check_unit_qa(
     # 3. Lost prose numbers or emotional punctuation.
     src_nums = Counter(_normalize_number_token(n) for n in _extract_prose_numbers(plain_src))
     dst_nums = Counter(_normalize_number_token(n) for n in _extract_prose_numbers(plain_dst))
-    if src_nums != dst_nums:
-        add(
-            "qa_lost_number",
-            f"Numeric token mismatch: expected {dict(src_nums)}, got {dict(dst_nums)}",
+    rem_src_nums, rem_dst_nums = _reconcile_clock_numbers(plain_src, src_nums, dst_nums)
+    if rem_src_nums != rem_dst_nums:
+        missing_nums = rem_src_nums - rem_dst_nums
+        extra_nums = rem_dst_nums - rem_src_nums
+        is_singular_article_one = (
+            not missing_nums
+            and extra_nums == Counter({"1": 1})
+            and _SINGULAR_ARTICLE_RE.search(plain_src) is not None
         )
+        if not is_singular_article_one:
+            add(
+                "qa_lost_number",
+                f"Numeric token mismatch: expected {dict(src_nums)}, got {dict(dst_nums)}",
+            )
 
     if (
         (_MULTI_Q_RE.search(plain_src) and not _MULTI_Q_RE.search(plain_dst))
@@ -1447,7 +1493,8 @@ def check_unit_qa(
         if rule_name == "hyphen_suffixed_loanword":
             for hit in pat.finditer(dst_masked):
                 matched = hit.group(0)
-                if _is_whitelisted_deity_nya(matched):
+                stem = matched.rsplit("-", 1)[0]
+                if stem.isupper() or _is_whitelisted_deity_nya(matched):
                     continue
                 add("qa_forbidden_format", f"Forbidden format {rule_name!r}: {matched!r}")
                 break
@@ -1513,7 +1560,8 @@ def _is_protected_hapax_word(word: str, protected_words: frozenset[str]) -> bool
 
 
 def _find_unwhitelisted_consonant_run(word: str) -> str | None:
-    for match in _CONSONANT_RUN_RE.finditer(word):
+    collapsed = _REPEATED_CONSONANT_RE.sub(r"\1", word)
+    for match in _CONSONANT_RUN_RE.finditer(collapsed):
         run = match.group(0)
         for idx in range(len(run) - 2):
             if run[idx : idx + 3] not in _HAPAX_CONSONANT_CLUSTER_WHITELIST:
@@ -1581,7 +1629,7 @@ def audit_hapax_legomena(
                 bool(speaker_protected) and _is_protected_hapax_word(word, speaker_protected)
             ):
                 continue
-            if _is_nonverbal_interjection(word):
+            if _is_nonverbal_interjection(word) or is_expressive_vocalization(word):
                 continue
             bad_run = _find_unwhitelisted_consonant_run(word)
             if bad_run is None:

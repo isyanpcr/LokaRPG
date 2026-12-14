@@ -436,3 +436,309 @@ async def test_job_manager_pause_excludes_paused_seconds_and_caps_events(
         assert updated.recent_events[-1].message == "Event #39"
     finally:
         await manager.shutdown()
+
+
+def _make_direct_telemetry_job(
+    tmp_path: Path,
+    *,
+    mode: str = "hybrid",
+    total_units: int = 8300,
+    ai_units: int = 3000,
+    free_units: int = 4000,
+) -> tuple[JobManager, Any]:
+    from lokarpg.engines.rm_json.inspector import inspect_project
+    from lokarpg.engines.rm_json.parser import extract_project
+    from lokarpg.web.job_manager import _ManagedJob, _WorkspaceEntry
+
+    game_dir = _copy_fixture_game(tmp_path / "game_direct")
+    profile = inspect_project(game_dir)
+    parsed = extract_project(profile)
+    ws = _WorkspaceEntry(
+        scan_id="scan-tel",
+        project_root=game_dir,
+        profile=profile,
+        parsed=parsed,
+        items=(),
+        work_dir=game_dir / ".rpgmv_id",
+        db_path=game_dir / ".rpgmv_id" / "cache.db",
+        style_profile_path=game_dir / ".rpgmv_id" / "style_profile.yaml",
+    )
+    snap = JobSnapshot(
+        job_id="job-direct",
+        scan_id="scan-tel",
+        mode=mode,  # type: ignore[arg-type]
+        provider="gemini",
+        model_id="gemini-3.5-flash-lite",
+        status="running",
+        total_units=total_units,
+        ai_units=ai_units,
+        free_units=free_units,
+        phase="translating",
+    )
+    job = _ManagedJob(
+        workspace=ws,
+        snapshot=snap,
+        mode=mode,  # type: ignore[arg-type]
+        provider="gemini",
+        model_id="gemini-3.5-flash-lite",
+        register=None,
+        base_url=None,
+        style_profile=None,
+        artifact_dir=tmp_path / "exports",
+    )
+    return JobManager(), job
+
+
+def test_eta_ignores_skip_and_cache_burst_during_warmup(tmp_path: Path) -> None:
+    manager, job = _make_direct_telemetry_job(
+        tmp_path,
+        mode="hybrid",
+        total_units=8300,
+        ai_units=3000,
+        free_units=4000,
+    )
+    t0 = 100.0
+    job.telemetry.started_at = t0
+    job.telemetry.phases["prepare"].start(t0)
+    job.telemetry.phases["prepare"].finish(t0 + 1.0, "done")
+    job.telemetry.phases["profiling"].finish(t0 + 1.0, "skipped")
+    job.telemetry.phases["free_translate"].start(t0 + 1.0)
+    job.telemetry.phases["ai_translate"].start(t0 + 1.0)
+    job.telemetry.lane_rates["free"].remaining = 4000
+    job.telemetry.lane_rates["ai"].remaining = 3000
+
+    # 1,300 skipped units committed immediately must not produce an inflated speed/ETA.
+    job.snapshot = job.snapshot.model_copy(
+        update={"completed_units": 1300, "skipped_units": 1300, "phase": "translating"}
+    )
+    fields = manager._build_telemetry_fields(job, now=t0 + 1.5)
+    assert fields["units_per_minute"] is None
+    assert fields["eta_seconds"] is None
+
+    # A 100% cache-hit chunk on free lane must reduce remaining without faking translation rate.
+    manager._record_lane_chunk_progress(
+        job,
+        "free",
+        d_non_skip=160,
+        d_cache_hits=160,
+        now=t0 + 2.5,
+    )
+    assert job.telemetry.lane_rates["free"].remaining == 3840
+    assert job.telemetry.lane_rates["free"].ewma_rate is None
+    job.snapshot = job.snapshot.model_copy(
+        update={"completed_units": 1460, "translated_units": 160, "cache_hits": 160}
+    )
+    fields = manager._build_telemetry_fields(job, now=t0 + 2.5)
+    assert fields["units_per_minute"] is None
+    assert fields["eta_seconds"] is None
+
+    # A tiny sub-warmup work chunk (10 units in 1.0s: work_units < 20 and work_seconds < 5.0)
+    # also stays in warmup.
+    manager._record_lane_chunk_progress(
+        job,
+        "free",
+        d_non_skip=10,
+        d_cache_hits=0,
+        now=t0 + 3.5,
+    )
+    fields = manager._build_telemetry_fields(job, now=t0 + 3.5)
+    assert fields["eta_seconds"] is None
+
+    # During preparing/profiling phases, speed and ETA must always be None.
+    job.snapshot = job.snapshot.model_copy(update={"phase": "profiling"})
+    prof_fields = manager._build_telemetry_fields(job, now=t0 + 4.0)
+    assert prof_fields["units_per_minute"] is None
+    assert prof_fields["eta_seconds"] is None
+
+
+def test_hybrid_eta_waits_for_ai_warmup_then_uses_max_lane_eta(tmp_path: Path) -> None:
+    manager, job = _make_direct_telemetry_job(
+        tmp_path,
+        mode="hybrid",
+        total_units=3000,
+        ai_units=2000,
+        free_units=1000,
+    )
+    t0 = 200.0
+    job.telemetry.started_at = t0
+    job.telemetry.phases["free_translate"].start(t0)
+    job.telemetry.phases["ai_translate"].start(t0)
+    job.telemetry.lane_rates["free"].remaining = 1000
+    job.telemetry.lane_rates["free"].active_chunk_len = 160
+    job.telemetry.lane_rates["ai"].remaining = 2000
+    job.telemetry.lane_rates["ai"].active_chunk_len = 175
+
+    # Free lane finishes chunk 1 (160 non-cache units in 4.0s -> 40.0 u/s), AI still on chunk 1.
+    manager._record_lane_chunk_progress(
+        job,
+        "free",
+        d_non_skip=160,
+        d_cache_hits=0,
+        now=t0 + 4.0,
+    )
+    job.snapshot = job.snapshot.model_copy(update={"completed_units": 160, "translated_units": 160})
+    fields_free_only = manager._build_telemetry_fields(job, now=t0 + 4.0)
+    assert fields_free_only["eta_seconds"] is None
+
+    # AI lane finishes chunk 1 (175 non-cache units in 35.0s -> 5.0 u/s).
+    # Remaining: free=840 (eta_free ~= 21s - inflight), ai=1825 (eta_ai = 1825/5 = 365.0s).
+    manager._record_lane_chunk_progress(
+        job,
+        "ai",
+        d_non_skip=175,
+        d_cache_hits=0,
+        now=t0 + 35.0,
+    )
+    job.snapshot = job.snapshot.model_copy(update={"completed_units": 335, "translated_units": 335})
+    fields_both = manager._build_telemetry_fields(job, now=t0 + 35.0)
+    assert fields_both["eta_seconds"] == pytest.approx(365.0, abs=0.5)
+    assert fields_both["units_per_minute"] == pytest.approx(5.0 * 60.0, abs=0.1)
+
+
+def test_lane_ewma_excludes_pause_duration(tmp_path: Path) -> None:
+    manager, job = _make_direct_telemetry_job(
+        tmp_path,
+        mode="ai",
+        total_units=1000,
+        ai_units=1000,
+        free_units=0,
+    )
+    t0 = 500.0
+    job.telemetry.started_at = t0
+    job.telemetry.phases["ai_translate"].start(t0)
+    job.telemetry.lane_rates["ai"].remaining = 1000
+    job.telemetry.lane_rates["ai"].active_chunk_len = 160
+
+    # Chunk 1: 100 units in 10.0s -> 10.0 u/s.
+    manager._record_lane_chunk_progress(
+        job,
+        "ai",
+        d_non_skip=100,
+        d_cache_hits=0,
+        now=t0 + 10.0,
+    )
+    assert job.telemetry.lane_rates["ai"].ewma_rate == pytest.approx(10.0, abs=1e-6)
+
+    # Pause for 600s after 2s of active work, then resume and run 8s more before chunk 2 commits.
+    job.telemetry.phases["ai_translate"].pause(t0 + 12.0)
+    job.telemetry.phases["ai_translate"].resume(t0 + 612.0)
+    manager._record_lane_chunk_progress(
+        job,
+        "ai",
+        d_non_skip=100,
+        d_cache_hits=0,
+        now=t0 + 620.0,
+    )
+    # Active dt for chunk 2 is 2s + 8s = 10.0s -> r_k = 10.0 u/s (no 600s pause leakage).
+    assert job.telemetry.lane_rates["ai"].ewma_rate == pytest.approx(10.0, abs=1e-6)
+    assert job.telemetry.lane_rates["ai"].work_seconds == pytest.approx(20.0, abs=1e-6)
+    fields = manager._build_telemetry_fields(job, now=t0 + 620.0)
+    assert fields["units_per_minute"] == pytest.approx(600.0, abs=0.1)
+    assert fields["eta_seconds"] == pytest.approx(80.0, abs=0.5)
+
+
+def test_post_translate_running_phases_return_none_eta_while_completed_returns_zero(
+    tmp_path: Path,
+) -> None:
+    manager, job = _make_direct_telemetry_job(
+        tmp_path,
+        mode="ai",
+        total_units=500,
+        ai_units=500,
+        free_units=0,
+    )
+    t0 = 300.0
+    job.telemetry.started_at = t0
+    job.telemetry.phases["ai_translate"].start(t0)
+    job.telemetry.lane_rates["ai"].remaining = 500
+    manager._record_lane_chunk_progress(
+        job,
+        "ai",
+        d_non_skip=500,
+        d_cache_hits=0,
+        now=t0 + 50.0,
+    )
+    assert job.telemetry.lane_rates["ai"].remaining == 0
+
+    for build_phase in ("translating", "finalizing", "layout", "qa", "packaging", "exporting"):
+        job.snapshot = job.snapshot.model_copy(
+            update={"status": "running", "phase": build_phase, "completed_units": 500}
+        )
+        fields = manager._build_telemetry_fields(job, now=t0 + 55.0)
+        assert fields["eta_seconds"] is None, build_phase
+        assert fields["units_per_minute"] == pytest.approx(600.0, abs=0.1)
+
+    job.snapshot = job.snapshot.model_copy(
+        update={"status": "completed", "phase": "completed", "completed_units": 500}
+    )
+    done_fields = manager._build_telemetry_fields(job, now=t0 + 86.0)
+    assert done_fields["eta_seconds"] == 0.0
+    assert done_fields["units_per_minute"] == pytest.approx(600.0, abs=0.1)
+
+
+def test_instant_hits_excluded_from_work_rate_and_first_two_chunks_use_cumulative_avg(
+    tmp_path: Path,
+) -> None:
+    manager, job = _make_direct_telemetry_job(
+        tmp_path,
+        mode="ai",
+        total_units=1000,
+        ai_units=1000,
+        free_units=0,
+    )
+    t0 = 400.0
+    job.telemetry.started_at = t0
+    job.telemetry.phases["ai_translate"].start(t0)
+    job.telemetry.lane_rates["ai"].remaining = 1000
+
+    # Chunk 1: 160 units where 60 are instant hits (cache + short_phrase + dedup) in 5.0s
+    # -> work=100 in 5.0s -> 20.0 u/s.
+    manager._record_lane_chunk_progress(
+        job,
+        "ai",
+        d_non_skip=160,
+        d_cache_hits=20,
+        d_instant_hits=60,
+        now=t0 + 5.0,
+    )
+    ls = job.telemetry.lane_rates["ai"]
+    assert ls.remaining == 840
+    assert ls.work_units == 100
+    assert ls.ewma_rate == pytest.approx(20.0, abs=1e-6)
+
+    # Chunk 2: 100% instant hits (0 API work) -> reduces remaining without changing rate.
+    manager._record_lane_chunk_progress(
+        job,
+        "ai",
+        d_non_skip=140,
+        d_cache_hits=40,
+        d_instant_hits=140,
+        now=t0 + 6.0,
+    )
+    assert ls.remaining == 700
+    assert ls.work_chunks == 1
+    assert ls.ewma_rate == pytest.approx(20.0, abs=1e-6)
+
+    # Chunk 2 (real work #2): 100 real units in 15.0s -> cumulative avg = 200 / 20.0 = 10.0 u/s.
+    manager._record_lane_chunk_progress(
+        job,
+        "ai",
+        d_non_skip=100,
+        d_cache_hits=0,
+        d_instant_hits=0,
+        now=t0 + 21.0,
+    )
+    assert ls.work_chunks == 2
+    assert ls.ewma_rate == pytest.approx(10.0, abs=1e-6)
+
+    # Chunk 3 (real work #3): 160 real units in 32.0s (5.0 u/s) -> EWMA alpha=0.25 -> 8.75 u/s.
+    manager._record_lane_chunk_progress(
+        job,
+        "ai",
+        d_non_skip=160,
+        d_cache_hits=0,
+        d_instant_hits=0,
+        now=t0 + 53.0,
+    )
+    assert ls.work_chunks == 3
+    assert ls.ewma_rate == pytest.approx(0.25 * 5.0 + 0.75 * 10.0, abs=1e-6)

@@ -537,9 +537,9 @@ def test_profiler_stratified_sampling_db_defaults_and_yaml_hash_roundtrip() -> N
         return await profiler.profile_project(synth_parsed, max_samples=24)
 
     built = asyncio.run(run())
-    # Omitted DB terms (Items/Skills/MapInfos) must default into glossary with mode='keep'.
+    # Omitted DB terms (Items/MapInfos) default to keep; Skills are not auto-backfilled.
     assert built.glossary["Elixir"].mode == "keep"
-    assert built.glossary["Fireball"].mode == "keep"
+    assert "Fireball" not in built.glossary
     assert built.glossary["Silverbrook Village"].mode == "keep"
     assert built.glossary["Mana Stone"].confidence == "low"
 
@@ -5274,3 +5274,627 @@ def test_cli_shares_token_bucket_pacer_between_stage1_and_stage2(
     assert exit_code == 0
     assert len(seen_pacers) == 2
     assert seen_pacers[0] is seen_pacers[1]
+
+
+def test_cli_and_job_manager_wire_provider_aware_batch_sizing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import argparse
+    import shutil
+
+    import lokarpg.cli as lokarpg_cli
+    from lokarpg.web.job_manager import JobManager
+    from lokarpg.web.security import CredentialStore
+
+    game_dir = tmp_path / "sizing_game"
+    shutil.copytree(FIXTURE_ROOT, game_dir)
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaFakeCliSizingKey123456")
+
+    seen_init_args: list[tuple[int, int, int]] = []
+    orig_init = AITranslator.__init__
+
+    def spy_init(self: AITranslator, config: AIProviderConfig, *a: Any, **kw: Any) -> None:
+        orig_init(self, config, *a, **kw)
+        seen_init_args.append(
+            (self.max_batch_items, self.max_batch_tokens, self.micro_scene_max_items)
+        )
+
+    monkeypatch.setattr(AITranslator, "__init__", spy_init)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        sys_text = body["systemInstruction"]["parts"][0]["text"]
+        if "localization director" in sys_text:
+            content_str = json.dumps(
+                {
+                    "genre_and_tone": "Fantasi Netral",
+                    "default_casualness_tier": "tier_2_santai_natural",
+                    "genre_guard": "Natural Indonesian",
+                    "pronoun_entries": [],
+                    "glossary_entries": [],
+                }
+            )
+        else:
+            user_text = body["contents"][0]["parts"][0]["text"]
+            rows = [json.loads(ln) for ln in user_text.splitlines() if ln.strip().startswith("{")]
+            content_str = json.dumps(
+                {
+                    "translations": [
+                        {"id": r["id"], "text": f"Terjemahan: {r['text']}"} for r in rows
+                    ]
+                }
+            )
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": content_str}]}}]},
+        )
+
+    args = argparse.Namespace(
+        game_dir=str(game_dir),
+        mode="ai",
+        provider="gemini",
+        model="gemini-3.5-flash-lite",
+        base_url=None,
+        billing_tier="free",
+        register=None,
+        db=str(tmp_path / "cli_sizing.db"),
+        profile=str(tmp_path / "cli_sizing_profile.yaml"),
+        resume=None,
+        output_dir=str(tmp_path / "cli_out_data"),
+        no_system=False,
+        quiet=True,
+    )
+    exit_code = asyncio.run(
+        lokarpg_cli._run_translate_async(args, transport=httpx.MockTransport(handler))
+    )
+    assert exit_code == 0
+    assert seen_init_args == [(35, 4000, 35)]
+
+    store = CredentialStore(environ={"GEMINI_API_KEY": "AIzaFakeSizingKey1234567890"})
+    jm = JobManager(
+        credential_store=store,
+        transport=httpx.MockTransport(handler),
+        keepalive_interval=0.05,
+    )
+
+    async def run_jm() -> None:
+        scan = await jm.register_scan(project_path=game_dir, provider="gemini")
+        snap = await jm.start_job(
+            scan_id=scan.scan_id,
+            mode="ai",
+            provider="gemini",
+            model_id="gemini-3.5-flash-lite",
+            profile_yaml=GameStyleProfile(genre_and_tone="Fantasi Netral").to_yaml(),
+        )
+        job = jm._get_job(snap.job_id)
+        assert job.task is not None
+        await asyncio.wait_for(job.task, timeout=10.0)
+        assert jm.get_snapshot(snap.job_id).status == "completed"
+
+    asyncio.run(run_jm())
+    assert seen_init_args == [(35, 4000, 35), (35, 4000, 35)]
+
+
+def test_collective_retry_batch_across_subbatches_and_poison_pill_guard(tmp_path: Path) -> None:
+    db_path = tmp_path / "collective_retry.db"
+    request_batches: list[list[str]] = []
+    request_contexts: list[tuple[bool, bool]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        user_msg = body["messages"][1]["content"]
+        tags = [
+            t for t in ("A0", "A1", "A2", "A3", "B0", "B1", "B2", "B3") if f"{t} line" in user_msg
+        ]
+        request_batches.append(tags)
+        request_contexts.append(("<prev_context>" in user_msg, "<next_context>" in user_msg))
+
+        if tags == ["A0", "A1", "A2", "A3"]:
+            # A1 and A3 fail/missing in batch 1; A0 and A2 succeed.
+            content = "\n".join(
+                [
+                    json.dumps({"id": 0, "text": "Baris A0 aman."}),
+                    "CORRUPT_A1",
+                    json.dumps({"id": 2, "text": "Baris A2 aman."}),
+                    json.dumps({"id": 3, "text": "Baris A3 rusak."}),
+                ]
+            )
+        elif tags == ["B0", "B1", "B2", "B3"]:
+            # B2 missing in batch 2; B0, B1, B3 succeed.
+            content = "\n".join(
+                [
+                    json.dumps({"id": 0, "text": "Baris B0 aman."}),
+                    json.dumps({"id": 1, "text": "Baris B1 aman."}),
+                    json.dumps({"id": 3, "text": "Baris B3 aman."}),
+                ]
+            )
+        else:
+            # Collective repair batch gets A1, A3, B2 in ONE request!
+            content = "\n".join(
+                json.dumps(
+                    {
+                        "id": idx,
+                        "text": f"Pulih {t} <N1>." if t == "A3" else f"Pulih {t}.",
+                    }
+                )
+                for idx, t in enumerate(tags)
+            )
+        return httpx.Response(
+            200,
+            json={"choices": [{"finish_reason": "stop", "message": {"content": content}}]},
+        )
+
+    items = [
+        TranslationItem(
+            unit_id="a0",
+            file_name="Map001.json",
+            event_id="ev1",
+            source_text="A0 line.",
+            bucket="DIALOGUE",
+        ),
+        TranslationItem(
+            unit_id="a1",
+            file_name="Map001.json",
+            event_id="ev1",
+            source_text="A1 line.",
+            bucket="DIALOGUE",
+        ),
+        TranslationItem(
+            unit_id="a2",
+            file_name="Map001.json",
+            event_id="ev1",
+            source_text="A2 line.",
+            bucket="DIALOGUE",
+        ),
+        TranslationItem(
+            unit_id="a3",
+            file_name="Map001.json",
+            event_id="ev1",
+            source_text=r"A3 line \N[1].",
+            bucket="DIALOGUE",
+        ),
+        TranslationItem(
+            unit_id="b0",
+            file_name="Map002.json",
+            event_id="ev1",
+            source_text="B0 line.",
+            bucket="DIALOGUE",
+        ),
+        TranslationItem(
+            unit_id="b1",
+            file_name="Map002.json",
+            event_id="ev1",
+            source_text="B1 line.",
+            bucket="DIALOGUE",
+        ),
+        TranslationItem(
+            unit_id="b2",
+            file_name="Map002.json",
+            event_id="ev1",
+            source_text="B2 line.",
+            bucket="DIALOGUE",
+        ),
+        TranslationItem(
+            unit_id="b3",
+            file_name="Map002.json",
+            event_id="ev1",
+            source_text="B3 line.",
+            bucket="DIALOGUE",
+        ),
+    ]
+    cfg = AIProviderConfig(
+        provider="deepseek",
+        model_id="deepseek-flash",
+        api_key=SecretStr("sk-collective-test-123456"),
+    )
+
+    async def run() -> BatchTranslationResult:
+        _, clk, slp = _instant_clock_and_sleep()
+        with TranslationCache(db_path) as cache:
+            async with AITranslator(
+                cfg,
+                cache=cache,
+                transport=httpx.MockTransport(handler),
+                sleep_fn=slp,
+                clock=clk,
+                max_batch_items=4,
+                pack_micro_scenes=False,
+            ) as tr:
+                return await tr.translate_batch(items)
+
+    res = asyncio.run(run())
+    assert len(request_batches) == 3
+    assert set(request_batches[2]) == {"A1", "A3", "B2"}
+    assert request_contexts[2] == (False, False)
+    by_id = {r.unit_id: r for r in res.results}
+    assert all(not r.quarantined for r in res.results)
+    assert by_id["a1"].translated_text == "Pulih A1."
+    assert by_id["a3"].translated_text == r"Pulih A3 \N[1]."
+    assert by_id["b2"].translated_text == "Pulih B2."
+
+    # Poison-pill guard: hard safety refusal must NEVER enter collective repair batch.
+    mixed_batches: list[list[str]] = []
+
+    def poison_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        user_msg = body["messages"][1]["content"]
+        tags = [t for t in ("Safe0", "Refuse1", "Broken2", "Safe3") if t in user_msg]
+        mixed_batches.append(tags)
+        if tags == ["Safe0", "Refuse1", "Broken2", "Safe3"]:
+            content = "\n".join(
+                [
+                    json.dumps({"id": 0, "text": "Aman nol."}),
+                    json.dumps(
+                        {"id": 1, "text": "Maaf, saya tidak bisa menerjemahkan dialog ini."}
+                    ),
+                    "CORRUPT_BROKEN2",
+                    json.dumps({"id": 3, "text": "Aman tiga."}),
+                ]
+            )
+        elif tags == ["Refuse1"]:
+            return httpx.Response(
+                200,
+                json={"choices": [{"finish_reason": "content_filter", "message": {"content": ""}}]},
+            )
+        else:
+            content = "\n".join(
+                json.dumps({"id": idx, "text": f"Pulih {t}."}) for idx, t in enumerate(tags)
+            )
+        return httpx.Response(
+            200,
+            json={"choices": [{"finish_reason": "stop", "message": {"content": content}}]},
+        )
+
+    poison_items = [
+        TranslationItem(unit_id="p0", source_text="Safe0 line.", bucket="DIALOGUE"),
+        TranslationItem(unit_id="p1", source_text="Refuse1 line.", bucket="DIALOGUE"),
+        TranslationItem(unit_id="p2", source_text="Broken2 line.", bucket="DIALOGUE"),
+        TranslationItem(unit_id="p3", source_text="Safe3 line.", bucket="DIALOGUE"),
+    ]
+
+    async def run_poison() -> BatchTranslationResult:
+        _, clk, slp = _instant_clock_and_sleep()
+        async with AITranslator(
+            cfg,
+            transport=httpx.MockTransport(poison_handler),
+            sleep_fn=slp,
+            clock=clk,
+            max_batch_items=4,
+        ) as tr:
+            return await tr.translate_batch(poison_items)
+
+    poison_res = asyncio.run(run_poison())
+    for batch in mixed_batches[1:]:
+        assert not ("Refuse1" in batch and "Broken2" in batch)
+    p_by_id = {r.unit_id: r for r in poison_res.results}
+    assert p_by_id["p1"].quarantined is True
+    assert "refused_by_provider" in p_by_id["p1"].qa_flags
+    assert p_by_id["p2"].quarantined is False
+    assert p_by_id["p2"].translated_text == "Pulih Broken2."
+
+
+def test_cross_speaker_neutral_dedup_commits_sibling_to_cache_db(tmp_path: Path) -> None:
+    import shutil
+
+    from lokarpg.core.builder import resolve_cached_translations
+
+    game_dir = tmp_path / "neutral_dedup_game"
+    shutil.copytree(FIXTURE_ROOT, game_dir)
+    map_path = game_dir / "www" / "data" / "Map001.json"
+    map_data = json.loads(map_path.read_text(encoding="utf-8"))
+    map_data["events"] = [
+        None,
+        {
+            "id": 1,
+            "name": "EV001",
+            "pages": [
+                {
+                    "list": [
+                        {"code": 101, "indent": 0, "parameters": ["Guard", 0, 0, 2]},
+                        {"code": 401, "indent": 0, "parameters": ["The eastern gate is locked."]},
+                        {"code": 101, "indent": 0, "parameters": ["Merchant", 0, 0, 2]},
+                        {"code": 401, "indent": 0, "parameters": ["The eastern gate is locked."]},
+                        {"code": 101, "indent": 0, "parameters": ["Guard", 0, 0, 2]},
+                        {"code": 401, "indent": 0, "parameters": ["I cannot open it now."]},
+                        {"code": 101, "indent": 0, "parameters": ["Merchant", 0, 0, 2]},
+                        {"code": 401, "indent": 0, "parameters": ["I cannot open it now."]},
+                        {"code": 0, "indent": 0, "parameters": []},
+                    ]
+                }
+            ],
+        },
+    ]
+    map_path.write_text(json.dumps(map_data, ensure_ascii=False), encoding="utf-8")
+
+    profile = inspect_project(game_dir)
+    parsed = extract_project(profile)
+    dialogue_items = [
+        it
+        for it in translation_items_from_parsed(parsed)
+        if it.file_name == "Map001.json" and it.bucket == "DIALOGUE"
+    ]
+    assert len(dialogue_items) == 4
+
+    seen_prompts: list[list[str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        user_msg = body["messages"][1]["content"]
+        rows = [json.loads(ln) for ln in user_msg.splitlines() if ln.strip().startswith("{")]
+        seen_prompts.append([f"{r['speaker']}:{r['text']}" for r in rows])
+        content = "\n".join(json.dumps({"id": r["id"], "text": f"ID: {r['text']}"}) for r in rows)
+        return httpx.Response(
+            200,
+            json={"choices": [{"finish_reason": "stop", "message": {"content": content}}]},
+        )
+
+    db_path = tmp_path / "neutral_dedup.db"
+    cfg = AIProviderConfig(
+        provider="deepseek",
+        model_id="deepseek-flash",
+        api_key=SecretStr("sk-neutral-dedup-123456"),
+    )
+
+    async def run() -> BatchTranslationResult:
+        _, clk, slp = _instant_clock_and_sleep()
+        with TranslationCache(db_path) as cache:
+            async with AITranslator(
+                cfg,
+                cache=cache,
+                transport=httpx.MockTransport(handler),
+                sleep_fn=slp,
+                clock=clk,
+                max_batch_items=10,
+            ) as tr:
+                res = await tr.translate_batch(dialogue_items)
+                # Register job units so resolve_cached_translations verifies cache_key hits.
+                from lokarpg.core.models import UnitProgressRecord
+
+                cache.create_job(
+                    "job-neutral",
+                    str(game_dir),
+                    mode="ai_cerdas",
+                    provider="deepseek",
+                    model_id="deepseek-flash",
+                    config=cfg.to_safe_config(),
+                    total_units=len(dialogue_items),
+                )
+                cache.register_job_units(
+                    "job-neutral",
+                    [
+                        UnitProgressRecord(
+                            job_id="job-neutral",
+                            unit_id=it.unit_id,
+                            file_name=it.file_name,
+                            cache_key=tr._build_key(it),
+                            status="translated",
+                        )
+                        for it in dialogue_items
+                    ],
+                )
+                return res
+
+    res = asyncio.run(run())
+    assert res.stats["dedup_hits"] == 1
+    assert len(seen_prompts) == 1
+    # Only 3 lines sent to LLM: 1 neutral line (deduped) + 2 "I cannot..." lines.
+    assert len(seen_prompts[0]) == 3
+
+    with TranslationCache(db_path) as cache:
+        resolved, quarantined = resolve_cached_translations(parsed, cache, job_id="job-neutral")
+        assert not quarantined
+        for it in dialogue_items:
+            assert it.unit_id in resolved
+
+
+def test_estimate_translation_cost_rpd_and_billing_tier() -> None:
+    items = [
+        TranslationItem(
+            unit_id=f"u{i}", source_text="Traveler checks the stone gate.", bucket="DIALOGUE"
+        )
+        for i in range(40)
+    ]
+    est_free = estimate_translation_cost(
+        items,
+        provider="gemini",
+        model_id="gemini-3.5-flash-lite",
+        billing_tier="free",
+    )
+    # 40 items / 35 batch_size = 2 batches + 1 profiler = 3 requests
+    assert est_free.estimated_requests == 3
+    assert est_free.rpd_limit == 500
+
+    est_paid = estimate_translation_cost(
+        items,
+        provider="gemini",
+        model_id="gemini-3.5-flash-lite",
+        billing_tier="paid",
+    )
+    assert est_paid.estimated_requests == 3
+    assert est_paid.rpd_limit is None
+
+    est_free_mode = estimate_translation_cost(
+        items,
+        provider="gemini",
+        model_id="gemini-3.5-flash-lite",
+        mode="free",
+    )
+    assert est_free_mode.estimated_requests == 0
+
+
+def test_collective_retry_schema_parse_failed_separates_jsonl(tmp_path: Path) -> None:
+    seen_formats: list[tuple[bool, list[str]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        sys_text = body["systemInstruction"]["parts"][0]["text"]
+        user_text = body["contents"][0]["parts"][0]["text"]
+        is_schema = "generationConfig" in body and "responseSchema" in body["generationConfig"]
+        tags = [t for t in ("S0", "S1", "J0", "J1") if f"{t} line" in user_text]
+        seen_formats.append((is_schema, tags))
+
+        if is_schema and tags == ["S0", "S1"]:
+            # Unparseable JSON triggers schema_parse_failed -> retry batch must use jsonl.
+            text = "NOT_VALID_JSON_AT_ALL"
+        elif is_schema and tags == ["J0", "J1"]:
+            # Partial validation failure stays in json_schema.
+            text = json.dumps({"translations": [{"id": 0, "text": "Aman J0."}]})
+        elif is_schema:
+            text = json.dumps(
+                {"translations": [{"id": idx, "text": f"Pulih {t}."} for idx, t in enumerate(tags)]}
+            )
+        else:
+            assert "JSON Lines" in sys_text
+            text = "\n".join(
+                json.dumps({"id": idx, "text": f"PulihJSONL {t}."}) for idx, t in enumerate(tags)
+            )
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": text}]}}]},
+        )
+
+    items = [
+        TranslationItem(
+            unit_id="s0",
+            file_name="Map001.json",
+            event_id="ev1",
+            source_text="S0 line.",
+            bucket="DIALOGUE",
+        ),
+        TranslationItem(
+            unit_id="s1",
+            file_name="Map001.json",
+            event_id="ev1",
+            source_text="S1 line.",
+            bucket="DIALOGUE",
+        ),
+        TranslationItem(
+            unit_id="j0",
+            file_name="Map002.json",
+            event_id="ev1",
+            source_text="J0 line.",
+            bucket="DIALOGUE",
+        ),
+        TranslationItem(
+            unit_id="j1",
+            file_name="Map002.json",
+            event_id="ev1",
+            source_text="J1 line.",
+            bucket="DIALOGUE",
+        ),
+    ]
+    cfg = AIProviderConfig(
+        provider="gemini",
+        model_id="gemini-3.5-flash-lite",
+        api_key=SecretStr("AIzaSchemaSplitTest123456"),
+    )
+
+    async def run() -> BatchTranslationResult:
+        _, clk, slp = _instant_clock_and_sleep()
+        async with AITranslator(
+            cfg,
+            transport=httpx.MockTransport(handler),
+            sleep_fn=slp,
+            clock=clk,
+            max_batch_items=2,
+            pack_micro_scenes=False,
+        ) as tr:
+            return await tr.translate_batch(items)
+
+    res = asyncio.run(run())
+    by_id = {r.unit_id: r for r in res.results}
+    assert by_id["s0"].translated_text == "PulihJSONL S0."
+    assert by_id["s1"].translated_text == "PulihJSONL S1."
+    assert by_id["j1"].translated_text == "Pulih J1."
+    # Two initial schema batches + 1 schema repair (J1) + 1 jsonl repair (S0, S1) = 4 calls.
+    assert len(seen_formats) == 4
+    assert (False, ["S0", "S1"]) in seen_formats
+    assert (True, ["J1"]) in seen_formats
+
+
+def test_collective_retry_fallback_singleton_and_quarantine_no_cache_placeholder(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "collective_fallback.db"
+    calls: list[list[str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        user_msg = body["messages"][1]["content"]
+        tags = [t for t in ("K0", "K1", "K2", "K3") if f"{t} line" in user_msg]
+        calls.append(tags)
+        if tags == ["K0", "K1", "K2", "K3"]:
+            content = "\n".join(
+                [
+                    json.dumps({"id": 0, "text": "Aman K0."}),
+                    "CORRUPT_K1",
+                    "CORRUPT_K2",
+                    json.dumps({"id": 3, "text": "Aman K3."}),
+                ]
+            )
+        elif tags == ["K1", "K2"]:
+            # K1 recovers in collective repair; K2 keeps failing.
+            content = "\n".join([json.dumps({"id": 0, "text": "Pulih K1."}), "STILL_BAD_K2"])
+        else:
+            # Singleton fallback for K2 also keeps failing -> quarantine.
+            content = "STILL_BAD_K2"
+        return httpx.Response(
+            200,
+            json={"choices": [{"finish_reason": "stop", "message": {"content": content}}]},
+        )
+
+    items = [
+        TranslationItem(unit_id="k0", source_text="K0 line.", bucket="DIALOGUE"),
+        TranslationItem(unit_id="k1", source_text="K1 line.", bucket="DIALOGUE"),
+        TranslationItem(unit_id="k2", source_text="K2 line.", bucket="DIALOGUE"),
+        TranslationItem(unit_id="k3", source_text="K3 line.", bucket="DIALOGUE"),
+    ]
+    cfg = AIProviderConfig(
+        provider="deepseek",
+        model_id="deepseek-flash",
+        api_key=SecretStr("sk-fallback-test-123456"),
+    )
+
+    async def run() -> BatchTranslationResult:
+        _, clk, slp = _instant_clock_and_sleep()
+        with TranslationCache(db_path) as cache:
+            async with AITranslator(
+                cfg,
+                cache=cache,
+                transport=httpx.MockTransport(handler),
+                sleep_fn=slp,
+                clock=clk,
+                max_batch_items=4,
+                max_singleton_retries=1,
+            ) as tr:
+                return await tr.translate_batch(items)
+
+    res = asyncio.run(run())
+    # 1 initial batch + 1 collective batch (K1, K2) + 1 limited singleton retry (K2) = 3 calls.
+    assert calls == [["K0", "K1", "K2", "K3"], ["K1", "K2"], ["K2"]]
+    by_id = {r.unit_id: r for r in res.results}
+    assert by_id["k1"].translated_text == "Pulih K1."
+    assert by_id["k1"].quarantined is False
+    assert by_id["k2"].quarantined is True
+    assert by_id["k2"].translated_text == "K2 line."
+
+    with TranslationCache(db_path) as cache:
+        for it in items:
+            key = build_cache_key(
+                mode="ai_cerdas",
+                provider="deepseek",
+                model_id="deepseek-flash",
+                prompt_ver="v1",
+                glossary_hash="none",
+                pronoun_matrix_hash="none",
+                style_guide_hash="none",
+                speaker_id=it.speaker,
+                context_bucket=it.bucket,
+                normalized_source=it.source_text,
+            )
+            cached = cache.get_translation(key)
+            if it.unit_id == "k2":
+                assert cached is None
+            else:
+                assert cached is not None

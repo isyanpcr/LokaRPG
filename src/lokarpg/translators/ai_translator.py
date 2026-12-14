@@ -47,6 +47,7 @@ from lokarpg.core.shield import (
     collect_safe_speaker_names,
     collect_shield_terms,
     is_common_english_term,
+    is_neutral_cross_speaker_dialogue,
     make_dedup_key,
     normalize_for_translation,
     restore_normalization,
@@ -55,7 +56,11 @@ from lokarpg.core.shield import (
     unshield_text,
 )
 from lokarpg.core.validator import validate_translation
-from lokarpg.l10n.en_id.postedit import _cleanup_punctuation
+from lokarpg.l10n.en_id.postedit import (
+    DEFAULT_DEITY_NYA_WHITELIST,
+    _cleanup_punctuation,
+    _fix_misused_deity_nya,
+)
 from lokarpg.translators.ai_client import (
     AIChatResult,
     AIClient,
@@ -154,6 +159,15 @@ def _format_retry_feedback(
     if fail_reason:
         return (f"Previous attempt failed ({fail_reason}). Return a valid translation.",)
     return ()
+
+
+@dataclass(frozen=True)
+class _RepairCandidate:
+    prep: Any
+    retry_fmt: Literal["json_schema", "jsonl", "plain_text"]
+    fail_reason: str | None
+    fail_issues: tuple[ValidationIssue, ...]
+    feedback: tuple[str, ...]
 
 
 def _recover_malformed_json_escapes(text: str) -> str:
@@ -471,6 +485,21 @@ def _compile_boundary_pattern(term: str, *, ignore_case: bool = False) -> re.Pat
     return re.compile(f"{left}{re.escape(term)}{right}", flags)
 
 
+def _compile_case_variants_boundary_pattern(term: str) -> re.Pattern[str]:
+    variants: list[str] = [term]
+    if term and term.islower():
+        title = term[0].upper() + term[1:]
+        if title not in variants:
+            variants.append(title)
+    upper = term.upper()
+    if upper not in variants:
+        variants.append(upper)
+    left = r"(?<!\w)" if term[0].isalnum() or term[0] == "_" else ""
+    right = r"(?!\w)" if term[-1].isalnum() or term[-1] == "_" else ""
+    joined = "|".join(re.escape(v) for v in variants)
+    return re.compile(f"{left}(?:{joined}){right}")
+
+
 def _match_indexed_terms(
     src: str,
     unit_tokens: set[str],
@@ -518,7 +547,12 @@ def translation_items_from_parsed(
     fallback_term_patterns: list[tuple[str, re.Pattern[str]]] = []
     term_token_freq: Counter[str] = Counter()
     for term in all_terms:
-        pat = _compile_boundary_pattern(term, ignore_case=True)
+        use_ignore_case = any(ch.isspace() for ch in term) or term.isupper()
+        pat = (
+            _compile_boundary_pattern(term, ignore_case=True)
+            if use_ignore_case
+            else _compile_case_variants_boundary_pattern(term)
+        )
         term_patterns.append((term, pat))
         if not _has_re_i_quirk_chars(term):
             tokens = tuple(dict.fromkeys(tok.lower() for tok in _WORD_TOKEN_RE.findall(term)))
@@ -1422,6 +1456,8 @@ class AITranslator:
         singleton_attempt: int = 0,
         retry_feedback: Sequence[str] = (),
         qa_fallback: TranslatedItemResult | None = None,
+        repair_queue: list[_RepairCandidate] | None = None,
+        collective_repair_mode: bool = False,
     ) -> None:
         if not sub_prepared:
             return
@@ -1508,6 +1544,8 @@ class AITranslator:
                     singleton_attempt=singleton_attempt,
                     retry_feedback=retry_feedback,
                     qa_fallback=qa_fallback,
+                    repair_queue=repair_queue,
+                    collective_repair_mode=collective_repair_mode,
                 )
                 return
             if qa_fallback is not None:
@@ -1529,6 +1567,8 @@ class AITranslator:
                         refused_by_unit=refused_by_unit,
                         stats=stats,
                         singleton_attempt=0,
+                        repair_queue=repair_queue,
+                        collective_repair_mode=collective_repair_mode,
                     )
                 return
             self._quarantine_items(
@@ -1582,6 +1622,7 @@ class AITranslator:
                 failed_entries.append((prep, True, soft_refusal, decoded[:200], ()))
                 continue
 
+            decoded = _fix_misused_deity_nya(decoded, DEFAULT_DEITY_NYA_WHITELIST)
             unshielded = unshield_text(decoded, payload, restore_norm=False)
             # Only clean punctuation spacing; keep EYD V clitics (HP-ku/HP-mu/mouse-mu) intact.
             cleaned_body = _cleanup_punctuation(unshielded)
@@ -1667,11 +1708,65 @@ class AITranslator:
         )
 
         if len(sub_prepared) > 1:
+            if collective_repair_mode:
+                for f_prep, f_is_refusal, f_reason, f_detail, f_issues in failed_entries:
+                    f_is_hard = f_is_refusal and (f_reason in _HARD_PROVIDER_REFUSAL_REASONS)
+                    if (
+                        not f_is_hard
+                        and self.max_singleton_retries > 0
+                        and self._client.circuit_breaker.state != "open"
+                    ):
+                        stats["retries"] = stats.get("retries", 0) + 1
+                        f_feedback = _format_retry_feedback(f_is_refusal, f_reason, f_issues)
+                        await self._execute_subbatch(
+                            [f_prep],
+                            fmt=retry_fmt,
+                            prev_context=(),
+                            next_context=(),
+                            writer=writer,
+                            results_by_unit=results_by_unit,
+                            refused_by_unit=refused_by_unit,
+                            stats=stats,
+                            singleton_attempt=1,
+                            retry_feedback=f_feedback,
+                        )
+                    else:
+                        self._quarantine_items(
+                            [f_prep],
+                            results_by_unit=results_by_unit,
+                            refused_by_unit=refused_by_unit,
+                            stats=stats,
+                            is_refusal=f_is_refusal,
+                            reason=f_reason or "",
+                            detail=f_detail,
+                            issues=f_issues,
+                        )
+                return
+
+            if repair_queue is not None:
+                refusal_entries = [entry for entry in failed_entries if entry[1]]
+                non_refusal_entries = [entry for entry in failed_entries if not entry[1]]
+                for f_prep, _f_is_ref, f_reason, _f_detail, f_issues in non_refusal_entries:
+                    repair_queue.append(
+                        _RepairCandidate(
+                            prep=f_prep,
+                            retry_fmt=retry_fmt,
+                            fail_reason=f_reason,
+                            fail_issues=f_issues,
+                            feedback=_format_retry_feedback(False, f_reason, f_issues),
+                        )
+                    )
+                if not refusal_entries:
+                    return
+                entries_to_split = refusal_entries
+            else:
+                entries_to_split = failed_entries
+
             stats["retries"] = stats.get("retries", 0) + 1
             # Reset sliding-window context cleanly and binary-split remaining failed subset.
-            failed_preps = [entry[0] for entry in failed_entries]
+            failed_preps = [entry[0] for entry in entries_to_split]
             if len(failed_preps) == 1:
-                _, is_refusal, fail_reason, _fail_detail, fail_issues = failed_entries[0]
+                _, is_refusal, fail_reason, _fail_detail, fail_issues = entries_to_split[0]
                 feedback = _format_retry_feedback(is_refusal, fail_reason, fail_issues)
                 await self._execute_subbatch(
                     failed_preps,
@@ -1771,7 +1866,7 @@ class AITranslator:
         if self.style_profile is not None:
             self._refresh_profile_hashes(self.style_profile)
         for idx, item in enumerate(items):
-            state = normalize_for_translation(item.source_text)
+            state = normalize_for_translation(item.source_text, bucket=item.bucket)
             if state.skip_translation:
                 results_by_unit[item.unit_id] = TranslatedItemResult(
                     unit_id=item.unit_id,
@@ -1794,6 +1889,11 @@ class AITranslator:
         ] = {}
         pending_indices: list[int] = []
         glossary_index = self._resolved_glossary_index()
+        pronoun_speakers = (
+            set(self.style_profile.pronoun_matrix.keys())
+            if self.style_profile is not None
+            else None
+        )
         for idx, item, state, cache_key in non_noise:
             if self.cache is not None:
                 cached = batch_cached.get(cache_key)
@@ -1845,10 +1945,18 @@ class AITranslator:
                 state.normalized_body,
                 _index=glossary_index,
             )
+            dedup_speaker = self._effective_speaker_id(item)
+            if item.bucket == "DIALOGUE" and is_neutral_cross_speaker_dialogue(
+                state.normalized_body,
+                speaker=item.speaker,
+                speaker_style=item.speaker_style,
+                pronoun_speakers=pronoun_speakers,
+            ):
+                dedup_speaker = "__neutral__"
             dedup_key = (
                 make_dedup_key(
                     item.bucket,
-                    self._effective_speaker_id(item),
+                    dedup_speaker,
                     state.normalized_body,
                     speaker_style=item.speaker_style,
                 ),
@@ -1885,6 +1993,8 @@ class AITranslator:
             if short_phrase_accepted:
                 await self._commit_valid_results(writer, short_phrase_accepted)
 
+            repair_queue: list[_RepairCandidate] = []
+
             async def run_batch(batch: _SceneBatch) -> None:
                 async with semaphore:
                     sub_prepared = [prepared_by_index[i] for i in batch.indices]
@@ -1897,11 +2007,85 @@ class AITranslator:
                         results_by_unit=results_by_unit,
                         refused_by_unit=refused_by_unit,
                         stats=stats,
+                        repair_queue=repair_queue,
                     )
 
             if scene_batches:
                 await gather_or_cancel([run_batch(b) for b in scene_batches])
 
+            if repair_queue:
+                if self._client.circuit_breaker.state == "open":
+                    for cand in repair_queue:
+                        self._quarantine_items(
+                            [cand.prep],
+                            results_by_unit=results_by_unit,
+                            refused_by_unit=refused_by_unit,
+                            stats=stats,
+                            is_refusal=False,
+                            reason=cand.fail_reason or "",
+                            issues=cand.fail_issues,
+                        )
+                else:
+                    by_fmt: dict[
+                        Literal["json_schema", "jsonl", "plain_text"],
+                        list[_RepairCandidate],
+                    ] = {}
+                    for cand in repair_queue:
+                        by_fmt.setdefault(cand.retry_fmt, []).append(cand)
+
+                    for r_fmt, cands in by_fmt.items():
+                        repair_chunks: list[list[_RepairCandidate]] = []
+                        cur_chunk: list[_RepairCandidate] = []
+                        cur_toks = 0
+                        for cand in cands:
+                            toks, _ = count_tokens_estimate(
+                                cand.prep.item.source_text, self.config.model_id
+                            )
+                            if cur_chunk and (
+                                len(cur_chunk) >= 15 or cur_toks + toks > self.max_batch_tokens
+                            ):
+                                repair_chunks.append(cur_chunk)
+                                cur_chunk = [cand]
+                                cur_toks = toks
+                            else:
+                                cur_chunk.append(cand)
+                                cur_toks += toks
+                        if cur_chunk:
+                            repair_chunks.append(cur_chunk)
+
+                        for chunk in repair_chunks:
+                            if self._client.circuit_breaker.state == "open":
+                                for cand in chunk:
+                                    self._quarantine_items(
+                                        [cand.prep],
+                                        results_by_unit=results_by_unit,
+                                        refused_by_unit=refused_by_unit,
+                                        stats=stats,
+                                        is_refusal=False,
+                                        reason=cand.fail_reason or "",
+                                        issues=cand.fail_issues,
+                                    )
+                                continue
+                            stats["retries"] = stats.get("retries", 0) + 1
+                            combined_feedback = tuple(
+                                dict.fromkeys(msg for cand in chunk for msg in cand.feedback)
+                            )
+                            async with semaphore:
+                                await self._execute_subbatch(
+                                    [cand.prep for cand in chunk],
+                                    fmt=r_fmt,
+                                    prev_context=(),
+                                    next_context=(),
+                                    writer=writer,
+                                    results_by_unit=results_by_unit,
+                                    refused_by_unit=refused_by_unit,
+                                    stats=stats,
+                                    singleton_attempt=0,
+                                    retry_feedback=combined_feedback,
+                                    collective_repair_mode=True,
+                                )
+
+            dedup_accepted: list[tuple[TranslationItem, TranslatedItemResult]] = []
             for group in dedup_groups.values():
                 if len(group) <= 1:
                     continue
@@ -1910,7 +2094,7 @@ class AITranslator:
                 rep_refused = refused_by_unit.get(rep_item.unit_id)
                 for _, sib_item in group[1:]:
                     stats["dedup_hits"] += 1
-                    results_by_unit[sib_item.unit_id] = TranslatedItemResult(
+                    sib_res = TranslatedItemResult(
                         unit_id=sib_item.unit_id,
                         source_text=sib_item.source_text,
                         translated_text=rep_res.translated_text,
@@ -1920,6 +2104,7 @@ class AITranslator:
                         issues=rep_res.issues,
                         from_cache=rep_res.from_cache,
                     )
+                    results_by_unit[sib_item.unit_id] = sib_res
                     if rep_res.quarantined:
                         stats["quarantined"] += 1
                         if rep_refused is not None:
@@ -1932,6 +2117,11 @@ class AITranslator:
                                 detail=rep_refused.detail,
                                 source_text=sib_item.source_text,
                             )
+                    else:
+                        dedup_accepted.append((sib_item, sib_res))
+
+            if dedup_accepted:
+                await self._commit_valid_results(writer, dedup_accepted)
 
         ordered = tuple(results_by_unit[item.unit_id] for item in items)
         ordered_refused = tuple(

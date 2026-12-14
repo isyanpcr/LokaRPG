@@ -1051,6 +1051,22 @@ input[type="text"][readonly] {
   color: var(--fg-muted);
 }
 
+.cost-rpd {
+  display: block;
+  margin-top: 0.15rem;
+  font-weight: 600;
+  color: var(--accent-ink);
+}
+
+.cost-rpd.is-warn {
+  margin-top: 0.25rem;
+  padding: 0.25rem 0.5rem;
+  border-radius: 6px;
+  background-color: #fef3c7;
+  color: #92400e;
+  border: 1px solid rgba(180, 83, 9, 0.22);
+}
+
 .cost-meta small {
   display: block;
 }

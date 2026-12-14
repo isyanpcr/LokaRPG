@@ -105,16 +105,6 @@ replacements:
   - pattern: "outfit-nya"
     replacement: "outfitnya"
     preserve_initial_case: true
-  - pattern: "HP-ku"
-    replacement: "HPku"
-    preserve_initial_case: false
-  - pattern: "HP-mu"
-    replacement: "HPmu"
-    preserve_initial_case: false
-  - pattern: "HP-nya"
-    replacement: "HPnya"
-    case_sensitive: true
-    preserve_initial_case: false
   - pattern: "nge-chat"
     replacement: "ngechat"
     preserve_initial_case: true

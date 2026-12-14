@@ -657,8 +657,12 @@ class AIProviderConfig(BaseModel):
         """Return effective tokens-per-minute limit (0 overrides to unlimited)."""
         if self.tpm_limit is not None:
             return None if self.tpm_limit == 0 else self.tpm_limit
-        if self.provider == "gemini" and self.billing_tier == "paid":
-            return 2_000_000
+        if self.provider == "gemini":
+            bare_model = self.model_id.strip().lower().split("/", 1)[-1]
+            if bare_model.startswith("gemma-4-"):
+                return 16_000
+            if self.billing_tier == "paid":
+                return 2_000_000
         return DEFAULT_RATE_LIMITS_BY_PROVIDER[self.provider][1]
 
     def resolved_concurrency(self) -> int:
@@ -699,6 +703,61 @@ class AIProviderConfig(BaseModel):
             "output_format": self.output_format,
             "auth_configured": self.api_key is not None,
         }
+
+
+@dataclass(frozen=True)
+class BatchSizingProfile:
+    """Provider- and model-aware batch sizing limits without reducing prompt context."""
+
+    max_batch_items: int
+    max_batch_tokens: int
+    micro_scene_max_items: int
+    ai_chunk_items: int
+
+
+def recommended_batch_sizing(config: AIProviderConfig) -> BatchSizingProfile:
+    """Return provider-aware batch sizing defaults balancing RPD efficiency and safety."""
+    lower_model = config.model_id.strip().lower()
+    bare_model = lower_model.split("/", 1)[-1]
+    is_gemma = bare_model.startswith("gemma-") or lower_model.startswith("gemma4:")
+    if is_gemma or config.provider in ("groq", "ollama"):
+        return BatchSizingProfile(
+            max_batch_items=20,
+            max_batch_tokens=2000,
+            micro_scene_max_items=15,
+            ai_chunk_items=160,
+        )
+    if config.provider == "gemini":
+        return BatchSizingProfile(
+            max_batch_items=35,
+            max_batch_tokens=4000,
+            micro_scene_max_items=35,
+            ai_chunk_items=175,
+        )
+    return BatchSizingProfile(
+        max_batch_items=30,
+        max_batch_tokens=3500,
+        micro_scene_max_items=30,
+        ai_chunk_items=160,
+    )
+
+
+def resolved_rpd_limit(config: AIProviderConfig) -> int | None:
+    """Return known free-tier requests-per-day quota, or None when unlimited/unknown."""
+    if config.provider == "ollama" or config.billing_tier == "paid":
+        return None
+    if config.billing_tier == "free":
+        bare_model = config.model_id.strip().lower().split("/", 1)[-1]
+        if config.provider == "groq":
+            return 1000
+        if config.provider == "gemini":
+            if bare_model in ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite"):
+                return 500
+            if bare_model in ("gemini-3.6-flash", "gemini-3.8-flash"):
+                return 20
+            if bare_model.startswith("gemma-4-"):
+                return 14400
+    return None
 
 
 class AIChatResult(BaseModel):
@@ -884,11 +943,12 @@ def estimate_translation_cost(
     *,
     provider: AIProviderKind,
     model_id: str,
-    batch_size: int = 20,
+    batch_size: int | None = None,
     system_prompt_tokens: int = 600,
     glossary_tokens_per_batch: int = 120,
     context_window_tokens: int = 180,
     mode: TranslationMode = "ai",
+    billing_tier: BillingTier = "free",
     style_profile: GameStyleProfile | None = None,
     short_phrases: ShortPhraseDict | None = None,
 ) -> CostEstimate:
@@ -941,6 +1001,9 @@ def estimate_translation_cost(
                 ai_units += 1
                 texts.append(item.source_text)
 
+    est_cfg = AIProviderConfig(provider=provider, model_id=model_id, billing_tier=billing_tier)
+    rpd_limit = resolved_rpd_limit(est_cfg)
+
     if not texts:
         return CostEstimate(
             provider=provider,
@@ -956,10 +1019,14 @@ def estimate_translation_cost(
             ai_units=ai_units,
             free_units=free_units,
             skipped_units=skipped_units,
+            estimated_requests=0,
+            rpd_limit=rpd_limit,
         )
 
-    eff_batch = max(1, batch_size)
+    default_batch_size = recommended_batch_sizing(est_cfg).max_batch_items
+    eff_batch = max(1, batch_size if batch_size is not None else default_batch_size)
     num_batches = math.ceil(len(texts) / eff_batch)
+    estimated_requests = 1 + num_batches
 
     source_tokens = 0
     for text in texts:
@@ -1001,6 +1068,8 @@ def estimate_translation_cost(
         ai_units=ai_units,
         free_units=free_units,
         skipped_units=skipped_units,
+        estimated_requests=estimated_requests,
+        rpd_limit=rpd_limit,
     )
 
 

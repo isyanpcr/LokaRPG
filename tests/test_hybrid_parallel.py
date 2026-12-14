@@ -782,3 +782,63 @@ async def test_job_manager_shares_token_bucket_pacer_between_stage1_and_stage2(
     assert jm.get_snapshot(snap.job_id).status == "completed"
     assert len(seen_pacers) == 2
     assert seen_pacers[0] is seen_pacers[1]
+
+
+@pytest.mark.anyio
+async def test_hybrid_ai_chunks_use_175_while_free_chunks_stay_160(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(DEFAULT_RATE_LIMITS_BY_PROVIDER, "gemini", (60000, None))
+    # 170 events * (1 choice + 1 dialogue) + 1 displayName = 341 units:
+    # 170 free choices + 1 free displayName = 171 free units -> [160, 11]
+    # 170 ai dialogues -> [170] (single AI chunk <= 175 instead of [160, 10])
+    game_root = _build_synthetic_mv_game(
+        tmp_path / "hybrid_175_game",
+        num_events=170,
+        choices_per_event=1,
+        dialogues_per_event=1,
+    )
+    store = _make_gemini_cred_store()
+    free_chunk_sizes: list[int] = []
+    ai_chunk_sizes: list[int] = []
+    orig_free = FreeGoogleTranslator.translate_batch
+    orig_ai = AITranslator.translate_batch
+
+    async def spy_free(self: FreeGoogleTranslator, items: Any) -> Any:
+        free_chunk_sizes.append(len(items))
+        return await orig_free(self, items)
+
+    async def spy_ai(self: AITranslator, items: Any, *, context_items: Any = None) -> Any:
+        ai_chunk_sizes.append(len(items))
+        return await orig_ai(self, items, context_items=context_items)
+
+    monkeypatch.setattr(FreeGoogleTranslator, "translate_batch", spy_free)
+    monkeypatch.setattr(AITranslator, "translate_batch", spy_ai)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "clients5.google.com" in str(request.url):
+            queries = parse_qs(request.content.decode("utf-8"))["q"]
+            return httpx.Response(200, json=[f"Gratis: {q}" for q in queries])
+        body = json.loads(request.content.decode("utf-8"))
+        return _gemini_translation_response(body)
+
+    jm = JobManager(
+        credential_store=store,
+        transport=httpx.MockTransport(handler),
+        keepalive_interval=0.05,
+    )
+    scan = await jm.register_scan(project_path=game_root, provider="gemini")
+    snap = await jm.start_job(
+        scan_id=scan.scan_id,
+        mode="hybrid",
+        provider="gemini",
+        model_id="gemini-3.5-flash-lite",
+        profile_yaml=GameStyleProfile(genre_and_tone="Fantasi Netral").to_yaml(),
+    )
+    job = jm._get_job(snap.job_id)
+    assert job.task is not None
+    await asyncio.wait_for(job.task, timeout=15.0)
+    assert jm.get_snapshot(snap.job_id).status == "completed"
+    assert free_chunk_sizes == [160, 11]
+    assert ai_chunk_sizes == [170]

@@ -66,6 +66,7 @@ from lokarpg.translators.ai_client import (
     UnsupportedModelStageError,
     build_token_bucket_pacer,
     estimate_translation_cost,
+    recommended_batch_sizing,
     sanitize_error_text,
 )
 from lokarpg.translators.ai_translator import (
@@ -417,12 +418,16 @@ async def _run_translate_async(
                     profile_path.parent.mkdir(parents=True, exist_ok=True)
                     style_profile.save_yaml(profile_path)
 
+                sizing = recommended_batch_sizing(ai_cfg)
                 async with AITranslator(
                     ai_cfg,
                     style_profile=style_profile,
                     cache=cache,
                     transport=transport,
                     pacer=shared_pacer,
+                    max_batch_items=sizing.max_batch_items,
+                    max_batch_tokens=sizing.max_batch_tokens,
+                    micro_scene_max_items=sizing.micro_scene_max_items,
                     register=register,
                 ) as ai_tr:
                     safe_cfg: dict[str, Any] = ai_cfg.to_safe_config()
@@ -482,6 +487,7 @@ async def _run_translate_async(
 
                 free_register = register or "santai"
                 post_editor = PostEditor(default_register=free_register)
+                sizing = recommended_batch_sizing(ai_cfg)
                 async with (
                     FreeGoogleTranslator(
                         cache=cache,
@@ -495,6 +501,9 @@ async def _run_translate_async(
                         cache=cache,
                         transport=transport,
                         pacer=shared_pacer,
+                        max_batch_items=sizing.max_batch_items,
+                        max_batch_tokens=sizing.max_batch_tokens,
+                        micro_scene_max_items=sizing.micro_scene_max_items,
                         register=register,
                     ) as ai_tr,
                 ):

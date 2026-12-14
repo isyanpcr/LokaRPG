@@ -529,3 +529,122 @@ async def test_server_billing_tier_schema_and_wiring() -> None:
         res_empty = await client.post("/api/jobs/job-fake-1/resume", headers=headers)
         assert res_empty.status_code == 200
         assert calls[-1] == ("resume_job", {"job_id": "job-fake-1"})
+
+
+def test_gemma4_tpm_limit_recommended_batch_sizing_and_rpd_limit() -> None:
+    from lokarpg.translators.ai_client import recommended_batch_sizing, resolved_rpd_limit
+
+    gemma_cfg = AIProviderConfig(provider="gemini", model_id="gemma-4-31b-it")
+    assert gemma_cfg.resolved_tpm_limit() == 16_000
+    gemma_paid_cfg = AIProviderConfig(
+        provider="gemini",
+        model_id="gemma-4-26b-a4b-it",
+        billing_tier="paid",
+    )
+    assert gemma_paid_cfg.resolved_tpm_limit() == 16_000
+    assert (
+        AIProviderConfig(
+            provider="gemini",
+            model_id="gemma-4-31b-it",
+            tpm_limit=32_000,
+        ).resolved_tpm_limit()
+        == 32_000
+    )
+
+    flash_free = recommended_batch_sizing(
+        AIProviderConfig(provider="gemini", model_id="gemini-3.5-flash-lite", billing_tier="free")
+    )
+    assert (
+        flash_free.max_batch_items,
+        flash_free.max_batch_tokens,
+        flash_free.micro_scene_max_items,
+        flash_free.ai_chunk_items,
+    ) == (35, 4000, 35, 175)
+
+    flash_paid = recommended_batch_sizing(
+        AIProviderConfig(provider="gemini", model_id="gemini-3.5-flash-lite", billing_tier="paid")
+    )
+    assert (
+        flash_paid.max_batch_items,
+        flash_paid.max_batch_tokens,
+        flash_paid.micro_scene_max_items,
+        flash_paid.ai_chunk_items,
+    ) == (35, 4000, 35, 175)
+
+    for conservative_cfg in (
+        gemma_cfg,
+        AIProviderConfig(provider="openrouter", model_id="google/gemma-4-31b-it:free"),
+        AIProviderConfig(provider="groq", model_id="openai/gpt-oss-20b"),
+        AIProviderConfig(provider="ollama", model_id="gemma4:12b"),
+    ):
+        prof = recommended_batch_sizing(conservative_cfg)
+        assert (
+            prof.max_batch_items,
+            prof.max_batch_tokens,
+            prof.micro_scene_max_items,
+            prof.ai_chunk_items,
+        ) == (20, 2000, 15, 160)
+
+    for cloud_cfg in (
+        AIProviderConfig(provider="deepseek", model_id="deepseek-chat"),
+        AIProviderConfig(provider="openrouter", model_id="openrouter/free"),
+        AIProviderConfig(provider="openai_compat", model_id="gpt-6-luna"),
+        AIProviderConfig(provider="mistral", model_id="mistral-small-latest"),
+    ):
+        prof = recommended_batch_sizing(cloud_cfg)
+        assert (
+            prof.max_batch_items,
+            prof.max_batch_tokens,
+            prof.micro_scene_max_items,
+            prof.ai_chunk_items,
+        ) == (30, 3500, 30, 160)
+
+    assert (
+        resolved_rpd_limit(
+            AIProviderConfig(
+                provider="gemini", model_id="gemini-3.5-flash-lite", billing_tier="free"
+            )
+        )
+        == 500
+    )
+    assert (
+        resolved_rpd_limit(
+            AIProviderConfig(
+                provider="gemini", model_id="gemini-3.1-flash-lite", billing_tier="free"
+            )
+        )
+        == 500
+    )
+    assert (
+        resolved_rpd_limit(
+            AIProviderConfig(provider="gemini", model_id="gemini-3.6-flash", billing_tier="free")
+        )
+        == 20
+    )
+    assert (
+        resolved_rpd_limit(
+            AIProviderConfig(provider="gemini", model_id="gemini-3.8-flash", billing_tier="free")
+        )
+        == 20
+    )
+    assert resolved_rpd_limit(gemma_cfg) == 14400
+    assert (
+        resolved_rpd_limit(
+            AIProviderConfig(provider="groq", model_id="openai/gpt-oss-20b", billing_tier="free")
+        )
+        == 1000
+    )
+    assert (
+        resolved_rpd_limit(
+            AIProviderConfig(
+                provider="gemini", model_id="gemini-3.5-flash-lite", billing_tier="paid"
+            )
+        )
+        is None
+    )
+    assert (
+        resolved_rpd_limit(
+            AIProviderConfig(provider="ollama", model_id="gemma4:12b", billing_tier="free")
+        )
+        is None
+    )

@@ -11,10 +11,11 @@
 Penerjemah otomatis game RPG Maker ke Bahasa Indonesia yang natural, aman dari *crash*, dan anti-terpotong. Saat ini mendukung **RPG Maker MV &amp; MZ (`EN → ID`)**, menuju **seluruh keluarga RPG Maker (`EN / JP / ZH → ID`)** di `v1.0`.
 
 <a href="https://pypi.org/project/lokarpg/"><img src="https://img.shields.io/pypi/v/lokarpg?color=16A34A&label=PyPI&logo=pypi&logoColor=white" alt="PyPI" /></a>
-<a href="https://github.com/isyanpcr/LokaRPG/actions/workflows/ci.yml"><img src="https://github.com/isyanpcr/LokaRPG/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+<a href="https://github.com/isyanpcr/LokaRPG/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/isyanpcr/LokaRPG/ci.yml?branch=main&label=CI" alt="CI" height="20" /></a>
 <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white" alt="Python 3.11+" />
-<img src="https://img.shields.io/badge/License-MIT-15803D" alt="License: MIT" />
+<a href="https://github.com/isyanpcr/LokaRPG/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MIT-15803D" alt="License: MIT" /></a>
 <a href="https://deepwiki.com/isyanpcr/LokaRPG"><img src="https://img.shields.io/badge/DeepWiki-Ask%20AI-4F46E5?logo=readthedocs&logoColor=white" alt="Ask DeepWiki" /></a>
+<a href="https://www.bestpractices.dev/projects/17939"><img src="https://www.bestpractices.dev/projects/17939/badge" alt="OpenSSF Best Practices" /></a>
 
 [Fitur](#kenapa-lokarpg) · [Cara Pakai](#cara-pakai) · [Benchmark](#benchmark-nyata) · [Roadmap v1.0](#roadmap-menuju-v10) · [Developer](#developer)
 
@@ -25,8 +26,8 @@ Penerjemah otomatis game RPG Maker ke Bahasa Indonesia yang natural, aman dari *
 - **Aman untuk event dan save game**, melindungi skrip, variabel, nama karakter, pilihan bercabang, serta struktur data game agar tidak rusak atau *crash*.
 - **Teks rapi dan anti-terpotong**, mengukur lebar font layar game secara nyata dan membagi dialog panjang otomatis menjadi maksimal 4 baris per kotak.
 - **Bahasa Indonesia yang mengalir**, mengubah terjemahan kaku seperti *Anda*, *gawai*, atau *studi saya* menjadi dialog natural lengkap dengan audit QA otomatis.
-- **Gratis `$0` atau Mode AI**, langsung berjalan tanpa API key lewat Mode Gratis (butuh internet), atau hubungkan Gemini, DeepSeek, Groq, OpenRouter, maupun **Ollama** lokal untuk terjemahan 100% offline setelah model diunduh.
-- **Tinggal klik lewat Web UI lokal**, berjalan di browser komputer sendiri tanpa mengunggah file game ke server luar, dengan ekspor `patch-id.zip`, suntingan manual `review.xlsx`, dan `patch-delta.json` yang aman dibagikan ke komunitas.
+- **Mode Gratis (`$0`), Mode Hybrid, atau Mode AI Penuh**, langsung berjalan tanpa API key lewat Mode Gratis (butuh internet), gabungkan efisiensi dan kualitas dengan Mode Hybrid, atau hubungkan Gemini, DeepSeek, Groq, OpenRouter, Mistral, endpoint OpenAI-Compatible, maupun **Ollama** lokal untuk terjemahan 100% offline setelah model diunduh.
+- **Tinggal klik lewat Web UI lokal**, berjalan di browser komputer sendiri tanpa mengunggah file game ke server luar, dilengkapi **Live Telemetry Web UI**, **Pause/Resume lintas-mode**, serta ekspor `patch-id.zip`, suntingan manual `review.xlsx`, dan `patch-delta.json` yang aman dibagikan ke komunitas.
 
 ## Contoh Dialog Sebelum & Sesudah (`EN → ID`)
 
@@ -56,14 +57,14 @@ Atau jalankan langsung tanpa instalasi permanen dengan `uv`:
 uvx lokarpg web
 ```
 
-Setelah browser terbuka, pilih folder game RPG Maker MV atau MZ Anda, tentukan **Mode Gratis** (`$0`) atau **Mode AI**, lalu jalankan penerjemahan hingga selesai untuk mengunduh `patch-id.zip`.
+Setelah browser terbuka, pilih folder game RPG Maker MV atau MZ Anda, tentukan **Mode Gratis** (`$0`), **Mode Hybrid**, atau **Mode AI**, lalu jalankan penerjemahan hingga selesai untuk mengunduh `patch-id.zip`.
 
 ### Matriks Dukungan Engine
 
 | Engine | Status | Prefix Patch | Catatan &amp; Batasan |
 |---|---|---|---|
 | **RPG Maker MV** | Didukung penuh (`EN → ID`) | `www/data/` (atau `data/`) | Mendukung 4-line wrap, `YEP_*`/`MOG_*`/`MPP_ChoiceEX`, `System.json`, dan `patch-delta.json`. |
-| **RPG Maker MZ** | Didukung (`Fase 1`, `EN → ID`) | `data/` | Mendukung font `System.json → advanced`, `101[4]` `speakerName`, `touchUI`/`autosave`. Aset `.png_` dipindai *read-only* dan plugin command `357`/`657` dilewati agar aman. |
+| **RPG Maker MZ** | Didukung (`Fase 1 & 2`, `EN → ID`) | `data/` | Mendukung `System.json → advanced`, `101[4]` `speakerName`, `VisuMZ_0_CoreEngine`/`VisuMZ_1_MessageCore` (tag &amp; layout), `GALV_MessageBustsMZ`, `FOSSIL`, `DKTools_Localization`, `CGMZ_MenuCommandWindow`, dan `touchUI`/`autosave`. Aset `.png_` serta plugin command `357`/`657` dipindai *read-only* untuk proteksi logika dan dilewati dari terjemahan agar aman. |
 | **RPG Maker VX Ace / XP** | Direncanakan (`v1.0`) | - | Masuk roadmap keluarga RPG Maker lintas bahasa (`EN / JP / ZH → ID`). |
 
 > **Cara Pasang Patch:**
@@ -82,7 +83,7 @@ Cocok untuk pengguna Windows yang ingin cara paling praktis (membutuhkan Python 
 ### Opsi 3: Dari Source Code (Developer / Windows `run.bat`)
 
 1. **Unduh repositori** dengan `git clone https://github.com/isyanpcr/LokaRPG.git` (membutuhkan Python `3.11+`).
-2. **Klik dua kali [`run.bat`](run.bat)** di Windows untuk membuat virtual environment dan membuka Web UI lokal secara otomatis.
+2. **Klik dua kali [`run.bat`](https://github.com/isyanpcr/LokaRPG/blob/main/run.bat)** di Windows untuk membuat virtual environment dan membuka Web UI lokal secara otomatis.
 
 <details>
 <summary>Pakai lewat Terminal / CLI</summary>
@@ -92,6 +93,8 @@ Setelah instal lewat `pip install lokarpg` (atau `pip install -e ".[dev]"` dari 
 ```bash
 lokarpg scan "<game_dir>" --provider gemini
 lokarpg translate "<game_dir>" --mode free --register santai
+lokarpg translate "<game_dir>" --mode hybrid --provider gemini --billing-tier free --register santai
+lokarpg translate "<game_dir>" --resume "<job_id>" --mode free
 lokarpg export "<game_dir>" --zip out/patch-id.zip --delta out/patch-delta.json --xlsx out/review.xlsx
 lokarpg apply-delta "<game_v1_1>" out/patch-delta.json --out out/patch-v1_1.zip
 ```
@@ -102,7 +105,7 @@ lokarpg apply-delta "<game_v1_1>" out/patch-delta.json --out out/patch-v1_1.zip
 
 Untuk menerjemahkan **100% offline** tanpa API key dan tanpa koneksi internet saat proses terjemahan:
 
-1. **Pasang Ollama** dari https://ollama.com/download dan pastikan aplikasi Ollama sedang berjalan.
+1. **Pasang Ollama** dari [ollama.com/download](https://ollama.com/download) dan pastikan aplikasi Ollama sedang berjalan.
 2. **Unduh model sekali saat online** lewat terminal:
    ```bash
    ollama pull gemma4:12b
@@ -115,7 +118,7 @@ Untuk menerjemahkan **100% offline** tanpa API key dan tanpa koneksi internet sa
 
 ## Benchmark Nyata
 
-Uji *head-to-head* langsung pada lingkungan terisolasi terhadap [`benchmarks/mv_bench_game/`](benchmarks/mv_bench_game/) (`80` baris dialog, menu, pilihan bercabang, dan jebakan skrip; model AI `gemini-3.5-flash-lite`):
+Uji *head-to-head* langsung pada lingkungan terisolasi terhadap [`benchmarks/mv_bench_game/`](https://github.com/isyanpcr/LokaRPG/tree/main/benchmarks/mv_bench_game) (`80` baris dialog, menu, pilihan bercabang, dan jebakan skrip; model AI `gemini-3.5-flash-lite`):
 
 | Tool / Pipeline | Coverage | Logic & `MapInfos` | Escape & Namebox | Layout 4-Line | Forbidden Free | `chrF` | Status (`live`) |
 |---|---:|---:|---:|---:|---:|---:|---|
@@ -141,21 +144,21 @@ Pada evaluasi **Blind LLM-as-a-Judge 2 Juri** (Gemini Web & Claude, 30 item tera
 | `LokaRPG v0.3.0 (Mode Gratis)` | 8.96 | 6W | 8.79 | 4W | 8.88/10 | 10/60 |
 | `Raw Google Translate (clients5)` | 8.62 | 0W | 8.43 | 0W | 8.53/10 | 0/60 |
 
-Lihat metodologi uji, contoh keluaran `www/data/`, **Feature Comparison Matrix**, dan arsip skor di [`benchmarks/REPORT.md`](benchmarks/REPORT.md).
+Lihat metodologi uji, contoh keluaran `www/data/`, **Feature Comparison Matrix**, dan arsip skor di [`benchmarks/REPORT.md`](https://github.com/isyanpcr/LokaRPG/blob/main/benchmarks/REPORT.md).
 
 </details>
 
 ## Roadmap Menuju v1.0
 
-- [x] **`v0.2`:** RPG Maker MV &amp; MZ (Fase 1) (`EN → ID`), Mode Gratis &amp; AI, Web UI lokal, Layout Engine 4 baris, QA Bahasa Indonesia, dan benchmark 5 alat.
-- [x] **`v0.3` (Saat ini):** Mode Hybrid, multi-provider AI (termasuk Ollama Offline), Pause/Resume &amp; lintas-mode, serta panel Live Telemetry Web UI.
-- [ ] **`v0.4-v0.5`:** Dukungan bahasa sumber **Jepang (`JP → ID`)** dan **Mandarin (`ZH → ID`)**, serta dukungan lanjutan **RPG Maker MZ**.
+- [x] **`v0.2`:** RPG Maker MV (`EN → ID`), Mode Gratis &amp; AI, Web UI lokal, Layout Engine 4 baris, QA Bahasa Indonesia, dan benchmark 5 alat.
+- [x] **`v0.3` (Saat ini):** RPG Maker MZ (Fase 1 &amp; 2: VisuStella &amp; FOSSIL), Mode Hybrid, multi-provider AI (termasuk Ollama Offline), Pause/Resume lintas-mode, serta panel Live Telemetry Web UI.
+- [ ] **`v0.4-v0.5`:** Dukungan bahasa sumber **Jepang (`JP → ID`)** dan **Mandarin (`ZH → ID`)**, serta dukungan lanjutan **RPG Maker MZ** (misalnya plugin command `357`/`657` dan dekripsi aset).
 - [ ] **`v1.0`:** Lokalisasi otomatis lintas **keluarga RPG Maker** (MV, MZ, VX Ace, XP, dan varian lainnya) untuk bahasa **Inggris, Jepang, dan Mandarin → Indonesia**.
 
 ## Developer
 
 <details>
-<summary>Untuk Developer & Testing (142 tests passed)</summary>
+<summary>Untuk Developer & Testing (372 tests passed)</summary>
 
 Suite pengujian berjalan 100% offline di Python `3.11`, `3.12`, dan `3.13`:
 
@@ -177,4 +180,4 @@ python benchmarks/run_real_tools_benchmark.py --export-judge-pack
 
 ## Lisensi
 
-Dirilis di bawah [MIT License](LICENSE). Jangan mendistribusikan ulang `patch-id.zip` maupun berkas `data/*.json` asli milik developer game secara publik; bagikan terjemahan komunitas dalam format `patch-delta.json`.
+Dirilis di bawah [MIT License](https://github.com/isyanpcr/LokaRPG/blob/main/LICENSE). Jangan mendistribusikan ulang `patch-id.zip` maupun berkas `data/*.json` asli milik developer game secara publik; bagikan terjemahan komunitas dalam format `patch-delta.json`.

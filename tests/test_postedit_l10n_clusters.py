@@ -705,9 +705,9 @@ def test_postedit_clitic_hyphen_normalization_with_guards() -> None:
     ):
         assert editor.postedit(intact, bucket="DIALOGUE") == intact
 
-    # Existing HP-ku/HP-mu/HP-nya rules and misused non-deity -Nya remain intact.
+    # EYD V hyphenated ALL-CAPS acronym clitics (HP-ku/HP-mu/HP-nya) remain intact.
     assert editor.postedit("Cek HP-ku, HP-mu, dan HP-nya!", bucket="DIALOGUE") == (
-        "Cek HPku, HPmu, dan HPnya!"
+        "Cek HP-ku, HP-mu, dan HP-nya!"
     )
     assert editor.postedit("HP-nya tidak cukup!", bucket="BATTLE_LOG") == "Tidak cukup HP!"
     assert editor.postedit("Lihat pertunjukan-Nya.", bucket="DIALOGUE") == "Lihat pertunjukannya."

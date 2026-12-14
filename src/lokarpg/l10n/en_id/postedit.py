@@ -63,6 +63,14 @@ DEFAULT_DEITY_NYA_WHITELIST: frozenset[str] = frozenset(
         "perlindungan",
         "petunjuk",
         "nama",
+        "tuhan",
+        "allah",
+        "hamba",
+        "umat",
+        "sabda",
+        "jalan",
+        "sisi",
+        "surga",
     }
 )
 _MISUSED_DEITY_NYA_RE = re.compile(r"\b([A-Za-z]{2,})-Nya\b")

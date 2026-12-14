@@ -1094,10 +1094,16 @@ def test_qa_rulebook_expanded_forbidden_words_and_hyphen_formats() -> None:
         == []
     )
 
-    for bad_fmt in (
+    for eyd_ok_fmt in (
         "Buka HP-mu dulu sekarang.",
         "Lihat HP-ku di meja.",
         "Cek HP-nya cepat!",
+    ):
+        u_eyd = _make_unit("ff_eyd", "Check your phone message right now.")
+        eyd_flags = {i.code for i in check_unit_qa(u_eyd, eyd_ok_fmt, style_profile=profile)}
+        assert "qa_forbidden_format" not in eyd_flags, eyd_ok_fmt
+
+    for bad_fmt in (
         "Sudah ku-chat dia barusan.",
         "Ayo chat-an sama dia.",
         "Kita DM-an malam ini.",

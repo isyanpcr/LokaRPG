@@ -52,6 +52,7 @@ from lokarpg.core.models import (
     TranslationItem,
     TranslationMode,
     UnitProgressRecord,
+    WebJobPhase,
     WebJobStatus,
     WebJobSummary,
     WebPreviewSample,
@@ -69,6 +70,7 @@ from lokarpg.translators.ai_client import (
     AIProviderConfig,
     build_token_bucket_pacer,
     estimate_translation_cost,
+    recommended_batch_sizing,
     sanitize_error_text,
 )
 from lokarpg.translators.ai_translator import (
@@ -287,17 +289,33 @@ class _PhaseStepState:
         if detail is not None:
             self.detail = detail
 
-    def snapshot(self, now: float) -> PhaseStep:
+    def active_elapsed(self, now: float) -> float:
+        """Return unrounded active elapsed seconds for this phase, excluding pauses."""
         elapsed = self.elapsed_seconds
         if self.status == "running" and self.started_at is not None:
             elapsed += max(0.0, now - self.started_at)
+        return elapsed
+
+    def snapshot(self, now: float) -> PhaseStep:
         return PhaseStep(
             id=self.id,
             label=self.label,
             status=self.status,
-            elapsed_seconds=round(elapsed, 3),
+            elapsed_seconds=round(self.active_elapsed(now), 3),
             detail=self.detail,
         )
+
+
+@dataclass
+class _LaneRateState:
+    remaining: int = 0
+    session_elapsed_anchor: float = 0.0
+    last_commit_elapsed: float = 0.0
+    work_units: int = 0
+    work_seconds: float = 0.0
+    work_chunks: int = 0
+    ewma_rate: float | None = None
+    active_chunk_len: int = 160
 
 
 @dataclass
@@ -308,6 +326,9 @@ class _JobTelemetry:
     local_cpu_db_seconds: float = 0.0
     free_telemetry: BackendTelemetry = field(default_factory=BackendTelemetry)
     ai_telemetry: BackendTelemetry = field(default_factory=BackendTelemetry)
+    lane_rates: dict[Literal["free", "ai"], _LaneRateState] = field(
+        default_factory=lambda: {"free": _LaneRateState(), "ai": _LaneRateState()}
+    )
     phases: dict[PhaseStepId, _PhaseStepState] = field(
         default_factory=lambda: {
             pid: _PhaseStepState(id=pid, label=label) for pid, label in _PHASE_STEP_LABELS
@@ -409,6 +430,12 @@ def _compute_progress_pct(completed: int, total: int) -> int:
     if completed >= total:
         return 95
     return min(94, int((completed / total) * 94))
+
+
+def _extract_instant_hits(stats: Mapping[str, int]) -> int:
+    return (
+        stats.get("cache_hits", 0) + stats.get("short_phrase_hits", 0) + stats.get("dedup_hits", 0)
+    )
 
 
 def _extract_retry_count(stats: dict[str, int]) -> int:
@@ -617,6 +644,37 @@ class JobManager:
         )
         job.snapshot = job.snapshot.model_copy(update={"recent_events": list(job.telemetry.events)})
 
+    def _record_lane_chunk_progress(
+        self,
+        job: _ManagedJob,
+        lane: Literal["free", "ai"],
+        *,
+        d_non_skip: int,
+        d_cache_hits: int,
+        d_instant_hits: int | None = None,
+        now: float | None = None,
+    ) -> None:
+        cur = time.monotonic() if now is None else now
+        phase_id: PhaseStepId = "free_translate" if lane == "free" else "ai_translate"
+        phase = job.telemetry.phases[phase_id]
+        lane_state = job.telemetry.lane_rates[lane]
+        e_now = phase.active_elapsed(cur)
+        dt = max(0.0, e_now - lane_state.last_commit_elapsed)
+        lane_state.last_commit_elapsed = e_now
+        lane_state.remaining = max(0, lane_state.remaining - d_non_skip)
+        effective_instant = d_cache_hits if d_instant_hits is None else d_instant_hits
+        d_work = max(0, d_non_skip - effective_instant)
+        if d_work > 0 and dt >= 0.25:
+            lane_state.work_units += d_work
+            lane_state.work_seconds += dt
+            lane_state.work_chunks += 1
+            r_k = d_work / dt
+            if lane_state.work_chunks <= 2 or lane_state.ewma_rate is None:
+                lane_state.ewma_rate = lane_state.work_units / lane_state.work_seconds
+            else:
+                alpha = min(0.40, max(0.05, 0.25 * (d_work / 160.0)))
+                lane_state.ewma_rate = alpha * r_k + (1.0 - alpha) * lane_state.ewma_rate
+
     def _build_telemetry_fields(
         self,
         job: _ManagedJob,
@@ -624,20 +682,69 @@ class JobManager:
         completed_units: int | None = None,
         total_units: int | None = None,
         retries: int | None = None,
+        status: WebJobStatus | None = None,
+        phase: WebJobPhase | None = None,
+        now: float | None = None,
     ) -> dict[str, Any]:
-        now = time.monotonic()
-        elapsed_seconds, paused_seconds = self._active_elapsed(job, now)
+        _ = total_units
+        cur = time.monotonic() if now is None else now
+        elapsed_seconds, paused_seconds = self._active_elapsed(job, cur)
         comp = completed_units if completed_units is not None else job.snapshot.completed_units
-        tot = total_units if total_units is not None else job.snapshot.total_units
+        eff_status = status if status is not None else job.snapshot.status
+        eff_phase = phase if phase is not None else job.snapshot.phase
+        t = job.telemetry
         units_per_minute: float | None = None
         eta_seconds: float | None = None
-        if comp > 0 and elapsed_seconds > 1e-6:
-            rate_per_sec = comp / elapsed_seconds
-            units_per_minute = round(rate_per_sec * 60.0, 2)
-            if tot > 0:
-                rem = max(0, tot - comp)
-                eta_seconds = round(rem / rate_per_sec, 1) if rem > 0 else 0.0
-        t = job.telemetry
+
+        post_translate_phases = {
+            "finalizing",
+            "layout",
+            "qa",
+            "packaging",
+            "exporting",
+            "completed",
+        }
+        lane_specs: tuple[tuple[PhaseStepId, _LaneRateState], ...] = (
+            ("free_translate", t.lane_rates["free"]),
+            ("ai_translate", t.lane_rates["ai"]),
+        )
+        active = [(pid, ls) for pid, ls in lane_specs if ls.remaining > 0]
+        total_work_units = sum(ls.work_units for ls in t.lane_rates.values())
+        total_work_seconds = sum(ls.work_seconds for ls in t.lane_rates.values())
+
+        if eff_status in ("cancelled", "failed") or eff_phase in ("cancelled", "failed"):
+            if total_work_seconds > 0 and total_work_units > 0:
+                units_per_minute = round(60.0 * (total_work_units / total_work_seconds), 2)
+        elif (
+            eff_status == "completed"
+            or eff_phase in post_translate_phases
+            or (eff_phase not in ("", "preparing", "profiling") and not active)
+        ):
+            eta_seconds = 0.0 if eff_status == "completed" else None
+            if total_work_seconds > 0 and total_work_units > 0:
+                units_per_minute = round(60.0 * (total_work_units / total_work_seconds), 2)
+            elif comp > 0 and elapsed_seconds > 1e-6:
+                units_per_minute = round((comp / elapsed_seconds) * 60.0, 2)
+        elif eff_phase not in ("", "preparing", "profiling"):
+            lane_etas: list[float | None] = []
+            ready_lanes: list[tuple[float, float]] = []
+            for pid, ls in active:
+                ready_l = (ls.work_chunks >= 1) and (ls.work_units >= 20 or ls.work_seconds >= 5.0)
+                if not ready_l or ls.ewma_rate is None or ls.ewma_rate <= 0:
+                    lane_etas.append(None)
+                    continue
+                dt_inflight = max(0.0, t.phases[pid].active_elapsed(cur) - ls.last_commit_elapsed)
+                chunk_cap = 0.85 * (min(ls.remaining, ls.active_chunk_len) / ls.ewma_rate)
+                eta_l = max(1.0, (ls.remaining / ls.ewma_rate) - min(dt_inflight, chunk_cap))
+                lane_etas.append(eta_l)
+                ready_lanes.append((eta_l, ls.ewma_rate))
+            if lane_etas and all(val is not None for val in lane_etas) and ready_lanes:
+                bottleneck_eta, bottleneck_rate = max(
+                    ready_lanes, key=lambda pair: (pair[0], -pair[1])
+                )
+                units_per_minute = round(60.0 * bottleneck_rate, 2)
+                eta_seconds = round(bottleneck_eta, 1)
+
         ft = t.free_telemetry
         at = t.ai_telemetry
         retry_val = retries if retries is not None else job.snapshot.retries
@@ -657,7 +764,7 @@ class JobManager:
             "paused_seconds": paused_seconds,
             "units_per_minute": units_per_minute,
             "eta_seconds": eta_seconds,
-            "phase_steps": [t.phases[pid].snapshot(now) for pid, _ in _PHASE_STEP_LABELS],
+            "phase_steps": [t.phases[pid].snapshot(cur) for pid, _ in _PHASE_STEP_LABELS],
             "timing_breakdown": breakdown,
             "recent_events": list(t.events),
         }
@@ -718,6 +825,8 @@ class JobManager:
             completed_units=changes.get("completed_units"),
             total_units=changes.get("total_units"),
             retries=changes.get("retries"),
+            status=changes.get("status"),
+            phase=changes.get("phase"),
         )
         merged_changes = {**telemetry_fields, **changes}
         updated = job.snapshot.model_copy(update=merged_changes)
@@ -848,6 +957,7 @@ class JobManager:
         mode: TranslationMode = "ai",
         provider: AIProviderKind = "gemini",
         model_id: str | None = None,
+        billing_tier: BillingTier = "free",
     ) -> CostEstimate:
         """Re-compute AI cost estimate cleanly for any selected mode/provider/model preset."""
         ws = self._get_workspace(scan_id)
@@ -858,6 +968,7 @@ class JobManager:
             provider=provider,
             model_id=resolved_model,
             mode=mode,
+            billing_tier=billing_tier,
         )
 
     def _build_ai_config(
@@ -1189,6 +1300,7 @@ class JobManager:
         d_cache_hits: int,
         d_retries: int,
         is_free: bool,
+        d_instant_hits: int | None = None,
         remaining_active: list[TranslationItem] | None = None,
     ) -> None:
         async with sync.progress_lock:
@@ -1214,6 +1326,14 @@ class JobManager:
                 state.pending_units = [
                     it for it in state.pending_units if it.unit_id not in done_ids
                 ]
+                lane: Literal["free", "ai"] = "free" if is_free else "ai"
+                self._record_lane_chunk_progress(
+                    job,
+                    lane,
+                    d_non_skip=d_tr + d_qa,
+                    d_cache_hits=d_cache_hits,
+                    d_instant_hits=d_instant_hits,
+                )
                 self._emit_translating_progress(
                     job,
                     state,
@@ -1259,6 +1379,7 @@ class JobManager:
 
             merged = {r.unit_id: r for r in chunk_res.results}
             d_hits = chunk_res.stats.get("cache_hits", 0)
+            d_instant = _extract_instant_hits(chunk_res.stats)
             d_retries = _extract_retry_count(chunk_res.stats)
             deferred_ids: set[str] = set()
 
@@ -1297,6 +1418,7 @@ class JobManager:
                                 await self._record_hybrid_pause_exc(sync, exc)
                                 return
                             d_hits += retry_res.stats.get("cache_hits", 0)
+                            d_instant += _extract_instant_hits(retry_res.stats)
                             d_retries += 1 + _extract_retry_count(retry_res.stats)
                             for r_res in retry_res.results:
                                 merged[r_res.unit_id] = r_res
@@ -1315,6 +1437,7 @@ class JobManager:
                     d_cache_hits=d_hits,
                     d_retries=d_retries,
                     is_free=True,
+                    d_instant_hits=d_instant,
                     remaining_active=rem_items,
                 )
                 break
@@ -1330,9 +1453,11 @@ class JobManager:
                 d_cache_hits=d_hits,
                 d_retries=d_retries,
                 is_free=True,
+                d_instant_hits=d_instant,
             )
         if not self._hybrid_workers_stopping(job, sync):
             async with sync.progress_lock:
+                job.telemetry.lane_rates["free"].remaining = 0
                 job.telemetry.phases["free_translate"].finish(time.monotonic(), "done", "Selesai")
                 self._append_job_event(job, "Jalur Gratis selesai")
                 self._emit_translating_progress(job, state)
@@ -1373,9 +1498,11 @@ class JobManager:
                 d_cache_hits=chunk_res.stats.get("cache_hits", 0),
                 d_retries=_extract_retry_count(chunk_res.stats),
                 is_free=False,
+                d_instant_hits=_extract_instant_hits(chunk_res.stats),
             )
         if not self._hybrid_workers_stopping(job, sync):
             async with sync.progress_lock:
+                job.telemetry.lane_rates["ai"].remaining = 0
                 job.telemetry.phases["ai_translate"].finish(time.monotonic(), "done", "Selesai")
                 self._append_job_event(job, "Jalur AI selesai")
                 self._emit_translating_progress(job, state)
@@ -1393,7 +1520,12 @@ class JobManager:
     ) -> Literal["done", "rebuild", "cancelled"]:
         job_id = job.snapshot.job_id
         free_breaker = getattr(free_tr, "circuit_breaker", None) if free_tr is not None else None
-        chunks = _chunk_translation_items(state.pending_units, max_chunk_items=160)
+        ai_chunk_limit = (
+            recommended_batch_sizing(ai_tr.config).ai_chunk_items
+            if job.mode == "ai" and ai_tr is not None
+            else 160
+        )
+        chunks = _chunk_translation_items(state.pending_units, max_chunk_items=ai_chunk_limit)
 
         for chunk in chunks:
             if await self._await_pause_gate(job, cache):
@@ -1414,6 +1546,8 @@ class JobManager:
                     return "cancelled"
 
             state.active_chunk = chunk
+            chunk_cache_hits = 0
+            chunk_instant_hits = 0
             try:
                 if job.mode == "free":
                     assert free_tr is not None
@@ -1424,7 +1558,9 @@ class JobManager:
                         job,
                         ai_tr.translate_batch(chunk, context_items=items),
                     )
-                state.cache_hits += chunk_res.stats.get("cache_hits", 0)
+                chunk_cache_hits = chunk_res.stats.get("cache_hits", 0)
+                chunk_instant_hits = _extract_instant_hits(chunk_res.stats)
+                state.cache_hits += chunk_cache_hits
                 state.retries += _extract_retry_count(chunk_res.stats)
                 merged_results = {r.unit_id: r for r in chunk_res.results}
                 state.active_chunk = None
@@ -1468,7 +1604,10 @@ class JobManager:
                         job, free_tr.translate_batch(retry_items)
                     )
                     state.active_chunk = None
-                    state.cache_hits += retry_res.stats.get("cache_hits", 0)
+                    retry_hits = retry_res.stats.get("cache_hits", 0)
+                    chunk_cache_hits += retry_hits
+                    chunk_instant_hits += _extract_instant_hits(retry_res.stats)
+                    state.cache_hits += retry_hits
                     state.retries += 1 + _extract_retry_count(retry_res.stats)
                     for retry_item_res in retry_res.results:
                         merged_results[retry_item_res.unit_id] = retry_item_res
@@ -1487,6 +1626,14 @@ class JobManager:
                 it for it in state.pending_units if it.unit_id not in done_chunk_ids
             ]
 
+            seq_lane: Literal["free", "ai"] = "free" if job.mode == "free" else "ai"
+            self._record_lane_chunk_progress(
+                job,
+                seq_lane,
+                d_non_skip=d_tr + d_qa,
+                d_cache_hits=chunk_cache_hits,
+                d_instant_hits=chunk_instant_hits,
+            )
             self._emit_translating_progress(job, state, current_file=chunk[-1].file_name)
 
             if await self._await_pause_gate(job, cache):
@@ -1562,7 +1709,8 @@ class JobManager:
                 return "rebuild" if job.backend_dirty else "done"
 
             free_chunks = _chunk_translation_items(free_items, max_chunk_items=160)
-            ai_chunks = _chunk_translation_items(ai_items, max_chunk_items=160)
+            ai_chunk_limit = recommended_batch_sizing(ai_tr.config).ai_chunk_items
+            ai_chunks = _chunk_translation_items(ai_items, max_chunk_items=ai_chunk_limit)
             sync = _HybridBatchSync(progress_lock=progress_lock, stop_event=asyncio.Event())
 
             free_task = asyncio.create_task(
@@ -2075,6 +2223,7 @@ class JobManager:
                         )
                     if job.mode in ("ai", "hybrid"):
                         assert ai_cfg is not None
+                        sizing = recommended_batch_sizing(ai_cfg)
                         ai_tr = await stack.enter_async_context(
                             AITranslator(
                                 ai_cfg,
@@ -2082,6 +2231,9 @@ class JobManager:
                                 cache=cache,
                                 transport=self.transport,
                                 pacer=shared_pacer,
+                                max_batch_items=sizing.max_batch_items,
+                                max_batch_tokens=sizing.max_batch_tokens,
+                                micro_scene_max_items=sizing.micro_scene_max_items,
                                 register=job.register,
                                 telemetry=job.telemetry.ai_telemetry,
                             )
@@ -2207,6 +2359,27 @@ class JobManager:
                                 now_tr, "skipped", "Tidak ada unit AI"
                             )
 
+                    rem_ai, rem_free = _count_route_units(state.pending_units, job.mode)
+                    ai_chunk_len = (
+                        recommended_batch_sizing(ai_tr.config).ai_chunk_items
+                        if ai_tr is not None
+                        else 160
+                    )
+                    free_anchor = job.telemetry.phases["free_translate"].active_elapsed(now_tr)
+                    ai_anchor = job.telemetry.phases["ai_translate"].active_elapsed(now_tr)
+                    job.telemetry.lane_rates["free"] = _LaneRateState(
+                        remaining=rem_free,
+                        session_elapsed_anchor=free_anchor,
+                        last_commit_elapsed=free_anchor,
+                        active_chunk_len=160,
+                    )
+                    job.telemetry.lane_rates["ai"] = _LaneRateState(
+                        remaining=rem_ai,
+                        session_elapsed_anchor=ai_anchor,
+                        last_commit_elapsed=ai_anchor,
+                        active_chunk_len=ai_chunk_len,
+                    )
+
                     job.backend_dirty = False
                     job.pending_resume_config = None
                     self._update_snapshot(
@@ -2222,6 +2395,8 @@ class JobManager:
 
                     if not state.pending_units:
                         done_now = time.monotonic()
+                        job.telemetry.lane_rates["free"].remaining = 0
+                        job.telemetry.lane_rates["ai"].remaining = 0
                         if job.telemetry.phases["free_translate"].status == "running":
                             job.telemetry.phases["free_translate"].finish(
                                 done_now, "done", "Selesai"
@@ -2244,11 +2419,13 @@ class JobManager:
                         if outcome == "done":
                             done_now = time.monotonic()
                             if job.mode == "free":
+                                job.telemetry.lane_rates["free"].remaining = 0
                                 job.telemetry.phases["free_translate"].finish(
                                     done_now, "done", "Selesai"
                                 )
                                 self._append_job_event(job, "Jalur Gratis selesai")
                             else:
+                                job.telemetry.lane_rates["ai"].remaining = 0
                                 job.telemetry.phases["ai_translate"].finish(
                                     done_now, "done", "Selesai"
                                 )

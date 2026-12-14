@@ -1767,3 +1767,74 @@ async def test_web_cancel_and_pause_responsiveness_mid_flight(tmp_path: Path) ->
         elapsed = time.perf_counter() - t0
         assert elapsed < 0.5
         assert jm.get_snapshot(job_id).status == "cancelled"
+
+
+@pytest.mark.anyio
+async def test_api_estimate_returns_rpd_fields_for_free_and_paid_tiers(tmp_path: Path) -> None:
+    game_root = _copy_fixture_game(tmp_path / "est_rpd_game")
+    jm = JobManager(keepalive_interval=0.05)
+    app = create_app(port=18470, session_token="est-rpd-tok", job_manager=jm)
+    headers = _auth_headers("est-rpd-tok")
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:18470",
+        ) as client,
+    ):
+        scan_id = (
+            await client.post(
+                "/api/scan",
+                headers=headers,
+                json={"project_path": str(game_root), "provider": "gemini"},
+            )
+        ).json()["scan_id"]
+
+        est_free = (
+            await client.post(
+                "/api/estimate",
+                headers=headers,
+                json={
+                    "scan_id": scan_id,
+                    "mode": "ai",
+                    "provider": "gemini",
+                    "model": "gemini-3.5-flash-lite",
+                    "billing_tier": "free",
+                },
+            )
+        ).json()
+        assert est_free["estimated_requests"] >= 2
+        assert est_free["rpd_limit"] == 500
+
+        est_flash = (
+            await client.post(
+                "/api/estimate",
+                headers=headers,
+                json={
+                    "scan_id": scan_id,
+                    "mode": "ai",
+                    "provider": "gemini",
+                    "model": "gemini-3.8-flash",
+                    "billing_tier": "free",
+                },
+            )
+        ).json()
+        assert est_flash["estimated_requests"] >= 2
+        assert est_flash["rpd_limit"] == 20
+
+        est_paid = (
+            await client.post(
+                "/api/estimate",
+                headers=headers,
+                json={
+                    "scan_id": scan_id,
+                    "mode": "ai",
+                    "provider": "gemini",
+                    "model": "gemini-3.5-flash-lite",
+                    "billing_tier": "paid",
+                },
+            )
+        ).json()
+        assert est_paid["estimated_requests"] == est_free["estimated_requests"]
+        assert est_paid["rpd_limit"] is None

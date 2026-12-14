@@ -88,6 +88,7 @@ class _EstimateBody(BaseModel):
     mode: TranslationMode = "ai"
     provider: AIProviderKind = "gemini"
     model: str | None = None
+    billing_tier: BillingTier = "free"
 
 
 def _safe_json_for_html_script(value: str) -> str:
@@ -358,6 +359,7 @@ def create_app(
             mode=body.mode,
             provider=body.provider,
             model_id=body.model,
+            billing_tier=body.billing_tier,
         )
 
     async def _pick_folder_async() -> str | None:
