@@ -26,3 +26,17 @@ review*.xlsx
 coverage_report*.json
 refused_segments*.json
 local_games/
+
+# Local logs, temp files, coverage, OS artifacts
+*.log
+*.tmp
+*.bak
+/output.txt
+/spill-*.txt
+.coverage
+.coverage.*
+htmlcov/
+.mypy_cache/
+.DS_Store
+Thumbs.db
+benchmarks/blind_judge_30.md
