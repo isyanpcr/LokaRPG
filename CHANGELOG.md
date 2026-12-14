@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.2](https://github.com/isyanpcr/LokaRPG/compare/v0.3.1...v0.3.2) (2026-12-14)
+
+
+### Bug Fixes
+
+* harden EN-&gt;ID shielding, HTTP 503 recovery, QA repair, AIMD rate limits, and 2-sheet review ([385fa63](https://github.com/isyanpcr/LokaRPG/commit/385fa63044583e3cf324e85565185ab514221ca9))
+
 ## [0.3.1](https://github.com/isyanpcr/LokaRPG/compare/v0.3.0...v0.3.1) (2026-12-14)
 
 
