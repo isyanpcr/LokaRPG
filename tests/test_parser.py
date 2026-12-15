@@ -125,7 +125,7 @@ def test_extract_sample_mv_fixture_covers_maps_common_events_and_troops() -> Non
     assert all(isinstance(s, ScrollBlock) for s in parsed.scroll_blocks)
 
     touched_files = {u.file_name for u in parsed.units}
-    assert touched_files == {"Map001.json", "CommonEvents.json", "Troops.json"}
+    assert touched_files == {"Map001.json", "CommonEvents.json", "Troops.json", "Skills.json"}
     assert "MapInfos.json" not in touched_files
     assert not any(u.source_text == "Slime*2" for u in parsed.units)
 
@@ -1260,3 +1260,96 @@ def test_resolve_speaker_inline_mv_speaker_fallback(tmp_path: Path) -> None:
     parsed = extract_project(inspect_project(root))
     dlg_units = [u for u in parsed.units if u.bucket == "DIALOGUE"]
     assert [u.speaker for u in dlg_units] == ["Elder Rowan", "Guard", "Aldric", "NARRATOR"]
+
+
+def test_extract_and_inject_skills_and_states_battle_log_roundtrip(tmp_path: Path) -> None:
+    root = _make_minimal_project(tmp_path)
+    data_dir = root / "www" / "data"
+    _write_json(
+        data_dir / "Skills.json",
+        [
+            None,
+            {
+                "id": 1,
+                "name": "Slash",
+                "description": "Deals physical damage.",
+                "message1": " attacks!",
+                "message2": "",
+                "note": "<SkillNote>",
+            },
+            {
+                "id": 2,
+                "name": "Ignis",
+                "description": "Casts fire.",
+                "message1": " casts %1!",
+                "message2": "   ",
+                "note": "<NoTouch>",
+            },
+        ],
+    )
+    _write_json(
+        data_dir / "States.json",
+        [
+            None,
+            {
+                "id": 1,
+                "name": "Poison",
+                "message1": "%1 is poisoned!",
+                "message2": " is still poisoned!",
+                "message3": "",
+                "message4": " recovers from poison!",
+                "note": "<StateNote>",
+            },
+        ],
+    )
+
+    parsed = extract_project(inspect_project(root))
+    db_units = [u for u in parsed.units if u.file_name in ("Skills.json", "States.json")]
+    assert [(u.unit_id, u.bucket, u.speaker, u.location, u.source_text) for u in db_units] == [
+        ("Skills:1:message1", "BATTLE_LOG", "NARRATOR", "Skills[1].message1", " attacks!"),
+        ("Skills:2:message1", "BATTLE_LOG", "NARRATOR", "Skills[2].message1", " casts %1!"),
+        ("States:1:message1", "BATTLE_LOG", "NARRATOR", "States[1].message1", "%1 is poisoned!"),
+        (
+            "States:1:message2",
+            "BATTLE_LOG",
+            "NARRATOR",
+            "States[1].message2",
+            " is still poisoned!",
+        ),
+        (
+            "States:1:message4",
+            "BATTLE_LOG",
+            "NARRATOR",
+            "States[1].message4",
+            " recovers from poison!",
+        ),
+    ]
+    assert len(parsed.database_messages) == 5
+
+    translations = {
+        "Skills:1:message1": " menyerang!",
+        "Skills:2:message1": " merapal %1!",
+        "States:1:message1": "%1 keracunan!",
+        "States:1:message2": " masih keracunan!",
+        "States:1:message4": " sembuh dari racun!",
+    }
+    inject_project(parsed, translations, translate_system=False)
+
+    skills_after = read_mv_json(data_dir / "Skills.json")
+    assert skills_after[0] is None
+    assert skills_after[1]["message1"] == " menyerang!"
+    assert skills_after[1]["name"] == "Slash"
+    assert skills_after[1]["description"] == "Deals physical damage."
+    assert skills_after[1]["note"] == "<SkillNote>"
+    assert skills_after[2]["message1"] == " merapal %1!"
+    assert skills_after[2]["message2"] == "   "
+    assert skills_after[2]["note"] == "<NoTouch>"
+
+    states_after = read_mv_json(data_dir / "States.json")
+    assert states_after[0] is None
+    assert states_after[1]["name"] == "Poison"
+    assert states_after[1]["note"] == "<StateNote>"
+    assert states_after[1]["message1"] == "%1 keracunan!"
+    assert states_after[1]["message2"] == " masih keracunan!"
+    assert states_after[1]["message3"] == ""
+    assert states_after[1]["message4"] == " sembuh dari racun!"

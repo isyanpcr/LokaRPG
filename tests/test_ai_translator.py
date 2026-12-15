@@ -1280,9 +1280,9 @@ def test_all_caps_keep_terms_translate_override_and_per_item_tags() -> None:
     res = asyncio.run(run_keep())
     by_id = {r.unit_id: r for r in res.results}
     # Each row must retain its own <T0> mapping without global overwrite collisions.
-    assert '"<T0>": "red potion"' in captured_prompts[0]
-    assert '"<T0>": "Ash"' in captured_prompts[0]
-    assert '"<T0>": "Fireball"' in captured_prompts[0]
+    assert '"<T0>":"red potion"' in captured_prompts[0]
+    assert '"<T0>":"Ash"' in captured_prompts[0]
+    assert '"<T0>":"Fireball"' in captured_prompts[0]
     assert by_id["k1"].translated_text == "MINUM RED POTION!"
     assert by_id["k2"].translated_text == "Bawa Ash dengan aman."
     assert by_id["k3"].translated_text == "Gunakan Fireball sekarang."
@@ -3291,7 +3291,14 @@ def test_hybrid_routing_cost_estimate_and_context_items() -> None:
             TranslationItem(unit_id="3", source_text="Victory!", bucket="BATTLE_LOG"),
             short_phrases=sp,
         )
-        == "free"
+        == "ai"
+    )
+    assert (
+        classify_hybrid_route(
+            TranslationItem(unit_id="3b", source_text=" casts %1!", bucket="BATTLE_LOG"),
+            short_phrases=sp,
+        )
+        == "ai"
     )
     assert (
         classify_hybrid_route(
@@ -3566,8 +3573,8 @@ def test_klaster6_paid_vs_free_throughput_burst_adaptive_throttle_and_micro_scen
 
     packed_res = asyncio.run(run_packed())
     assert len(packed_prompts) == 1
-    assert '"scene": "Map001.json:ev1"' in packed_prompts[0]
-    assert '"scene": "Map001.json:ev6"' in packed_prompts[0]
+    assert '"scene":"Map001.json:ev1"' in packed_prompts[0]
+    assert '"scene":"Map001.json:ev6"' in packed_prompts[0]
     assert "<prev_context>" not in packed_prompts[0]
     assert "<next_context>" not in packed_prompts[0]
     assert len(packed_res.results) == 12
@@ -3667,14 +3674,14 @@ def test_cross_file_micromap_packing_default_threshold_and_ctx_index_cache() -> 
     res, _ = asyncio.run(run())
     assert len(res.results) == 29
     assert len(prompts) == 2
-    assert '"scene": "Map001.json:ev1"' in prompts[0]
-    assert '"scene": "Map002.json:ev1"' in prompts[0]
-    assert '"scene": "Map003.json:ev1"' in prompts[0]
+    assert '"scene":"Map001.json:ev1"' in prompts[0]
+    assert '"scene":"Map002.json:ev1"' in prompts[0]
+    assert '"scene":"Map003.json:ev1"' in prompts[0]
     assert "Map004.json" not in prompts[0]
     assert "<prev_context>" not in prompts[0]
     assert "<next_context>" not in prompts[0]
-    assert '"scene": "Map004.json:ev1"' in prompts[1]
-    assert '"scene": "Map004.json:ev2"' in prompts[1]
+    assert '"scene":"Map004.json:ev1"' in prompts[1]
+    assert '"scene":"Map004.json:ev2"' in prompts[1]
 
 
 def test_translation_items_from_parsed_inverted_index_equivalence_and_speed(
@@ -4845,245 +4852,288 @@ def test_ai_tail_grace_absorption_and_guards() -> None:
 
 def test_ai_strict_thinking_allowlist_and_400_session_fallback() -> None:
     """Verify strict thinking allowlists and 1x per-model HTTP 400 auto-fallback."""
-    # 1. Gemini allowlist matrix.
-    gemini_expected: dict[str, dict[str, Any] | None] = {
-        "gemini-2.5-flash": {"thinkingBudget": 0},
-        "gemini-2.5-flash-lite": {"thinkingBudget": 0},
-        "gemini-2.5-pro": None,
-        "gemini-3.5-flash-lite": {"thinkingLevel": "minimal"},
-        "gemini-3.1-flash-lite": {"thinkingLevel": "minimal"},
-        "gemini-3.6-flash": {"thinkingLevel": "minimal"},
-        "gemini-3-flash": {"thinkingLevel": "minimal"},
-        "gemini-3.8-flash": None,
-        "gemini-4.0-flash": None,
-        "gemma-4-31b-it": None,
-    }
-    for model_id, expected_tc in gemini_expected.items():
-        c = AIClient(
-            AIProviderConfig(provider="gemini", model_id=model_id, api_key=SecretStr("AIzaTest123"))
-        )
-        _, _, body = c._build_request(
-            system_prompt="s",
-            user_prompt="u",
-            stage="translator",
-            json_schema=None,
-            schema_name="batch",
-        )
-        assert body.get("generationConfig", {}).get("thinkingConfig") == expected_tc, model_id
+    from lokarpg.translators.ai_client import clear_thinking_param_unsupported_cache
 
-    # 2. OpenRouter + other OpenAI-compat allowlist matrix.
-    or_expected: dict[str, tuple[str | None, dict[str, Any] | None]] = {
-        "qwen/qwen3-32b": ("reasoning", {"enabled": False}),
-        "qwen/qwen3-235b-a22b:free": ("reasoning", {"enabled": False}),
-        "google/gemini-2.5-flash-lite": ("reasoning", {"enabled": False}),
-        "google/gemini-2.5-flash": ("reasoning", {"enabled": False}),
-        "openrouter/free": (None, None),
-        "mistralai/mistral-small-3.2-24b-instruct": (None, None),
-        "google/gemma-4-26b-a4b-it:free": (None, None),
-        "tencent/hy4-flash:free": (None, None),
-        "deepseek/deepseek-v4-flash-0731": (None, None),
-        "google/gemini-2.5-pro": (None, None),
-    }
-    for model_id, (expected_key, expected_val) in or_expected.items():
-        c = AIClient(
-            AIProviderConfig(
-                provider="openrouter", model_id=model_id, api_key=SecretStr("sk-or-123")
+    clear_thinking_param_unsupported_cache()
+    try:
+        # 1. Gemini allowlist matrix.
+        gemini_expected: dict[str, dict[str, Any] | None] = {
+            "gemini-2.5-flash": {"thinkingBudget": 0},
+            "gemini-2.5-flash-lite": {"thinkingBudget": 0},
+            "gemini-2.5-pro": None,
+            "gemini-3.5-flash-lite": {"thinkingLevel": "minimal"},
+            "gemini-3.1-flash-lite": {"thinkingLevel": "minimal"},
+            "gemini-3.6-flash": {"thinkingLevel": "minimal"},
+            "gemini-3-flash": {"thinkingLevel": "minimal"},
+            "gemini-3.8-flash": {"thinkingLevel": "minimal"},
+            "gemini-4.0-flash": {"thinkingLevel": "minimal"},
+            "gemma-4-31b-it": None,
+        }
+        for model_id, expected_tc in gemini_expected.items():
+            c = AIClient(
+                AIProviderConfig(
+                    provider="gemini", model_id=model_id, api_key=SecretStr("AIzaTest123")
+                )
             )
-        )
-        _, _, body = c._build_request(
-            system_prompt="s",
-            user_prompt="u",
-            stage="translator",
-            json_schema=None,
-            schema_name="batch",
-        )
-        if expected_key is None:
-            assert "reasoning" not in body and "thinking" not in body, model_id
-        else:
-            assert body.get(expected_key) == expected_val, model_id
-
-    # Arbitrary openai_compat / groq models do NOT receive generic reasoning/thinking params.
-    for prov, model_id in (
-        ("openai_compat", "gpt-6.1-terra"),
-        ("openai_compat", "qwen/qwen3-32b"),
-        ("groq", "qwen/qwen3.8-27b"),
-    ):
-        c = AIClient(
-            AIProviderConfig(
-                provider=prov,  # type: ignore[arg-type]
-                model_id=model_id,
-                api_key=SecretStr("sk-other-123"),
+            _, _, body = c._build_request(
+                system_prompt="s",
+                user_prompt="u",
+                stage="translator",
+                json_schema=None,
+                schema_name="batch",
             )
-        )
-        _, _, body = c._build_request(
-            system_prompt="s",
-            user_prompt="u",
-            stage="translator",
-            json_schema=None,
-            schema_name="batch",
-        )
-        assert "reasoning" not in body and "thinking" not in body, (prov, model_id)
+            assert body.get("generationConfig", {}).get("thinkingConfig") == expected_tc, model_id
 
-    # 3. 1x Session Auto-Fallback on HTTP 400 (Gemini thinkingConfig rejected).
-    gem_seen_bodies: list[dict[str, Any]] = []
+        # 2. OpenRouter + Groq + other OpenAI-compat allowlist matrix.
+        or_expected: dict[str, tuple[str | None, dict[str, Any] | None]] = {
+            "qwen/qwen3-32b": ("reasoning", {"enabled": False}),
+            "qwen/qwen3-235b-a22b:free": ("reasoning", {"enabled": False}),
+            "google/gemini-2.5-flash-lite": ("reasoning", {"enabled": False}),
+            "google/gemini-2.5-flash": ("reasoning", {"enabled": False}),
+            "google/gemini-3.5-flash-lite": ("reasoning", {"enabled": False}),
+            "google/gemma-4-26b-a4b-it:free": ("reasoning", {"enabled": False}),
+            "tencent/hy4-flash:free": ("reasoning", {"enabled": False}),
+            "deepseek/deepseek-v4-flash-0731": ("reasoning", {"enabled": False}),
+            "openrouter/free": (None, None),
+            "mistralai/mistral-small-3.2-24b-instruct": (None, None),
+            "google/gemini-2.5-pro": (None, None),
+        }
+        for model_id, (expected_key, expected_val) in or_expected.items():
+            c = AIClient(
+                AIProviderConfig(
+                    provider="openrouter", model_id=model_id, api_key=SecretStr("sk-or-123")
+                )
+            )
+            _, _, body = c._build_request(
+                system_prompt="s",
+                user_prompt="u",
+                stage="translator",
+                json_schema=None,
+                schema_name="batch",
+            )
+            if expected_key is None:
+                assert "reasoning" not in body and "thinking" not in body, model_id
+            else:
+                assert body.get(expected_key) == expected_val, model_id
 
-    def gem_400_handler(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content.decode("utf-8"))
-        gem_seen_bodies.append(body)
-        if "thinkingConfig" in body.get("generationConfig", {}):
+        groq_expected: dict[str, tuple[str | None, str | None]] = {
+            "qwen/qwen3.8-27b": ("reasoning_effort", "none"),
+            "openai/gpt-oss-120b": ("reasoning_effort", "low"),
+            "llama-3.3-70b-versatile": (None, None),
+        }
+        for model_id, (expected_key, expected_val) in groq_expected.items():
+            c = AIClient(
+                AIProviderConfig(
+                    provider="groq", model_id=model_id, api_key=SecretStr("gsk-test-123")
+                )
+            )
+            _, _, body = c._build_request(
+                system_prompt="s",
+                user_prompt="u",
+                stage="translator",
+                json_schema=None,
+                schema_name="batch",
+            )
+            if expected_key is None:
+                assert "reasoning_effort" not in body and "reasoning" not in body, model_id
+            else:
+                assert body.get(expected_key) == expected_val, model_id
+
+        # Arbitrary openai_compat models do NOT receive generic reasoning/thinking params.
+        for prov, model_id in (
+            ("openai_compat", "gpt-6.1-terra"),
+            ("openai_compat", "qwen/qwen3-32b"),
+        ):
+            c = AIClient(
+                AIProviderConfig(
+                    provider=prov,  # type: ignore[arg-type]
+                    model_id=model_id,
+                    api_key=SecretStr("sk-other-123"),
+                )
+            )
+            _, _, body = c._build_request(
+                system_prompt="s",
+                user_prompt="u",
+                stage="translator",
+                json_schema=None,
+                schema_name="batch",
+            )
+            assert (
+                "reasoning" not in body
+                and "thinking" not in body
+                and "reasoning_effort" not in body
+            ), (prov, model_id)
+
+        # 3. 1x Session Auto-Fallback on HTTP 400 (Gemini thinkingConfig rejected).
+        gem_seen_bodies: list[dict[str, Any]] = []
+
+        def gem_400_handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            gem_seen_bodies.append(body)
+            if "thinkingConfig" in body.get("generationConfig", {}):
+                return httpx.Response(
+                    400,
+                    json={
+                        "error": {
+                            "code": 400,
+                            "message": 'Unknown name "thinkingConfig": Cannot find field.',
+                            "status": "INVALID_ARGUMENT",
+                        }
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={"candidates": [{"content": {"parts": [{"text": "Berhasil."}]}}]},
+            )
+
+        async def run_gem_fallback() -> tuple[str, str, set[tuple[str, str]]]:
+            _, clk, slp = _instant_clock_and_sleep()
+            cfg = AIProviderConfig(
+                provider="gemini",
+                model_id="gemini-2.5-flash",
+                api_key=SecretStr("AIzaFallback123"),
+            )
+            async with AIClient(
+                cfg,
+                transport=httpx.MockTransport(gem_400_handler),
+                sleep_fn=slp,
+                clock=clk,
+                max_retries=0,
+            ) as client:
+                r1 = await client.complete(system_prompt="s", user_prompt="u1", stage="translator")
+                r2 = await client.complete(system_prompt="s", user_prompt="u2", stage="translator")
+                return r1.text, r2.text, set(client._thinking_param_unsupported)
+
+        t1, t2, unsupported = asyncio.run(run_gem_fallback())
+        assert t1 == "Berhasil." and t2 == "Berhasil."
+        assert (
+            len(gem_seen_bodies) == 3
+        )  # Call 1 (with thinkingConfig -> 400, then retry without) + Call 2 (omitted).
+        assert "thinkingConfig" in gem_seen_bodies[0].get("generationConfig", {})
+        assert "thinkingConfig" not in gem_seen_bodies[1].get("generationConfig", {})
+        assert "thinkingConfig" not in gem_seen_bodies[2].get("generationConfig", {})
+        assert ("gemini", "gemini-2.5-flash") in unsupported
+
+        # 4. OpenRouter 1x fallback on reasoning 400, AND max 1x retry if 400 persists.
+        or_seen_bodies: list[dict[str, Any]] = []
+
+        def or_400_handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            or_seen_bodies.append(body)
+            if "reasoning" in body:
+                return httpx.Response(
+                    400,
+                    json={"error": {"message": "Unknown parameter: 'reasoning'", "code": 400}},
+                )
+            return httpx.Response(
+                200,
+                json={"choices": [{"finish_reason": "stop", "message": {"content": "Siap."}}]},
+            )
+
+        async def run_or_fallback() -> str:
+            _, clk, slp = _instant_clock_and_sleep()
+            cfg = AIProviderConfig(
+                provider="openrouter",
+                model_id="qwen/qwen3-32b",
+                api_key=SecretStr("sk-or-fallback-1"),
+            )
+            async with AIClient(
+                cfg,
+                transport=httpx.MockTransport(or_400_handler),
+                sleep_fn=slp,
+                clock=clk,
+                max_retries=0,
+            ) as client:
+                res1 = await client.complete(
+                    system_prompt="s", user_prompt="u1", stage="translator"
+                )
+                res2 = await client.complete(
+                    system_prompt="s", user_prompt="u2", stage="translator"
+                )
+                assert ("openrouter", "qwen/qwen3-32b") in client._thinking_param_unsupported
+                return f"{res1.text}|{res2.text}"
+
+        assert asyncio.run(run_or_fallback()) == "Siap.|Siap."
+        assert len(or_seen_bodies) == 3
+        assert "reasoning" in or_seen_bodies[0]
+        assert "reasoning" not in or_seen_bodies[1]
+        assert "reasoning" not in or_seen_bodies[2]
+
+        clear_thinking_param_unsupported_cache()
+
+        # 5. Unrelated HTTP 400 (e.g. json_schema/response_format unsupported) must NOT be intercepted.
+        unrelated_calls = 0
+
+        def unrelated_400_handler(request: httpx.Request) -> httpx.Response:
+            nonlocal unrelated_calls
+            unrelated_calls += 1
             return httpx.Response(
                 400,
                 json={
-                    "error": {
-                        "code": 400,
-                        "message": 'Unknown name "thinkingConfig": Cannot find field.',
-                        "status": "INVALID_ARGUMENT",
-                    }
+                    "error": {"message": "response_format json_schema unsupported for this model"}
                 },
             )
-        return httpx.Response(
-            200,
-            json={"candidates": [{"content": {"parts": [{"text": "Berhasil."}]}}]},
-        )
 
-    async def run_gem_fallback() -> tuple[str, str, set[tuple[str, str]]]:
-        _, clk, slp = _instant_clock_and_sleep()
-        cfg = AIProviderConfig(
-            provider="gemini",
-            model_id="gemini-2.5-flash",
-            api_key=SecretStr("AIzaFallback123"),
-        )
-        async with AIClient(
-            cfg,
-            transport=httpx.MockTransport(gem_400_handler),
-            sleep_fn=slp,
-            clock=clk,
-            max_retries=0,
-        ) as client:
-            r1 = await client.complete(system_prompt="s", user_prompt="u1", stage="translator")
-            r2 = await client.complete(system_prompt="s", user_prompt="u2", stage="translator")
-            return r1.text, r2.text, set(client._thinking_param_unsupported)
+        async def run_unrelated_400() -> set[tuple[str, str]]:
+            _, clk, slp = _instant_clock_and_sleep()
+            cfg = AIProviderConfig(
+                provider="openrouter",
+                model_id="qwen/qwen3-32b",
+                api_key=SecretStr("sk-or-unrelated-1"),
+            )
+            async with AIClient(
+                cfg,
+                transport=httpx.MockTransport(unrelated_400_handler),
+                sleep_fn=slp,
+                clock=clk,
+                max_retries=2,
+            ) as client:
+                with pytest.raises(TranslationBackendError) as exc_info:
+                    await client.complete(
+                        system_prompt="s",
+                        user_prompt="u",
+                        stage="translator",
+                        json_schema={"type": "object", "properties": {}},
+                    )
+                assert exc_info.value.status_code == 400
+                return set(client._thinking_param_unsupported)
 
-    t1, t2, unsupported = asyncio.run(run_gem_fallback())
-    assert t1 == "Berhasil." and t2 == "Berhasil."
-    assert (
-        len(gem_seen_bodies) == 3
-    )  # Call 1 (with thinkingConfig -> 400, then retry without) + Call 2 (omitted).
-    assert "thinkingConfig" in gem_seen_bodies[0].get("generationConfig", {})
-    assert "thinkingConfig" not in gem_seen_bodies[1].get("generationConfig", {})
-    assert "thinkingConfig" not in gem_seen_bodies[2].get("generationConfig", {})
-    assert ("gemini", "gemini-2.5-flash") in unsupported
+        assert asyncio.run(run_unrelated_400()) == set()
+        assert unrelated_calls == 1
 
-    # 4. OpenRouter 1x fallback on reasoning 400, AND max 1x retry if 400 persists.
-    or_seen_bodies: list[dict[str, Any]] = []
+        # 6. Persistent thinking 400 retries at most 1x (2 total calls), then raises 400.
+        persistent_calls = 0
 
-    def or_400_handler(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content.decode("utf-8"))
-        or_seen_bodies.append(body)
-        if "reasoning" in body:
+        def always_400_thinking(request: httpx.Request) -> httpx.Response:
+            nonlocal persistent_calls
+            persistent_calls += 1
             return httpx.Response(
                 400,
-                json={"error": {"message": "Unknown parameter: 'reasoning'", "code": 400}},
+                json={"error": {"message": "Unsupported reasoning parameter", "code": 400}},
             )
-        return httpx.Response(
-            200,
-            json={"choices": [{"finish_reason": "stop", "message": {"content": "Siap."}}]},
-        )
 
-    async def run_or_fallback() -> str:
-        _, clk, slp = _instant_clock_and_sleep()
-        cfg = AIProviderConfig(
-            provider="openrouter",
-            model_id="qwen/qwen3-32b",
-            api_key=SecretStr("sk-or-fallback-1"),
-        )
-        async with AIClient(
-            cfg,
-            transport=httpx.MockTransport(or_400_handler),
-            sleep_fn=slp,
-            clock=clk,
-            max_retries=0,
-        ) as client:
-            res1 = await client.complete(system_prompt="s", user_prompt="u1", stage="translator")
-            res2 = await client.complete(system_prompt="s", user_prompt="u2", stage="translator")
-            assert ("openrouter", "qwen/qwen3-32b") in client._thinking_param_unsupported
-            return f"{res1.text}|{res2.text}"
+        async def run_persistent_400() -> None:
+            _, clk, slp = _instant_clock_and_sleep()
+            cfg = AIProviderConfig(
+                provider="openrouter",
+                model_id="google/gemini-2.5-flash-lite",
+                api_key=SecretStr("sk-or-persist-1"),
+            )
+            async with AIClient(
+                cfg,
+                transport=httpx.MockTransport(always_400_thinking),
+                sleep_fn=slp,
+                clock=clk,
+                max_retries=2,
+            ) as client:
+                with pytest.raises(TranslationBackendError) as exc_info:
+                    await client.complete(system_prompt="s", user_prompt="u", stage="translator")
+                assert exc_info.value.status_code == 400
 
-    assert asyncio.run(run_or_fallback()) == "Siap.|Siap."
-    assert len(or_seen_bodies) == 3
-    assert "reasoning" in or_seen_bodies[0]
-    assert "reasoning" not in or_seen_bodies[1]
-    assert "reasoning" not in or_seen_bodies[2]
-
-    # 5. Unrelated HTTP 400 (e.g. json_schema/response_format unsupported) must NOT be intercepted.
-    unrelated_calls = 0
-
-    def unrelated_400_handler(request: httpx.Request) -> httpx.Response:
-        nonlocal unrelated_calls
-        unrelated_calls += 1
-        return httpx.Response(
-            400,
-            json={"error": {"message": "response_format json_schema unsupported for this model"}},
-        )
-
-    async def run_unrelated_400() -> set[tuple[str, str]]:
-        _, clk, slp = _instant_clock_and_sleep()
-        cfg = AIProviderConfig(
-            provider="openrouter",
-            model_id="qwen/qwen3-32b",
-            api_key=SecretStr("sk-or-unrelated-1"),
-        )
-        async with AIClient(
-            cfg,
-            transport=httpx.MockTransport(unrelated_400_handler),
-            sleep_fn=slp,
-            clock=clk,
-            max_retries=2,
-        ) as client:
-            with pytest.raises(TranslationBackendError) as exc_info:
-                await client.complete(
-                    system_prompt="s",
-                    user_prompt="u",
-                    stage="translator",
-                    json_schema={"type": "object", "properties": {}},
-                )
-            assert exc_info.value.status_code == 400
-            return set(client._thinking_param_unsupported)
-
-    assert asyncio.run(run_unrelated_400()) == set()
-    assert unrelated_calls == 1
-
-    # 6. Persistent thinking 400 retries at most 1x (2 total calls), then raises 400.
-    persistent_calls = 0
-
-    def always_400_thinking(request: httpx.Request) -> httpx.Response:
-        nonlocal persistent_calls
-        persistent_calls += 1
-        return httpx.Response(
-            400,
-            json={"error": {"message": "Unsupported reasoning parameter", "code": 400}},
-        )
-
-    async def run_persistent_400() -> None:
-        _, clk, slp = _instant_clock_and_sleep()
-        cfg = AIProviderConfig(
-            provider="openrouter",
-            model_id="google/gemini-2.5-flash-lite",
-            api_key=SecretStr("sk-or-persist-1"),
-        )
-        async with AIClient(
-            cfg,
-            transport=httpx.MockTransport(always_400_thinking),
-            sleep_fn=slp,
-            clock=clk,
-            max_retries=2,
-        ) as client:
-            with pytest.raises(TranslationBackendError) as exc_info:
-                await client.complete(system_prompt="s", user_prompt="u", stage="translator")
-            assert exc_info.value.status_code == 400
-
-    asyncio.run(run_persistent_400())
-    assert persistent_calls == 2
+        asyncio.run(run_persistent_400())
+        assert persistent_calls == 2
+    finally:
+        clear_thinking_param_unsupported_cache()
 
 
 def test_profiler_skips_common_english_skill_state_map_terms_keeps_classes() -> None:
@@ -5278,7 +5328,8 @@ def test_cli_shares_token_bucket_pacer_between_stage1_and_stage2(
             content_str = json.dumps(payload)
         else:
             user_text = body["contents"][0]["parts"][0]["text"]
-            rows = [json.loads(ln) for ln in user_text.splitlines() if ln.strip().startswith("{")]
+            items_block = user_text.split("TARGET ITEMS TO TRANSLATE:\n", 1)[-1]
+            rows = [json.loads(ln) for ln in items_block.splitlines() if ln.strip().startswith("{")]
             content_str = json.dumps(
                 {
                     "translations": [
@@ -5355,7 +5406,8 @@ def test_cli_and_job_manager_wire_provider_aware_batch_sizing(
             )
         else:
             user_text = body["contents"][0]["parts"][0]["text"]
-            rows = [json.loads(ln) for ln in user_text.splitlines() if ln.strip().startswith("{")]
+            items_block = user_text.split("TARGET ITEMS TO TRANSLATE:\n", 1)[-1]
+            rows = [json.loads(ln) for ln in items_block.splitlines() if ln.strip().startswith("{")]
             content_str = json.dumps(
                 {
                     "translations": [
@@ -5659,7 +5711,8 @@ def test_cross_speaker_neutral_dedup_commits_sibling_to_cache_db(tmp_path: Path)
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
         user_msg = body["messages"][1]["content"]
-        rows = [json.loads(ln) for ln in user_msg.splitlines() if ln.strip().startswith("{")]
+        items_block = user_msg.split("TARGET ITEMS TO TRANSLATE:\n", 1)[-1]
+        rows = [json.loads(ln) for ln in items_block.splitlines() if ln.strip().startswith("{")]
         seen_prompts.append([f"{r['speaker']}:{r['text']}" for r in rows])
         content = "\n".join(json.dumps({"id": r["id"], "text": f"ID: {r['text']}"}) for r in rows)
         return httpx.Response(
@@ -6767,7 +6820,7 @@ def test_hotfix_d2_prompt_rules_collective_repair_row_context_and_profiler_claus
     assert res.results[1].translated_text == "Harganya 500 koin."
     repair_prompt = seen_user_prompts[1]
     assert '"prev":' in repair_prompt
-    assert '"next": "Thank you for visiting."' in repair_prompt
+    assert '"next":"Thank you for visiting."' in repair_prompt
     # Verify prev was truncated to <= 120 chars.
     for line in repair_prompt.splitlines():
         if line.startswith("{") and '"prev":' in line:
@@ -7675,3 +7728,947 @@ def test_speaker_role_dedup_isolates_escapes_and_custom_rules_cache_safety(
     assert out_map["Map001:ev1:speaker"] == r"\C[1]Penjaga\C[0] pada \N[1]"
     assert out_map["Map001:ev2:speaker"] == r"Penjaga pada \N[1]"
     assert key_v1 != key_v2
+
+
+def test_ai_compact_io_target_rows_and_json_separators() -> None:
+    """DIALOGUE rows omit bucket; non-DIALOGUE keep bucket; NARRATOR and compact JSON kept."""
+    from lokarpg.core.models import GameStyleProfile, PronounRule
+    from lokarpg.core.shield import shield_text
+    from lokarpg.translators.ai_translator import _PreparedItem
+
+    prof = GameStyleProfile(
+        genre_and_tone="dark fantasy",
+        pronoun_matrix={
+            "NARRATOR": PronounRule(speaker="NARRATOR", self_pronoun="none", other_pronoun="kamu")
+        },
+    )
+    cfg = AIProviderConfig(
+        provider="openai_compat",
+        model_id="gpt-4o-mini",
+        api_key=SecretStr("sk-compact-io-12345"),
+        output_format="json_schema",
+    )
+    tr = AITranslator(cfg, style_profile=prof)
+    items = [
+        TranslationItem(
+            unit_id="u_dlg", source_text="A cold wind blows.", bucket="DIALOGUE", speaker="NARRATOR"
+        ),
+        TranslationItem(
+            unit_id="u_chc", source_text="Enter the cave", bucket="CHOICE", speaker="NARRATOR"
+        ),
+        TranslationItem(unit_id="u_ui", source_text="New Game", bucket="UI_MENU", speaker="SYSTEM"),
+        TranslationItem(
+            unit_id="u_btl", source_text=" casts %1!", bucket="BATTLE_LOG", speaker="SYSTEM"
+        ),
+        TranslationItem(
+            unit_id="u_scr", source_text="Long ago...", bucket="SCROLL", speaker="NARRATOR"
+        ),
+    ]
+    payloads = [shield_text(it.source_text, mode="ai") for it in items]
+    preps = [
+        _PreparedItem(index=i, item=it, state=p.normalization)
+        for i, (it, p) in enumerate(zip(items, payloads))
+    ]
+    sys_prompt, user_prompt = tr._build_prompts(
+        preps,
+        payloads,
+        fmt="json_schema",
+        prev_context=(),
+        next_context=(),
+    )
+    assert 3700 <= len(sys_prompt) <= 4200
+
+    pronoun_line = user_prompt.split("<speaker_pronouns>\n", 1)[1].split(
+        "\n</speaker_pronouns>", 1
+    )[0]
+    assert '": "' not in pronoun_line
+    assert '", "' not in pronoun_line
+
+    raw_lines = [
+        line
+        for line in user_prompt.split("TARGET ITEMS TO TRANSLATE:\n", 1)[1].splitlines()
+        if line.strip()
+    ]
+    assert len(raw_lines) == 5
+    for line in raw_lines:
+        assert '": "' not in line
+        assert '", "' not in line
+    rows = [json.loads(line) for line in raw_lines]
+    assert "bucket" not in rows[0]
+    assert rows[0]["speaker"] == "NARRATOR"
+    assert rows[1]["bucket"] == "CHOICE"
+    assert rows[2]["bucket"] == "UI_MENU"
+    assert rows[3]["bucket"] == "BATTLE_LOG"
+    assert rows[4]["bucket"] == "SCROLL"
+
+
+def test_normalized_pronoun_matrix_lookup_and_hash_stability() -> None:
+    """Case-insensitive & face:-prefix normalized lookup without stripping _<index> or altering hashes."""
+    from lokarpg.core.models import DirectedPronounRule, GameStyleProfile, PronounRule
+
+    prof = GameStyleProfile(
+        genre_and_tone="Fantasy",
+        pronoun_matrix={
+            "Hero": PronounRule(
+                speaker="Hero",
+                self_pronoun="aku",
+                other_pronoun="kamu",
+                tone="casual",
+                addressee_overrides={
+                    "King": DirectedPronounRule(
+                        self_pronoun="hamba", other_pronoun="Paduka", tone="formal"
+                    ),
+                    "face:Mentor_0": DirectedPronounRule(
+                        self_pronoun="saya", other_pronoun="Guru", tone="polite"
+                    ),
+                },
+            ),
+            "Actor1_0": PronounRule(
+                speaker="Actor1_0", self_pronoun="gue", other_pronoun="lo", tone="slang"
+            ),
+            "face:Actor2_3": PronounRule(
+                speaker="face:Actor2_3", self_pronoun="saya", other_pronoun="Anda", tone="formal"
+            ),
+        },
+    )
+
+    assert prof.resolve_speaker_rule("hero") is not None
+    assert prof.resolve_speaker_rule("face:hero") is not None
+    assert prof.resolve_speaker_rule("face:Actor1_0") is not None
+    assert prof.resolve_speaker_rule("Actor1_1") is None
+    assert prof.resolve_speaker_rule("Actor1") is None
+    assert prof.resolve_speaker_rule("Actor2_3") is not None
+    assert prof.resolve_speaker_rule("actor2_3") is not None
+    assert prof.resolve_speaker_rule("Actor2_0") is None
+
+    # Directed addressee_overrides match case-insensitively and across face: prefix.
+    pr_king = prof.resolve_pronouns("face:hero", "face:king")
+    assert pr_king is not None and pr_king.other_pronoun == "Paduka"
+    pr_mentor = prof.resolve_pronouns("hero", "mentor_0")
+    assert pr_mentor is not None and pr_mentor.other_pronoun == "Guru"
+
+    entry = prof.resolve_pronoun_entry("face:hero", "KING")
+    assert entry is not None and entry[2] is True
+
+    # Storage keys and pronoun_matrix_hash remain strictly untouched.
+    assert "Hero" in prof.pronoun_matrix
+    assert "face:Actor2_3" in prof.pronoun_matrix
+    h1 = prof.pronoun_matrix_hash()
+    assert prof.pronoun_matrix_hash() == h1
+
+
+def test_profiler_two_phase_speaker_stratified_and_narrator_only_sampling() -> None:
+    """Two-phase sampling guarantees recurring non-NARRATOR speakers + arc coverage + NARRATOR-only safety."""
+    from lokarpg.core.models import (
+        DatabaseTerms,
+        ParsedProject,
+        TextUnit,
+    )
+    from lokarpg.engines.rm_json.inspector import inspect_project
+    from lokarpg.engines.rm_json.parser import extract_project
+    from lokarpg.translators.profiler import build_profiler_sample
+
+    units: list[TextUnit] = []
+    # Map001..Map008: lots of 1-line NPCs and NARRATOR lines.
+    for map_idx in range(1, 9):
+        fname = f"Map{map_idx:03d}.json"
+        for i in range(6):
+            units.append(
+                TextUnit(
+                    unit_id=f"Map{map_idx:03d}:n{i}:p0:cmd0:101:p0",
+                    file_name=fname,
+                    bucket="DIALOGUE",
+                    source_text=f"Narration line {i} in map {map_idx} sets the scene.",
+                    speaker="NARRATOR",
+                    location=f"Map{map_idx:03d}:n{i}.list[0]",
+                )
+            )
+            units.append(
+                TextUnit(
+                    unit_id=f"Map{map_idx:03d}:npc{i}:p0:cmd0:101:p0",
+                    file_name=fname,
+                    bucket="DIALOGUE",
+                    source_text=f"Random villager {map_idx}_{i} says hello.",
+                    speaker=f"Villager_{map_idx}_{i}",
+                    location=f"Map{map_idx:03d}:npc{i}.list[0]",
+                )
+            )
+
+    # Recurring dominant speakers concentrated in mid/late maps.
+    for idx, (fname, txt) in enumerate(
+        [
+            ("Map004.json", "Huh?"),
+            ("Map004.json", "I need you to bring my enchanted lantern before dusk."),
+            ("Map005.json", "We have waited for your return through the long winter."),
+            ("Map006.json", "Watch out!"),
+            ("Map007.json", "I swear my loyalty to the Silver Watch."),
+        ]
+    ):
+        units.append(
+            TextUnit(
+                unit_id=f"Lyra:{idx}",
+                file_name=fname,
+                bucket="DIALOGUE",
+                source_text=txt,
+                speaker="Lyra",
+                location=f"{fname}:lyra.list[{idx}]",
+            )
+        )
+    for idx, (fname, txt) in enumerate(
+        [
+            ("Map003.json", "Yes."),
+            ("Map003.json", "You should check my armor shop before entering the ruins."),
+            ("Map006.json", "I forged this blade for your final battle."),
+        ]
+    ):
+        units.append(
+            TextUnit(
+                unit_id=f"Garrick:{idx}",
+                file_name=fname,
+                bucket="DIALOGUE",
+                source_text=txt,
+                speaker="Garrick",
+                location=f"{fname}:garrick.list[{idx}]",
+            )
+        )
+    units.append(
+        TextUnit(
+            unit_id="ce:0",
+            file_name="CommonEvents.json",
+            bucket="DIALOGUE",
+            source_text="Tutorial tip: save your progress often.",
+            speaker="NARRATOR",
+            location="CommonEvents:ce1.list[0]",
+        )
+    )
+
+    profile = inspect_project(FIXTURE_ROOT)
+    parsed = ParsedProject(
+        profile=profile.model_copy(update={"database": DatabaseTerms()}),
+        logic_scan=extract_project(profile).logic_scan,
+        units=tuple(units),
+    )
+
+    sample = build_profiler_sample(parsed, max_samples=20)
+    assert len(sample) == 20
+    lyra_picked = [u for u in sample if u.speaker == "Lyra"]
+    garrick_picked = [u for u in sample if u.speaker == "Garrick"]
+    assert len(lyra_picked) >= 2
+    assert len(garrick_picked) >= 2
+    # Informative pronoun lines should be preferred over tiny 1-word exclamations ("Huh?", "Yes.").
+    assert all(len(u.source_text.strip()) >= 20 for u in lyra_picked[:2])
+    assert len({u.file_name for u in garrick_picked[:2]}) == 2
+    # Arc coverage remains intact.
+    sample_files = {u.file_name for u in sample}
+    assert "Map001.json" in sample_files
+    assert "CommonEvents.json" in sample_files
+
+    # 100% NARRATOR project works cleanly without error.
+    narrator_only = ParsedProject(
+        profile=profile.model_copy(update={"database": DatabaseTerms()}),
+        logic_scan=extract_project(profile).logic_scan,
+        units=tuple(
+            TextUnit(
+                unit_id=f"n:{i}",
+                file_name=f"Map{(i % 3) + 1:03d}.json",
+                bucket="DIALOGUE",
+                source_text=f"Narrator tells a long story segment number {i}.",
+                speaker="NARRATOR",
+                location=f"Map{(i % 3) + 1:03d}:ev1.list[{i}]",
+            )
+            for i in range(30)
+        ),
+    )
+    narr_sample = build_profiler_sample(narrator_only, max_samples=12)
+    assert len(narr_sample) == 12
+    assert all(u.speaker == "NARRATOR" for u in narr_sample)
+
+
+def test_plain_text_context_injection_bounded_and_clean() -> None:
+    from lokarpg.core.shield import normalize_for_translation, shield_text
+    from lokarpg.translators.ai_translator import _PreparedItem
+
+    cfg = AIProviderConfig(provider="ollama", model_id="qwen2.5:7b")
+    translator = AITranslator(cfg, max_batch_items=1, register="santai")
+    item = TranslationItem(
+        unit_id="u_pt",
+        file_name="Map001.json",
+        event_id="ev1",
+        speaker="Aldric",
+        source_text="Watch the eastern bridge.",
+        bucket="DIALOGUE",
+    )
+    prep = _PreparedItem(
+        index=0,
+        item=item,
+        state=normalize_for_translation(item.source_text),
+    )
+    payload = shield_text(prep.state.normalized_body, mode="ai", normalize=False)
+
+    # Without context: no Context header emitted.
+    sys_no_ctx, usr_no_ctx = translator._build_prompts(
+        [prep],
+        [payload],
+        fmt="plain_text",
+        prev_context=(),
+        next_context=(),
+    )
+    assert (
+        "Output ONLY the Indonesian translation of Text (never translate Context lines)."
+        in sys_no_ctx
+    )
+    assert "Context (" not in usr_no_ctx
+    assert usr_no_ctx.startswith("Text: Watch the eastern bridge.")
+
+    # With context: bounded to prev[-2:] and next[:1], each line <= 120 chars, before Text:.
+    long_prev_1 = "[Lyra] " + ("A" * 150)
+    long_prev_2 = "[Lyra] " + ("B" * 150)
+    long_prev_3 = "[Lyra] " + ("C" * 150)
+    long_next_1 = "[Aldric] " + ("D" * 150)
+    long_next_2 = "[Aldric] " + ("E" * 150)
+    _, usr_with_ctx = translator._build_prompts(
+        [prep],
+        [payload],
+        fmt="plain_text",
+        prev_context=(long_prev_1, long_prev_2, long_prev_3),
+        next_context=(long_next_1, long_next_2),
+    )
+    ctx_block, rest = usr_with_ctx.split("\nText: ", 1)
+    assert rest.startswith("Watch the eastern bridge.")
+    ctx_lines = ctx_block.splitlines()
+    assert ctx_lines[0] == "Context (reference only, DO NOT translate):"
+    prev_lines = [line for line in ctx_lines if line.startswith("Prev: ")]
+    next_lines = [line for line in ctx_lines if line.startswith("Next: ")]
+    assert len(prev_lines) == 2
+    assert len(next_lines) == 1
+    assert "A" * 10 not in ctx_block
+    assert "E" * 10 not in ctx_block
+    assert len(prev_lines[0].removeprefix("Prev: ")) == 120
+    assert len(prev_lines[1].removeprefix("Prev: ")) == 120
+    assert len(next_lines[0].removeprefix("Next: ")) == 120
+
+
+def test_pack_micro_scenes_selective_intra_file_row_contexts() -> None:
+    from lokarpg.core.shield import normalize_for_translation, shield_text
+    from lokarpg.translators.ai_translator import _PreparedItem
+
+    cfg = AIProviderConfig(
+        provider="deepseek", model_id="deepseek-chat", api_key=SecretStr("sk-micro-ctx-1")
+    )
+    translator = AITranslator(cfg, max_batch_items=20, micro_scene_max_items=6)
+
+    # Same-file micro-scenes: ev1 has 3 lines where line 1 is cached/excluded, leaving lines 2..3;
+    # ev2 has 2 lines where line 2 is cached/excluded, leaving line 1; ev3 is intact (2 lines).
+    same_file_items = [
+        TranslationItem(
+            unit_id="e1_0",
+            file_name="Map001.json",
+            event_id="ev1",
+            speaker="Aldric",
+            source_text="Cached line before ev1.",
+            bucket="DIALOGUE",
+        ),
+        TranslationItem(
+            unit_id="e1_1",
+            file_name="Map001.json",
+            event_id="ev1",
+            speaker="Aldric",
+            source_text="Target line ev1 first.",
+            bucket="DIALOGUE",
+        ),
+        TranslationItem(
+            unit_id="e1_2",
+            file_name="Map001.json",
+            event_id="ev1",
+            speaker="Lyra",
+            source_text="Target line ev1 second.",
+            bucket="DIALOGUE",
+        ),
+        TranslationItem(
+            unit_id="e2_0",
+            file_name="Map001.json",
+            event_id="ev2",
+            speaker="Guard",
+            source_text="Target line ev2 first.",
+            bucket="DIALOGUE",
+        ),
+        TranslationItem(
+            unit_id="e2_1",
+            file_name="Map001.json",
+            event_id="ev2",
+            speaker="Guard",
+            source_text="Cached line after ev2.",
+            bucket="DIALOGUE",
+        ),
+        TranslationItem(
+            unit_id="e3_0",
+            file_name="Map001.json",
+            event_id="ev3",
+            speaker="Elder",
+            source_text="Intact ev3 first.",
+            bucket="DIALOGUE",
+        ),
+        TranslationItem(
+            unit_id="e3_1",
+            file_name="Map001.json",
+            event_id="ev3",
+            speaker="Elder",
+            source_text="Intact ev3 second.",
+            bucket="DIALOGUE",
+        ),
+    ]
+    pending = [1, 2, 3, 5, 6]
+    batches = translator._build_scene_batches(
+        same_file_items,
+        pending,
+        effective_max_items=20,
+        context_items=same_file_items,
+    )
+    assert len(batches) == 1
+    batch = batches[0]
+    assert batch.prev_context == ()
+    assert batch.next_context == ()
+    assert batch.row_contexts == {
+        "e1_1": ("[Aldric] Cached line before ev1.", None),
+        "e2_0": (None, "[Guard] Cached line after ev2."),
+    }
+
+    # Verify prompt serialization preserves no global <prev_context>/<next_context> and injects row prev/next.
+    prepared = [
+        _PreparedItem(
+            index=idx,
+            item=same_file_items[idx],
+            state=normalize_for_translation(same_file_items[idx].source_text),
+        )
+        for idx in batch.indices
+    ]
+    payloads = [shield_text(p.state.normalized_body, mode="ai", normalize=False) for p in prepared]
+    _, user_prompt = translator._build_prompts(
+        prepared,
+        payloads,
+        fmt="jsonl",
+        prev_context=batch.prev_context,
+        next_context=batch.next_context,
+        row_contexts=batch.row_contexts,
+    )
+    assert "<prev_context>" not in user_prompt
+    assert "<next_context>" not in user_prompt
+    assert '"prev":"[Aldric] Cached line before ev1."' in user_prompt
+    assert '"next":"[Guard] Cached line after ev2."' in user_prompt
+
+    # Intact same-file micro-scenes produce row_contexts=None (0 token overhead).
+    intact_items = [same_file_items[5], same_file_items[6], same_file_items[0], same_file_items[1]]
+    intact_batches = translator._build_scene_batches(
+        intact_items,
+        [0, 1, 2, 3],
+        effective_max_items=20,
+        context_items=intact_items,
+    )
+    assert len(intact_batches) == 1
+    assert intact_batches[0].row_contexts is None
+
+    # Cross-file micro-map packing leaves row_contexts=None even with excluded neighbors.
+    cross_file_items = [
+        TranslationItem(
+            unit_id="m1_0",
+            file_name="Map001.json",
+            event_id="ev1",
+            speaker="Aldric",
+            source_text="Cached line Map001.",
+            bucket="DIALOGUE",
+        ),
+        TranslationItem(
+            unit_id="m1_1",
+            file_name="Map001.json",
+            event_id="ev1",
+            speaker="Aldric",
+            source_text="Target line Map001.",
+            bucket="DIALOGUE",
+        ),
+        TranslationItem(
+            unit_id="m2_0",
+            file_name="Map002.json",
+            event_id="ev1",
+            speaker="Lyra",
+            source_text="Target line Map002.",
+            bucket="DIALOGUE",
+        ),
+    ]
+    cross_batches = translator._build_scene_batches(
+        cross_file_items,
+        [1, 2],
+        effective_max_items=20,
+        context_items=cross_file_items,
+    )
+    assert len(cross_batches) == 1
+    assert cross_batches[0].row_contexts is None
+
+
+def test_filter_batch_glossary_buckets_and_stat_ui_prompt_annotation() -> None:
+    from lokarpg.core.shield import normalize_for_translation, shield_text
+    from lokarpg.translators.ai_translator import _PreparedItem, filter_batch_glossary
+
+    glossary = {
+        "Reason": GlossaryTerm(
+            target="Kewarasan",
+            mode="translate",
+            buckets=("UI_MENU", "BATTLE_LOG"),
+        ),
+        "Will": GlossaryTerm(target="Tekad", mode="translate"),
+        "Silverbrook": GlossaryTerm(target="Silverbrook", mode="keep"),
+    }
+    # Bucket filtering: DIALOGUE excludes UI_MENU/BATTLE_LOG-only "Reason", keeps "Will" & "Silverbrook".
+    dlg_filtered = filter_batch_glossary(
+        glossary,
+        ["What is the reason and will in Silverbrook?"],
+        buckets=("DIALOGUE",),
+    )
+    assert "Reason" not in dlg_filtered
+    assert "Will" in dlg_filtered
+    assert "Silverbrook" in dlg_filtered
+
+    ui_filtered = filter_batch_glossary(
+        glossary,
+        ["Reason +10 and Will"],
+        buckets=("UI_MENU",),
+    )
+    assert "Reason" in ui_filtered
+    assert "Will" in ui_filtered
+
+    # Prompt rendering adds "(konteks stat/UI saja)" for bucket-limited or 1-word common EN terms,
+    # while keeping JSON/JSONL system_prompt byte-for-byte identical to baseline without glossary.
+    cfg = AIProviderConfig(
+        provider="deepseek", model_id="deepseek-chat", api_key=SecretStr("sk-glossary-buckets")
+    )
+    prof_with = GameStyleProfile(genre_and_tone="Dark RPG", glossary=glossary)
+    prof_without = GameStyleProfile(genre_and_tone="Dark RPG", glossary={})
+    tr_with = AITranslator(cfg, style_profile=prof_with)
+    tr_without = AITranslator(cfg, style_profile=prof_without)
+
+    ui_item = TranslationItem(
+        unit_id="u_ui",
+        file_name="Skills.json",
+        event_id="Skills:1",
+        speaker="NARRATOR",
+        source_text="Reason and Will in Silverbrook",
+        bucket="UI_MENU",
+    )
+    prep = _PreparedItem(
+        index=0,
+        item=ui_item,
+        state=normalize_for_translation(ui_item.source_text),
+    )
+    payload = shield_text(prep.state.normalized_body, mode="ai", normalize=False)
+
+    sys_with, usr_with = tr_with._build_prompts(
+        [prep], [payload], fmt="jsonl", prev_context=(), next_context=()
+    )
+    sys_without, _ = tr_without._build_prompts(
+        [prep], [payload], fmt="jsonl", prev_context=(), next_context=()
+    )
+    assert sys_with == sys_without
+    assert '"Reason" => "Kewarasan" (konteks stat/UI saja)' in usr_with
+    assert '"Will" => "Tekad" (konteks stat/UI saja)' in usr_with
+    assert '"Silverbrook" => keep verbatim' in usr_with.splitlines()
+
+
+def test_effective_protected_terms_respects_glossary_buckets() -> None:
+    """_effective_protected_terms must honor GlossaryTerm.buckets for keep & translate rules."""
+    from lokarpg.core.models import GlossaryTerm
+    from lokarpg.translators.ai_translator import _effective_protected_terms
+
+    profile = GameStyleProfile(
+        genre_and_tone="Fantasy RPG",
+        glossary={
+            "Slash": GlossaryTerm(target="Slash", mode="keep", buckets=("BATTLE_LOG",)),
+            "Aldric": GlossaryTerm(target="Aldrik", mode="translate", buckets=("UI_MENU",)),
+        },
+    )
+    battle_item = TranslationItem(
+        unit_id="u_b",
+        file_name="Skills.json",
+        speaker="NARRATOR",
+        source_text="Aldric uses Slash",
+        bucket="BATTLE_LOG",
+        protected_terms=frozenset({"Aldric"}),
+    )
+    dlg_item = TranslationItem(
+        unit_id="u_d",
+        file_name="Map001.json",
+        speaker="Villager",
+        source_text="Aldric uses Slash",
+        bucket="DIALOGUE",
+        protected_terms=frozenset({"Aldric"}),
+    )
+    ui_item = TranslationItem(
+        unit_id="u_u",
+        file_name="System.json",
+        speaker="NARRATOR",
+        source_text="Aldric",
+        bucket="UI_MENU",
+        protected_terms=frozenset({"Aldric"}),
+    )
+
+    assert _effective_protected_terms(battle_item, profile, battle_item.source_text) == (
+        "Aldric",
+        "Slash",
+    )
+    assert _effective_protected_terms(dlg_item, profile, dlg_item.source_text) == ("Aldric",)
+    assert _effective_protected_terms(ui_item, profile, ui_item.source_text) == ()
+
+
+def test_ai_narrator_speaker_pronouns_injection_and_subbatch_cleanup() -> None:
+    """Inject neutral NARRATOR rule into <speaker_pronouns> and deterministically clean AI output."""
+    from lokarpg.core.models import GameStyleProfile, PronounRule
+    from lokarpg.core.shield import shield_text
+    from lokarpg.translators.ai_translator import _PreparedItem
+
+    cfg = AIProviderConfig(
+        provider="openai_compat",
+        model_id="gpt-4o-mini",
+        api_key=SecretStr("sk-narrator-test-12345"),
+        output_format="json_schema",
+    )
+    # 1. Batch with NARRATOR (default tier_2_santai_natural profile without NARRATOR override)
+    #    must inject explicit neutral NARRATOR entry into <speaker_pronouns> in compact JSON.
+    prof_default = GameStyleProfile(
+        genre_and_tone="Modern Slice of Life",
+        default_casualness_tier="tier_2_santai_natural",
+    )
+    tr_default = AITranslator(cfg, style_profile=prof_default)
+    narr_items = [
+        TranslationItem(
+            unit_id="n_dlg",
+            source_text="There is nothing inside.",
+            bucket="DIALOGUE",
+            speaker="NARRATOR",
+        ),
+        TranslationItem(
+            unit_id="n_chc",
+            source_text="Do not open it",
+            bucket="CHOICE",
+            speaker="NARRATOR",
+        ),
+        TranslationItem(
+            unit_id="n_scr",
+            source_text="It was not enough.",
+            bucket="SCROLL",
+            speaker="NARRATOR",
+        ),
+    ]
+    preps = [
+        _PreparedItem(index=i, item=it, state=shield_text(it.source_text, mode="ai").normalization)
+        for i, it in enumerate(narr_items)
+    ]
+    payloads = [shield_text(p.state.normalized_body, mode="ai", normalize=False) for p in preps]
+    sys_prompt, user_prompt = tr_default._build_prompts(
+        preps, payloads, fmt="json_schema", prev_context=(), next_context=()
+    )
+    assert 3700 <= len(sys_prompt) <= 4200
+    assert "<speaker_pronouns>\n" in user_prompt
+    pronoun_line = user_prompt.split("<speaker_pronouns>\n", 1)[1].split(
+        "\n</speaker_pronouns>", 1
+    )[0]
+    assert '": "' not in pronoun_line
+    assert '", "' not in pronoun_line
+    pronoun_map = json.loads(pronoun_line)
+    assert "NARRATOR" in pronoun_map
+    narr_guidance_txt = json.dumps(pronoun_map["NARRATOR"], ensure_ascii=False).lower()
+    assert "tidak" in narr_guidance_txt
+    assert "nggak" in narr_guidance_txt
+
+    # 2. When NARRATOR is explicitly tier_3_sangat_gaul, do NOT inject neutral override.
+    prof_tier3 = GameStyleProfile(
+        genre_and_tone="Comedy",
+        default_casualness_tier="tier_2_santai_natural",
+        pronoun_matrix={
+            "NARRATOR": PronounRule(
+                speaker="NARRATOR",
+                self_pronoun="gue",
+                other_pronoun="lu",
+                tone="gaul",
+                casualness_tier="tier_3_sangat_gaul",
+            )
+        },
+    )
+    tr_tier3 = AITranslator(cfg, style_profile=prof_tier3)
+    _, t3_user = tr_tier3._build_prompts(
+        preps, payloads, fmt="json_schema", prev_context=(), next_context=()
+    )
+    t3_line = t3_user.split("<speaker_pronouns>\n", 1)[1].split("\n</speaker_pronouns>", 1)[0]
+    t3_map = json.loads(t3_line)
+    assert t3_map["NARRATOR"]["casualness_tier"] == "tier_3_sangat_gaul"
+
+    # 3. _execute_subbatch cleans nggak/gak -> tidak on NARRATOR DIALOGUE/CHOICE/SCROLL
+    #    while keeping quoted dialogue intact, and skips cleanup for tier_3_sangat_gaul.
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        user_txt = body["messages"][1]["content"]
+        rows = [
+            json.loads(ln)
+            for ln in user_txt.split("TARGET ITEMS TO TRANSLATE:\n", 1)[1].splitlines()
+            if ln.strip()
+        ]
+        replies = []
+        for r in rows:
+            if "nothing" in r["text"]:
+                replies.append(
+                    {
+                        "id": r["id"],
+                        "text": 'Gak ada apa-apa. Dia berbisik, "Aku nggak takut."',
+                    }
+                )
+            elif "open" in r["text"]:
+                replies.append({"id": r["id"], "text": "Nggak usah dibuka"})
+            else:
+                replies.append({"id": r["id"], "text": "Itu nggak cukup."})
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": json.dumps({"translations": replies})},
+                    }
+                ]
+            },
+        )
+
+    async def run_cleanup() -> tuple[dict[str, str], dict[str, str]]:
+        _, clk, slp = _instant_clock_and_sleep()
+        async with AITranslator(
+            cfg,
+            style_profile=prof_default,
+            transport=httpx.MockTransport(handler),
+            sleep_fn=slp,
+            clock=clk,
+            use_short_phrases=False,
+        ) as tr_a:
+            res_a = await tr_a.translate_batch(narr_items)
+        async with AITranslator(
+            cfg,
+            style_profile=prof_tier3,
+            transport=httpx.MockTransport(handler),
+            sleep_fn=slp,
+            clock=clk,
+            use_short_phrases=False,
+        ) as tr_b:
+            res_b = await tr_b.translate_batch(narr_items)
+        return (
+            {r.unit_id: r.translated_text for r in res_a.results},
+            {r.unit_id: r.translated_text for r in res_b.results},
+        )
+
+    out_default, out_tier3 = asyncio.run(run_cleanup())
+    assert out_default["n_dlg"] == 'Tidak ada apa-apa. Dia berbisik, "Aku nggak takut."'
+    assert out_default["n_chc"] == "Tidak usah dibuka"
+    assert out_default["n_scr"] == "Itu tidak cukup."
+    assert out_tier3["n_dlg"] == 'Gak ada apa-apa. Dia berbisik, "Aku nggak takut."'
+    assert out_tier3["n_chc"] == "Nggak usah dibuka"
+
+
+def test_ai_medal_medan_guard_source_conditional() -> None:
+    """Fix Medal->Medan mistranslation in AITranslator unless source mentions field/terrain/medan."""
+    cfg = AIProviderConfig(
+        provider="openai_compat",
+        model_id="gpt-4o-mini",
+        api_key=SecretStr("sk-medal-test-12345"),
+        output_format="json_schema",
+    )
+    items = [
+        TranslationItem(
+            unit_id="m_easy",
+            source_text="Easy Puzzle Medal",
+            bucket="UI_MENU",
+            speaker="NARRATOR",
+        ),
+        TranslationItem(
+            unit_id="m_field",
+            source_text="Battlefield Medal",
+            bucket="UI_MENU",
+            speaker="NARRATOR",
+        ),
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        user_txt = body["messages"][1]["content"]
+        rows = [
+            json.loads(ln)
+            for ln in user_txt.split("TARGET ITEMS TO TRANSLATE:\n", 1)[1].splitlines()
+            if ln.strip()
+        ]
+        replies = [
+            {
+                "id": r["id"],
+                "text": "Medan Teka-teki Mudah" if "Easy" in r["text"] else "Medan Perang",
+            }
+            for r in rows
+        ]
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": json.dumps({"translations": replies})},
+                    }
+                ]
+            },
+        )
+
+    async def run() -> dict[str, str]:
+        _, clk, slp = _instant_clock_and_sleep()
+        async with AITranslator(
+            cfg,
+            transport=httpx.MockTransport(handler),
+            sleep_fn=slp,
+            clock=clk,
+            use_short_phrases=False,
+        ) as tr:
+            res = await tr.translate_batch(items)
+        return {r.unit_id: r.translated_text for r in res.results}
+
+    out = asyncio.run(run())
+    assert out["m_easy"] == "Medali Teka-teki Mudah"
+    assert out["m_field"] == "Medan Perang"
+
+
+def test_ai_strip_trailing_ellipsis_punct_garbage() -> None:
+    """Strip stray short lowercase ASCII suffix after ..!/...!/..?/...? only when source matches."""
+    cfg = AIProviderConfig(
+        provider="openai_compat",
+        model_id="gpt-4o-mini",
+        api_key=SecretStr("sk-ellipsis-garbage-12345"),
+        output_format="json_schema",
+        rpm_limit=0,
+        tpm_limit=0,
+    )
+    items = [
+        TranslationItem(
+            unit_id="eg_luma_iran",
+            source_text="Sorry, Luma..!",
+            bucket="DIALOGUE",
+            speaker="Hero",
+        ),
+        TranslationItem(
+            unit_id="eg_celeste_j",
+            source_text="Celeste..!",
+            bucket="DIALOGUE",
+            speaker="Hero",
+        ),
+        TranslationItem(
+            unit_id="eg_dot_var",
+            source_text="Luma..!",
+            bucket="DIALOGUE",
+            speaker="Hero",
+        ),
+        TranslationItem(
+            unit_id="eg_quote",
+            source_text='"Luma..!"',
+            bucket="DIALOGUE",
+            speaker="Hero",
+        ),
+        TranslationItem(
+            unit_id="eg_pause_escape",
+            source_text=r"Luma..!\.",
+            bucket="DIALOGUE",
+            speaker="Hero",
+        ),
+        TranslationItem(
+            unit_id="eg_color_escape",
+            source_text=r"Luma..!\C[0]",
+            bucket="DIALOGUE",
+            speaker="Hero",
+        ),
+        TranslationItem(
+            unit_id="eg_caret_escape",
+            source_text=r"Sorry, Celeste..!\^",
+            bucket="DIALOGUE",
+            speaker="Hero",
+        ),
+        TranslationItem(
+            unit_id="eg_valid_space",
+            source_text="Run, Luma..! Let's go",
+            bucket="DIALOGUE",
+            speaker="Hero",
+        ),
+        TranslationItem(
+            unit_id="eg_mid_escape",
+            source_text=r"Wait..!just\C[0] kidding",
+            bucket="DIALOGUE",
+            speaker="Hero",
+        ),
+        TranslationItem(
+            unit_id="eg_multiline",
+            source_text="Wait..!\ngo",
+            bucket="BATTLE_LOG",
+            speaker="Hero",
+        ),
+        TranslationItem(
+            unit_id="eg_no_ellipsis_src",
+            source_text="Luma!",
+            bucket="DIALOGUE",
+            speaker="Hero",
+        ),
+    ]
+
+    reply_by_prompt = {
+        "Sorry, Luma..!": "M-maaf, Luma..!iran",
+        "Celeste..!": "Celeste..!j",
+        "Luma..!": "Luma...!j",
+        '"Luma..!"': '"Luma..!j"',
+        "Luma..!<Y1>": "Luma..!j<Y1>",
+        "Luma..!<C1>": "Luma..!j<C1>",
+        "Sorry, Celeste..!": "Maaf, Celeste..!j",
+        "Run, Luma..! Let's go": "Lari, Luma..! Ayo pergi",
+        "Wait..!just<C1> kidding": "Wait..!just<C1> kidding",
+        "Wait..!\ngo": "Tunggu..!aku\npergi",
+        "Luma!": "Luma..!j",
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        user_txt = body["messages"][1]["content"]
+        rows = [
+            json.loads(ln)
+            for ln in user_txt.split("TARGET ITEMS TO TRANSLATE:\n", 1)[1].splitlines()
+            if ln.strip()
+        ]
+        replies = [{"id": r["id"], "text": reply_by_prompt[r["text"]]} for r in rows]
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": json.dumps({"translations": replies})},
+                    }
+                ]
+            },
+        )
+
+    async def run() -> dict[str, str]:
+        _, clk, slp = _instant_clock_and_sleep()
+        async with AITranslator(
+            cfg,
+            transport=httpx.MockTransport(handler),
+            sleep_fn=slp,
+            clock=clk,
+            use_short_phrases=False,
+        ) as tr:
+            res = await tr.translate_batch(items)
+        return {r.unit_id: r.translated_text for r in res.results}
+
+    out = asyncio.run(run())
+    assert out["eg_luma_iran"] == "M-maaf, Luma..!"
+    assert out["eg_celeste_j"] == "Celeste..!"
+    assert out["eg_dot_var"] == "Luma...!"
+    assert out["eg_quote"] == '"Luma..!"'
+    assert out["eg_pause_escape"] == r"Luma..!\."
+    assert out["eg_color_escape"] == r"Luma..!\C[0]"
+    assert out["eg_caret_escape"] == r"Maaf, Celeste..!\^"
+    assert out["eg_valid_space"] == "Lari, Luma..! Ayo pergi"
+    assert out["eg_mid_escape"] == r"Wait..!just\C[0] kidding"
+    assert out["eg_multiline"] == "Tunggu..!aku\npergi"
+    assert out["eg_no_ellipsis_src"] == "Luma..!j"

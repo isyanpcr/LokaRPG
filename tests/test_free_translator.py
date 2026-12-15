@@ -3458,3 +3458,127 @@ def test_free_google_prevents_double_ellipsis_quote_space_and_contracted_stutter
     assert by_id["map6_cmd85"] == r'"\C[17]Bima Sakti\C"?'
     assert by_id["stutter_1"] == "A-aku senang..."
     assert "I'm glad" in seen_queries
+
+
+def test_derive_free_register_style_guide_hash_and_posteditor_sync() -> None:
+    from lokarpg.core.cache import hash_source_text
+    from lokarpg.core.models import GameStyleProfile, PronounRule
+    from lokarpg.l10n.en_id.postedit import (
+        build_free_style_guide_hash,
+        derive_free_register,
+    )
+
+    tier1_prof = GameStyleProfile(
+        genre_and_tone="Royal Chronicle",
+        default_casualness_tier="tier_1_sopan_santai",
+        pronoun_matrix={
+            "narrator": PronounRule(
+                speaker="narrator",
+                self_pronoun="saya",
+                other_pronoun="Anda",
+                tone="sopan",
+                casualness_tier="tier_1_sopan_santai",
+            )
+        },
+    )
+    tier2_prof = GameStyleProfile(
+        genre_and_tone="Fantasy",
+        default_casualness_tier="tier_2_santai_natural",
+    )
+    tier3_prof = GameStyleProfile(
+        genre_and_tone="Modern Comedy",
+        pronoun_matrix={
+            "NARRATOR": PronounRule(
+                speaker="NARRATOR",
+                self_pronoun="aku",
+                other_pronoun="kamu",
+                tone="gaul",
+                casualness_tier="tier_3_sangat_gaul",
+            )
+        },
+    )
+
+    assert derive_free_register(None, tier1_prof) == "netral"
+    assert derive_free_register("santai", tier1_prof) == "santai"
+    assert derive_free_register(None, tier2_prof) == "santai"
+    assert derive_free_register(None, None) == "santai"
+
+    # Standard tier_2 / empty narrator keeps exact baseline hash (0 cache invalidation).
+    assert build_free_style_guide_hash("santai", tier2_prof) == hash_source_text("register=santai")
+    assert build_free_style_guide_hash("santai", None) == hash_source_text("register=santai")
+    # tier_1 / tier_3 NARRATOR produces distinct hash.
+    assert build_free_style_guide_hash("netral", tier1_prof) == hash_source_text(
+        "register=netral:narrator=tier_1_sopan_santai"
+    )
+    assert build_free_style_guide_hash("santai", tier3_prof) == hash_source_text(
+        "register=santai:narrator=tier_3_sangat_gaul"
+    )
+
+    # FreeGoogleTranslator passes style_profile into PostEditor.postedit().
+    tr = FreeGoogleTranslator(style_profile=tier1_prof)
+    assert tr.pronoun_matrix_hash == "none"
+    item = TranslationItem(unit_id="n1", source_text="I see you.", bucket="DIALOGUE")
+    # With tier_1 NARRATOR in style_profile, NARRATOR resolves to netral -> keeps "Saya"/"Anda".
+    assert tr._finalize_candidate(item, "Saya melihat Anda.") == "Saya melihat Anda."
+
+
+def test_free_battle_log_short_phrases_and_medal_medan_guard() -> None:
+    """FreeGoogleTranslator handles standard MV/MZ BATTLE_LOG phrases and Medal->Medan guard."""
+    from urllib.parse import parse_qsl
+
+    http_calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        q_vals = [v for k, v in parse_qsl(request.content.decode("utf-8")) if k == "q"]
+        http_calls.extend(q_vals)
+        mt_map = {
+            "Easy Puzzle Medal": "Medan Teka-teki Mudah",
+            "Normal Puzzle Medal": "Medan Teka-teki Normal",
+            "Hard Puzzle Medal": "Medan Teka-teki Sulit",
+            "Battlefield Medal": "Medali Medan Perang",
+        }
+        return httpx.Response(200, json=[mt_map.get(q, q) for q in q_vals])
+
+    items = [
+        TranslationItem(unit_id="b1", source_text=" attacks!", bucket="BATTLE_LOG"),
+        TranslationItem(unit_id="b2", source_text=" guards.", bucket="BATTLE_LOG"),
+        TranslationItem(unit_id="b3", source_text=" casts %1!", bucket="BATTLE_LOG"),
+        TranslationItem(unit_id="b4", source_text=" has fallen!", bucket="BATTLE_LOG"),
+        TranslationItem(unit_id="b5", source_text=" is poisoned!", bucket="BATTLE_LOG"),
+        TranslationItem(unit_id="b6", source_text="Attacks!", bucket="BATTLE_LOG"),
+        TranslationItem(unit_id="m1", source_text="Easy Puzzle Medal", bucket="UI_MENU"),
+        TranslationItem(unit_id="m2", source_text="Normal Puzzle Medal", bucket="UI_MENU"),
+        TranslationItem(unit_id="m3", source_text="Hard Puzzle Medal", bucket="UI_MENU"),
+        TranslationItem(unit_id="m4", source_text="Battlefield Medal", bucket="UI_MENU"),
+    ]
+
+    async def run() -> BatchTranslationResult:
+        _, clock, sleep_fn = _instant_clock_and_sleep()
+        async with FreeGoogleTranslator(
+            transport=httpx.MockTransport(handler),
+            sleep_fn=sleep_fn,
+            clock=clock,
+        ) as tr:
+            return await tr.translate_batch(items)
+
+    res = asyncio.run(run())
+    by_id = {r.unit_id: r for r in res.results}
+
+    # Standard MV/MZ BATTLE_LOG phrases hit ShortPhraseDict (0 HTTP calls) and preserve MV leading space.
+    assert " attacks!" not in http_calls and "attacks!" not in http_calls
+    assert "guards." not in http_calls
+    assert "casts %1!" not in http_calls
+    assert "has fallen!" not in http_calls
+    assert "is poisoned!" not in http_calls
+    assert by_id["b1"].translated_text == " menyerang!"
+    assert by_id["b2"].translated_text == " bertahan."
+    assert by_id["b3"].translated_text.startswith(" ") and "%1" in by_id["b3"].translated_text
+    assert by_id["b4"].translated_text == " telah tumbang!"
+    assert by_id["b5"].translated_text == " terkena racun!"
+    assert by_id["b6"].translated_text == "Menyerang!"
+
+    # Medal->Medan guard fixes Puzzle Medals while preserving Battlefield Medal.
+    assert by_id["m1"].translated_text == "Medali Teka-teki Mudah"
+    assert by_id["m2"].translated_text == "Medali Teka-teki Normal"
+    assert by_id["m3"].translated_text == "Medali Teka-teki Sulit"
+    assert by_id["m4"].translated_text == "Medali Medan Perang"

@@ -15,6 +15,7 @@ from lokarpg.core.models import (
     ShieldMode,
     StutterMarker,
     UnitBucket,
+    _normalize_speaker_lookup_keys,
 )
 
 SHIELD_TERM_TABLES: tuple[str, ...] = (
@@ -3657,11 +3658,16 @@ def _mask_ai(
 
         tag = alloc_tag(_ai_tag_prefix(payload), 1)
         inline_map[tag] = payload.raw
-        if void_spacing is not None and payload.raw.lower() in _AI_SPACE_RESTORE_KEYS:
-            had_before = idx > 0 and _item_ends_with_space(items[idx - 1])
-            had_after = idx + 1 < len(items) and _item_starts_with_space(items[idx + 1])
-            if had_before or had_after:
-                void_spacing[tag] = (had_before, had_after)
+        if void_spacing is not None:
+            is_nonreset_color = payload.kind == "ESCAPE_COLOR" and payload.code_key not in (
+                "\\c[0]",
+                "\\c",
+            )
+            if payload.raw.lower() in _AI_SPACE_RESTORE_KEYS or is_nonreset_color:
+                had_before = idx > 0 and _item_ends_with_space(items[idx - 1])
+                had_after = idx + 1 < len(items) and _item_starts_with_space(items[idx + 1])
+                if had_before or had_after or is_nonreset_color:
+                    void_spacing[tag] = (had_before, had_after)
         out.append(tag)
 
     return "".join(out), inline_map
@@ -3769,7 +3775,19 @@ def _restore_ai_tags_with_spacing(
         rebuilt.append(orig)
 
         next_end = matches[m_idx + 1].start() if m_idx + 1 < len(matches) else len(body)
-        next_part = body[match.end() : next_end]
+        orig_lower = orig.lower()
+        is_nonreset_color = orig_lower.startswith("\\c[") and orig_lower != "\\c[0]"
+        if (
+            is_nonreset_color
+            and not had_after
+            and tag_id in spacing_lookup
+            and pos < next_end
+            and body[pos : pos + 1] == " "
+            and pos + 1 < next_end
+            and body[pos + 1].isalpha()
+        ):
+            pos += 1
+        next_part = body[pos:next_end]
         effective_next = next_part
         if not effective_next and m_idx + 1 < len(matches):
             next_tag = f"<{matches[m_idx + 1].group(1).upper()}>"
@@ -4110,13 +4128,22 @@ def is_neutral_cross_speaker_dialogue(
     *,
     speaker: str,
     speaker_style: str | None,
-    pronoun_speakers: set[str] | None = None,
+    pronoun_speakers: set[str] | frozenset[str] | None = None,
 ) -> bool:
     """Return True when a short dialogue line is safe to deduplicate across speakers."""
     if speaker_style:
         return False
-    if pronoun_speakers and speaker in pronoun_speakers:
-        return False
+    if pronoun_speakers:
+        speaker_cands = _normalize_speaker_lookup_keys(speaker)
+        if any(cand in pronoun_speakers for cand in speaker_cands):
+            return False
+        speaker_cand_set = set(speaker_cands)
+        if any(
+            cand in speaker_cand_set
+            for entry in pronoun_speakers
+            for cand in _normalize_speaker_lookup_keys(entry)
+        ):
+            return False
     if not normalized_source or len(normalized_source) > 80:
         return False
     return not _FIRST_SECOND_PERSON_PRONOUN_RE.search(normalized_source)

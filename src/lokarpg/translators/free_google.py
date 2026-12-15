@@ -23,6 +23,7 @@ from lokarpg.core.models import (
     BatchTranslationResult,
     CacheEntry,
     EscapeToken,
+    GameStyleProfile,
     NormalizationState,
     ShieldedPayload,
     TranslatedItemResult,
@@ -577,6 +578,7 @@ class FreeGoogleTranslator:
         glossary_keep_terms: Sequence[str] = (),
         pronoun_matrix_hash: str = "none",
         style_guide_hash: str = "none",
+        style_profile: GameStyleProfile | None = None,
         request_timeout: float = 10.0,
         telemetry: BackendTelemetry | None = None,
     ) -> None:
@@ -627,6 +629,7 @@ class FreeGoogleTranslator:
         )
         self.pronoun_matrix_hash = pronoun_matrix_hash
         self.style_guide_hash = style_guide_hash
+        self.style_profile = style_profile
 
     def _record_pacer_wait(self, seconds: float) -> None:
         self.telemetry.pacer_wait_seconds += seconds
@@ -906,6 +909,7 @@ class FreeGoogleTranslator:
             speaker_style=item.speaker_style,
             protected_terms=self._effective_protected_terms(item),
             source_text=item.source_text,
+            style_profile=self.style_profile,
         )
         eff_state = (
             state

@@ -1,4 +1,5 @@
 default_register: santai
+cleanup_narrator_slang: true
 
 formal_speakers:
   - King

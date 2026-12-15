@@ -1422,8 +1422,11 @@ def _create_offline_benchmark_transport() -> httpx.MockTransport:
             content_str = json.dumps(prof_payload)
         else:
             user_text = body.get("contents", [{}])[0].get("parts", [{}])[0].get("text", "")
+            items_block = user_text.split("TARGET ITEMS TO TRANSLATE:\n", 1)[-1]
             rows = [
-                json.loads(line) for line in user_text.splitlines() if line.strip().startswith("{")
+                json.loads(line)
+                for line in items_block.splitlines()
+                if line.strip().startswith("{")
             ]
             trans = [
                 {

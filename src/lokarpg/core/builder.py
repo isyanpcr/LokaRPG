@@ -9,7 +9,7 @@ import os
 import tempfile
 import zipfile
 from collections import Counter, defaultdict, deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, get_args
@@ -181,6 +181,59 @@ def _system_message_placeholders(text: str) -> Counter[str]:
         for tok in tokenize_mv_escapes(text)
         if tok.kind == "ESCAPE_PRINTF" or tok.code_key == "\\g"
     )
+
+
+_DATABASE_MESSAGE_ALLOWED_FIELDS: dict[str, frozenset[str]] = {
+    "Skills.json": frozenset({"message1", "message2"}),
+    "States.json": frozenset({"message1", "message2", "message3", "message4"}),
+}
+
+
+def _verify_database_messages_invariants(
+    orig_path: Path,
+    patched_data: Any,
+    file_name: str,
+    allowed_fields: Collection[str],
+) -> None:
+    orig = read_mv_json(orig_path)
+    if not isinstance(orig, list) or not isinstance(patched_data, list):
+        raise OutputBuildError(f"{file_name} must remain a JSON array")
+    if len(orig) != len(patched_data):
+        raise OutputBuildError(
+            f"Array length changed in {file_name}: {len(orig)} != {len(patched_data)}"
+        )
+
+    allowed_set = set(allowed_fields)
+    for idx, (o_row, p_row) in enumerate(zip(orig, patched_data, strict=True)):
+        if o_row is None:
+            if p_row is not None:
+                raise OutputBuildError(f"{file_name}[{idx}] null slot was overwritten")
+            continue
+        if p_row is None:
+            raise OutputBuildError(f"{file_name}[{idx}] became null")
+        if not isinstance(o_row, dict) or not isinstance(p_row, dict):
+            raise OutputBuildError(f"Type changed for {file_name}[{idx}]")
+        if set(o_row.keys()) != set(p_row.keys()):
+            raise OutputBuildError(f"Keys changed in {file_name}[{idx}]")
+
+        for key, o_val in o_row.items():
+            p_val = p_row[key]
+            if key not in allowed_set:
+                if not _strict_values_equal(o_val, p_val):
+                    raise OutputBuildError(f"Non-message field changed in {file_name}[{idx}].{key}")
+                continue
+            if type(o_val) is not type(p_val):
+                raise OutputBuildError(f"Type changed for {file_name}[{idx}].{key}")
+            if isinstance(o_val, str):
+                expected = _system_message_placeholders(o_val)
+                actual = _system_message_placeholders(p_val)
+                if expected != actual:
+                    raise OutputBuildError(
+                        f"Placeholder mismatch in {file_name}[{idx}].{key}: "
+                        f"expected {dict(expected)}, got {dict(actual)}"
+                    )
+            elif not _strict_values_equal(o_val, p_val):
+                raise OutputBuildError(f"{file_name}[{idx}].{key} changed")
 
 
 def _verify_system_json_invariants(orig_path: Path, patched_path: Path) -> None:
@@ -372,17 +425,28 @@ def build_patch_zip(
             if orig_sha == patched_sha:
                 continue
 
-            if file_name != "System.json":
-                if captured is not None:
-                    _verify_event_data_invariants(
-                        captured.orig_snapshot,
-                        captured.patched_data,
-                        file_name,
-                    )
-                else:
-                    _verify_event_file_invariants(orig_file, staged_files[file_name], file_name)
-            else:
+            if file_name == "System.json":
                 _verify_system_json_invariants(orig_file, staged_files[file_name])
+            elif file_name in _DATABASE_MESSAGE_ALLOWED_FIELDS:
+                patched_db_data = (
+                    captured.patched_data
+                    if captured is not None
+                    else read_mv_json(staged_files[file_name])
+                )
+                _verify_database_messages_invariants(
+                    orig_file,
+                    patched_db_data,
+                    file_name,
+                    _DATABASE_MESSAGE_ALLOWED_FIELDS[file_name],
+                )
+            elif captured is not None:
+                _verify_event_data_invariants(
+                    captured.orig_snapshot,
+                    captured.patched_data,
+                    file_name,
+                )
+            else:
+                _verify_event_file_invariants(orig_file, staged_files[file_name], file_name)
 
             archive_path = f"{rel_prefix}/{file_name}"
             staged_payloads.append((archive_path, patched_bytes))
@@ -684,6 +748,35 @@ _QUARANTINED_XLSX_HEADERS: tuple[str, ...] = (
     "quarantine_reason",
     "candidate_id",
 )
+_COLLAPSED_REVIEW_XLSX_HEADERS: tuple[str, ...] = (
+    *_XLSX_HEADERS,
+    "occurrence_count",
+    "unit_ids",
+)
+_MAX_COLLAPSED_UNIT_IDS_CHARS = 30_000
+
+
+def _chunk_collapsed_review_entries(
+    entries: Sequence[tuple[int, TextUnit, tuple[str, ...], int]],
+    *,
+    max_chars: int,
+) -> list[list[tuple[int, TextUnit, tuple[str, ...], int]]]:
+    chunks: list[list[tuple[int, TextUnit, tuple[str, ...], int]]] = []
+    cur_chunk: list[tuple[int, TextUnit, tuple[str, ...], int]] = []
+    cur_chars = 0
+    for entry in entries:
+        uid_len = len(entry[1].unit_id)
+        added_len = uid_len if not cur_chunk else (1 + uid_len)
+        if cur_chunk and (cur_chars + added_len > max_chars):
+            chunks.append(cur_chunk)
+            cur_chunk = [entry]
+            cur_chars = uid_len
+        else:
+            cur_chunk.append(entry)
+            cur_chars += added_len
+    if cur_chunk:
+        chunks.append(cur_chunk)
+    return chunks
 
 
 def _build_unit_manual_xlsx_key(
@@ -716,6 +809,7 @@ def export_review_xlsx(
     quarantined_items: Sequence[CoverageQuarantinedItem | QuarantinedUnit] = (),
     quarantine_reasons: Mapping[str, str] | None = None,
     quarantine_candidates: Mapping[str, str] | None = None,
+    collapsed: bool = False,
 ) -> Path:
     """Export formula-safe `.xlsx` with exclusive `Review` and `Quarantined` sheets."""
     reason_map: dict[str, str] = {}
@@ -740,6 +834,10 @@ def export_review_xlsx(
 
     review_rows: list[tuple[tuple[int, int], tuple[str, ...]]] = []
     quarantined_rows: list[tuple[int, tuple[str, ...]]] = []
+    collapsed_groups: dict[
+        tuple[str, str, str, str],
+        list[tuple[int, TextUnit, tuple[str, ...], int]],
+    ] = {}
     for idx, unit in enumerate(eligible):
         flags = qa_report.unit_flags.get(unit.unit_id, ()) if qa_report else ()
         is_q = unit.unit_id in q_set
@@ -771,26 +869,58 @@ def export_review_xlsx(
             priority = 3
             status = "pending"
 
-        row_vals = (
-            unit.unit_id,
-            unit.file_name,
-            unit.location,
-            unit.bucket,
-            unit.speaker,
-            unit.source_text,
-            translations.get(unit.unit_id, ""),
-            ",".join(flags),
-            status,
-        )
-        review_rows.append(((priority, idx), row_vals))
+        dst_val = translations.get(unit.unit_id, "")
+        if collapsed:
+            g_key = (unit.bucket, unit.speaker, unit.source_text, dst_val)
+            collapsed_groups.setdefault(g_key, []).append((idx, unit, flags, priority))
+        else:
+            row_vals = (
+                unit.unit_id,
+                unit.file_name,
+                unit.location,
+                unit.bucket,
+                unit.speaker,
+                unit.source_text,
+                dst_val,
+                ",".join(flags),
+                status,
+            )
+            review_rows.append(((priority, idx), row_vals))
+
+    if collapsed:
+        status_by_prio = {1: "flagged", 2: "translated", 3: "pending"}
+        for g_key, g_entries in collapsed_groups.items():
+            bucket_val, speaker_val, source_val, dst_val = g_key
+            for chunk in _chunk_collapsed_review_entries(
+                g_entries, max_chars=_MAX_COLLAPSED_UNIT_IDS_CHARS
+            ):
+                first_idx, rep_unit, _, _ = chunk[0]
+                chunk_uids = [u.unit_id for _, u, _, _ in chunk]
+                chunk_flags = sorted({flag for _, _, flgs, _ in chunk for flag in flgs})
+                chunk_prio = min(prio for _, _, _, prio in chunk)
+                row_vals = (
+                    rep_unit.unit_id,
+                    rep_unit.file_name,
+                    rep_unit.location,
+                    bucket_val,
+                    speaker_val,
+                    source_val,
+                    dst_val,
+                    ",".join(chunk_flags),
+                    status_by_prio[chunk_prio],
+                    str(len(chunk_uids)),
+                    ";".join(chunk_uids),
+                )
+                review_rows.append(((chunk_prio, first_idx), row_vals))
 
     review_rows.sort(key=lambda pair: pair[0])
     quarantined_rows.sort(key=lambda pair: pair[0])
 
+    review_headers = _COLLAPSED_REVIEW_XLSX_HEADERS if collapsed else _XLSX_HEADERS
     wb = openpyxl.Workbook(write_only=True)
     try:
         ws_review = wb.create_sheet(title="Review")
-        ws_review.append([_make_str_cell(ws_review, header) for header in _XLSX_HEADERS])
+        ws_review.append([_make_str_cell(ws_review, header) for header in review_headers])
         for _, vals in review_rows:
             ws_review.append([_make_str_cell(ws_review, val) for val in vals])
 
@@ -887,6 +1017,7 @@ def import_review_xlsx(
             }
             if any(req not in col_map for req in required):
                 raise ValueError(f"Missing required XLSX columns in {xlsx_path} ({ws.title})")
+            has_unit_ids_col = "unit_ids" in col_map
 
             for row in rows_iter:
                 uid = row[col_map["unit_id"]] if col_map["unit_id"] < len(row) else None
@@ -895,6 +1026,11 @@ def import_review_xlsx(
                 src_en = row[col_map["source_en"]] if col_map["source_en"] < len(row) else None
                 dst_id = (
                     row[col_map["translation_id"]] if col_map["translation_id"] < len(row) else None
+                )
+                raw_unit_ids = (
+                    row[col_map["unit_ids"]]
+                    if has_unit_ids_col and col_map["unit_ids"] < len(row)
+                    else None
                 )
 
                 if not uid or not src_en or dst_id is None:
@@ -908,23 +1044,33 @@ def import_review_xlsx(
                 speaker_str = str(speaker or "NARRATOR")
                 src_str = str(src_en)
 
-                prev = seen_by_uid.get(uid_str)
-                if prev is not None:
-                    prev_sheet, prev_tuple = prev
-                    if prev_tuple[4] != dst_str:
-                        logger.warning(
-                            "Conflicting translations for unit_id %s across sheets "
-                            "(%s vs %s); skipping conflicted unit",
-                            uid_str,
-                            prev_sheet,
-                            ws.title,
-                        )
-                        conflicted_uids.add(uid_str)
-                    continue
-                seen_by_uid[uid_str] = (
-                    ws.title,
-                    (uid_str, bucket_str, speaker_str, src_str, dst_str),
+                parsed_unit_ids = (
+                    list(
+                        dict.fromkeys(u.strip() for u in str(raw_unit_ids).split(";") if u.strip())
+                    )
+                    if has_unit_ids_col and raw_unit_ids is not None
+                    else []
                 )
+                target_uids = parsed_unit_ids or [uid_str]
+
+                for target_uid in target_uids:
+                    prev = seen_by_uid.get(target_uid)
+                    if prev is not None:
+                        prev_sheet, prev_tuple = prev
+                        if prev_tuple[4] != dst_str:
+                            logger.warning(
+                                "Conflicting translations for unit_id %s across sheets "
+                                "(%s vs %s); skipping conflicted unit",
+                                target_uid,
+                                prev_sheet,
+                                ws.title,
+                            )
+                            conflicted_uids.add(target_uid)
+                        continue
+                    seen_by_uid[target_uid] = (
+                        ws.title,
+                        (target_uid, bucket_str, speaker_str, src_str, dst_str),
+                    )
 
         candidates: list[tuple[str, str, str, str, str, str, str, str | None]] = []
         lookup_keys: list[str] = []

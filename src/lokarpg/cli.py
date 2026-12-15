@@ -33,8 +33,9 @@ from lokarpg.core.builder import (
     import_review_xlsx,
     resolve_cached_translations,
 )
-from lokarpg.core.cache import TranslationCache, hash_source_text
+from lokarpg.core.cache import TranslationCache
 from lokarpg.core.custom_rules import (
+    compute_free_rules_hash,
     load_custom_glossary,
     load_custom_qa_rules,
     merge_custom_glossary,
@@ -62,7 +63,12 @@ from lokarpg.engines.rm_json.parser import (
     resolve_system_command_protection,
     translate_system_json,
 )
-from lokarpg.l10n.en_id.postedit import PostEditor, RegisterKind
+from lokarpg.l10n.en_id.postedit import (
+    PostEditor,
+    RegisterKind,
+    build_free_style_guide_hash,
+    derive_free_register,
+)
 from lokarpg.translators.ai_client import (
     DEFAULT_MODEL_BY_PROVIDER,
     ENV_KEY_BY_PROVIDER,
@@ -375,11 +381,11 @@ async def _run_translate_async(
                 return 0
 
             if mode == "free":
-                free_register: RegisterKind = register or "santai"
                 free_profile = _load_style_profile(profile_path)
                 if custom_glossary:
                     free_profile = merge_custom_glossary(free_profile, custom_glossary)
-                free_glossary_hash = free_profile.glossary_hash() if free_profile else "none"
+                free_register: RegisterKind = derive_free_register(register, free_profile)
+                free_glossary_hash = compute_free_rules_hash(free_profile, custom_qa_rules)
                 free_keep_terms = (
                     tuple(
                         term
@@ -399,7 +405,8 @@ async def _run_translate_async(
                     post_editor=post_editor,
                     glossary_hash=free_glossary_hash,
                     glossary_keep_terms=free_keep_terms,
-                    style_guide_hash=hash_source_text(f"register={free_register}"),
+                    style_profile=free_profile,
+                    style_guide_hash=build_free_style_guide_hash(free_register, free_profile),
                 ) as free_tr:
                     cfg_meta: dict[str, Any] = {"mode": "free", "register": free_register}
                     key_for_item = {
@@ -544,8 +551,8 @@ async def _run_translate_async(
                         update={"prompt_avoid_words": merged_avoid}
                     )
 
-                free_register = register or "santai"
-                hybrid_glossary_hash = style_profile.glossary_hash() if style_profile else "none"
+                free_register = derive_free_register(register, style_profile)
+                hybrid_glossary_hash = compute_free_rules_hash(style_profile, custom_qa_rules)
                 hybrid_keep_terms = (
                     tuple(
                         term
@@ -567,7 +574,8 @@ async def _run_translate_async(
                         post_editor=post_editor,
                         glossary_hash=hybrid_glossary_hash,
                         glossary_keep_terms=hybrid_keep_terms,
-                        style_guide_hash=hash_source_text(f"register={free_register}"),
+                        style_profile=style_profile,
+                        style_guide_hash=build_free_style_guide_hash(free_register, style_profile),
                     ) as free_tr,
                     AITranslator(
                         ai_cfg,
@@ -831,6 +839,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
             qa_report=qa_report,
             quarantined_unit_ids=quarantined_ids,
             quarantined_items=quarantined_items,
+            collapsed=bool(getattr(args, "collapsed_review", False)),
         )
         print(f"Wrote review XLSX: {xlsx_path}")
 
@@ -1069,6 +1078,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--zip", default=None)
     p_exp.add_argument("--delta", default=None)
     p_exp.add_argument("--xlsx", default=None)
+    p_exp.add_argument(
+        "--collapsed-review",
+        action="store_true",
+        help="Collapse identical Review rows in XLSX with occurrence_count and unit_ids",
+    )
     p_exp.add_argument("--report", default=None)
     p_exp.add_argument("--mtool", default=None)
     p_exp.add_argument("--font", default=None)

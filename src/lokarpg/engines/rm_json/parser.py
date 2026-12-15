@@ -15,6 +15,7 @@ from lokarpg.core.models import (
     ChoiceGroup,
     ChoiceItem,
     CommandLocation,
+    DatabaseMessageEntry,
     DialogueBlock,
     EncryptedOrCorruptDataError,
     LogicScanReport,
@@ -55,6 +56,12 @@ _UNKNOWN_CHOICE_TAG_RE = re.compile(
 )
 _UNKNOWN_CHOICE_CALL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\(")
 _SHORT_SCROLL_LIMIT = 30
+_DATABASE_MESSAGE_FIELDS: tuple[
+    tuple[Literal["Skills.json", "States.json"], tuple[str, ...]], ...
+] = (
+    ("Skills.json", ("message1", "message2")),
+    ("States.json", ("message1", "message2", "message3", "message4")),
+)
 
 
 def parse_mpp_choice_affixes(raw_choice: str) -> tuple[str, str, str, bool]:
@@ -660,6 +667,54 @@ def _extract_command_list(
         idx += 1
 
 
+def _extract_database_messages(
+    data_dir: Path,
+    protected_literals: frozenset[str],
+    units_out: list[TextUnit],
+    db_messages_out: list[DatabaseMessageEntry],
+) -> None:
+    """Extract translatable battle messages from Skills.json and States.json."""
+    for file_name, fields in _DATABASE_MESSAGE_FIELDS:
+        db_path = data_dir / file_name
+        if not db_path.is_file():
+            continue
+        rows = read_mv_json(db_path)
+        if not isinstance(rows, list):
+            continue
+        stem = db_path.stem
+        for row_index, row in enumerate(rows):
+            if not isinstance(row, dict):
+                continue
+            raw_id = row.get("id")
+            row_id = raw_id if raw_id is not None else row_index
+            for field in fields:
+                val = row.get(field)
+                if not isinstance(val, str) or not val.strip():
+                    continue
+                unit_id = f"{stem}:{row_id}:{field}"
+                location = f"{stem}[{row_id}].{field}"
+                db_messages_out.append(
+                    DatabaseMessageEntry(
+                        unit_id=unit_id,
+                        file_name=file_name,
+                        row_index=row_index,
+                        field_name=field,
+                        source_text=val,
+                    )
+                )
+                units_out.append(
+                    TextUnit(
+                        unit_id=unit_id,
+                        file_name=file_name,
+                        bucket="BATTLE_LOG",
+                        source_text=val,
+                        speaker="NARRATOR",
+                        location=location,
+                        protected_logic=_is_protected_text(val, protected_literals),
+                    )
+                )
+
+
 def extract_project(
     profile: ProjectProfile,
     *,
@@ -675,6 +730,7 @@ def extract_project(
     dialogue_blocks: list[DialogueBlock] = []
     choice_groups: list[ChoiceGroup] = []
     scroll_blocks: list[ScrollBlock] = []
+    database_messages: list[DatabaseMessageEntry] = []
 
     for path in sorted(data_dir.glob("*.json")):
         if not path.is_file() or not _MAP_FILE_RE.fullmatch(path.name):
@@ -798,6 +854,8 @@ def extract_project(
                         scroll_out=scroll_blocks,
                     )
 
+    _extract_database_messages(data_dir, protected, units, database_messages)
+
     return ParsedProject(
         profile=profile,
         logic_scan=scan,
@@ -806,6 +864,7 @@ def extract_project(
         dialogue_blocks=tuple(dialogue_blocks),
         choice_groups=tuple(choice_groups),
         scroll_blocks=tuple(scroll_blocks),
+        database_messages=tuple(database_messages),
     )
 
 
@@ -1079,6 +1138,16 @@ def inject_project(
         data = ensure_loaded(entry.file_name)
         data["displayName"] = raw
         dirty_files.add(entry.file_name)
+
+    for db_entry in parsed.database_messages:
+        if db_entry.unit_id not in eligible_ids:
+            continue
+        raw = translations[db_entry.unit_id]
+        if not isinstance(raw, str):
+            raise TypeError(f"database_message translation must be str: {db_entry.unit_id}")
+        data = ensure_loaded(db_entry.file_name)
+        data[db_entry.row_index][db_entry.field_name] = raw
+        dirty_files.add(db_entry.file_name)
 
     # Apply 102/402 edits before slice replacements because slice edits can change command indices.
     for group in parsed.choice_groups:

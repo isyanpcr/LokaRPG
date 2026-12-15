@@ -395,8 +395,9 @@ def validate_translation(
                 )
             )
 
-    if bucket in ("DIALOGUE", "CHOICE", "SCROLL", "UI_MENU") and (
-        "\n" in translated_text or "\r" in translated_text
+    if ("\n" in translated_text or "\r" in translated_text) and (
+        bucket in ("DIALOGUE", "CHOICE", "SCROLL", "UI_MENU")
+        or (bucket == "BATTLE_LOG" and "\n" not in source_text and "\r" not in source_text)
     ):
         issues.append(
             ValidationIssue(

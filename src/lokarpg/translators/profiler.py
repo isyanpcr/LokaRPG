@@ -9,7 +9,7 @@ import random
 import re
 import time
 from collections import Counter
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any, Self
 
 import httpx
@@ -41,6 +41,7 @@ from lokarpg.translators.ai_client import (
 from lokarpg.translators.base import TokenBucketPacer
 
 _MAP_NUM_RE = re.compile(r"^Map(\d{3})\.json$")
+_PROFILER_PRONOUN_RE = re.compile(r"\b(?:I|you|me|my|your|we)\b", re.IGNORECASE)
 _PROFILER_TERM_TABLES: tuple[str, ...] = ("Actors", *SHIELD_TERM_TABLES)
 
 _PROFILER_SCHEMA: dict[str, Any] = {
@@ -164,8 +165,42 @@ def _pick_diverse_units(units: list[TextUnit], limit: int) -> list[TextUnit]:
     return selected
 
 
+def _pick_informative_speaker_units(
+    speaker_units: Sequence[TextUnit],
+    limit: int,
+) -> list[TextUnit]:
+    """Select up to `limit` informative units for a speaker, preferring distinct files."""
+    if limit <= 0 or not speaker_units:
+        return []
+
+    def _score(
+        unit: TextUnit, orig_idx: int, *, preferred_diff_file: str | None = None
+    ) -> tuple[int, int, int, int, int]:
+        stripped = unit.source_text.strip()
+        has_pronoun = 1 if _PROFILER_PRONOUN_RE.search(stripped) is not None else 0
+        is_informative = 1 if (len(stripped) >= 20 or has_pronoun) else 0
+        diff_file = (
+            1 if (preferred_diff_file is not None and unit.file_name != preferred_diff_file) else 0
+        )
+        return (is_informative, diff_file, has_pronoun, len(stripped), -orig_idx)
+
+    indexed = list(enumerate(speaker_units))
+    first_idx, first_unit = max(indexed, key=lambda pair: _score(pair[1], pair[0]))
+    picked = [first_unit]
+    if limit == 1 or len(indexed) == 1:
+        return picked
+
+    remaining = [(idx, u) for idx, u in indexed if idx != first_idx]
+    _, second_unit = max(
+        remaining,
+        key=lambda pair: _score(pair[1], pair[0], preferred_diff_file=first_unit.file_name),
+    )
+    picked.append(second_unit)
+    return picked
+
+
 def build_profiler_sample(parsed: ParsedProject, max_samples: int = 36) -> list[TextUnit]:
-    """Build a deterministic stratified sample across early/mid/late maps and CommonEvents."""
+    """Build a deterministic two-phase stratified sample across speakers and game arcs."""
     if max_samples <= 0:
         return []
 
@@ -180,11 +215,41 @@ def build_profiler_sample(parsed: ParsedProject, max_samples: int = 36) -> list[
     if len(eligible) <= max_samples:
         return eligible
 
+    picked_ids: set[str] = set()
+    chosen: list[TextUnit] = []
+
+    # Phase A: Speaker-stratified quota (up to half of max_samples) for recurring non-NARRATOR speakers.
+    if max_samples >= 4:
+        speaker_budget = max_samples // 2
+        by_speaker: dict[str, list[TextUnit]] = {}
+        for unit in eligible:
+            if unit.speaker.strip().upper() != "NARRATOR":
+                by_speaker.setdefault(unit.speaker, []).append(unit)
+        recurring = sorted(
+            ((sp, units) for sp, units in by_speaker.items() if len(units) >= 2),
+            key=lambda kv: (-len(kv[1]), kv[0]),
+        )
+        max_speakers = max(1, speaker_budget // 2)
+        for _sp, sp_units in recurring[:max_speakers]:
+            if len(chosen) >= speaker_budget:
+                break
+            quota = min(2, speaker_budget - len(chosen))
+            for unit in _pick_informative_speaker_units(sp_units, quota):
+                if unit.unit_id not in picked_ids:
+                    picked_ids.add(unit.unit_id)
+                    chosen.append(unit)
+
+    # Phase B: Arc/file-stratified fill over remaining slots (at least 50% of max_samples).
+    pool = [u for u in eligible if u.unit_id not in picked_ids]
+    remaining_budget = max_samples - len(chosen)
+    if remaining_budget <= 0 or not pool:
+        return chosen[:max_samples]
+
     by_map: dict[str, list[TextUnit]] = {}
     common_units: list[TextUnit] = []
     troop_units: list[TextUnit] = []
 
-    for unit in eligible:
+    for unit in pool:
         if _MAP_NUM_RE.fullmatch(unit.file_name):
             by_map.setdefault(unit.file_name, []).append(unit)
         elif unit.file_name == "CommonEvents.json":
@@ -223,19 +288,21 @@ def build_profiler_sample(parsed: ParsedProject, max_samples: int = 36) -> list[
     if not strata and troop_units:
         strata = [troop_units]
     if not strata:
-        return eligible[:max_samples]
+        return (chosen + pool)[:max_samples]
 
-    picked_ids: set[str] = set()
-    chosen: list[TextUnit] = []
-    per_stratum = max(1, max_samples // len(strata))
+    per_stratum = max(1, remaining_budget // len(strata))
     for stratum in strata:
+        if len(chosen) >= max_samples:
+            break
         for unit in _pick_diverse_units(stratum, per_stratum):
             if unit.unit_id not in picked_ids:
                 picked_ids.add(unit.unit_id)
                 chosen.append(unit)
+                if len(chosen) >= max_samples:
+                    break
 
     if len(chosen) < max_samples:
-        remaining = [u for u in eligible if u.unit_id not in picked_ids]
+        remaining = [u for u in pool if u.unit_id not in picked_ids]
         for unit in _pick_diverse_units(remaining, max_samples - len(chosen)):
             picked_ids.add(unit.unit_id)
             chosen.append(unit)

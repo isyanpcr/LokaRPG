@@ -6,9 +6,9 @@ import hashlib
 import json
 import threading
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any, Literal, Self
+from typing import Any, Literal, Self, TypeVar
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -124,7 +124,13 @@ LogicSourceKind = Literal[
     "plugin_script",
 ]
 UnitBucket = Literal["DIALOGUE", "CHOICE", "SCROLL", "UI_MENU", "BATTLE_LOG"]
-ContainerKind = Literal["map_display_name", "map_event", "common_event", "troop_page"]
+ContainerKind = Literal[
+    "map_display_name",
+    "map_event",
+    "common_event",
+    "troop_page",
+    "database_message",
+]
 ShieldMode = Literal["free_html", "free_plain", "ai"]
 TranslationMode = Literal["free", "ai", "hybrid"]
 PauseReason = Literal["user", "payment_required", "quota_rpd", "auth_error"]
@@ -285,6 +291,18 @@ class MapDisplayNameEntry(BaseModel):
     source_text: str
 
 
+class DatabaseMessageEntry(BaseModel):
+    """Translatable battle log message from Skills.json or States.json."""
+
+    model_config = ConfigDict(frozen=True)
+
+    unit_id: str
+    file_name: Literal["Skills.json", "States.json"]
+    row_index: int
+    field_name: str
+    source_text: str
+
+
 class SystemTranslationReport(BaseModel):
     """Counts of exact-matched System.json translations vs untouched custom entries."""
 
@@ -310,6 +328,7 @@ class ParsedProject(BaseModel):
     dialogue_blocks: tuple[DialogueBlock, ...] = ()
     choice_groups: tuple[ChoiceGroup, ...] = ()
     scroll_blocks: tuple[ScrollBlock, ...] = ()
+    database_messages: tuple[DatabaseMessageEntry, ...] = ()
 
 
 class EscapeToken(BaseModel):
@@ -606,6 +625,53 @@ class GlossaryTerm(BaseModel):
     mode: GlossaryMode = "keep"
     confidence: GlossaryConfidence = "high"
     category: str = ""
+    buckets: tuple[UnitBucket, ...] = ()
+
+
+POLYSEMOUS_STAT_TERMS: frozenset[str] = frozenset(
+    {
+        "agility",
+        "attack",
+        "barrier",
+        "bleed",
+        "blind",
+        "burn",
+        "charm",
+        "counter",
+        "curse",
+        "defense",
+        "drain",
+        "energy",
+        "faith",
+        "fear",
+        "focus",
+        "freeze",
+        "guard",
+        "heal",
+        "luck",
+        "magic",
+        "mind",
+        "poison",
+        "power",
+        "rage",
+        "reason",
+        "recover",
+        "revive",
+        "shock",
+        "silence",
+        "speed",
+        "spirit",
+        "stamina",
+        "strength",
+        "strike",
+        "stun",
+        "will",
+        "wisdom",
+    }
+)
+STAT_GLOSSARY_CATEGORIES: frozenset[str] = frozenset(
+    {"stat", "stats", "attribute", "attributes", "status", "parameter", "parameters"}
+)
 
 
 _PROFILE_HASH_LOCK = threading.RLock()
@@ -646,6 +712,48 @@ def _profile_cached_digest(
     return digest
 
 
+_MappingValT = TypeVar("_MappingValT")
+
+
+def _normalize_speaker_lookup_keys(raw: str) -> tuple[str, ...]:
+    """Return ordered lookup keys for speaker/addressee without stripping `_<index>`."""
+    exact = raw.strip()
+    if not exact:
+        return ()
+    candidates: list[str] = [exact]
+    lowered = exact.casefold()
+    if lowered not in candidates:
+        candidates.append(lowered)
+    if lowered.startswith("face:"):
+        stripped = exact[5:].strip()
+        if stripped:
+            if stripped not in candidates:
+                candidates.append(stripped)
+            stripped_lower = stripped.casefold()
+            if stripped_lower not in candidates:
+                candidates.append(stripped_lower)
+    return tuple(candidates)
+
+
+def _lookup_normalized_mapping(
+    mapping: Mapping[str, _MappingValT],
+    raw_key: str,
+) -> tuple[str, _MappingValT] | None:
+    if not mapping:
+        return None
+    candidates = _normalize_speaker_lookup_keys(raw_key)
+    if not candidates:
+        return None
+    for cand in candidates:
+        if cand in mapping:
+            return (cand, mapping[cand])
+    cand_set = set(candidates)
+    for mat_key, mat_val in mapping.items():
+        if any(c in cand_set for c in _normalize_speaker_lookup_keys(mat_key)):
+            return (mat_key, mat_val)
+    return None
+
+
 class GameStyleProfile(BaseModel):
     """Human-editable narrative style guide, pronoun matrix, and glossary."""
 
@@ -675,22 +783,42 @@ class GameStyleProfile(BaseModel):
     def _coerce_null_mappings(cls, value: Any) -> Any:
         return {} if value is None else value
 
+    def resolve_speaker_rule(self, speaker_id: str) -> PronounRule | None:
+        """Resolve a PronounRule using case-insensitive and `face:`-stripped lookup."""
+        hit = _lookup_normalized_mapping(self.pronoun_matrix, speaker_id)
+        return hit[1] if hit is not None else None
+
+    def resolve_pronoun_entry(
+        self,
+        speaker_id: str,
+        addressee_id: str | None = None,
+    ) -> tuple[PronounRule, DirectedPronounRule, bool] | None:
+        """Resolve `(speaker_rule, directed_rule, has_addressee_override)` cleanly."""
+        rule = self.resolve_speaker_rule(speaker_id)
+        if rule is None:
+            return None
+        if addressee_id:
+            override_hit = _lookup_normalized_mapping(rule.addressee_overrides, addressee_id)
+            if override_hit is not None:
+                return (rule, override_hit[1], True)
+        return (
+            rule,
+            DirectedPronounRule(
+                self_pronoun=rule.self_pronoun,
+                other_pronoun=rule.other_pronoun,
+                tone=rule.tone,
+            ),
+            False,
+        )
+
     def resolve_pronouns(
         self,
         speaker_id: str,
         addressee_id: str | None = None,
     ) -> DirectedPronounRule | None:
         """Resolve effective pronouns for a speaker and optional addressee."""
-        rule = self.pronoun_matrix.get(speaker_id)
-        if rule is None:
-            return None
-        if addressee_id and addressee_id in rule.addressee_overrides:
-            return rule.addressee_overrides[addressee_id]
-        return DirectedPronounRule(
-            self_pronoun=rule.self_pronoun,
-            other_pronoun=rule.other_pronoun,
-            tone=rule.tone,
-        )
+        entry = self.resolve_pronoun_entry(speaker_id, addressee_id)
+        return entry[1] if entry is not None else None
 
     def to_yaml(self) -> str:
         """Serialize the style profile into clean human-editable YAML."""

@@ -297,6 +297,40 @@ def test_is_neutral_cross_speaker_dialogue_guards() -> None:
         ), line_with_pronoun
 
 
+def test_is_neutral_cross_speaker_dialogue_normalized_speakers() -> None:
+    from lokarpg.core.shield import is_neutral_cross_speaker_dialogue
+
+    # Case-insensitive & face:-prefix matching prevents wrong dedup to __neutral__.
+    assert (
+        is_neutral_cross_speaker_dialogue(
+            "The northern gate is closed.",
+            speaker="face:Aldric_1",
+            speaker_style=None,
+            pronoun_speakers={"Aldric_1"},
+        )
+        is False
+    )
+    assert (
+        is_neutral_cross_speaker_dialogue(
+            "The northern gate is closed.",
+            speaker="aldric",
+            speaker_style=None,
+            pronoun_speakers={"Aldric"},
+        )
+        is False
+    )
+    # Different sheet index (_0 vs _1) or unindexed name must NOT collide.
+    assert (
+        is_neutral_cross_speaker_dialogue(
+            "The northern gate is closed.",
+            speaker="face:Actor1_0",
+            speaker_style=None,
+            pronoun_speakers={"Actor1_1", "Actor1"},
+        )
+        is True
+    )
+
+
 def test_validator_3_layers_accept_dm_flips_and_unbalanced_valid_codes() -> None:
     # Layer 1: EN->ID head-initial word-order flip + nested code.
     res_flip = validate_translation(
@@ -1498,3 +1532,25 @@ def test_strip_stutters_recognizes_english_contractions() -> None:
         assert state.normalized_body == expected_body, src
         assert len(state.stutters) == 1, src
         assert restore_normalization(mt_id, state) == expected_restored, src
+
+
+def test_ai_color_tag_stray_trailing_space_guard() -> None:
+    """Remove stray single LLM-inserted space after \\C[n] only when source had no trailing space."""
+    # Source has NO space after \C[2]: stray single space before word must be stripped.
+    p_tight = shield_text(r"Use \C[2]Fireball\C[0] now!", mode="ai")
+    assert p_tight.masked_text == "Use <C1>Fireball<C2> now!"
+    assert (
+        unshield_text("Gunakan <C1> Bola Api<C2> sekarang!", p_tight)
+        == r"Gunakan \C[2]Bola Api\C[0] sekarang!"
+    )
+
+    # Source HAS a space after \C[2]: space must be preserved.
+    p_spaced = shield_text(r"Use \C[2] Fireball\C[0] now!", mode="ai")
+    assert (
+        unshield_text("Gunakan <C1> Bola Api<C2> sekarang!", p_spaced)
+        == r"Gunakan \C[2] Bola Api\C[0] sekarang!"
+    )
+
+    # Color at start of line with no trailing space in source.
+    p_lead = shield_text(r"\C[17]Milky Way\C", mode="ai")
+    assert unshield_text("<C1> Bima Sakti<C2>", p_lead) == r"\C[17]Bima Sakti\C"

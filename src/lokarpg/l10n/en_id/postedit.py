@@ -12,7 +12,8 @@ from typing import Any, Literal
 import yaml
 
 from lokarpg._paths import EN_ID_DATA_DIR
-from lokarpg.core.models import EscapeToken, UnitBucket
+from lokarpg.core.cache import hash_source_text
+from lokarpg.core.models import EscapeToken, GameStyleProfile, UnitBucket
 from lokarpg.core.shield import (
     STAT_ACRONYMS,
     extract_inline_speaker_prefix,
@@ -23,6 +24,8 @@ from lokarpg.core.shield import (
 DEFAULT_POSTEDIT_RULES_PATH = EN_ID_DATA_DIR / "postedit_rules_id.yaml"
 DEFAULT_FORBIDDEN_WORDS_PATH = EN_ID_DATA_DIR / "forbidden_words_id.yaml"
 _DECADE_FIX_RE = re.compile(r"(?:tahun[ \t]+)?\b(\d{2})-an\b", re.IGNORECASE)
+_MV_BATTLE_LEADING_LOWER_RE = re.compile(r"^[ \t]+[a-z]")
+_MV_BATTLE_LEADING_WORD_RE = re.compile(r"^([ \t]*)([A-Za-zÀ-ÖØ-öø-ÿ][A-Za-zÀ-ÖØ-öø-ÿ'-]*)")
 
 RegisterKind = Literal["santai", "netral", "formal"]
 _LEADING_NAMEBOX_PREFIX_RE = re.compile(r"^\\(?:nd[cr]?|nt[cr]?|n[cr]?)<[^>]+>", re.IGNORECASE)
@@ -40,6 +43,16 @@ _AFTER_SENTENCE_END_RE = re.compile(
     r'["\'(\[—–\-~♪« \t]*$'
 )
 _CURVED_QUOTE_TRANS = str.maketrans({"“": '"', "”": '"', "‘": "'", "’": "'"})
+_DOUBLE_QUOTE_TRANS = str.maketrans({"“": '"', "”": '"'})
+_QUOTE_BOUNDARY_RE = re.compile(r'(["“”])')
+_NARRATOR_NGGAK_RE = re.compile(r"(?<!\w)(?:nggak|gak)(?!\w)", re.IGNORECASE)
+_NARRATOR_CLEANUP_BUCKETS: frozenset[str] = frozenset({"DIALOGUE", "CHOICE", "SCROLL"})
+_MEDAL_SOURCE_RE = re.compile(r"(?<!\w)medals?(?!\w)", re.IGNORECASE)
+_MEDAL_TERRAIN_EXEMPT_RE = re.compile(
+    r"(?<!\w)(?:field|battlefield|terrain|arena|plain|medan)(?!\w)",
+    re.IGNORECASE,
+)
+_MEDAN_TARGET_RE = re.compile(r"(?<!\w)medan(?!\w)", re.IGNORECASE)
 _LOWERCASE_PRONOUN_RE = re.compile(r"(?<!\w)(?:aku|kamu)(?!\w)")
 _MID_SENTENCE_TITLE_PRONOUN_RE = re.compile(r"(?<![\w-])(?:Aku|Kamu)(?!\w)")
 _STUTTER_PRONOUN_RE = re.compile(r"(?<!\w)([A-Za-z])-(saya|anda)(?!\w)", re.IGNORECASE)
@@ -273,6 +286,18 @@ _ACRONYM_RE = re.compile(r"\b(?:" + "|".join(sorted(STAT_ACRONYMS, key=len, reve
 _PRINTING_ESCAPE_KINDS: frozenset[str] = frozenset(
     {"ESCAPE_CORE", "ESCAPE_NESTED", "ESCAPE_PRINTF", "ESCAPE_LITERAL"}
 )
+_TRAILING_CONTROL_TOKEN_KINDS: frozenset[str] = frozenset(
+    {
+        "ESCAPE_COLOR",
+        "ESCAPE_YANFLY",
+        "ESCAPE_WAIT_PAIR",
+        "ESCAPE_CARET",
+        "ESCAPE_SIZE",
+    }
+)
+_TRAILING_CLOSER_CHARS = " \t\r\n\"'”’»)]"
+_SRC_ELLIPSIS_PUNCT_END_RE = re.compile(r"(?:\.{2,}|…)([!?]+)$")
+_DST_ELLIPSIS_PUNCT_GARBAGE_RE = re.compile(r"((?:\.{2,}|…)([!?]+))[a-z]{1,8}$")
 _ICON_ESCAPE_PREFIX_RE = re.compile(r"^\\(?:i|ii|iw|ia|is|it)\[", re.IGNORECASE)
 _PROSE_OPENERS_STRIP = " \t\"'([{“‘—–-~♪«." + "…"
 _URL_START_RE = re.compile(r"^(?:https?://|www\.)", re.IGNORECASE)
@@ -702,6 +727,52 @@ def _source_ends_with_three_dots(source_text: str | None) -> bool:
     return False
 
 
+def _split_trailing_control_and_closers(text: str) -> tuple[str | None, str]:
+    """Peel trailing non-printing MV escapes, whitespace, and closing punctuation/brackets."""
+    tokens = list(tokenize_mv_escapes(text))
+    trailing_parts: list[str] = []
+    while tokens:
+        tok = tokens[-1]
+        if tok.kind != "TEXT":
+            if tok.kind in _TRAILING_CONTROL_TOKEN_KINDS or _ICON_ESCAPE_PREFIX_RE.match(tok.raw):
+                trailing_parts.append(tok.raw)
+                tokens.pop()
+                continue
+            return None, ""
+        core = tok.raw.rstrip(_TRAILING_CLOSER_CHARS)
+        closer = tok.raw[len(core) :]
+        if closer:
+            trailing_parts.append(closer)
+        if not core:
+            tokens.pop()
+            continue
+        prefix = "".join(t.raw for t in tokens[:-1]) + core
+        return prefix, "".join(reversed(trailing_parts))
+    return None, ""
+
+
+def strip_trailing_ellipsis_punct_garbage(text: str, source_text: str | None) -> str:
+    """Strip stray lowercase ASCII suffix after ..!/...!/..?/...? when source ends identically."""
+    if not text or not source_text:
+        return text
+    src_core, _ = _split_trailing_control_and_closers(source_text)
+    if not src_core:
+        return text
+    src_match = _SRC_ELLIPSIS_PUNCT_END_RE.search(src_core)
+    if src_match is None:
+        return text
+    src_punct = src_match.group(1)
+
+    dst_core, dst_trailing = _split_trailing_control_and_closers(text)
+    if not dst_core:
+        return text
+    dst_match = _DST_ELLIPSIS_PUNCT_GARBAGE_RE.search(dst_core)
+    if dst_match is None or dst_match.group(2) != src_punct:
+        return text
+    cleaned_core = dst_core[: dst_match.start()] + dst_match.group(1)
+    return f"{cleaned_core}{dst_trailing}"
+
+
 def _cleanup_punctuation(
     text: str,
     *,
@@ -740,6 +811,19 @@ def _capitalize_leading_word(text: str) -> str:
             return f"{text[:idx]}{ch.upper()}{text[idx + 1 :]}"
         return text
     return text
+
+
+def _lowercase_leading_battle_word(text: str) -> str:
+    match = _MV_BATTLE_LEADING_WORD_RE.match(text)
+    if match is None:
+        return text
+    ws, word = match.group(1), match.group(2)
+    alpha = "".join(ch for ch in word if ch.isalpha())
+    if not alpha or not word[0].isupper():
+        return text
+    if alpha.upper() in STAT_ACRONYMS or (len(alpha) >= 2 and alpha.isupper()):
+        return text
+    return f"{ws}{word[0].lower()}{word[1:]}{text[match.end() :]}"
 
 
 def _strip_leading_prose_openers(text: str) -> tuple[int, str]:
@@ -792,6 +876,144 @@ def _capitalize_leading_prose_alpha(text: str) -> tuple[str, bool]:
     return text, True
 
 
+def _resolve_narrator_tier(style_profile: Any | None) -> str | None:
+    if style_profile is not None and hasattr(style_profile, "resolve_speaker_rule"):
+        narrator_rule = style_profile.resolve_speaker_rule("NARRATOR")
+    elif style_profile is not None and hasattr(style_profile, "pronoun_matrix"):
+        narrator_rule = style_profile.pronoun_matrix.get("NARRATOR")
+    else:
+        narrator_rule = None
+    return getattr(narrator_rule, "casualness_tier", None) if narrator_rule is not None else None
+
+
+def _cleanup_narrator_nggak_with_quotes(span: str, in_quote: bool) -> tuple[str, bool]:
+    parts = _QUOTE_BOUNDARY_RE.split(span)
+    if len(parts) == 1:
+        if in_quote:
+            return span, True
+        return (
+            _NARRATOR_NGGAK_RE.sub(lambda m: _preserve_replacement_case(m.group(0), "tidak"), span),
+            False,
+        )
+    out: list[str] = []
+    cur_in_quote = in_quote
+    for part in parts:
+        if part in ('"', "“", "”"):
+            cur_in_quote = not cur_in_quote
+            out.append(part)
+        elif not part:
+            continue
+        elif cur_in_quote:
+            out.append(part)
+        else:
+            out.append(
+                _NARRATOR_NGGAK_RE.sub(
+                    lambda m: _preserve_replacement_case(m.group(0), "tidak"),
+                    part,
+                )
+            )
+    return "".join(out), cur_in_quote
+
+
+def _has_even_double_quotes(items: Sequence[tuple[bool, EscapeToken | str]]) -> bool:
+    total_quotes = sum(
+        payload.raw.translate(_DOUBLE_QUOTE_TRANS).count('"')
+        for is_term, payload in items
+        if not is_term and isinstance(payload, EscapeToken) and payload.kind == "TEXT"
+    )
+    return total_quotes % 2 == 0
+
+
+def _should_fix_medal_medan(source_text: str | None) -> bool:
+    if not source_text:
+        return False
+    return (
+        _MEDAL_SOURCE_RE.search(source_text) is not None
+        and _MEDAL_TERRAIN_EXEMPT_RE.search(source_text) is None
+    )
+
+
+def _fix_medal_medan_span(span: str) -> str:
+    return _MEDAN_TARGET_RE.sub(lambda m: _preserve_replacement_case(m.group(0), "medali"), span)
+
+
+def _sorted_non_stat_terms(protected_terms: Sequence[str]) -> tuple[str, ...]:
+    return tuple(
+        sorted(
+            {
+                t.strip()
+                for t in protected_terms
+                if t.strip() and t.strip().upper() not in STAT_ACRONYMS
+            },
+            key=lambda t: (-len(t), t),
+        )
+    )
+
+
+def cleanup_narrator_slang_in_text(
+    text: str,
+    *,
+    bucket: UnitBucket,
+    speaker: str,
+    style_profile: Any | None = None,
+    protected_terms: Sequence[str] = (),
+    enabled: bool = True,
+) -> str:
+    """Deterministically normalize narrator nggak/gak -> tidak outside double quotes."""
+    if not enabled or not text:
+        return text
+    if speaker.strip().lower() != "narrator":
+        return text
+    if bucket.strip().upper() not in _NARRATOR_CLEANUP_BUCKETS:
+        return text
+    if _resolve_narrator_tier(style_profile) == "tier_3_sangat_gaul":
+        return text
+    items = split_text_with_terms(
+        tokenize_mv_escapes(text), _sorted_non_stat_terms(protected_terms)
+    )
+    if not _has_even_double_quotes(items):
+        return text
+    in_quote = False
+    out: list[str] = []
+    for is_term, payload in items:
+        if is_term:
+            assert isinstance(payload, str)
+            out.append(payload)
+        else:
+            assert isinstance(payload, EscapeToken)
+            if payload.kind == "TEXT":
+                cleaned, in_quote = _cleanup_narrator_nggak_with_quotes(payload.raw, in_quote)
+                out.append(cleaned)
+            else:
+                out.append(payload.raw)
+    return "".join(out)
+
+
+def fix_medal_medan_in_text(
+    text: str,
+    *,
+    source_text: str | None,
+    protected_terms: Sequence[str] = (),
+) -> str:
+    """Fix Medal->Medan MT confusion on TEXT spans unless source mentions terrain/field."""
+    if not text or not _should_fix_medal_medan(source_text):
+        return text
+    items = split_text_with_terms(
+        tokenize_mv_escapes(text), _sorted_non_stat_terms(protected_terms)
+    )
+    out: list[str] = []
+    for is_term, payload in items:
+        if is_term:
+            assert isinstance(payload, str)
+            out.append(payload)
+        else:
+            assert isinstance(payload, EscapeToken)
+            out.append(
+                _fix_medal_medan_span(payload.raw) if payload.kind == "TEXT" else payload.raw
+            )
+    return "".join(out)
+
+
 class PostEditor:
     """Applies register pronouns, RPG calque fixes, and punctuation polish safely."""
 
@@ -802,6 +1024,7 @@ class PostEditor:
         forbidden_words_path: Path | None = None,
         default_register: RegisterKind | None = None,
         extra_replacements: Sequence[Mapping[str, Any]] = (),
+        cleanup_narrator_slang: bool | None = None,
     ) -> None:
         path = rules_path or DEFAULT_POSTEDIT_RULES_PATH
         raw_bytes = path.read_bytes()
@@ -848,6 +1071,11 @@ class PostEditor:
         )
         self.capitalize_after_color: bool = bool(
             raw.get("capitalize_after_color_at_sentence_start", True)
+        )
+        self.cleanup_narrator_slang: bool = (
+            bool(raw.get("cleanup_narrator_slang", True))
+            if cleanup_narrator_slang is None
+            else cleanup_narrator_slang
         )
         raw_deity = raw.get("deity_nya_whitelist")
         raw_ambiguous = raw.get("ambiguous_deity_nya_stems")
@@ -909,16 +1137,7 @@ class PostEditor:
         bucket_key = bucket.strip().upper()
         speaker_lower = speaker.strip().lower()
         if speaker_lower == "narrator":
-            narrator_rule = (
-                style_profile.pronoun_matrix.get("NARRATOR")
-                if style_profile is not None and hasattr(style_profile, "pronoun_matrix")
-                else None
-            )
-            narrator_tier = (
-                getattr(narrator_rule, "casualness_tier", None)
-                if narrator_rule is not None
-                else None
-            )
+            narrator_tier = _resolve_narrator_tier(style_profile)
             if bucket_key in ("SCROLL", "UI_MENU", "BATTLE_LOG"):
                 if narrator_tier == "tier_3_sangat_gaul":
                     return self.default_register
@@ -980,16 +1199,7 @@ class PostEditor:
             and not bool(_SRC_LEFT_RIGHT_RE.search(source_text))
         )
 
-        sorted_terms = tuple(
-            sorted(
-                {
-                    t.strip()
-                    for t in protected_terms
-                    if t.strip() and t.strip().upper() not in STAT_ACRONYMS
-                },
-                key=lambda t: (-len(t), t),
-            )
-        )
+        sorted_terms = _sorted_non_stat_terms(protected_terms)
         out: list[str] = []
         work_text = text
         nb_match = _LEADING_NAMEBOX_PREFIX_RE.match(work_text)
@@ -1006,9 +1216,29 @@ class PostEditor:
         tokens = tokenize_mv_escapes(work_text)
         items = split_text_with_terms(tokens, sorted_terms)
 
+        speaker_lower = speaker.strip().lower()
+        narrator_tier = (
+            _resolve_narrator_tier(style_profile) if speaker_lower == "narrator" else None
+        )
+        narrator_cleanup_active = (
+            self.cleanup_narrator_slang
+            and speaker_lower == "narrator"
+            and bucket_key in _NARRATOR_CLEANUP_BUCKETS
+            and narrator_tier != "tier_3_sangat_gaul"
+        )
+        if narrator_cleanup_active and not _has_even_double_quotes(items):
+            narrator_cleanup_active = False
+        in_quote = False
+        fix_medal_medan = _should_fix_medal_medan(source_text)
+
         at_sentence_start = True
         cap_next_text = False
         cap_unit_start = _source_body_starts_upper(source_text, bucket=bucket)
+        lower_mv_battle_start = (
+            bucket_key == "BATTLE_LOG"
+            and source_text is not None
+            and bool(_MV_BATTLE_LEADING_LOWER_RE.match(source_text))
+        )
         collapse_trailing_ellipsis = _source_ends_with_three_dots(source_text)
         for is_term, payload in items:
             if is_term:
@@ -1017,6 +1247,7 @@ class PostEditor:
                 at_sentence_start = False
                 cap_next_text = False
                 cap_unit_start = False
+                lower_mv_battle_start = False
                 continue
 
             assert isinstance(payload, EscapeToken)
@@ -1050,6 +1281,7 @@ class PostEditor:
                     at_sentence_start = False
                     cap_next_text = False
                     cap_unit_start = False
+                    lower_mv_battle_start = False
                 continue
 
             span = _ELLIPSIS_BEFORE_WORD_RE.sub(r"\1 ", payload.raw)
@@ -1116,6 +1348,10 @@ class PostEditor:
             ):
                 span = _apply_possessive_clitics(span, self._possessive_clitics)
             span = _fix_duplicate_negations(span)
+            if narrator_cleanup_active:
+                span, in_quote = _cleanup_narrator_nggak_with_quotes(span, in_quote)
+            if fix_medal_medan:
+                span = _fix_medal_medan_span(span)
             span = _fix_duplicate_clitics(span)
             span = _fix_misused_deity_nya(
                 span,
@@ -1149,8 +1385,17 @@ class PostEditor:
                     if _is_match_at_sentence_start(src_span, match.start(), starts_sent):
                         return match.group(0)
                     prefix = src_span[: match.start()].translate(_CURVED_QUOTE_TRANS)
-                    if prefix.endswith(('"', "'")):
-                        return match.group(0)
+                    if prefix:
+                        if prefix.endswith(('"', "'")):
+                            return match.group(0)
+                    else:
+                        idx = len(out) - 1
+                        while idx >= 0 and _is_zero_width_prefix_code(out[idx]):
+                            idx -= 1
+                        if idx >= 0 and out[idx].translate(_CURVED_QUOTE_TRANS).endswith(
+                            ('"', "'")
+                        ):
+                            return match.group(0)
                     return match.group(0).lower()
 
                 span = _MID_SENTENCE_TITLE_PRONOUN_RE.sub(_lower_mid_pronoun, span)
@@ -1162,6 +1407,9 @@ class PostEditor:
                 span, resolved = _capitalize_leading_prose_alpha(span)
                 if resolved:
                     cap_unit_start = False
+            if lower_mv_battle_start and span.strip():
+                span = _lowercase_leading_battle_word(span)
+                lower_mv_battle_start = False
 
             if span.strip() and not _LEADING_OPENERS_RE.match(span):
                 at_sentence_start = bool(
@@ -1176,7 +1424,33 @@ class PostEditor:
                 span = span.lstrip(" ")
             out.append(span)
 
-        return "".join(out)
+        return strip_trailing_ellipsis_punct_garbage("".join(out), source_text)
+
+
+def derive_free_register(
+    explicit_register: RegisterKind | None,
+    style_profile: GameStyleProfile | None,
+) -> RegisterKind:
+    """Derive effective Free/Hybrid Free register from explicit override or profile tier."""
+    if explicit_register is not None:
+        return explicit_register
+    if style_profile is not None and style_profile.default_casualness_tier == "tier_1_sopan_santai":
+        return "netral"
+    return "santai"
+
+
+def build_free_style_guide_hash(
+    free_register: RegisterKind,
+    style_profile: GameStyleProfile | None,
+) -> str:
+    """Return cache-compatible style_guide_hash preserving zero invalidation on tier_2."""
+    narrator_rule = (
+        style_profile.resolve_speaker_rule("NARRATOR") if style_profile is not None else None
+    )
+    narrator_tier = narrator_rule.casualness_tier if narrator_rule is not None else ""
+    if narrator_tier in ("tier_1_sopan_santai", "tier_3_sangat_gaul"):
+        return hash_source_text(f"register={free_register}:narrator={narrator_tier}")
+    return hash_source_text(f"register={free_register}")
 
 
 def postedit_indonesian(

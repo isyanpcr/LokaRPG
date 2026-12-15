@@ -131,6 +131,10 @@
     jobElapsedAnchorMs: 0,
     jobEtaBase: null,
     lastJobSnap: null,
+    customGlossaryYaml: null,
+    customGlossaryError: false,
+    customQaRulesYaml: null,
+    customQaRulesError: false,
   };
 
   function formatNumber(val) {
@@ -1426,6 +1430,10 @@
       showAlert("Lakukan Scan Folder atau ZIP terlebih dahulu.");
       return;
     }
+    if (state.customGlossaryError || state.customQaRulesError) {
+      showAlert("Perbaiki atau hapus file aturan kustom yang tidak valid sebelum memulai.");
+      return;
+    }
     hideAlert();
     state.isCancellingJob = false;
     state.isPausingJob = false;
@@ -1433,6 +1441,12 @@
     state.resumePausedJobId = null;
 
     const body = { scan_id: state.scanId, mode };
+    if (state.customGlossaryYaml !== null) {
+      body.custom_glossary_yaml = state.customGlossaryYaml;
+    }
+    if (state.customQaRulesYaml !== null) {
+      body.custom_qa_rules_yaml = state.customQaRulesYaml;
+    }
     if (mode === "free") {
       body.register = state.freeRegister;
     } else {
@@ -2390,6 +2404,149 @@
     byId("btn-start-ai").addEventListener("click", () =>
       handleStartJobClick(state.mode === "hybrid" ? "hybrid" : "ai")
     );
+
+    const MAX_CUSTOM_RULES_BYTES = 512 * 1024;
+    function setCustomRulesUi(kind, { badgeText, warn = false, errorText = "" }) {
+      const isGlossary = kind === "glossary";
+      const badgeEl = byId(isGlossary ? "custom-glossary-badge" : "custom-qa-rules-badge");
+      const errEl = byId(isGlossary ? "custom-glossary-error" : "custom-qa-rules-error");
+      if (badgeEl) {
+        badgeEl.textContent = badgeText;
+        badgeEl.classList.toggle("status-tag-warn", Boolean(warn));
+        badgeEl.classList.toggle("status-tag-muted", !warn && badgeText === "Opsional");
+      }
+      if (errEl) {
+        errEl.textContent = errorText;
+        errEl.classList.toggle("hidden", !errorText);
+      }
+    }
+
+    async function handleCustomRulesUpload(kind, inputEl) {
+      const isGlossary = kind === "glossary";
+      const file = inputEl.files && inputEl.files[0];
+      if (!file) {
+        return;
+      }
+      if (file.size > MAX_CUSTOM_RULES_BYTES) {
+        if (isGlossary) {
+          state.customGlossaryError = true;
+          state.customGlossaryYaml = null;
+        } else {
+          state.customQaRulesError = true;
+          state.customQaRulesYaml = null;
+        }
+        setCustomRulesUi(kind, {
+          badgeText: "Terlalu besar",
+          warn: true,
+          errorText: "Ukuran file melebihi batas 512 KB.",
+        });
+        return;
+      }
+      let text = "";
+      try {
+        text = await file.text();
+        const byteLen =
+          typeof TextEncoder !== "undefined" ? new TextEncoder().encode(text).length : text.length;
+        if (byteLen > MAX_CUSTOM_RULES_BYTES) {
+          throw new Error("Ukuran file melebihi batas 512 KB.");
+        }
+        const resp = await apiFetch("/api/custom-rules/validate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ kind, content: text }),
+        });
+        const data = await resp.json();
+        const summary = data.summary || {};
+        if (isGlossary) {
+          state.customGlossaryYaml = text;
+          state.customGlossaryError = false;
+          setCustomRulesUi(kind, { badgeText: `${summary.terms || 0} istilah` });
+        } else {
+          state.customQaRulesYaml = text;
+          state.customQaRulesError = false;
+          setCustomRulesUi(kind, {
+            badgeText: `${summary.avoid || 0} hindari · ${summary.replacements || 0} ganti · ${summary.forbidden || 0} larang`,
+          });
+        }
+      } catch (err) {
+        if (isGlossary) {
+          state.customGlossaryError = true;
+          state.customGlossaryYaml = null;
+        } else {
+          state.customQaRulesError = true;
+          state.customQaRulesYaml = null;
+        }
+        setCustomRulesUi(kind, {
+          badgeText: "Tidak valid",
+          warn: true,
+          errorText: (err && err.message) || "Format aturan kustom tidak valid.",
+        });
+      }
+    }
+
+    function clearCustomRules(kind) {
+      const isGlossary = kind === "glossary";
+      const inputEl = byId(isGlossary ? "input-custom-glossary" : "input-custom-qa-rules");
+      if (inputEl) {
+        inputEl.value = "";
+      }
+      if (isGlossary) {
+        state.customGlossaryYaml = "";
+        state.customGlossaryError = false;
+      } else {
+        state.customQaRulesYaml = "";
+        state.customQaRulesError = false;
+      }
+      setCustomRulesUi(kind, { badgeText: "Opsional" });
+    }
+
+    async function downloadCustomRulesTemplate(kind) {
+      try {
+        const resp = await apiFetch(`/api/templates/${encodeURIComponent(kind)}`);
+        const blob = await resp.blob();
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = `${kind}_starter.yaml`;
+        document.body.appendChild(link);
+        link.click();
+        if (link.remove) {
+          link.remove();
+        }
+        URL.revokeObjectURL(url);
+      } catch (err) {
+        showAlert((err && err.message) || "Gagal mengunduh template.");
+      }
+    }
+
+    const inputCustomGlossary = byId("input-custom-glossary");
+    if (inputCustomGlossary) {
+      inputCustomGlossary.addEventListener("change", () =>
+        handleCustomRulesUpload("glossary", inputCustomGlossary)
+      );
+    }
+    const inputCustomQaRules = byId("input-custom-qa-rules");
+    if (inputCustomQaRules) {
+      inputCustomQaRules.addEventListener("change", () =>
+        handleCustomRulesUpload("qa_rules", inputCustomQaRules)
+      );
+    }
+    const btnClearGlossary = byId("btn-clear-custom-glossary");
+    if (btnClearGlossary) {
+      btnClearGlossary.addEventListener("click", () => clearCustomRules("glossary"));
+    }
+    const btnClearQaRules = byId("btn-clear-custom-qa-rules");
+    if (btnClearQaRules) {
+      btnClearQaRules.addEventListener("click", () => clearCustomRules("qa_rules"));
+    }
+    const btnDlGlossary = byId("btn-dl-glossary-template");
+    if (btnDlGlossary) {
+      btnDlGlossary.addEventListener("click", () => downloadCustomRulesTemplate("glossary"));
+    }
+    const btnDlQaRules = byId("btn-dl-qa-rules-template");
+    if (btnDlQaRules) {
+      btnDlQaRules.addEventListener("click", () => downloadCustomRulesTemplate("qa_rules"));
+    }
 
     async function executeResume(payload) {
       if (!state.jobId || state.isResumingJob) {

@@ -283,7 +283,10 @@ def test_cli_billing_tier_flag_execution_and_resume(
         if phase["fail_402"]:
             return httpx.Response(402, json={"error": {"message": "Payment required"}})
         user_text = body["contents"][0]["parts"][0]["text"]
-        rows = [json.loads(line) for line in user_text.splitlines() if line.strip().startswith("{")]
+        items_block = user_text.split("TARGET ITEMS TO TRANSLATE:\n", 1)[-1]
+        rows = [
+            json.loads(line) for line in items_block.splitlines() if line.strip().startswith("{")
+        ]
         trans = [{"id": r["id"], "text": f"AI: {r['text']}"} for r in rows]
         return httpx.Response(
             200,
@@ -859,3 +862,43 @@ def test_ai_client_429_no_double_wait_no_double_debit_and_aimd_recovery() -> Non
     assert post_retry_tpm == pytest.approx(8000.0 - 600.0)
     assert recovered_rpm == pytest.approx(12.0)
     assert telemetry_rpm == pytest.approx(12.0)
+
+
+def test_resolved_rpm_limit_per_model_caps_and_monkeypatch_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from lokarpg.translators.ai_client import DEFAULT_RATE_LIMITS_BY_PROVIDER
+
+    assert (
+        AIProviderConfig(
+            provider="gemini", model_id="gemini-3.6-flash", billing_tier="free"
+        ).resolved_rpm_limit()
+        == 4
+    )
+    assert (
+        AIProviderConfig(
+            provider="gemini", model_id="gemini-3.8-flash", billing_tier="free"
+        ).resolved_rpm_limit()
+        == 4
+    )
+    assert (
+        AIProviderConfig(
+            provider="gemini", model_id="gemma-4-31b-it", billing_tier="paid"
+        ).resolved_rpm_limit()
+        == 25
+    )
+
+    monkeypatch.setitem(DEFAULT_RATE_LIMITS_BY_PROVIDER, "gemini", (60000, None))
+    for model_id, tier in (
+        ("gemini-3.6-flash", "free"),
+        ("gemini-3.8-flash", "free"),
+        ("gemma-4-31b-it", "paid"),
+    ):
+        assert (
+            AIProviderConfig(
+                provider="gemini",
+                model_id=model_id,
+                billing_tier=tier,  # type: ignore[arg-type]
+            ).resolved_rpm_limit()
+            == 60000
+        )

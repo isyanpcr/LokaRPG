@@ -700,7 +700,10 @@ async def test_web_ai_mode_validation_edges_and_sse_token_guards(
                 json={"candidates": [{"content": {"parts": [{"text": json.dumps(payload)}]}}]},
             )
         user_text = body["contents"][0]["parts"][0]["text"]
-        rows = [json.loads(line) for line in user_text.splitlines() if line.strip().startswith("{")]
+        items_block = user_text.split("TARGET ITEMS TO TRANSLATE:\n", 1)[-1]
+        rows = [
+            json.loads(line) for line in items_block.splitlines() if line.strip().startswith("{")
+        ]
         trans = [{"id": r["id"], "text": f"AI: {r['text']}"} for r in rows]
         return httpx.Response(
             200,
@@ -1398,7 +1401,10 @@ async def test_web_estimate_hybrid_and_hybrid_job_routing(
             )
         seen["ai_calls"] += 1
         user_text = body["contents"][0]["parts"][0]["text"]
-        rows = [json.loads(line) for line in user_text.splitlines() if line.strip().startswith("{")]
+        items_block = user_text.split("TARGET ITEMS TO TRANSLATE:\n", 1)[-1]
+        rows = [
+            json.loads(line) for line in items_block.splitlines() if line.strip().startswith("{")
+        ]
         trans = [{"id": r["id"], "text": f"AI: {r['text']}"} for r in rows]
         return httpx.Response(
             200,
@@ -1545,7 +1551,10 @@ async def test_web_job_pauses_on_402_401_rpd_syncs_partial_progress_and_cross_mo
                 },
             )
         user_text = body["contents"][0]["parts"][0]["text"]
-        rows = [json.loads(line) for line in user_text.splitlines() if line.strip().startswith("{")]
+        items_block = user_text.split("TARGET ITEMS TO TRANSLATE:\n", 1)[-1]
+        rows = [
+            json.loads(line) for line in items_block.splitlines() if line.strip().startswith("{")
+        ]
         trans = [{"id": r["id"], "text": f"AI: {r['text']}"} for r in rows]
         return httpx.Response(
             200,
@@ -1749,7 +1758,10 @@ async def test_hotfix_d3_web_job_manager_passes_glossary_keep_terms_to_free_tran
                 json={"candidates": [{"content": {"parts": [{"text": json.dumps(payload)}]}}]},
             )
         user_text = body["contents"][0]["parts"][0]["text"]
-        rows = [json.loads(line) for line in user_text.splitlines() if line.strip().startswith("{")]
+        items_block = user_text.split("TARGET ITEMS TO TRANSLATE:\n", 1)[-1]
+        rows = [
+            json.loads(line) for line in items_block.splitlines() if line.strip().startswith("{")
+        ]
         trans = [{"id": r["id"], "text": f"AI: {r['text']}"} for r in rows]
         return httpx.Response(
             200,
@@ -1942,3 +1954,355 @@ async def test_api_estimate_returns_rpd_fields_for_free_and_paid_tiers(tmp_path:
         ).json()
         assert est_paid["estimated_requests"] == est_free["estimated_requests"]
         assert est_paid["rpd_limit"] is None
+
+
+@pytest.mark.anyio
+async def test_job_manager_hybrid_free_syncs_stage1_tier1_register_and_profile(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Hybrid Free receives derived register & style_profile produced by Stage 1 Auto-Profiler."""
+    import lokarpg.web.job_manager as jm_mod
+    from lokarpg.translators.ai_client import DEFAULT_RATE_LIMITS_BY_PROVIDER
+    from lokarpg.translators.free_google import FreeGoogleTranslator as RealFreeTranslator
+
+    monkeypatch.setitem(DEFAULT_RATE_LIMITS_BY_PROVIDER, "gemini", (60000, None))
+    game_root = _copy_fixture_game(tmp_path / "hybrid_stage1_sync_game")
+    store = CredentialStore(keyring_backend=_FakeKeyring(), environ={})
+    store.set_key("gemini", "AIzaStage1SyncKey12345", persist="session")
+
+    captured_kwargs: list[dict[str, Any]] = []
+
+    def _spy_free_translator(*args: Any, **kwargs: Any) -> RealFreeTranslator:
+        captured_kwargs.append(dict(kwargs))
+        return RealFreeTranslator(*args, **kwargs)
+
+    monkeypatch.setattr(jm_mod, "FreeGoogleTranslator", _spy_free_translator)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host in {"clients5.google.com", "translate.googleapis.com"}:
+            queries = parse_qs(request.content.decode("utf-8"))["q"]
+            return httpx.Response(200, json=[f"Gratis: {q}" for q in queries])
+        body = json.loads(request.content.decode("utf-8"))
+        sys_text = body.get("systemInstruction", {}).get("parts", [{}])[0].get("text", "")
+        if "localization director" in sys_text:
+            payload = {
+                "genre_and_tone": "Formal royal chronicle",
+                "default_casualness_tier": "tier_1_sopan_santai",
+                "pronoun_entries": [
+                    {
+                        "speaker_id": "NARRATOR",
+                        "self_pronoun": "saya",
+                        "other_pronoun": "Anda",
+                        "tone": "sopan",
+                        "casualness_tier": "tier_1_sopan_santai",
+                    }
+                ],
+                "glossary_entries": [],
+            }
+            return httpx.Response(
+                200,
+                json={"candidates": [{"content": {"parts": [{"text": json.dumps(payload)}]}}]},
+            )
+        user_text = body["contents"][0]["parts"][0]["text"]
+        items_block = user_text.split("TARGET ITEMS TO TRANSLATE:\n", 1)[-1]
+        rows = [
+            json.loads(line) for line in items_block.splitlines() if line.strip().startswith("{")
+        ]
+        trans = [{"id": r["id"], "text": f"AI: {r['text']}"} for r in rows]
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {"content": {"parts": [{"text": json.dumps({"translations": trans})}]}}
+                ]
+            },
+        )
+
+    jm = JobManager(
+        credential_store=store,
+        transport=httpx.MockTransport(handler),
+        keepalive_interval=0.05,
+    )
+    app = create_app(
+        port=18470,
+        session_token="sync-tok",
+        credential_store=store,
+        job_manager=jm,
+    )
+    headers = _auth_headers("sync-tok")
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:18470",
+        ) as client,
+    ):
+        scan_id = (
+            await client.post(
+                "/api/scan",
+                headers=headers,
+                json={"project_path": str(game_root), "provider": "gemini"},
+            )
+        ).json()["scan_id"]
+        job_id = (
+            await client.post(
+                "/api/jobs",
+                headers=headers,
+                json={
+                    "scan_id": scan_id,
+                    "mode": "hybrid",
+                    "provider": "gemini",
+                },
+            )
+        ).json()["job_id"]
+        job = jm._get_job(job_id)
+        assert job.task is not None
+        await asyncio.wait_for(job.task, timeout=10.0)
+
+    assert captured_kwargs
+    kw = captured_kwargs[0]
+    assert kw.get("style_profile") is not None
+    assert kw["style_profile"].default_casualness_tier == "tier_1_sopan_santai"
+    assert kw["post_editor"].default_register == "netral"
+
+
+@pytest.mark.anyio
+async def test_web_custom_rules_templates_validation_and_job_wiring(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import lokarpg.web.job_manager as jm_mod
+    from lokarpg.core.custom_rules import (
+        STARTER_GLOSSARY_YAML,
+        STARTER_QA_RULES_YAML,
+        compute_free_rules_hash,
+        parse_custom_glossary_text,
+        parse_custom_qa_rules_text,
+    )
+    from lokarpg.translators.ai_client import DEFAULT_RATE_LIMITS_BY_PROVIDER
+    from lokarpg.translators.ai_translator import AITranslator
+    from lokarpg.translators.free_google import FreeGoogleTranslator
+    from lokarpg.web.security import MAX_RULES_YAML_BYTES
+
+    assert MAX_RULES_YAML_BYTES == 512 * 1024
+    monkeypatch.setitem(DEFAULT_RATE_LIMITS_BY_PROVIDER, "gemini", (60000, None))
+    game_root = _copy_fixture_game(tmp_path / "custom_rules_game")
+    store = CredentialStore(keyring_backend=_FakeKeyring(), environ={})
+    store.set_key("gemini", "AIzaCustomRulesTest12345", persist="session")
+
+    profiler_called = 0
+    captured_free_kwargs: list[dict[str, Any]] = []
+    captured_ai_kwargs: list[dict[str, Any]] = []
+    captured_qa_kwargs: list[dict[str, Any]] = []
+
+    orig_free_init = FreeGoogleTranslator.__init__
+    orig_ai_init = AITranslator.__init__
+    orig_run_qa = jm_mod.run_qa
+
+    def spy_free_init(self: FreeGoogleTranslator, *args: Any, **kwargs: Any) -> None:
+        captured_free_kwargs.append(dict(kwargs))
+        orig_free_init(self, *args, **kwargs)
+
+    def spy_ai_init(self: AITranslator, *args: Any, **kwargs: Any) -> None:
+        captured_ai_kwargs.append(dict(kwargs))
+        orig_ai_init(self, *args, **kwargs)
+
+    def spy_run_qa(*args: Any, **kwargs: Any) -> Any:
+        captured_qa_kwargs.append(dict(kwargs))
+        return orig_run_qa(*args, **kwargs)
+
+    monkeypatch.setattr(FreeGoogleTranslator, "__init__", spy_free_init)
+    monkeypatch.setattr(AITranslator, "__init__", spy_ai_init)
+    monkeypatch.setattr(jm_mod, "run_qa", spy_run_qa)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal profiler_called
+        if request.url.host == "clients5.google.com":
+            queries = parse_qs(request.content.decode("utf-8"))["q"]
+            return httpx.Response(200, json=[f"Gratis: {q}" for q in queries])
+        body = json.loads(request.content.decode("utf-8"))
+        sys_text = body.get("systemInstruction", {}).get("parts", [{}])[0].get("text", "")
+        if "localization director" in sys_text:
+            profiler_called += 1
+            prof_payload = {
+                "genre_and_tone": "Fantasy RPG",
+                "default_casualness_tier": "tier_2_santai_natural",
+                "pronoun_entries": [],
+                "glossary_entries": [],
+            }
+            return httpx.Response(
+                200,
+                json={"candidates": [{"content": {"parts": [{"text": json.dumps(prof_payload)}]}}]},
+            )
+        user_text = body["contents"][0]["parts"][0]["text"]
+        items_block = user_text.split("TARGET ITEMS TO TRANSLATE:\n", 1)[-1]
+        rows = [
+            json.loads(line) for line in items_block.splitlines() if line.strip().startswith("{")
+        ]
+        trans = [{"id": r["id"], "text": f"AI: {r['text']}"} for r in rows]
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {"content": {"parts": [{"text": json.dumps({"translations": trans})}]}}
+                ]
+            },
+        )
+
+    jm = JobManager(
+        credential_store=store,
+        transport=httpx.MockTransport(handler),
+        keepalive_interval=0.05,
+    )
+    app = create_app(
+        port=18470,
+        session_token="cr-tok-123",
+        credential_store=store,
+        job_manager=jm,
+    )
+    headers = _auth_headers("cr-tok-123")
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:18470",
+        ) as client,
+    ):
+        # 1. GET /api/templates/{kind}
+        tpl_g = await client.get("/api/templates/glossary", headers=headers)
+        assert tpl_g.status_code == 200
+        assert "text/yaml" in tpl_g.headers["content-type"]
+        assert "glossary_starter.yaml" in tpl_g.headers.get("content-disposition", "")
+        parsed_g = parse_custom_glossary_text(tpl_g.text)
+        assert parsed_g == parse_custom_glossary_text(STARTER_GLOSSARY_YAML)
+
+        tpl_q = await client.get("/api/templates/qa_rules", headers=headers)
+        assert tpl_q.status_code == 200
+        assert "text/yaml" in tpl_q.headers["content-type"]
+        assert "qa_rules_starter.yaml" in tpl_q.headers.get("content-disposition", "")
+        parsed_q = parse_custom_qa_rules_text(tpl_q.text)
+        assert parsed_q == parse_custom_qa_rules_text(STARTER_QA_RULES_YAML)
+
+        # 2. POST /api/custom-rules/validate (valid, invalid regex/YAML, oversize > 512 KB)
+        val_g = await client.post(
+            "/api/custom-rules/validate",
+            headers=headers,
+            json={"kind": "glossary", "content": STARTER_GLOSSARY_YAML},
+        )
+        assert val_g.status_code == 200
+        assert val_g.json() == {"valid": True, "summary": {"terms": len(parsed_g)}}
+
+        val_q = await client.post(
+            "/api/custom-rules/validate",
+            headers=headers,
+            json={"kind": "qa_rules", "content": STARTER_QA_RULES_YAML},
+        )
+        assert val_q.status_code == 200
+        assert val_q.json() == {
+            "valid": True,
+            "summary": {
+                "avoid": len(parsed_q.prompt_avoid_words),
+                "replacements": len(parsed_q.replacements),
+                "forbidden": len(parsed_q.qa_forbidden_words),
+            },
+        }
+
+        bad_q = await client.post(
+            "/api/custom-rules/validate",
+            headers=headers,
+            json={"kind": "qa_rules", "content": "qa_forbidden_words:\n  - '[unclosed'\n"},
+        )
+        assert bad_q.status_code == 400
+        assert "detail" in bad_q.json()
+
+        oversize = await client.post(
+            "/api/custom-rules/validate",
+            headers=headers,
+            json={"kind": "glossary", "content": "a: b\n" * 150_000},
+        )
+        assert oversize.status_code in (400, 413)
+
+        # 3. Start hybrid job with custom_glossary_yaml & custom_qa_rules_yaml WITHOUT profile_yaml.
+        scan_id = (
+            await client.post(
+                "/api/scan",
+                headers=headers,
+                json={"project_path": str(game_root), "provider": "gemini"},
+            )
+        ).json()["scan_id"]
+
+        custom_glossary_yaml = "Silverbrook: Perakjernih\n"
+        custom_qa_yaml = (
+            "prompt_avoid_words:\n"
+            "  - bahwasanya\n"
+            "replacements:\n"
+            "  - pattern: 'tidak perlu takut'\n"
+            "    replacement: 'tenang saja'\n"
+            "qa_forbidden_words:\n"
+            "  - '\\bbahwasanya\\b'\n"
+        )
+        job_resp = await client.post(
+            "/api/jobs",
+            headers=headers,
+            json={
+                "scan_id": scan_id,
+                "mode": "hybrid",
+                "provider": "gemini",
+                "custom_glossary_yaml": custom_glossary_yaml,
+                "custom_qa_rules_yaml": custom_qa_yaml,
+            },
+        )
+        assert job_resp.status_code == 200
+        job_id = job_resp.json()["job_id"]
+        job = jm._get_job(job_id)
+        assert job.task is not None
+        await asyncio.wait_for(job.task, timeout=10.0)
+
+        # Stage 1 Auto-Profiler MUST still run when profile_yaml is omitted!
+        assert profiler_called == 1
+        assert job.style_profile is not None
+        assert job.style_profile.glossary["Silverbrook"].target == "Perakjernih"
+        assert "bahwasanya" in job.style_profile.prompt_avoid_words
+
+        # Downstream wiring: PostEditor, FreeGoogleTranslator glossary_hash, AITranslator, run_qa.
+        assert captured_free_kwargs
+        free_kw = captured_free_kwargs[0]
+        expected_rules = parse_custom_qa_rules_text(custom_qa_yaml)
+        assert free_kw["glossary_hash"] == compute_free_rules_hash(
+            job.style_profile, expected_rules
+        )
+        assert (
+            free_kw["post_editor"].postedit("tidak perlu takut", bucket="DIALOGUE") == "tenang saja"
+        )
+
+        assert captured_ai_kwargs
+        assert captured_ai_kwargs[0]["custom_qa_rules"] == expected_rules
+
+        assert captured_qa_kwargs
+        assert captured_qa_kwargs[0]["extra_forbidden_words"] == expected_rules.qa_forbidden_words
+
+        # Persisted on disk in .rpgmv_id/, and empty string clears persisted files.
+        work_dir = game_root / ".rpgmv_id"
+        assert (work_dir / "custom_glossary.yaml").is_file()
+        assert (work_dir / "custom_qa_rules.yaml").is_file()
+
+        clear_resp = await client.post(
+            "/api/jobs",
+            headers=headers,
+            json={
+                "scan_id": scan_id,
+                "mode": "free",
+                "custom_glossary_yaml": "",
+                "custom_qa_rules_yaml": "",
+            },
+        )
+        assert clear_resp.status_code == 200
+        clear_job = jm._get_job(clear_resp.json()["job_id"])
+        assert clear_job.task is not None
+        await asyncio.wait_for(clear_job.task, timeout=10.0)
+
+    assert not (work_dir / "custom_glossary.yaml").exists()
+    assert not (work_dir / "custom_qa_rules.yaml").exists()

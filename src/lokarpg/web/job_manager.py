@@ -31,13 +31,23 @@ from lokarpg.core.builder import (
     import_review_xlsx,
     resolve_cached_translations,
 )
-from lokarpg.core.cache import TranslationCache, hash_source_text
+from lokarpg.core.cache import TranslationCache
+from lokarpg.core.custom_rules import (
+    CustomQARules,
+    compute_free_rules_hash,
+    load_custom_glossary,
+    load_custom_qa_rules,
+    merge_custom_glossary,
+    parse_custom_glossary_text,
+    parse_custom_qa_rules_text,
+)
 from lokarpg.core.layout import apply_layout
 from lokarpg.core.models import (
     AIProviderKind,
     BillingTier,
     CostEstimate,
     GameStyleProfile,
+    GlossaryTerm,
     JobEventEntry,
     JobSnapshot,
     ParsedProject,
@@ -63,7 +73,12 @@ from lokarpg.core.qa import run_qa
 from lokarpg.core.shield import is_common_english_term, normalize_for_translation
 from lokarpg.engines.rm_json.inspector import inspect_project
 from lokarpg.engines.rm_json.parser import extract_project
-from lokarpg.l10n.en_id.postedit import PostEditor, RegisterKind
+from lokarpg.l10n.en_id.postedit import (
+    PostEditor,
+    RegisterKind,
+    build_free_style_guide_hash,
+    derive_free_register,
+)
 from lokarpg.translators.ai_client import (
     DEFAULT_MODEL_BY_PROVIDER,
     AIClient,
@@ -88,7 +103,7 @@ from lokarpg.translators.base import (
 )
 from lokarpg.translators.free_google import FreeGoogleTranslator
 from lokarpg.translators.profiler import GameStyleProfiler
-from lokarpg.web.security import CredentialStore, safe_extract_zip
+from lokarpg.web.security import MAX_RULES_YAML_BYTES, CredentialStore, safe_extract_zip
 
 ArtifactKind = Literal["zip", "delta", "xlsx", "report", "mtool"]
 logger = logging.getLogger(__name__)
@@ -234,6 +249,9 @@ class _DaemonJobWorker:
         return await fut
 
 
+_UNSET_WORKSPACE_PATH = Path("__unset__")
+
+
 @dataclass
 class _WorkspaceEntry:
     scan_id: str
@@ -246,6 +264,14 @@ class _WorkspaceEntry:
     style_profile_path: Path
     temp_dir: tempfile.TemporaryDirectory[str] | None = None
     summary: WebScanSummary | None = None
+    custom_glossary_path: Path = _UNSET_WORKSPACE_PATH
+    custom_qa_rules_path: Path = _UNSET_WORKSPACE_PATH
+
+    def __post_init__(self) -> None:
+        if self.custom_glossary_path == _UNSET_WORKSPACE_PATH:
+            self.custom_glossary_path = self.work_dir / "custom_glossary.yaml"
+        if self.custom_qa_rules_path == _UNSET_WORKSPACE_PATH:
+            self.custom_qa_rules_path = self.work_dir / "custom_qa_rules.yaml"
 
 
 @dataclass
@@ -351,6 +377,13 @@ class _ManagedJob:
     artifact_dir: Path
     billing_tier: BillingTier = "free"
     persist_style_profile: bool = False
+    custom_glossary: dict[str, GlossaryTerm] | None = None
+    custom_qa_rules: CustomQARules | None = None
+    custom_glossary_yaml: str | None = None
+    custom_qa_rules_yaml: str | None = None
+    custom_glossary_clear: bool = False
+    custom_qa_rules_clear: bool = False
+    profile_is_synthetic_custom: bool = False
     backend_dirty: bool = False
     pending_resume_config: dict[str, Any] | None = None
     pause_event: asyncio.Event = field(default_factory=asyncio.Event)
@@ -884,6 +917,8 @@ class JobManager:
 
         work_dir = profile.project_root / ".rpgmv_id"
         style_path = work_dir / "style_profile.yaml"
+        custom_glossary_path = work_dir / "custom_glossary.yaml"
+        custom_qa_rules_path = work_dir / "custom_qa_rules.yaml"
         existing_yaml: str | None = None
         if style_path.is_file():
             existing_yaml = await _run_in_daemon_thread(style_path.read_text, encoding="utf-8")
@@ -906,6 +941,8 @@ class JobManager:
             work_dir=work_dir,
             db_path=work_dir / "cache.db",
             style_profile_path=style_path,
+            custom_glossary_path=custom_glossary_path,
+            custom_qa_rules_path=custom_qa_rules_path,
             temp_dir=temp_dir,
         )
         summary = WebScanSummary(
@@ -1035,6 +1072,8 @@ class JobManager:
         base_url: str | None = None,
         billing_tier: BillingTier = "free",
         profile_yaml: str | None = None,
+        custom_glossary_yaml: str | None = None,
+        custom_qa_rules_yaml: str | None = None,
     ) -> JobSnapshot:
         """Register a non-blocking job in `preparing` phase and launch its daemon worker."""
         if self.is_shutting_down:
@@ -1063,6 +1102,30 @@ class JobManager:
         if profile_yaml is not None and profile_yaml.strip():
             parsed_profile = GameStyleProfile.from_yaml(profile_yaml)
             persist_style_profile = True
+
+        parsed_custom_glossary: dict[str, GlossaryTerm] | None = None
+        persist_glossary_yaml: str | None = None
+        clear_custom_glossary = False
+        if custom_glossary_yaml is not None:
+            if len(custom_glossary_yaml.encode("utf-8")) > MAX_RULES_YAML_BYTES:
+                raise ValueError("Custom glossary YAML exceeds 512 KB limit")
+            if custom_glossary_yaml.strip():
+                parsed_custom_glossary = parse_custom_glossary_text(custom_glossary_yaml)
+                persist_glossary_yaml = custom_glossary_yaml
+            else:
+                clear_custom_glossary = True
+
+        parsed_custom_qa_rules: CustomQARules | None = None
+        persist_qa_rules_yaml: str | None = None
+        clear_custom_qa_rules = False
+        if custom_qa_rules_yaml is not None:
+            if len(custom_qa_rules_yaml.encode("utf-8")) > MAX_RULES_YAML_BYTES:
+                raise ValueError("Custom QA rules YAML exceeds 512 KB limit")
+            if custom_qa_rules_yaml.strip():
+                parsed_custom_qa_rules = parse_custom_qa_rules_text(custom_qa_rules_yaml)
+                persist_qa_rules_yaml = custom_qa_rules_yaml
+            else:
+                clear_custom_qa_rules = True
 
         ai_units, free_units = _count_route_units(ws.items, mode)
         job_id = f"job-{uuid.uuid4().hex[:12]}"
@@ -1096,6 +1159,12 @@ class JobManager:
             artifact_dir=ws.work_dir / "web_exports" / job_id,
             billing_tier=billing_tier,
             persist_style_profile=persist_style_profile,
+            custom_glossary=parsed_custom_glossary,
+            custom_qa_rules=parsed_custom_qa_rules,
+            custom_glossary_yaml=persist_glossary_yaml,
+            custom_qa_rules_yaml=persist_qa_rules_yaml,
+            custom_glossary_clear=clear_custom_glossary,
+            custom_qa_rules_clear=clear_custom_qa_rules,
             worker=worker,
             worker_thread=worker.thread,
             loop=loop,
@@ -1972,7 +2041,14 @@ class JobManager:
 
         plan = apply_layout(ws.parsed, raw_translations)
         emit("qa", "Menjalankan audit kualitas QA Bahasa Indonesia...", 96)
-        qa_report = run_qa(ws.parsed, plan.translations, style_profile=job.style_profile)
+        qa_report = run_qa(
+            ws.parsed,
+            plan.translations,
+            style_profile=job.style_profile,
+            extra_forbidden_words=(
+                job.custom_qa_rules.qa_forbidden_words if job.custom_qa_rules else ()
+            ),
+        )
         quarantined_ids = {q.unit_id for q in quarantined_items}
 
         job.artifact_dir.mkdir(parents=True, exist_ok=True)
@@ -2113,6 +2189,22 @@ class JobManager:
                     loaded_profile.save_yaml(ws.style_profile_path)
                 elif loaded_profile is None and ws.style_profile_path.is_file():
                     loaded_profile = GameStyleProfile.load_yaml(ws.style_profile_path)
+
+                if job.custom_glossary_clear:
+                    ws.custom_glossary_path.unlink(missing_ok=True)
+                elif job.custom_glossary_yaml is not None:
+                    ws.custom_glossary_path.parent.mkdir(parents=True, exist_ok=True)
+                    ws.custom_glossary_path.write_text(job.custom_glossary_yaml, encoding="utf-8")
+                elif job.custom_glossary is None and ws.custom_glossary_path.is_file():
+                    job.custom_glossary = load_custom_glossary(ws.custom_glossary_path)
+
+                if job.custom_qa_rules_clear:
+                    ws.custom_qa_rules_path.unlink(missing_ok=True)
+                elif job.custom_qa_rules_yaml is not None:
+                    ws.custom_qa_rules_path.parent.mkdir(parents=True, exist_ok=True)
+                    ws.custom_qa_rules_path.write_text(job.custom_qa_rules_yaml, encoding="utf-8")
+                elif job.custom_qa_rules is None and ws.custom_qa_rules_path.is_file():
+                    job.custom_qa_rules = load_custom_qa_rules(ws.custom_qa_rules_path)
                 self._raise_if_aborted(job)
 
                 opened_cache = TranslationCache(ws.db_path)
@@ -2193,7 +2285,6 @@ class JobManager:
             while True:
                 self._raise_if_aborted(job)
                 ai_units, free_units = _count_route_units(items, job.mode)
-                free_reg: RegisterKind = job.register or "santai"
                 ai_cfg = (
                     self._build_ai_config(
                         job.provider,
@@ -2309,7 +2400,9 @@ class JobManager:
                                     init_meta["mode"] = job.mode
                                     init_meta["register"] = job.register or "profile"
                                     if job.mode == "hybrid":
-                                        init_meta["free_register"] = free_reg
+                                        init_meta["free_register"] = derive_free_register(
+                                            job.register, job.style_profile
+                                        )
                                     init_db_mode = "hybrid" if job.mode == "hybrid" else "ai_cerdas"
 
                                     def _init_paused_db(
@@ -2381,14 +2474,39 @@ class JobManager:
                     )
                     self._append_job_event(job, f"Stage 1 dilewati ({skip_reason.lower()})")
 
+                if job.custom_glossary:
+                    if job.style_profile is None:
+                        if job.mode == "free" or ai_units == 0:
+                            job.style_profile = merge_custom_glossary(None, job.custom_glossary)
+                            job.profile_is_synthetic_custom = True
+                    else:
+                        job.style_profile = merge_custom_glossary(
+                            job.style_profile, job.custom_glossary
+                        )
+                if (
+                    job.style_profile is not None
+                    and job.custom_qa_rules is not None
+                    and job.custom_qa_rules.prompt_avoid_words
+                ):
+                    merged_avoid = tuple(
+                        dict.fromkeys(
+                            (
+                                *job.style_profile.prompt_avoid_words,
+                                *job.custom_qa_rules.prompt_avoid_words,
+                            )
+                        )
+                    )
+                    job.style_profile = job.style_profile.model_copy(
+                        update={"prompt_avoid_words": merged_avoid}
+                    )
+
+                free_reg: RegisterKind = derive_free_register(job.register, job.style_profile)
                 async with AsyncExitStack() as stack:
                     free_tr: FreeGoogleTranslator | None = None
                     ai_tr: AITranslator | None = None
                     if job.mode in ("free", "hybrid"):
-                        free_glossary_hash = (
-                            job.style_profile.glossary_hash()
-                            if job.style_profile is not None
-                            else "none"
+                        free_glossary_hash = compute_free_rules_hash(
+                            job.style_profile, job.custom_qa_rules
                         )
                         free_keep_terms = (
                             tuple(
@@ -2403,10 +2521,20 @@ class JobManager:
                             FreeGoogleTranslator(
                                 cache=cache,
                                 transport=self.transport,
-                                post_editor=PostEditor(default_register=free_reg),
+                                post_editor=PostEditor(
+                                    default_register=free_reg,
+                                    extra_replacements=(
+                                        job.custom_qa_rules.replacements
+                                        if job.custom_qa_rules
+                                        else ()
+                                    ),
+                                ),
                                 glossary_hash=free_glossary_hash,
                                 glossary_keep_terms=free_keep_terms,
-                                style_guide_hash=hash_source_text(f"register={free_reg}"),
+                                style_profile=job.style_profile,
+                                style_guide_hash=build_free_style_guide_hash(
+                                    free_reg, job.style_profile
+                                ),
                                 telemetry=job.telemetry.free_telemetry,
                             )
                         )
@@ -2424,6 +2552,7 @@ class JobManager:
                                 max_batch_tokens=sizing.max_batch_tokens,
                                 micro_scene_max_items=sizing.micro_scene_max_items,
                                 register=job.register,
+                                custom_qa_rules=job.custom_qa_rules,
                                 telemetry=job.telemetry.ai_telemetry,
                                 cancel_event=job.cancel_event,
                                 on_cooldown_wait=_on_ai_cooldown_wait,
@@ -2818,6 +2947,10 @@ class JobManager:
             )
             target_model_id = ai_cfg.model_id
             target_provider_label = target_provider
+
+        if job.profile_is_synthetic_custom and target_mode in ("ai", "hybrid"):
+            job.style_profile = None
+            job.profile_is_synthetic_custom = False
 
         needs_rebuild = (
             has_override

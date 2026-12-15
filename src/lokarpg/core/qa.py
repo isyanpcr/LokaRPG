@@ -16,13 +16,17 @@ import yaml
 
 from lokarpg._paths import EN_ID_DATA_DIR
 from lokarpg.core.models import (
+    POLYSEMOUS_STAT_TERMS,
+    STAT_GLOSSARY_CATEGORIES,
     EscapeToken,
     GameStyleProfile,
+    GlossaryTerm,
     ParsedProject,
     QAFlagCode,
     QAIssue,
     QAReport,
     TextUnit,
+    UnitBucket,
 )
 from lokarpg.core.shield import (
     is_common_english_term,
@@ -265,6 +269,44 @@ _NARRATOR_SLANG_RE = re.compile(
     re.IGNORECASE,
 )
 _QUOTED_SPAN_RE = re.compile(r'"[^"\r\n]*"|“[^”\r\n]*”')
+_INTERNAL_SENT_END_RE = re.compile(r"[.!?]")
+_ID_FRAME_WORDS: frozenset[str] = frozenset(
+    {
+        "mainkan",
+        "lihat",
+        "buka",
+        "baca",
+        "pilih",
+        "dengar",
+        "dengarkan",
+        "mulai",
+        "nyalakan",
+        "judul",
+        "lagu",
+        "buku",
+        "film",
+        "surat",
+        "kaset",
+        "acara",
+        "permainan",
+    }
+)
+_SENTENCE_LEADING_OPENER_STRIP = " \t\"'([{“‘—–-~♪«"
+_COMMA_QUOTE_OPENER_RE = re.compile(r",\s*[\"'\u201c\u2018]\s*$")
+
+
+def _is_polysemous_stat_entry(term: str, entry: GlossaryTerm) -> bool:
+    cleaned = term.strip()
+    return (
+        not entry.buckets
+        and " " not in cleaned
+        and (
+            cleaned.lower() in POLYSEMOUS_STAT_TERMS
+            or entry.category.strip().lower() in STAT_GLOSSARY_CATEGORIES
+        )
+    )
+
+
 _PRONOUN_AKU_RE = re.compile(r"\baku\b", re.IGNORECASE)
 _PRONOUN_ANDA_RE = re.compile(r"\banda\b", re.IGNORECASE)
 _PRONOUN_KAMU_OR_MU_RE = re.compile(r"\b(?:kamu|[a-z]{3,}mu)\b", re.IGNORECASE)
@@ -653,7 +695,7 @@ def _resolve_qa_register(
     speaker_lower = speaker.strip().lower()
     if speaker_lower == "narrator":
         narrator_rule = (
-            style_profile.pronoun_matrix.get("NARRATOR") if style_profile is not None else None
+            style_profile.resolve_speaker_rule("NARRATOR") if style_profile is not None else None
         )
         if narrator_rule is not None and narrator_rule.casualness_tier == "tier_1_sopan_santai":
             return "netral"
@@ -1384,11 +1426,14 @@ class _QAContext:
         self._speaker_patterns: dict[str, tuple[re.Pattern[str], ...]] = {}
         self._speaker_glued_indices: dict[str, _GluedEntityIndex] = {}
         self._keep_terms: dict[str, str] = {}
+        self._keep_buckets: dict[str, tuple[UnitBucket, ...]] = {}
         self._keep_by_word: dict[str, list[str]] = {}
         self._keep_fallback: list[str] = []
         self._keep_dst_cache: dict[str, re.Pattern[str] | None] = {}
         self._keep_rule_cache: dict[str, _GlossaryKeepRule | None] = {}
         self._tr_targets: dict[str, str] = {}
+        self._tr_buckets: dict[str, tuple[UnitBucket, ...]] = {}
+        self._tr_polysemous: set[str] = set()
         self._tr_by_word: dict[str, list[str]] = {}
         self._tr_fallback: list[str] = []
         self._tr_dst_main_cache: dict[str, re.Pattern[str] | None] = {}
@@ -1408,12 +1453,16 @@ class _QAContext:
                     if entry.category != "Actors" and is_common_english_term(term):
                         continue
                     self._keep_terms[term] = term
+                    self._keep_buckets[term] = entry.buckets
                     if anchor is not None:
                         self._keep_by_word.setdefault(anchor, []).append(term)
                     else:
                         self._keep_fallback.append(term)
                 else:
                     self._tr_targets[term] = entry.target
+                    self._tr_buckets[term] = entry.buckets
+                    if _is_polysemous_stat_entry(term, entry):
+                        self._tr_polysemous.add(term)
                     if anchor is not None:
                         self._tr_by_word.setdefault(anchor, []).append(term)
                     else:
@@ -1742,6 +1791,176 @@ def _glossary_target_present(target: str, plain_dst: str) -> bool:
     return False
 
 
+@lru_cache(maxsize=512)
+def _compile_stat_context_re(term: str) -> re.Pattern[str] | None:
+    cleaned = term.strip()
+    if not cleaned:
+        return None
+    left = r"(?<!\w)" if cleaned[0].isalnum() or cleaned[0] == "_" else ""
+    right = r"(?!\w)" if cleaned[-1].isalnum() or cleaned[-1] == "_" else ""
+    core = re.escape(cleaned)
+    return re.compile(
+        rf"(?:[+-]\s*\d+\s+{core}{right}|(?<!\w)\d+\s+{core}{right}|{left}{core}\s*(?:[+-]\s*\d+|[:+-]))",
+        re.IGNORECASE,
+    )
+
+
+def _is_stat_mechanic_context(
+    term: str,
+    src_body: str,
+    src_tokens: Sequence[EscapeToken],
+    src_ci_re: re.Pattern[str] | None = None,
+) -> bool:
+    """Return True when a 1-word common English term appears in stat/mechanic context."""
+    if len(_WORD_RE.findall(src_body)) <= 2:
+        return True
+    stat_re = _compile_stat_context_re(term)
+    if stat_re is not None and stat_re.search(src_body) is not None:
+        return True
+    ci_re = src_ci_re or _compile_word_boundary_re(term, ignore_case=True)
+    if ci_re is not None:
+        for match in ci_re.finditer(src_body):
+            matched = match.group(0)
+            if not matched or not (matched[0].isupper() or matched.isupper()):
+                continue
+            raw_before = src_body[: match.start()]
+            before = raw_before.rstrip(_SENTENCE_LEADING_OPENER_STRIP)
+            at_sentence_start = (
+                (not before)
+                or bool(_END_PUNCT_RE.search(before) or before.endswith((":", "\n", "…")))
+                or bool(_COMMA_QUOTE_OPENER_RE.search(raw_before))
+            )
+            if not at_sentence_start:
+                return True
+        in_color = False
+        for tok in src_tokens:
+            if tok.kind == "ESCAPE_COLOR":
+                in_color = tok.code_key not in ("\\c[0]", "\\c")
+            elif tok.kind == "TEXT" and in_color and ci_re.search(tok.raw) is not None:
+                return True
+    return False
+
+
+def _is_valid_title_shape(words: Sequence[str]) -> bool:
+    content_words = [w for w in words if len(w) >= 3]
+    if content_words:
+        titled = sum(1 for w in content_words if w[0].isupper() or w.isupper())
+        return titled * 2 >= len(content_words)
+    return any(w[0].isupper() or w.isupper() for w in words)
+
+
+def _extract_color_wrapped_spans(tokens: Sequence[EscapeToken]) -> list[str]:
+    spans: list[str] = []
+    in_color = False
+    buf: list[str] = []
+    for tok in tokens:
+        if tok.kind == "ESCAPE_COLOR":
+            if tok.code_key in ("\\c[0]", "\\c"):
+                if in_color and buf:
+                    seg = "".join(buf).strip()
+                    if seg:
+                        spans.append(seg)
+                in_color = False
+                buf = []
+            else:
+                if in_color and buf:
+                    seg = "".join(buf).strip()
+                    if seg:
+                        spans.append(seg)
+                in_color = True
+                buf = []
+        elif in_color and tok.kind == "TEXT":
+            buf.append(tok.raw)
+    if in_color and buf:
+        seg = "".join(buf).strip()
+        if seg:
+            spans.append(seg)
+    return spans
+
+
+def _mask_embedded_en_titles(
+    dst_tokens: Sequence[EscapeToken],
+    plain_src: str,
+    dst_check_eval: str,
+    *,
+    force_no_lingua: bool = False,
+) -> str:
+    """Mask embedded EN titles in Indonesian outer frames for qa_still_english/overlap."""
+    if not dst_check_eval or not plain_src:
+        return dst_check_eval
+    plain_src_lower = plain_src.lower()
+    quoted_spans: list[tuple[str, str]] = []
+    for match in _QUOTED_SPAN_RE.finditer(dst_check_eval):
+        full = match.group(0)
+        inner = full[1:-1].strip()
+        words = _WORD_RE.findall(inner)
+        if (
+            1 <= len(words) <= 6
+            and inner.lower() in plain_src_lower
+            and _is_valid_title_shape(words)
+        ):
+            quoted_spans.append((full, inner))
+
+    color_spans: list[str] = []
+    for seg in _extract_color_wrapped_spans(dst_tokens):
+        words = _WORD_RE.findall(seg)
+        if (
+            1 <= len(words) <= 5
+            and _INTERNAL_SENT_END_RE.search(seg) is None
+            and seg.lower() in plain_src_lower
+            and seg in dst_check_eval
+        ):
+            color_spans.append(seg)
+
+    if not quoted_spans and not color_spans:
+        return dst_check_eval
+
+    frame_text = dst_check_eval
+    src_frame_text = plain_src
+    for full, inner in quoted_spans:
+        frame_text = frame_text.replace(full, " ")
+        inner_pat = _compile_word_boundary_re(inner, ignore_case=True)
+        if inner_pat is not None:
+            src_frame_text = inner_pat.sub(" ", src_frame_text)
+    for seg in color_spans:
+        seg_pat = _compile_word_boundary_re(seg, ignore_case=False)
+        if seg_pat is not None:
+            frame_text = seg_pat.sub(" ", frame_text, count=1)
+        else:
+            frame_text = frame_text.replace(seg, " ", 1)
+        seg_ci = _compile_word_boundary_re(seg, ignore_case=True)
+        if seg_ci is not None:
+            src_frame_text = seg_ci.sub(" ", src_frame_text)
+
+    frame_words = [w.lower() for w in _WORD_RE.findall(frame_text)]
+    non_loan = [w for w in frame_words if w not in _LOANWORDS]
+    if not non_loan:
+        return dst_check_eval
+    if any(w in _EN_STOPWORDS for w in frame_words):
+        return dst_check_eval
+
+    if any(w in _ID_STOPWORDS or w in _ID_FRAME_WORDS for w in frame_words):
+        return frame_text
+
+    frame_set = set(frame_words)
+    src_frame_words = {w.lower() for w in _WORD_RE.findall(src_frame_text)}
+    union = frame_set | src_frame_words
+    jaccard = (len(frame_set & src_frame_words) / len(union)) if union else 1.0
+    if jaccard > 0.35:
+        return dst_check_eval
+
+    detector = None if force_no_lingua else _get_lingua_detector()
+    if detector is not None:
+        from lingua import Language
+
+        confs = {
+            cv.language: cv.value for cv in detector.compute_language_confidence_values(frame_text)
+        }
+        if confs.get(Language.ENGLISH, 0.0) >= 0.70:
+            return dst_check_eval
+    return frame_text
+
+
 def _has_spam_repetition(plain_dst: str) -> bool:
     for match in _REPEAT_SPAM_RE.finditer(plain_dst):
         unit = match.group(1).strip().lower()
@@ -2008,11 +2227,18 @@ def check_unit_qa(
         _WORD_RE.findall(plain_dst_eval) if (want_lang or _want("qa_repetition")) else []
     )
     if want_lang:
+        dst_check_eval_titles = _mask_embedded_en_titles(
+            dst_tokens,
+            plain_src,
+            dst_check_eval,
+            force_no_lingua=force_no_lingua,
+        )
         src_no_sfx, _ = strip_asterisk_sfx(src_check_eval)
         src_words = _strip_loanwords(_WORD_RE.findall(src_no_sfx))
-        dst_masked_words = _WORD_RE.findall(dst_check_eval)
+        dst_masked_words = _WORD_RE.findall(dst_check_eval_titles)
         dst_words = _strip_loanwords(dst_masked_words)
     else:
+        dst_check_eval_titles = dst_check_eval
         src_words = []
         dst_masked_words = []
         dst_words = []
@@ -2058,7 +2284,9 @@ def check_unit_qa(
                     s.strip() for s in _QA_SENTENCE_SPLIT_RE.split(src_check_eval) if s.strip()
                 ]
                 dst_sents = [
-                    s.strip() for s in _QA_SENTENCE_SPLIT_RE.split(dst_check_eval) if s.strip()
+                    s.strip()
+                    for s in _QA_SENTENCE_SPLIT_RE.split(dst_check_eval_titles)
+                    if s.strip()
                 ]
                 if len(dst_sents) >= 2 or len(src_sents) >= 2:
                     src_sent_norms = {
@@ -2144,6 +2372,9 @@ def check_unit_qa(
     elif _qa_context is not None:
         src_is_upper = src_body.isupper()
         for keep_term in _qa_context.candidate_keep_terms(src_body):
+            keep_buckets = _qa_context._keep_buckets.get(keep_term, ())
+            if keep_buckets and unit.bucket not in keep_buckets:
+                continue
             dst_re = _qa_context._compile_keep_dst(keep_term)
             if dst_re is None or dst_re.search(dst_body) is not None:
                 continue
@@ -2166,6 +2397,9 @@ def check_unit_qa(
         if tr_candidates:
             lazy_src_masked: str | None = src_check_masked if need_src_mask else None
             for tr_term in tr_candidates:
+                tr_buckets = _qa_context._tr_buckets.get(tr_term, ())
+                if tr_buckets and unit.bucket not in tr_buckets:
+                    continue
                 dst_main = _qa_context._compile_translate_dst_main(tr_term)
                 if dst_main is None or dst_main.search(dst_body) is not None:
                     continue
@@ -2173,6 +2407,17 @@ def check_unit_qa(
                 if tr_rule is None:
                     continue
                 if tr_rule.dst_nasal_re is not None and tr_rule.dst_nasal_re.search(dst_body):
+                    continue
+                if (
+                    tr_term in _qa_context._tr_polysemous
+                    and unit.bucket in ("DIALOGUE", "CHOICE", "SCROLL")
+                    and not _is_stat_mechanic_context(
+                        tr_term,
+                        src_body,
+                        src_tokens,
+                        tr_rule.src_ci_re,
+                    )
+                ):
                     continue
                 if lazy_src_masked is None:
                     extra_pats_lazy: tuple[re.Pattern[str], ...] = ()
@@ -2194,6 +2439,8 @@ def check_unit_qa(
                     )
     elif style_profile is not None:
         for term, entry in style_profile.glossary.items():
+            if entry.buckets and unit.bucket not in entry.buckets:
+                continue
             if entry.mode == "keep":
                 if entry.category != "Actors" and is_common_english_term(term):
                     continue
@@ -2204,6 +2451,13 @@ def check_unit_qa(
             elif _word_boundary_search(
                 term, src_check_masked, ignore_case=True
             ) and not _glossary_target_present(entry.target, dst_body):
+                cleaned_term = term.strip()
+                if (
+                    _is_polysemous_stat_entry(term, entry)
+                    and unit.bucket in ("DIALOGUE", "CHOICE", "SCROLL")
+                    and not _is_stat_mechanic_context(cleaned_term, src_body, src_tokens)
+                ):
+                    continue
                 add(
                     "qa_glossary_mismatch",
                     f"Glossary target {entry.target!r} for {term!r} not found",
@@ -2264,7 +2518,25 @@ def check_unit_qa(
                     severity="warning",
                 )
 
-    if _want("qa_adj_sekali_warning") or _want("qa_stiff_dialogue_formal_words_warning"):
+    is_narrator = unit.speaker.strip().lower() == "narrator"
+    want_stiff_warnings = _want("qa_adj_sekali_warning") or _want(
+        "qa_stiff_dialogue_formal_words_warning"
+    )
+    want_narrator_slang = _want("qa_narrator_slang_warning") and is_narrator
+    narrator_rule = (
+        style_profile.resolve_speaker_rule("NARRATOR")
+        if (
+            is_narrator
+            and style_profile is not None
+            and (want_stiff_warnings or want_narrator_slang)
+        )
+        else None
+    )
+    is_standard_narrator = is_narrator and (
+        narrator_rule is None or narrator_rule.casualness_tier != "tier_3_sangat_gaul"
+    )
+
+    if want_stiff_warnings and not is_standard_narrator:
         resolved_register = _resolve_qa_register(
             unit.speaker,
             register,
@@ -2288,19 +2560,15 @@ def check_unit_qa(
                         severity="warning",
                     )
 
-    if _want("qa_narrator_slang_warning") and unit.speaker.strip().lower() == "narrator":
-        narrator_rule = (
-            style_profile.pronoun_matrix.get("NARRATOR") if style_profile is not None else None
-        )
-        if narrator_rule is None or narrator_rule.casualness_tier != "tier_3_sangat_gaul":
-            unquoted_narr = _QUOTED_SPAN_RE.sub(" ", dst_body_clean)
-            narr_hit = _NARRATOR_SLANG_RE.search(unquoted_narr)
-            if narr_hit is not None:
-                add(
-                    "qa_narrator_slang_warning",
-                    f"Casual slang/particle in NARRATOR line: {narr_hit.group(0)!r}",
-                    severity="warning",
-                )
+    if want_narrator_slang and is_standard_narrator:
+        unquoted_narr = _QUOTED_SPAN_RE.sub(" ", dst_body_clean)
+        narr_hit = _NARRATOR_SLANG_RE.search(unquoted_narr)
+        if narr_hit is not None:
+            add(
+                "qa_narrator_slang_warning",
+                f"Casual slang/particle in NARRATOR line: {narr_hit.group(0)!r}",
+                severity="warning",
+            )
 
     # 7. Zero-tolerance forbidden formats (raw escapes vs plain masked text).
     if _want("qa_forbidden_format"):

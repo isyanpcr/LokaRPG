@@ -10,7 +10,7 @@ import re
 import threading
 import time
 from collections import Counter, OrderedDict
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass
 from functools import lru_cache
@@ -27,6 +27,8 @@ from lokarpg.core.cache import (
 )
 from lokarpg.core.custom_rules import CustomQARules
 from lokarpg.core.models import (
+    POLYSEMOUS_STAT_TERMS,
+    STAT_GLOSSARY_CATEGORIES,
     BatchTranslationResult,
     CacheEntry,
     DatabaseTerms,
@@ -40,7 +42,9 @@ from lokarpg.core.models import (
     TextUnit,
     TranslatedItemResult,
     TranslationItem,
+    UnitBucket,
     ValidationIssue,
+    _normalize_speaker_lookup_keys,
     canonical_json_sha256,
 )
 from lokarpg.core.qa import _QAContext, check_unit_qa
@@ -72,7 +76,11 @@ from lokarpg.l10n.en_id.postedit import (
     _fix_duplicate_clitics,
     _fix_duplicate_negations,
     _fix_misused_deity_nya,
+    _resolve_narrator_tier,
+    cleanup_narrator_slang_in_text,
+    fix_medal_medan_in_text,
     has_deity_context_in_text,
+    strip_trailing_ellipsis_punct_garbage,
 )
 from lokarpg.translators.ai_client import (
     AIChatResult,
@@ -352,25 +360,33 @@ _INDONESIAN_PRAGMATIC_RULES = (
 )
 
 
+def _resolve_pronoun_guidance_entry(
+    style_profile: GameStyleProfile,
+    speaker: str,
+    addressee: str | None,
+) -> tuple[dict[str, str], bool] | None:
+    entry = style_profile.resolve_pronoun_entry(speaker, addressee)
+    if entry is None:
+        return None
+    sp_rule, pr, has_override = entry
+    guidance: dict[str, str] = {
+        "self": pr.self_pronoun,
+        "other": pr.other_pronoun,
+        "tone": pr.tone,
+        "casualness_tier": sp_rule.casualness_tier,
+    }
+    if sp_rule.emotional_style_shifts:
+        guidance["emotional_style_shifts"] = sp_rule.emotional_style_shifts
+    return guidance, has_override
+
+
 def _resolve_pronoun_guidance(
     style_profile: GameStyleProfile,
     speaker: str,
     addressee: str | None,
 ) -> dict[str, str] | None:
-    pr = style_profile.resolve_pronouns(speaker, addressee)
-    if pr is None:
-        return None
-    sp_rule = style_profile.pronoun_matrix.get(speaker)
-    tier = sp_rule.casualness_tier if sp_rule is not None else style_profile.default_casualness_tier
-    guidance: dict[str, str] = {
-        "self": pr.self_pronoun,
-        "other": pr.other_pronoun,
-        "tone": pr.tone,
-        "casualness_tier": tier,
-    }
-    if sp_rule is not None and sp_rule.emotional_style_shifts:
-        guidance["emotional_style_shifts"] = sp_rule.emotional_style_shifts
-    return guidance
+    resolved = _resolve_pronoun_guidance_entry(style_profile, speaker, addressee)
+    return resolved[0] if resolved is not None else None
 
 
 _TRANSLATION_BATCH_SCHEMA: dict[str, Any] = {
@@ -407,6 +423,7 @@ class _SceneBatch:
     indices: tuple[int, ...]
     prev_context: tuple[str, ...]
     next_context: tuple[str, ...]
+    row_contexts: dict[str, tuple[str | None, str | None]] | None = None
 
 
 def _extract_plain_text_haystack(texts: Sequence[str]) -> str:
@@ -441,6 +458,7 @@ class _GlossaryIndex:
     fallback_patterns: tuple[tuple[str, re.Pattern[str]], ...]
     fallback_any_re: re.Pattern[str] | None
     translate_lower_terms: frozenset[str]
+    translate_lower_buckets: dict[str, tuple[UnitBucket, ...]]
     protectable_keep_terms: dict[str, str]
 
     @classmethod
@@ -456,13 +474,24 @@ class _GlossaryIndex:
         fallback_cleaned: list[str] = []
         token_freq: Counter[str] = Counter()
         lower_modes: dict[str, str] = {}
+        lower_buckets: dict[str, tuple[UnitBucket, ...]] = {}
         protectable_keep_terms: dict[str, str] = {}
 
         for idx, (term, entry) in enumerate(items):
             cleaned = term.strip()
             if not cleaned:
                 continue
-            lower_modes[cleaned.lower()] = entry.mode
+            low_key = cleaned.lower()
+            lower_modes[low_key] = entry.mode
+            if entry.mode == "translate" and entry.buckets:
+                prev_b = lower_buckets.get(low_key)
+                lower_buckets[low_key] = (
+                    entry.buckets
+                    if prev_b is None
+                    else tuple(dict.fromkeys((*prev_b, *entry.buckets)))
+                )
+            else:
+                lower_buckets[low_key] = ()
             if (
                 entry.mode == "keep"
                 and cleaned.upper() not in STAT_ACRONYMS
@@ -495,6 +524,9 @@ class _GlossaryIndex:
         translate_lower_terms = frozenset(
             k_low for k_low, mode in lower_modes.items() if mode == "translate"
         )
+        translate_lower_buckets = {
+            k_low: lower_buckets[k_low] for k_low in translate_lower_terms if lower_buckets[k_low]
+        }
         return cls(
             glossary_entries=glossary_entries,
             term_order=term_order,
@@ -502,6 +534,7 @@ class _GlossaryIndex:
             fallback_patterns=tuple(fallback_patterns),
             fallback_any_re=fallback_any_re,
             translate_lower_terms=translate_lower_terms,
+            translate_lower_buckets=translate_lower_buckets,
             protectable_keep_terms=protectable_keep_terms,
         )
 
@@ -573,13 +606,22 @@ def filter_batch_glossary(
     glossary: Mapping[str, GlossaryTerm],
     texts: Sequence[str],
     *,
+    buckets: Collection[UnitBucket] | None = None,
     _index: _GlossaryIndex | None = None,
 ) -> dict[str, GlossaryTerm]:
     """Filter glossary terms appearing in plain TEXT spans using word boundaries."""
     if not glossary or not texts:
         return {}
     index = _index if _index is not None else _get_glossary_index(glossary)
-    return index.match_terms(texts)
+    matched = index.match_terms(texts)
+    if buckets is None or not matched:
+        return matched
+    bucket_set = set(buckets)
+    return {
+        term: entry
+        for term, entry in matched.items()
+        if not entry.buckets or bool(bucket_set & set(entry.buckets))
+    }
 
 
 def _infer_event_id_from_unit(unit_id: str, location: str) -> str:
@@ -867,11 +909,13 @@ def classify_hybrid_route(
 ) -> Literal["free", "ai"]:
     """Route non-dialogue/short-phrase/nonverbal units to Free ($0) and narrative DIALOGUE to AI."""
     _ = style_profile
-    if item.bucket in ("UI_MENU", "BATTLE_LOG", "SCROLL"):
+    if item.bucket in ("UI_MENU", "SCROLL"):
         return "free"
     state = normalize_for_translation(item.source_text, bucket=item.bucket)
     if state.skip_translation:
         return "free"
+    if item.bucket == "BATTLE_LOG":
+        return "ai"
     sp_dict = short_phrases if short_phrases is not None else _default_short_phrases()
     if item.bucket == "CHOICE":
         plain = "".join(
@@ -991,15 +1035,25 @@ def _effective_protected_terms(
 
     index = _index if _index is not None else _get_glossary_index(style_profile.glossary)
     translate_lower = index.translate_lower_terms
-    # Remove any term explicitly overridden as 'translate' in Stage 1/human YAML profile.
-    filtered: set[str] = {t for t in terms if t.lower() not in translate_lower}
+    translate_buckets = index.translate_lower_buckets
+    # Remove any term explicitly overridden as 'translate' for this bucket in Stage 1/human YAML.
+    filtered: set[str] = {
+        t
+        for t in terms
+        if (t_low := t.lower()) not in translate_lower
+        or (t_low in translate_buckets and item.bucket not in translate_buckets[t_low])
+    }
 
-    # Also protect active glossary 'keep' terms unless generic non-Actor common words.
+    # Also protect active glossary 'keep' terms unless bucket-mismatched or generic common words.
     if index.term_order and normalized_body:
         for term in index.match_keys((normalized_body,)):
             cleaned = index.protectable_keep_terms.get(term)
-            if cleaned is not None:
-                filtered.add(cleaned)
+            if cleaned is None:
+                continue
+            entry = index.glossary_entries.get(term)
+            if entry is not None and entry.buckets and item.bucket not in entry.buckets:
+                continue
+            filtered.add(cleaned)
 
     return tuple(sorted(filtered, key=lambda t: (-len(t), t)))
 
@@ -1363,11 +1417,67 @@ class AITranslator:
         for group in groups:
             scenes_in_group = {_scene_key(all_items[pos]) for pos in group}
             if len(scenes_in_group) > 1:
+                files_in_group = {all_items[pos].file_name for pos in group}
+                row_contexts: dict[str, tuple[str | None, str | None]] | None = None
+                if len(files_in_group) == 1:
+                    group_unit_ids = {all_items[pos].unit_id for pos in group}
+                    prev_by_uid: dict[str, str] = {}
+                    next_by_uid: dict[str, str] = {}
+                    sub_runs: list[list[int]] = []
+                    for pos in group:
+                        if sub_runs and _scene_key(all_items[sub_runs[-1][-1]]) == _scene_key(
+                            all_items[pos]
+                        ):
+                            sub_runs[-1].append(pos)
+                        else:
+                            sub_runs.append([pos])
+                    for sub_run in sub_runs:
+                        first_item = all_items[sub_run[0]]
+                        last_item = all_items[sub_run[-1]]
+                        sub_scene = _scene_key(first_item)
+                        if (
+                            context_items is not None
+                            and first_item.unit_id in ctx_pos_by_id
+                            and last_item.unit_id in ctx_pos_by_id
+                        ):
+                            ctx_seq = context_items
+                            c_first = ctx_pos_by_id[first_item.unit_id]
+                            c_last = ctx_pos_by_id[last_item.unit_id]
+                        else:
+                            ctx_seq = all_items
+                            c_first = sub_run[0]
+                            c_last = sub_run[-1]
+                        if c_first - 1 >= 0:
+                            cand_prev = ctx_seq[c_first - 1]
+                            if (
+                                _scene_key(cand_prev) == sub_scene
+                                and cand_prev.unit_id not in group_unit_ids
+                                and cand_prev.source_text.strip()
+                            ):
+                                prev_by_uid[first_item.unit_id] = (
+                                    f"[{cand_prev.speaker}] {cand_prev.source_text}"[:120]
+                                )
+                        if c_last + 1 < len(ctx_seq):
+                            cand_next = ctx_seq[c_last + 1]
+                            if (
+                                _scene_key(cand_next) == sub_scene
+                                and cand_next.unit_id not in group_unit_ids
+                                and cand_next.source_text.strip()
+                            ):
+                                next_by_uid[last_item.unit_id] = (
+                                    f"[{cand_next.speaker}] {cand_next.source_text}"[:120]
+                                )
+                    if prev_by_uid or next_by_uid:
+                        row_contexts = {
+                            uid: (prev_by_uid.get(uid), next_by_uid.get(uid))
+                            for uid in (set(prev_by_uid) | set(next_by_uid))
+                        }
                 batches.append(
                     _SceneBatch(
                         indices=tuple(group),
                         prev_context=(),
                         next_context=(),
+                        row_contexts=row_contexts,
                     )
                 )
                 continue
@@ -1449,10 +1559,12 @@ class AITranslator:
             tone_hint += " Default register when no override applies: formal (saya/Anda)."
 
         raw_texts = [p.state.normalized_body for p in prepared]
+        batch_buckets = {p.item.bucket for p in prepared}
         active_glossary = (
             filter_batch_glossary(
                 self.style_profile.glossary,
                 raw_texts,
+                buckets=batch_buckets,
                 _index=self._resolved_glossary_index(),
             )
             if self.style_profile
@@ -1461,7 +1573,16 @@ class AITranslator:
         glossary_hints: list[str] = []
         for term, entry in sorted(active_glossary.items()):
             if entry.mode == "translate":
-                glossary_hints.append(f'"{term}" => "{entry.target}"')
+                cleaned_term = term.strip()
+                is_scoped_stat = bool(entry.buckets) or (
+                    " " not in cleaned_term
+                    and (
+                        cleaned_term.lower() in POLYSEMOUS_STAT_TERMS
+                        or entry.category.strip().lower() in STAT_GLOSSARY_CATEGORIES
+                    )
+                )
+                suffix = " (konteks stat/UI saja)" if is_scoped_stat else ""
+                glossary_hints.append(f'"{term}" => "{entry.target}"{suffix}')
             else:
                 glossary_hints.append(f'"{term}" => keep verbatim')
 
@@ -1471,11 +1592,21 @@ class AITranslator:
                 f"{_INDONESIAN_PRAGMATIC_RULES} "
                 "ALWAYS preserve numbered placeholders (<N1>, <V1>, <C1>, <Y1>, <T0>) verbatim "
                 f"in natural syntax. {_PAUSE_PLACEHOLDER_RULE} {_NO_NEW_TAG_RULE} "
-                "Output ONLY the translated Indonesian line."
+                "Output ONLY the Indonesian translation of Text (never translate Context lines)."
             )
             only = prepared[0]
             only_payload = payloads[0]
-            parts = [f"Text: {only_payload.masked_text}"]
+            parts: list[str] = []
+            bounded_prev = [line[:120] for line in prev_context[-2:] if line]
+            bounded_next = [line[:120] for line in next_context[:1] if line]
+            if bounded_prev or bounded_next:
+                ctx_lines = ["Context (reference only, DO NOT translate):"]
+                for line in bounded_prev:
+                    ctx_lines.append(f"Prev: {line}")
+                for line in bounded_next:
+                    ctx_lines.append(f"Next: {line}")
+                parts.append("\n".join(ctx_lines))
+            parts.append(f"Text: {only_payload.masked_text}")
             if glossary_hints:
                 parts.append("Glossary: " + "; ".join(glossary_hints))
             if self.prompt_avoid_words:
@@ -1527,18 +1658,22 @@ class AITranslator:
         )
 
         speaker_pronouns: dict[str, dict[str, str]] = {}
+        has_narrator_unit = False
         multi_scene = len({_scene_key(p.item) for p in prepared}) > 1
         target_rows: list[dict[str, Any]] = []
         for local_id, (prep, payload) in enumerate(zip(prepared, payloads)):
+            if prep.item.speaker.strip().lower() == "narrator":
+                has_narrator_unit = True
             text_for_llm = payload.masked_text
             if fmt == "jsonl":
                 text_for_llm = text_for_llm.replace("\r\n", "<BR>").replace("\n", "<BR>")
             row: dict[str, Any] = {
                 "id": local_id,
-                "bucket": prep.item.bucket,
                 "speaker": prep.item.speaker,
                 "text": text_for_llm,
             }
+            if prep.item.bucket != "DIALOGUE":
+                row["bucket"] = prep.item.bucket
             if multi_scene:
                 row["scene"] = f"{prep.item.file_name}:{prep.item.event_id}"
             if prep.item.addressee:
@@ -1557,19 +1692,14 @@ class AITranslator:
 
             has_pronoun_guidance = False
             if self.style_profile:
-                guidance = _resolve_pronoun_guidance(
+                resolved_pg = _resolve_pronoun_guidance_entry(
                     self.style_profile,
                     prep.item.speaker,
                     prep.item.addressee,
                 )
-                if guidance is not None:
+                if resolved_pg is not None:
+                    guidance, has_override = resolved_pg
                     has_pronoun_guidance = True
-                    sp_rule = self.style_profile.pronoun_matrix.get(prep.item.speaker)
-                    has_override = (
-                        sp_rule is not None
-                        and bool(prep.item.addressee)
-                        and prep.item.addressee in sp_rule.addressee_overrides
-                    )
                     pronoun_key = (
                         f"{prep.item.speaker}->{prep.item.addressee}"
                         if has_override
@@ -1579,6 +1709,17 @@ class AITranslator:
             if not has_pronoun_guidance and prep.item.speaker_style:
                 row["style"] = prep.item.speaker_style
             target_rows.append(row)
+
+        if has_narrator_unit and _resolve_narrator_tier(self.style_profile) != "tier_3_sangat_gaul":
+            existing_narr = speaker_pronouns.get("NARRATOR")
+            narr_entry = dict(existing_narr) if existing_narr is not None else {}
+            narr_entry.setdefault("tone", "netral standar")
+            narr_entry["casualness_tier"] = "tier_1_sopan_santai"
+            narr_entry["rule"] = (
+                "Bahasa Indonesia standar netral;pakai 'tidak';"
+                "hindari nggak/gak/nih/tuh/banget di luar kutipan dialog"
+            )
+            speaker_pronouns["NARRATOR"] = narr_entry
 
         sections: list[str] = []
         if glossary_hints:
@@ -1590,7 +1731,7 @@ class AITranslator:
         if speaker_pronouns:
             sections.append(
                 "<speaker_pronouns>\n"
-                + json.dumps(speaker_pronouns, ensure_ascii=False)
+                + json.dumps(speaker_pronouns, ensure_ascii=False, separators=(",", ":"))
                 + "\n</speaker_pronouns>"
             )
         if prev_context:
@@ -1604,7 +1745,9 @@ class AITranslator:
 
         sections.append(
             "TARGET ITEMS TO TRANSLATE:\n"
-            + "\n".join(json.dumps(r, ensure_ascii=False) for r in target_rows)
+            + "\n".join(
+                json.dumps(r, ensure_ascii=False, separators=(",", ":")) for r in target_rows
+            )
         )
         return system_prompt, "\n\n".join(sections)
 
@@ -2151,7 +2294,23 @@ class AITranslator:
                     else:
                         parts.append(tok_payload.raw)
                 unshielded = "".join(parts)
+            unshielded = cleanup_narrator_slang_in_text(
+                unshielded,
+                bucket=prep.item.bucket,
+                speaker=prep.item.speaker,
+                style_profile=self.style_profile,
+                protected_terms=prep.item.protected_terms,
+            )
+            unshielded = fix_medal_medan_in_text(
+                unshielded,
+                source_text=prep.item.source_text,
+                protected_terms=prep.item.protected_terms,
+            )
             cleaned_body = _cleanup_punctuation(unshielded)
+            cleaned_body = strip_trailing_ellipsis_punct_garbage(
+                cleaned_body,
+                prep.state.normalized_body,
+            )
             candidate = restore_normalization(cleaned_body, prep.state)
             validation = validate_translation(
                 prep.item.source_text,
@@ -2234,16 +2393,30 @@ class AITranslator:
                 if actionable_qa:
                     qa_feedback = tuple(f"[{qi.code}] {qi.detail}" for qi in actionable_qa)
                     if repair_queue is not None:
-                        row_prev = (
-                            sub_prepared[local_id - 1].item.source_text
-                            if local_id > 0
-                            else (prev_context[-1] if prev_context else None)
+                        outer_prev, outer_next = (
+                            row_contexts.get(prep.item.unit_id, (None, None))
+                            if row_contexts is not None
+                            else (None, None)
                         )
-                        row_next = (
-                            sub_prepared[local_id + 1].item.source_text
-                            if local_id + 1 < len(sub_prepared)
-                            else (next_context[0] if next_context else None)
-                        )
+                        cur_scene = _scene_key(prep.item)
+                        if (
+                            local_id > 0
+                            and _scene_key(sub_prepared[local_id - 1].item) == cur_scene
+                        ):
+                            row_prev = sub_prepared[local_id - 1].item.source_text
+                        elif outer_prev:
+                            row_prev = outer_prev
+                        else:
+                            row_prev = prev_context[-1] if prev_context else None
+                        if (
+                            local_id + 1 < len(sub_prepared)
+                            and _scene_key(sub_prepared[local_id + 1].item) == cur_scene
+                        ):
+                            row_next = sub_prepared[local_id + 1].item.source_text
+                        elif outer_next:
+                            row_next = outer_next
+                        else:
+                            row_next = next_context[0] if next_context else None
                         repair_queue.append(
                             _RepairCandidate(
                                 prep=prep,
@@ -2563,7 +2736,11 @@ class AITranslator:
         pending_indices: list[int] = []
         glossary_index = self._resolved_glossary_index()
         pronoun_speakers = (
-            set(self.style_profile.pronoun_matrix.keys())
+            {
+                cand
+                for key in self.style_profile.pronoun_matrix
+                for cand in _normalize_speaker_lookup_keys(key)
+            }
             if self.style_profile is not None
             else None
         )
@@ -2723,6 +2900,7 @@ class AITranslator:
                         refused_by_unit=refused_by_unit,
                         stats=stats,
                         repair_queue=repair_queue,
+                        row_contexts=batch.row_contexts,
                         on_subbatch_done=on_subbatch_done,
                         cancel_event=active_cancel_event,
                         on_cooldown_wait=active_cooldown_cb,

@@ -9,6 +9,7 @@ import ipaddress
 import math
 import random
 import re
+import threading
 import time
 import urllib.parse
 from collections.abc import Awaitable, Callable, Sequence
@@ -643,15 +644,27 @@ class AIProviderConfig(BaseModel):
         """Return effective requests-per-minute limit (0 overrides to unlimited)."""
         if self.rpm_limit is not None:
             return None if self.rpm_limit == 0 else self.rpm_limit
-        if self.provider == "gemini" and self.billing_tier == "paid":
-            return 150
         default_rpm = DEFAULT_RATE_LIMITS_BY_PROVIDER[self.provider][0]
-        if (
-            self.provider == "openrouter"
-            and default_rpm == 18
-            and is_paid_tier_config(self.provider, self.model_id, billing_tier=self.billing_tier)
-        ):
-            return 120
+        if default_rpm is not None and default_rpm <= 1000:
+            if self.provider == "gemini":
+                bare_model = self.model_id.strip().lower().split("/", 1)[-1]
+                base_rpm = 150 if self.billing_tier == "paid" else default_rpm
+                if bare_model.startswith("gemma-4-"):
+                    return min(base_rpm, 25)
+                if self.billing_tier == "free" and bare_model in (
+                    "gemini-3.6-flash",
+                    "gemini-3.8-flash",
+                ):
+                    return min(base_rpm, 4)
+                return base_rpm
+            if (
+                self.provider == "openrouter"
+                and default_rpm == 18
+                and is_paid_tier_config(
+                    self.provider, self.model_id, billing_tier=self.billing_tier
+                )
+            ):
+                return 120
         return default_rpm
 
     def resolved_tpm_limit(self) -> int | None:
@@ -775,17 +788,20 @@ class AIChatResult(BaseModel):
     output_tokens: int = 0
 
 
-_GEMINI_3_MINIMAL_THINKING_PREFIXES: tuple[str, ...] = (
-    "gemini-3.5-flash-lite",
-    "gemini-3.1-flash-lite",
-    "gemini-3.6-flash",
-    "gemini-3-flash",
-)
+_GEMINI_FLASH_3_OR_4_RE = re.compile(r"^gemini-[34](?:[.\d]*)-flash(?:$|[.\-:])")
 _OPENROUTER_REASONING_DISABLE_RE = re.compile(
-    r"^(?:qwen/qwen3|google/gemini-2\.5-flash)(?:$|[.\-:])"
+    r"^(?:"
+    r"qwen/qwen3"
+    r"|google/gemini-2\.5-flash"
+    r"|google/gemini-3[.\d]*-flash"
+    r"|google/gemma-4"
+    r"|deepseek/deepseek-v4-flash"
+    r"|tencent/hy4"
+    r")(?:$|[.\-:])"
 )
+_GROQ_QWEN3_RE = re.compile(r"^qwen/qwen3(?:$|[.\-:])")
 _THINKING_PARAM_ERR_RE = re.compile(
-    r"(?:thinking(?:_?(?:config|level|budget))?|reasoning(?:\.(?:enabled|effort))?)",
+    r"(?:thinking(?:_?(?:config|level|budget))?|enable_thinking|reasoning(?:[._](?:enabled|effort))?|include_reasoning)",
     re.IGNORECASE,
 )
 _OLLAMA_THINK_PARAM_ERR_RE = re.compile(
@@ -795,6 +811,16 @@ _OLLAMA_THINK_PARAM_ERR_RE = re.compile(
     re.IGNORECASE,
 )
 
+_MAX_THINKING_CACHE_ENTRIES = 256
+_MODULE_THINKING_PARAM_UNSUPPORTED: set[tuple[str, str]] = set()
+_MODULE_THINKING_PARAM_LOCK = threading.Lock()
+
+
+def clear_thinking_param_unsupported_cache() -> None:
+    """Clear the process-wide cache of models that rejected thinking suppression params."""
+    with _MODULE_THINKING_PARAM_LOCK:
+        _MODULE_THINKING_PARAM_UNSUPPORTED.clear()
+
 
 def is_gemini_3_or_4(model_id: str) -> bool:
     """Return True for Gemini 3 / Gemini 4 families where sampling params must be omitted."""
@@ -803,17 +829,49 @@ def is_gemini_3_or_4(model_id: str) -> bool:
     return bare.startswith(("gemini-3", "gemini-4"))
 
 
-def _gemini_thinking_config(model_id: str) -> dict[str, Any] | None:
-    bare = model_id.strip().lower().split("/", 1)[-1]
-    if bare.startswith("gemini-2.5-flash") and "gemini-2.5-pro" not in bare:
-        return {"thinkingBudget": 0}
-    if bare.startswith(_GEMINI_3_MINIMAL_THINKING_PREFIXES):
-        return {"thinkingLevel": "minimal"}
+def resolve_thinking_suppression(
+    provider: AIProviderKind,
+    model_id: str,
+) -> tuple[str, Any] | None:
+    """Return `(payload_path, value)` to suppress thinking tokens, or None if unsupported."""
+    lower_model = model_id.strip().lower()
+    bare_model = lower_model.split("/", 1)[-1]
+
+    if provider == "gemini":
+        if bare_model.startswith("gemini-2.5-flash") and "gemini-2.5-pro" not in bare_model:
+            return ("generationConfig.thinkingConfig", {"thinkingBudget": 0})
+        if _GEMINI_FLASH_3_OR_4_RE.match(bare_model):
+            return ("generationConfig.thinkingConfig", {"thinkingLevel": "minimal"})
+        return None
+
+    if provider == "openrouter":
+        if _OPENROUTER_REASONING_DISABLE_RE.match(lower_model):
+            return ("reasoning", {"enabled": False})
+        return None
+
+    if provider == "groq":
+        if _GROQ_QWEN3_RE.match(lower_model):
+            return ("reasoning_effort", "none")
+        if lower_model.startswith("openai/gpt-oss-"):
+            return ("reasoning_effort", "low")
+        return None
+
+    if provider == "deepseek":
+        if "deepseek-flash" in lower_model:
+            return ("thinking", {"type": "disabled"})
+        return None
+
+    if provider == "openai_compat":
+        if "gpt-6-luna" in lower_model:
+            return ("reasoning", {"effort": "none"})
+        return None
+
+    if provider == "ollama":
+        if is_thinking_ollama_model(model_id):
+            return ("think", False)
+        return None
+
     return None
-
-
-def _is_openrouter_reasoning_disable_model(lower_model: str) -> bool:
-    return _OPENROUTER_REASONING_DISABLE_RE.match(lower_model) is not None
 
 
 def _is_thinking_param_error(resp: httpx.Response, provider: AIProviderKind) -> bool:
@@ -844,7 +902,7 @@ def _strip_thinking_param(body: dict[str, Any], provider: AIProviderKind) -> boo
     if provider == "ollama":
         return body.pop("think", None) is not None
     removed = False
-    for key in ("thinking", "reasoning"):
+    for key in ("thinking", "reasoning", "reasoning_effort", "include_reasoning"):
         if key in body:
             body.pop(key, None)
             removed = True
@@ -1322,7 +1380,17 @@ class AIClient:
         base_url = self.config.resolved_base_url()
         headers: dict[str, str] = {"Content-Type": "application/json"}
         secret = self._secret_value()
-        allow_thinking_param = self._thinking_model_key() not in self._thinking_param_unsupported
+        key = self._thinking_model_key()
+        with _MODULE_THINKING_PARAM_LOCK:
+            in_module_cache = key in _MODULE_THINKING_PARAM_UNSUPPORTED
+        allow_thinking_param = (key not in self._thinking_param_unsupported) and (
+            not in_module_cache
+        )
+        suppression = (
+            resolve_thinking_suppression(self.config.provider, self.config.model_id)
+            if allow_thinking_param
+            else None
+        )
         effective_temp = (
             self.config.temperature if temperature_override is None else temperature_override
         )
@@ -1334,10 +1402,8 @@ class AIClient:
             gen_cfg: dict[str, Any] = {}
             if not is_gemini_3_or_4(self.config.model_id):
                 gen_cfg["temperature"] = effective_temp
-            if allow_thinking_param:
-                thinking_cfg = _gemini_thinking_config(self.config.model_id)
-                if thinking_cfg is not None:
-                    gen_cfg["thinkingConfig"] = thinking_cfg
+            if suppression is not None and suppression[0] == "generationConfig.thinkingConfig":
+                gen_cfg["thinkingConfig"] = suppression[1]
             if json_schema is not None:
                 gen_cfg["responseMimeType"] = "application/json"
                 gen_cfg["responseSchema"] = _to_gemini_schema(json_schema)
@@ -1367,8 +1433,8 @@ class AIClient:
                     "temperature": effective_temp,
                 },
             }
-            if allow_thinking_param and is_thinking_ollama_model(self.config.model_id):
-                body["think"] = False
+            if suppression is not None and suppression[0] == "think":
+                body["think"] = suppression[1]
             if json_schema is not None and not is_translategemma(self.config.model_id):
                 body["format"] = json_schema
             return url, headers, body
@@ -1390,16 +1456,9 @@ class AIClient:
         }
         if not is_gemini_3_or_4(self.config.model_id):
             body["temperature"] = effective_temp
-        lower_model = self.config.model_id.strip().lower()
-        if allow_thinking_param:
-            if "deepseek-flash" in lower_model:
-                body["thinking"] = {"type": "disabled"}
-            elif "gpt-6-luna" in lower_model:
-                body["reasoning"] = {"effort": "none"}
-            elif self.config.provider == "openrouter" and _is_openrouter_reasoning_disable_model(
-                lower_model
-            ):
-                body["reasoning"] = {"enabled": False}
+        if suppression is not None:
+            param_key, param_val = suppression
+            body[param_key] = param_val
         if json_schema is not None:
             body["response_format"] = {
                 "type": "json_schema",
@@ -1458,7 +1517,8 @@ class AIClient:
             joined = "".join(text_chunks).strip()
             usage = data.get("usageMetadata") if isinstance(data.get("usageMetadata"), dict) else {}
             in_toks = int(usage.get("promptTokenCount", 0) or 0)
-            out_toks = int(usage.get("candidatesTokenCount", 0) or 0)
+            thoughts_toks = int(usage.get("thoughtsTokenCount", 0) or 0)
+            out_toks = int(usage.get("candidatesTokenCount", 0) or 0) + thoughts_toks
             return self._finalize_parsed_text(
                 joined, in_toks, out_toks, truncated=(finish_reason == "MAX_TOKENS")
             )
@@ -1706,10 +1766,14 @@ class AIClient:
                 and _is_thinking_param_error(resp, self.config.provider)
                 and _strip_thinking_param(body, self.config.provider)
             ):
-                # Remember unsupported thinking params per (provider, model) for this session.
+                # Remember unsupported thinking params per (provider, model) across session & instances.
                 self.pacer.reconcile_tokens(-est_tokens)
                 thinking_retried = True
-                self._thinking_param_unsupported.add(self._thinking_model_key())
+                unsupported_key = self._thinking_model_key()
+                self._thinking_param_unsupported.add(unsupported_key)
+                with _MODULE_THINKING_PARAM_LOCK:
+                    if len(_MODULE_THINKING_PARAM_UNSUPPORTED) < _MAX_THINKING_CACHE_ENTRIES:
+                        _MODULE_THINKING_PARAM_UNSUPPORTED.add(unsupported_key)
                 continue
 
             if _is_daily_quota_exhausted(resp):

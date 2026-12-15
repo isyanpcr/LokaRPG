@@ -173,6 +173,36 @@
             </button>
           </div>
 
+          <details id="custom-rules-disclosure" class="disclosure">
+            <summary>Aturan Kustom (Opsional): Glosarium &amp; QA</summary>
+            <div class="disclosure-body">
+              <div class="field-block">
+                <div class="band-head">
+                  <label class="field-label" for="input-custom-glossary">Glosarium Kustom (<code>--glossary</code>)</label>
+                  <span id="custom-glossary-badge" class="status-tag status-tag-muted">Opsional</span>
+                </div>
+                <div class="input-group">
+                  <input id="input-custom-glossary" type="file" accept=".yaml,.yml,.json" />
+                  <button id="btn-dl-glossary-template" type="button" class="btn btn-soft btn-compact">Unduh Template</button>
+                  <button id="btn-clear-custom-glossary" type="button" class="btn btn-text-danger btn-compact">Hapus</button>
+                </div>
+                <small id="custom-glossary-error" class="field-error hidden" role="alert"></small>
+              </div>
+              <div class="field-block">
+                <div class="band-head">
+                  <label class="field-label" for="input-custom-qa-rules">Aturan QA &amp; Penggantian (<code>--qa-rules</code>)</label>
+                  <span id="custom-qa-rules-badge" class="status-tag status-tag-muted">Opsional</span>
+                </div>
+                <div class="input-group">
+                  <input id="input-custom-qa-rules" type="file" accept=".yaml,.yml,.json" />
+                  <button id="btn-dl-qa-rules-template" type="button" class="btn btn-soft btn-compact">Unduh Template</button>
+                  <button id="btn-clear-custom-qa-rules" type="button" class="btn btn-text-danger btn-compact">Hapus</button>
+                </div>
+                <small id="custom-qa-rules-error" class="field-error hidden" role="alert"></small>
+              </div>
+            </div>
+          </details>
+
           <div id="panel-mode-free" class="mode-panel">
             <p class="hint">Memadukan terjemahan Google publik, kamus frasa pendek RPG, dan penyuntingan pasca-terjemah EN &rarr; ID.</p>
 
@@ -195,7 +225,7 @@
 
           <div id="panel-mode-ai" class="mode-panel hidden">
             <div id="hybrid-routing-note" class="hybrid-routing-note hidden" role="status" aria-live="polite">
-              <strong>Mode Hybrid Hemat Token:</strong> Dialog utama (<code>DIALOGUE</code>) diterjemahkan dengan AI, sedangkan <code>UI_MENU</code>, <code>CHOICE</code>, <code>BATTLE_LOG</code>, <code>SCROLL</code>, serta frasa pendek &amp; onomatope diproses via Mode Gratis ($0).
+              <strong>Mode Hybrid Hemat Token:</strong> Dialog utama (<code>DIALOGUE</code>) dan pesan pertempuran (<code>BATTLE_LOG</code>) diterjemahkan dengan AI, sedangkan <code>UI_MENU</code>, <code>CHOICE</code>, <code>SCROLL</code>, serta frasa pendek &amp; onomatope diproses via Mode Gratis ($0).
             </div>
 
             <div class="form-grid">

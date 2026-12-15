@@ -379,6 +379,260 @@ async def test_web_ui_gemini_billing_tier_controls_and_wiring() -> None:
 
 
 @pytest.mark.anyio
+async def test_web_ui_custom_rules_disclosure_and_start_job_payload() -> None:
+    app = create_app(port=18470, session_token="ui-tok-custom-rules")
+    transport = httpx.ASGITransport(app=app)
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:18470") as client:
+        html = (await client.get("/")).text
+
+        step2_match = re.search(r'<section id="step-2"[^>]*>(.*?)</section>', html, re.DOTALL)
+        assert step2_match is not None
+        step2_html = step2_match.group(1)
+        assert 'id="custom-rules-disclosure"' in step2_html
+
+        # Ensure #custom-rules-disclosure sits OUTSIDE both #panel-mode-free and #panel-mode-ai.
+        free_panel_match = re.search(
+            r'<div id="panel-mode-free"[^>]*>(.*?)</div>\s*<div id="panel-mode-ai"',
+            step2_html,
+            re.DOTALL,
+        )
+        assert free_panel_match is not None
+        assert 'id="custom-rules-disclosure"' not in free_panel_match.group(1)
+
+        ai_panel_match = re.search(
+            r'<div id="panel-mode-ai"[^>]*>(.*)',
+            step2_html,
+            re.DOTALL,
+        )
+        assert ai_panel_match is not None
+        assert 'id="custom-rules-disclosure"' not in ai_panel_match.group(1)
+
+        for req_id in (
+            "input-custom-glossary",
+            "custom-glossary-badge",
+            "btn-dl-glossary-template",
+            "btn-clear-custom-glossary",
+            "custom-glossary-error",
+            "input-custom-qa-rules",
+            "custom-qa-rules-badge",
+            "btn-dl-qa-rules-template",
+            "btn-clear-custom-qa-rules",
+            "custom-qa-rules-error",
+        ):
+            assert f'id="{req_id}"' in step2_html, req_id
+
+
+def test_web_ui_custom_rules_js_validation_and_payload() -> None:
+    node_bin = shutil.which("node")
+    assert node_bin is not None
+    app_js_path = REPO_ROOT / "src" / "lokarpg" / "web" / "static" / "app.js"
+    script = r"""
+const fs = require("fs");
+const assert = require("assert");
+const code = fs.readFileSync(process.argv[1], "utf8");
+
+function makeEl(id, extra = {}) {
+  const classes = new Set(extra.hidden ? ["hidden"] : []);
+  const attrs = {};
+  const listeners = {};
+  return {
+    id,
+    tagName: extra.tagName || "DIV",
+    value: extra.value || "",
+    textContent: "",
+    files: [],
+    dataset: extra.dataset || {},
+    options: extra.options || [],
+    children: [],
+    open: false,
+    style: {},
+    classList: {
+      add: (...c) => c.forEach((x) => classes.add(x)),
+      remove: (...c) => c.forEach((x) => classes.delete(x)),
+      toggle: (c, force) => {
+        if (force === undefined) {
+          if (classes.has(c)) classes.delete(c); else classes.add(c);
+        } else if (force) classes.add(c); else classes.delete(c);
+      },
+      contains: (c) => classes.has(c),
+    },
+    setAttribute: (k, v) => { attrs[k] = String(v); },
+    getAttribute: (k) => attrs[k] || null,
+    removeAttribute: (k) => { delete attrs[k]; },
+    addEventListener: (ev, fn) => { (listeners[ev] = listeners[ev] || []).push(fn); },
+    dispatchEvent: async (ev) => {
+      for (const fn of (listeners[ev.type] || [])) await fn(ev);
+    },
+    click: async () => {
+      for (const fn of (listeners.click || [])) await fn({ preventDefault: () => {} });
+    },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    appendChild: (ch) => ch,
+    append: () => {},
+    replaceChildren: () => {},
+    remove: () => {},
+    select: () => {},
+    focus: () => {},
+    scrollIntoView: () => {},
+    getBoundingClientRect: () => ({ top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 }),
+  };
+}
+
+const ids = {};
+const allIds = [
+  "global-alert", "global-alert-text", "btn-dismiss-alert",
+  "input-project-path", "btn-browse-folder", "btn-scan-path", "btn-scan-path-label",
+  "scan-status-banner", "scan-status-text", "scan-elapsed", "btn-cancel-scan",
+  "input-zip-file", "btn-scan-zip", "step-1", "step-2", "step-3", "step-4",
+  "btn-change-folder", "tab-mode-free", "tab-mode-hybrid", "tab-mode-ai",
+  "panel-mode-free", "panel-mode-ai", "hybrid-routing-note",
+  "ai-provider", "ai-model-preset", "ai-model", "ai-model-hint", "ai-provider-notice",
+  "gemini-billing-tier-group", "base-url-group", "ai-base-url", "credential-panel",
+  "cred-status-badge", "ai-api-key", "btn-save-cred", "btn-delete-cred",
+  "ollama-status-card", "ollama-status-badge", "btn-ollama-recheck",
+  "ollama-status-message", "ollama-setup-guide", "ollama-download-row",
+  "link-ollama-download", "ollama-pull-row", "ollama-pull-cmd",
+  "btn-copy-ollama-pull", "ollama-copy-feedback",
+  "ai-cost-range", "ai-cost-tokens", "ai-cost-note",
+  "profiler-disclosure", "btn-run-profiler", "profile-yaml",
+  "custom-rules-disclosure",
+  "input-custom-glossary", "custom-glossary-badge", "btn-dl-glossary-template",
+  "btn-clear-custom-glossary", "custom-glossary-error",
+  "input-custom-qa-rules", "custom-qa-rules-badge", "btn-dl-qa-rules-template",
+  "btn-clear-custom-qa-rules", "custom-qa-rules-error",
+  "btn-start-free", "btn-start-free-label", "btn-start-ai", "btn-start-ai-label",
+  "live-stage-title", "live-stage-desc", "job-progress", "live-progress-pct",
+  "live-status-label", "live-phase-detail", "live-current-file", "live-completed",
+  "live-translated", "live-cache-hits", "live-retries", "live-quarantined",
+  "live-skipped", "live-duration-strip", "live-elapsed", "live-speed", "live-eta",
+  "live-telemetry-disclosure", "live-telemetry-summary", "live-timeline-list",
+  "live-breakdown-list", "live-metric-req-ai", "live-metric-req-free",
+  "live-metric-429", "live-metric-rpm", "live-events-disclosure",
+  "live-events-summary", "live-events-list", "status-connection", "btn-job-pause",
+  "btn-job-resume", "btn-job-cancel", "btn-job-back-settings",
+  "scan-game-title", "scan-engine-badge", "scan-layout-kind", "scan-data-dir",
+  "stat-total-units", "stat-dialogues", "stat-choices", "stat-scrolls",
+  "stat-displaynames", "stat-protected", "scan-compact-total",
+  "scan-compact-breakdown", "scan-details-summary", "scan-details-disclosure",
+  "scan-engine-notes", "scan-plugins-list"
+];
+for (const id of allIds) {
+  const isSel = id.endsWith("-provider") || id.endsWith("-preset");
+  ids[id] = makeEl(id, { tagName: isSel ? "SELECT" : "DIV" });
+}
+ids["ai-provider"].value = "gemini";
+
+const docListeners = {};
+const postedJobs = [];
+global.window = {
+  __LOCAL_TOKEN__: "tok",
+  sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  setInterval: () => 1,
+  clearInterval: () => {},
+  matchMedia: () => ({ matches: false }),
+  scrollTo: () => {},
+  URL: { createObjectURL: () => "blob:1", revokeObjectURL: () => {} },
+};
+global.URL = global.window.URL;
+global.document = {
+  getElementById: (id) => {
+    if (!ids[id]) {
+      const isSel = id.endsWith("-provider") || id.endsWith("-preset") || id === "resume-mode";
+      ids[id] = makeEl(id, { tagName: isSel ? "SELECT" : "DIV" });
+    }
+    return ids[id];
+  },
+  querySelectorAll: () => [],
+  createElement: (tag) => makeEl("", { tagName: tag.toUpperCase() }),
+  addEventListener: (ev, fn) => { (docListeners[ev] = docListeners[ev] || []).push(fn); },
+  body: { appendChild: () => {} },
+  visibilityState: "visible",
+};
+global.BroadcastChannel = undefined;
+
+let validateOk = true;
+global.fetch = async (url, opts) => {
+  if (url === "/api/scan") {
+    return {
+      ok: true, status: 200,
+      json: async () => ({
+        scan_id: "scan-cr", game_title: "Sample", engine: "mv",
+        translatable_units: 10, dialogue_blocks: 5, choice_groups: 2,
+        scroll_blocks: 0, display_names_count: 1, protected_logic_count: 1,
+        active_plugins: [],
+      }),
+    };
+  }
+  if (url === "/api/custom-rules/validate") {
+    if (!validateOk) {
+      return { ok: false, status: 400, json: async () => ({ detail: "Invalid YAML" }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ valid: true, summary: { terms: 1, avoid: 1, replacements: 0, forbidden: 0 } }) };
+  }
+  if (url === "/api/jobs") {
+    const parsed = JSON.parse(opts.body);
+    postedJobs.push(parsed);
+    return { ok: true, status: 200, json: async () => ({ job_id: "job-cr-" + postedJobs.length, status: "queued", phase: "preparing", phase_steps: [] }) };
+  }
+  if (url.endsWith("/events")) {
+    return { ok: true, status: 200, body: { getReader: () => ({ read: async () => ({ done: true }), cancel: async () => {} }) } };
+  }
+  return { ok: true, status: 200, json: async () => ({}) };
+};
+
+eval(code);
+
+(async () => {
+  for (const fn of (docListeners.DOMContentLoaded || [])) await fn();
+  ids["input-project-path"].value = "D:/Game";
+  await ids["btn-scan-path"].click();
+  await new Promise((r) => setTimeout(r, 15));
+
+  // Invalid custom glossary blocks startJob.
+  validateOk = false;
+  ids["input-custom-glossary"].files = [{ name: "bad.yaml", size: 20, text: async () => "bad: [" }];
+  await ids["input-custom-glossary"].dispatchEvent({ type: "change" });
+  await new Promise((r) => setTimeout(r, 15));
+  assert(!ids["custom-glossary-error"].classList.contains("hidden"));
+  await ids["btn-start-free"].click();
+  assert.strictEqual(postedJobs.length, 0);
+
+  // Valid custom glossary & qa rules pass in both free and ai modes.
+  validateOk = true;
+  ids["input-custom-glossary"].files = [{ name: "g.yaml", size: 20, text: async () => "Potion: Ramuan\n" }];
+  await ids["input-custom-glossary"].dispatchEvent({ type: "change" });
+  ids["input-custom-qa-rules"].files = [{ name: "q.yaml", size: 25, text: async () => "prompt_avoid_words:\n  - yakni\n" }];
+  await ids["input-custom-qa-rules"].dispatchEvent({ type: "change" });
+  await new Promise((r) => setTimeout(r, 15));
+
+  await ids["btn-start-free"].click();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.strictEqual(postedJobs[0].mode, "free");
+  assert.strictEqual(postedJobs[0].custom_glossary_yaml, "Potion: Ramuan\n");
+  assert.strictEqual(postedJobs[0].custom_qa_rules_yaml, "prompt_avoid_words:\n  - yakni\n");
+
+  await ids["btn-start-ai"].click();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.strictEqual(postedJobs[1].custom_glossary_yaml, "Potion: Ramuan\n");
+  assert.strictEqual(postedJobs[1].custom_qa_rules_yaml, "prompt_avoid_words:\n  - yakni\n");
+  process.exit(0);
+})().catch((err) => { console.error(err); process.exit(1); });
+"""
+    proc = subprocess.run(
+        [node_bin, "-e", script, str(app_js_path)],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Node probe failed:\n{proc.stdout}\n{proc.stderr}"
+
+
+@pytest.mark.anyio
 async def test_web_ui_ollama_status_card_presets_and_error_recovery() -> None:
     app = create_app(port=18470, session_token="ui-tok-ollama")
     transport = httpx.ASGITransport(app=app)

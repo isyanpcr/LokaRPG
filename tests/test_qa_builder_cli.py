@@ -907,7 +907,10 @@ def test_cli_free_short_phrases_register_ai_mode_and_error_guards(
                 json={"candidates": [{"content": {"parts": [{"text": json.dumps(payload)}]}}]},
             )
         user_text = body["contents"][0]["parts"][0]["text"]
-        rows = [json.loads(line) for line in user_text.splitlines() if line.strip().startswith("{")]
+        items_block = user_text.split("TARGET ITEMS TO TRANSLATE:\n", 1)[-1]
+        rows = [
+            json.loads(line) for line in items_block.splitlines() if line.strip().startswith("{")
+        ]
         trans = [{"id": r["id"], "text": f"AI: {r['text']}"} for r in rows]
         return httpx.Response(
             200,
@@ -3315,3 +3318,692 @@ def test_colliding_job_key_xlsx_isolation_and_qa_safety_regressions(tmp_path: Pa
     bad_avoid_yaml.write_text("prompt_avoid_words:\n  - 123\n", encoding="utf-8")
     with pytest.raises(TypeError, match="must be a string"):
         load_custom_qa_rules(bad_avoid_yaml)
+
+
+def test_verify_database_messages_invariants_and_battle_log_newline(tmp_path: Path) -> None:
+    import copy
+
+    from lokarpg.core.builder import OutputBuildError, _verify_database_messages_invariants
+    from lokarpg.core.validator import validate_translation
+
+    skills_path = tmp_path / "Skills.json"
+    orig_skills = [
+        None,
+        {
+            "id": 1,
+            "name": "Fireball",
+            "description": "Fire spell.",
+            "message1": " casts %1!",
+            "message2": "",
+            "note": "<Tag>",
+        },
+    ]
+    skills_path.write_text(json.dumps(orig_skills), encoding="utf-8")
+
+    # Valid edit passes.
+    valid_patched = [
+        None,
+        {
+            "id": 1,
+            "name": "Fireball",
+            "description": "Fire spell.",
+            "message1": " merapal %1!",
+            "message2": "",
+            "note": "<Tag>",
+        },
+    ]
+    _verify_database_messages_invariants(
+        skills_path,
+        valid_patched,
+        "Skills.json",
+        ("message1", "message2"),
+    )
+
+    # Rejects modified non-message field (name / note / description).
+    bad_name = copy.deepcopy(valid_patched)
+    assert isinstance(bad_name[1], dict)
+    bad_name[1]["name"] = "Bola Api"
+    with pytest.raises(OutputBuildError, match="Non-message field"):
+        _verify_database_messages_invariants(
+            skills_path,
+            bad_name,
+            "Skills.json",
+            ("message1", "message2"),
+        )
+
+    # Rejects overwritten null slot.
+    bad_null = copy.deepcopy(valid_patched)
+    bad_null[0] = {"id": 0}
+    with pytest.raises(OutputBuildError, match="null slot"):
+        _verify_database_messages_invariants(
+            skills_path,
+            bad_null,
+            "Skills.json",
+            ("message1", "message2"),
+        )
+
+    # Rejects missing %1 placeholder.
+    bad_ph = copy.deepcopy(valid_patched)
+    assert isinstance(bad_ph[1], dict)
+    bad_ph[1]["message1"] = " merapal sihir!"
+    with pytest.raises(OutputBuildError, match="Placeholder mismatch"):
+        _verify_database_messages_invariants(
+            skills_path,
+            bad_ph,
+            "Skills.json",
+            ("message1", "message2"),
+        )
+
+    # Validator rejects raw newline in BATTLE_LOG.
+    val_res = validate_translation(" attacks!", " menyerang\nlawan!", bucket="BATTLE_LOG")
+    assert not val_res.valid
+    assert any(iss.code == "raw_newline_forbidden" for iss in val_res.issues)
+
+
+def test_qa_embedded_title_masking_and_frame_guards() -> None:
+    # 1. Indonesian outer frame + embedded EN quoted/colored titles pass qa_still_english.
+    u_quoted = _make_unit("qt1", 'Play "Invaders From Space"?')
+    assert (
+        check_unit_qa(
+            u_quoted,
+            'Mainkan "Invaders From Space"?',
+            only_codes={"qa_still_english", "qa_high_english_overlap"},
+        )
+        == []
+    )
+    u_colored = _make_unit("cl1", r"See \c[2]Summer Night\c[0]?")
+    assert (
+        check_unit_qa(
+            u_colored,
+            r"Lihat \c[2]Summer Night\c[0]?",
+            only_codes={"qa_still_english", "qa_high_english_overlap"},
+        )
+        == []
+    )
+
+    # 2. Untranslated English frame + embedded title MUST still trigger QA.
+    u_quoted_long = _make_unit("qt2", 'Do you want to play "Invaders From Space"?')
+    issues_q = check_unit_qa(
+        u_quoted_long,
+        'Play "Invaders From Space"?',
+        only_codes={"qa_still_english"},
+    )
+    assert any(iss.code == "qa_still_english" for iss in issues_q)
+
+    u_colored_long = _make_unit("cl2", r"Will you see \c[2]Summer Night\c[0]?")
+    issues_c = check_unit_qa(
+        u_colored_long,
+        r"See \c[2]Summer Night\c[0]?",
+        only_codes={"qa_still_english"},
+    )
+    assert any(iss.code == "qa_still_english" for iss in issues_c)
+
+    # Exact untranslated match still caught by qa_untranslated_exact.
+    assert any(
+        iss.code == "qa_untranslated_exact"
+        for iss in check_unit_qa(u_quoted, 'Play "Invaders From Space"?')
+    )
+
+    # 3. Lowercase quoted sentence must NOT be masked and still triggers qa_still_english.
+    u_lower_quote = _make_unit("lq1", 'I said "I don\'t know what to do" back then.')
+    issues_lq = check_unit_qa(
+        u_lower_quote,
+        'Aku bilang "I don\'t know what to do" waktu itu.',
+        only_codes={"qa_still_english"},
+    )
+    assert any(iss.code == "qa_still_english" for iss in issues_lq)
+
+
+def test_qa_polysemous_rpg_stats_and_custom_glossary_buckets(tmp_path: Path) -> None:
+    from lokarpg.core.custom_rules import load_custom_glossary
+
+    stat_profile = GameStyleProfile(
+        genre_and_tone="Dark Mystery RPG",
+        glossary={
+            "Reason": GlossaryTerm(target="Kewarasan", mode="translate"),
+            "Will": GlossaryTerm(target="Tekad", mode="translate"),
+        },
+    )
+
+    # Ordinary lowercase prose in DIALOGUE is NOT flagged as qa_glossary_mismatch.
+    assert (
+        check_unit_qa(
+            _make_unit("p_reason", "What's the reason?", bucket="DIALOGUE"),
+            "Apa alasannya?",
+            style_profile=stat_profile,
+            only_codes={"qa_glossary_mismatch"},
+        )
+        == []
+    )
+    assert (
+        check_unit_qa(
+            _make_unit("p_will", "I will help you.", bucket="DIALOGUE"),
+            "Aku akan membantumu.",
+            style_profile=stat_profile,
+            only_codes={"qa_glossary_mismatch"},
+        )
+        == []
+    )
+
+    # Stat/mechanic context in DIALOGUE ("Reason +10") and UI_MENU ("Reason") ARE flagged.
+    dlg_stat_issues = check_unit_qa(
+        _make_unit("s_reason_dlg", "Reason +10 gained!", bucket="DIALOGUE"),
+        "Akal +10 diperoleh!",
+        style_profile=stat_profile,
+        only_codes={"qa_glossary_mismatch"},
+    )
+    assert any(iss.code == "qa_glossary_mismatch" for iss in dlg_stat_issues)
+
+    ui_stat_issues = check_unit_qa(
+        _make_unit("s_reason_ui", "Reason", bucket="UI_MENU"),
+        "Akal",
+        style_profile=stat_profile,
+        only_codes={"qa_glossary_mismatch"},
+    )
+    assert any(iss.code == "qa_glossary_mismatch" for iss in ui_stat_issues)
+
+    # load_custom_glossary() parses buckets on list/mapping formats and rejects invalid buckets.
+    yaml_path = tmp_path / "glossary_buckets.yaml"
+    yaml_path.write_text(
+        "Reason:\n"
+        "  target: Kewarasan\n"
+        "  buckets: [UI_MENU, BATTLE_LOG]\n"
+        "Guard:\n"
+        "  target: Pertahanan\n",
+        encoding="utf-8",
+    )
+    loaded = load_custom_glossary(yaml_path)
+    assert loaded["Reason"].buckets == ("UI_MENU", "BATTLE_LOG")
+    assert loaded["Guard"].buckets == ()
+
+    # Explicit buckets skip DIALOGUE even for "Reason +10" when DIALOGUE is not in buckets.
+    scoped_profile = GameStyleProfile(genre_and_tone="RPG", glossary=loaded)
+    assert (
+        check_unit_qa(
+            _make_unit("s_scoped_dlg", "Reason +10", bucket="DIALOGUE"),
+            "Akal +10",
+            style_profile=scoped_profile,
+            only_codes={"qa_glossary_mismatch"},
+        )
+        == []
+    )
+    assert (
+        len(
+            check_unit_qa(
+                _make_unit("s_scoped_ui", "Reason", bucket="UI_MENU"),
+                "Akal",
+                style_profile=scoped_profile,
+                only_codes={"qa_glossary_mismatch"},
+            )
+        )
+        == 1
+    )
+
+    bad_bucket_yaml = tmp_path / "bad_bucket_glossary.yaml"
+    bad_bucket_yaml.write_text(
+        "- source: Reason\n  target: Kewarasan\n  buckets: [INVALID_BUCKET]\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="bucket"):
+        load_custom_glossary(bad_bucket_yaml)
+
+
+def test_collapsed_review_export_fanout_import_and_quarantine_untouched(tmp_path: Path) -> None:
+    from lokarpg.core.builder import _build_unit_manual_xlsx_key
+    from lokarpg.core.models import QAReport
+
+    data_dir = tmp_path / "www" / "data"
+    data_dir.mkdir(parents=True)
+    profile = ProjectProfile(
+        project_root=tmp_path,
+        app_root=tmp_path,
+        data_dir=data_dir,
+        game_title="CollapsedTest",
+        plugins=PluginFlags(),
+        font=FontInfo(),
+        database=DatabaseTerms(),
+    )
+    units = (
+        _make_unit(
+            "u_same_1", "Hello there!", speaker="Villager", location="Map001:ev1:p0.list[1]"
+        ),
+        _make_unit(
+            "u_same_2", "Hello there!", speaker="Villager", location="Map001:ev2:p0.list[1]"
+        ),
+        _make_unit(
+            "u_same_3", "Hello there!", speaker="Villager", location="Map001:ev3:p0.list[1]"
+        ),
+        _make_unit(
+            "u_diff_tr", "Hello there!", speaker="Villager", location="Map001:ev4:p0.list[1]"
+        ),
+        _make_unit("u_quar_1", "Hold on!", speaker="Guard", location="Map001:ev5:p0.list[1]"),
+        _make_unit("u_quar_2", "Hold on!", speaker="Guard", location="Map001:ev6:p0.list[1]"),
+    )
+    parsed = ParsedProject(profile=profile, logic_scan=LogicScanReport(), units=units)
+    translations = {
+        "u_same_1": "Halo di sana!",
+        "u_same_2": "Halo di sana!",
+        "u_same_3": "Halo di sana!",
+        "u_diff_tr": "Permisi!",
+        "u_quar_1": "Tahan sebentar!",
+        "u_quar_2": "Tahan sebentar!",
+    }
+    qa_report = QAReport(
+        total_checked=6,
+        total_flagged=1,
+        flag_counts={"qa_punctuation_drift": 1},
+        unit_flags={"u_same_2": ("qa_punctuation_drift",)},
+        issues=(),
+    )
+    xlsx_path = tmp_path / "review_collapsed.xlsx"
+    export_review_xlsx(
+        parsed,
+        translations,
+        xlsx_path,
+        qa_report=qa_report,
+        quarantined_unit_ids={"u_quar_1", "u_quar_2"},
+        collapsed=True,
+    )
+
+    wb = openpyxl.load_workbook(xlsx_path)
+    try:
+        ws_rev = wb["Review"]
+        rev_rows = list(ws_rev.iter_rows(values_only=True))
+        assert rev_rows[0] == (
+            "unit_id",
+            "file_name",
+            "location",
+            "bucket",
+            "speaker",
+            "source_en",
+            "translation_id",
+            "qa_flags",
+            "status",
+            "occurrence_count",
+            "unit_ids",
+        )
+        # 2 Review rows: u_same_1..3 collapsed together, u_diff_tr separate due to override.
+        assert len(rev_rows) == 3
+        col = {name: idx for idx, name in enumerate(rev_rows[0])}
+        assert rev_rows[1][col["unit_id"]] == "u_same_1"
+        assert rev_rows[1][col["occurrence_count"]] == "3"
+        assert rev_rows[1][col["unit_ids"]] == "u_same_1;u_same_2;u_same_3"
+        assert rev_rows[1][col["qa_flags"]] == "qa_punctuation_drift"
+        assert rev_rows[1][col["status"]] == "flagged"
+        assert rev_rows[2][col["unit_id"]] == "u_diff_tr"
+        assert rev_rows[2][col["occurrence_count"]] == "1"
+        assert rev_rows[2][col["unit_ids"]] == "u_diff_tr"
+        assert rev_rows[2][col["translation_id"]] == "Permisi!"
+
+        # Sheet Quarantined MUST NOT be collapsed.
+        ws_quar = wb["Quarantined"]
+        quar_rows = list(ws_quar.iter_rows(values_only=True))
+        assert len(quar_rows) == 3
+        assert [r[0] for r in quar_rows[1:]] == ["u_quar_1", "u_quar_2"]
+
+        # Edit collapsed row in place and import; verify fan-out overwrites old unit_manual_key.
+        ws_rev.cell(row=2, column=col["translation_id"] + 1, value="Halo semuanya!")
+        wb.save(xlsx_path)
+    finally:
+        wb.close()
+
+    db_path = tmp_path / "cache.db"
+    with TranslationCache(db_path) as cache:
+        stale_u2_key = _build_unit_manual_xlsx_key(
+            "u_same_2", "Villager", "DIALOGUE", "Hello there!"
+        )
+        cache.upsert_translations(
+            [
+                CacheEntry(
+                    cache_key=stale_u2_key,
+                    source_hash=hash_source_text("Hello there!"),
+                    context_bucket="DIALOGUE",
+                    speaker_id="Villager",
+                    mode="human",
+                    provider="manual",
+                    model_id="xlsx",
+                    source_text="Hello there!",
+                    translated_text="Override Lama!",
+                    origin="human_edit",
+                )
+            ]
+        )
+        imported = import_review_xlsx(xlsx_path, cache, parsed=parsed)
+        assert imported == 6  # u_same_1..3 + u_diff_tr (Review) + u_quar_1..2 (Quarantined)
+        resolved, _ = resolve_cached_translations(parsed, cache)
+        assert resolved["u_same_1"] == "Halo semuanya!"
+        assert resolved["u_same_2"] == "Halo semuanya!"
+        assert resolved["u_same_3"] == "Halo semuanya!"
+        assert resolved["u_diff_tr"] == "Permisi!"
+        assert resolved["u_quar_1"] == "Tahan sebentar!"
+        assert resolved["u_quar_2"] == "Tahan sebentar!"
+
+
+def test_collapsed_review_chunking_and_cross_chunk_collision(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import lokarpg.core.builder as builder_mod
+
+    monkeypatch.setattr(builder_mod, "_MAX_COLLAPSED_UNIT_IDS_CHARS", 35)
+    data_dir = tmp_path / "www" / "data"
+    data_dir.mkdir(parents=True)
+    profile = ProjectProfile(
+        project_root=tmp_path,
+        app_root=tmp_path,
+        data_dir=data_dir,
+        game_title="ChunkTest",
+        plugins=PluginFlags(),
+        font=FontInfo(),
+        database=DatabaseTerms(),
+    )
+    units = tuple(
+        _make_unit(f"unit_chunk_{i:02d}", "Open the gate!", speaker="Guard") for i in range(6)
+    )
+    parsed = ParsedProject(profile=profile, logic_scan=LogicScanReport(), units=units)
+    translations = {u.unit_id: "Buka gerbangnya!" for u in units}
+    xlsx_path = tmp_path / "chunked.xlsx"
+
+    export_review_xlsx(parsed, translations, xlsx_path, collapsed=True)
+
+    wb = openpyxl.load_workbook(xlsx_path)
+    try:
+        ws_rev = wb["Review"]
+        rows = list(ws_rev.iter_rows(values_only=True))
+        col = {name: idx for idx, name in enumerate(rows[0])}
+        data_rows = rows[1:]
+        assert len(data_rows) >= 2
+        collected_uids: list[str] = []
+        for r in data_rows:
+            uid_cell = str(r[col["unit_ids"]])
+            assert len(uid_cell) <= 35
+            collected_uids.extend(uid_cell.split(";"))
+        assert collected_uids == [u.unit_id for u in units]
+
+        # Edit chunk 1 and chunk 2 differently -> triggers is_shared_collision.
+        ws_rev.cell(row=2, column=col["translation_id"] + 1, value="Buka gerbang timur!")
+        ws_rev.cell(row=3, column=col["translation_id"] + 1, value="Buka gerbang barat!")
+        wb.save(xlsx_path)
+    finally:
+        wb.close()
+
+    with TranslationCache(tmp_path / "chunk_cache.db") as cache:
+        import_review_xlsx(xlsx_path, cache, parsed=parsed)
+        shared_manual_key = build_cache_key(
+            mode="human",
+            provider="manual",
+            model_id="xlsx",
+            prompt_ver="v1",
+            glossary_hash="none",
+            pronoun_matrix_hash="none",
+            style_guide_hash="none",
+            speaker_id="Guard",
+            context_bucket="DIALOGUE",
+            normalized_source="Open the gate!",
+        )
+        assert cache.get_translation(shared_manual_key) is None
+        resolved, _ = resolve_cached_translations(parsed, cache)
+        chunk1_uids = str(data_rows[0][col["unit_ids"]]).split(";")
+        chunk2_uids = str(data_rows[1][col["unit_ids"]]).split(";")
+        for uid in chunk1_uids:
+            assert resolved[uid] == "Buka gerbang timur!"
+        for uid in chunk2_uids:
+            assert resolved[uid] == "Buka gerbang barat!"
+
+
+def test_collapsed_review_cross_sheet_conflict_and_cli_flag(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # 1. Cross-sheet conflict between collapsed Review unit_ids and Quarantined skips conflicted uid.
+    conflict_xlsx = tmp_path / "conflict.xlsx"
+    wb = openpyxl.Workbook()
+    ws_rev = wb.active
+    assert ws_rev is not None
+    ws_rev.title = "Review"
+    ws_rev.append(
+        [
+            "unit_id",
+            "file_name",
+            "location",
+            "bucket",
+            "speaker",
+            "source_en",
+            "translation_id",
+            "qa_flags",
+            "status",
+            "occurrence_count",
+            "unit_ids",
+        ]
+    )
+    ws_rev.append(
+        [
+            "u_c1",
+            "Map001.json",
+            "loc1",
+            "DIALOGUE",
+            "Aldric",
+            "Stay sharp!",
+            "Tetap waspada!",
+            "",
+            "translated",
+            "2",
+            "u_c1;u_c2",
+        ]
+    )
+    ws_quar = wb.create_sheet(title="Quarantined")
+    ws_quar.append(
+        [
+            "unit_id",
+            "file_name",
+            "location",
+            "bucket",
+            "speaker",
+            "source_en",
+            "translation_id",
+            "qa_flags",
+            "status",
+            "quarantine_reason",
+            "candidate_id",
+        ]
+    )
+    ws_quar.append(
+        [
+            "u_c2",
+            "Map001.json",
+            "loc2",
+            "DIALOGUE",
+            "Aldric",
+            "Stay sharp!",
+            "Tetap siaga!",
+            "",
+            "quarantined",
+            "test",
+            "",
+        ]
+    )
+    wb.save(conflict_xlsx)
+    wb.close()
+
+    with (
+        caplog.at_level("WARNING"),
+        TranslationCache(tmp_path / "conflict.db") as cache,
+    ):
+        imported = import_review_xlsx(conflict_xlsx, cache)
+        assert imported == 1  # u_c1 imported, u_c2 skipped due to cross-sheet conflict
+        assert any(
+            "Conflicting translations for unit_id u_c2" in rec.message for rec in caplog.records
+        )
+
+    # 2. CLI export --xlsx --collapsed-review produces collapsed headers.
+    game_copy = _copy_fixture_game(tmp_path / "cli_game")
+    db_path = tmp_path / "cli.db"
+    xlsx_out = tmp_path / "cli_collapsed.xlsx"
+    rc = cli_main(
+        [
+            "export",
+            str(game_copy),
+            "--db",
+            str(db_path),
+            "--xlsx",
+            str(xlsx_out),
+            "--collapsed-review",
+        ]
+    )
+    assert rc == 0
+    wb_cli = openpyxl.load_workbook(xlsx_out)
+    try:
+        headers = next(wb_cli["Review"].iter_rows(values_only=True))
+        assert headers[-2:] == ("occurrence_count", "unit_ids")
+    finally:
+        wb_cli.close()
+
+
+def test_review_fixes_comma_quote_stat_context_and_delimiter_only_unit_ids(
+    tmp_path: Path,
+) -> None:
+    """Comma-introduced quote speech avoids false stat positives and ';;;' falls back."""
+    from lokarpg.core.models import GameStyleProfile, GlossaryTerm
+    from lokarpg.core.qa import check_unit_qa
+
+    profile = GameStyleProfile(
+        genre_and_tone="Drama RPG",
+        glossary={"Will": GlossaryTerm(target="Tekad", mode="translate")},
+    )
+    quote_unit = _make_unit("u_quote", 'He said, "Will you help me?"')
+    assert not [
+        q
+        for q in check_unit_qa(
+            quote_unit, 'Dia berkata, "Maukah kamu menolongku?"', style_profile=profile
+        )
+        if q.code == "qa_glossary_mismatch"
+    ]
+    stat_list_unit = _make_unit("u_list", "Strength, Will, Focus")
+    assert [
+        q
+        for q in check_unit_qa(stat_list_unit, "Kekuatan, Kemauan, Fokus", style_profile=profile)
+        if q.code == "qa_glossary_mismatch"
+    ]
+
+    delim_xlsx = tmp_path / "delim_only.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "Review"
+    ws.append(
+        [
+            "unit_id",
+            "file_name",
+            "location",
+            "bucket",
+            "speaker",
+            "source_en",
+            "translation_id",
+            "qa_flags",
+            "status",
+            "occurrence_count",
+            "unit_ids",
+        ]
+    )
+    ws.append(
+        [
+            "u_fallback",
+            "Map001.json",
+            "loc1",
+            "DIALOGUE",
+            "Aldric",
+            "Stay calm.",
+            "Tetap tenang.",
+            "",
+            "translated",
+            "1",
+            ";;;",
+        ]
+    )
+    wb.save(delim_xlsx)
+    wb.close()
+
+    with TranslationCache(tmp_path / "delim.db") as cache:
+        imported = import_review_xlsx(delim_xlsx, cache)
+        assert imported == 1
+
+
+def test_qa_narrator_exempt_from_stiff_dialogue_and_adj_sekali_warnings() -> None:
+    """Standard NARRATOR lines must not trigger casual-dialogue stiff/sekali warnings."""
+    from lokarpg.core.models import PronounRule
+
+    narr_codes = {"qa_stiff_dialogue_formal_words_warning", "qa_adj_sekali_warning"}
+    sample_src = "However, that castle looked very big."
+    sample_dst = "Namun kastil tersebut tampak besar sekali."
+
+    # 1. Default style_profile=None and non-tier_3 NARRATOR profiles must NOT warn (DIALOGUE/CHOICE).
+    non_gaul_profiles: tuple[GameStyleProfile | None, ...] = (
+        None,
+        GameStyleProfile(
+            genre_and_tone="Fantasy RPG",
+            pronoun_matrix={
+                "NARRATOR": PronounRule(
+                    self_pronoun="none",
+                    other_pronoun="kamu",
+                    casualness_tier="tier_1_sopan_santai",
+                )
+            },
+        ),
+        GameStyleProfile(
+            genre_and_tone="Slice of Life",
+            pronoun_matrix={
+                "NARRATOR": PronounRule(
+                    self_pronoun="aku",
+                    other_pronoun="kamu",
+                    casualness_tier="tier_2_santai_natural",
+                )
+            },
+        ),
+    )
+    for bucket in ("DIALOGUE", "CHOICE"):
+        u_narr = _make_unit(f"narr_{bucket}", sample_src, bucket=bucket, speaker="NARRATOR")
+        for profile in non_gaul_profiles:
+            assert (
+                check_unit_qa(
+                    u_narr,
+                    sample_dst,
+                    style_profile=profile,
+                    force_no_lingua=True,
+                    only_codes=narr_codes,
+                )
+                == []
+            )
+
+    # 2. Explicit tier_3_sangat_gaul NARRATOR still triggers both warnings.
+    gaul_profile = GameStyleProfile(
+        genre_and_tone="Comedy",
+        pronoun_matrix={
+            "NARRATOR": PronounRule(
+                self_pronoun="gue",
+                other_pronoun="lu",
+                casualness_tier="tier_3_sangat_gaul",
+            )
+        },
+    )
+    u_narr_dlg = _make_unit("narr_t3", sample_src, bucket="DIALOGUE", speaker="NARRATOR")
+    gaul_issues = check_unit_qa(
+        u_narr_dlg,
+        sample_dst,
+        style_profile=gaul_profile,
+        force_no_lingua=True,
+        only_codes=narr_codes,
+    )
+    assert {i.code for i in gaul_issues} == narr_codes
+
+    # 3. Regular character dialogue still triggers both warnings.
+    for char_speaker in ("Aldric", "Hero"):
+        u_char = _make_unit(
+            f"char_{char_speaker}", sample_src, bucket="DIALOGUE", speaker=char_speaker
+        )
+        char_issues = check_unit_qa(
+            u_char,
+            sample_dst,
+            force_no_lingua=True,
+            only_codes=narr_codes,
+        )
+        assert {i.code for i in char_issues} == narr_codes

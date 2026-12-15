@@ -23,11 +23,11 @@ Penerjemah otomatis game RPG Maker ke Bahasa Indonesia yang natural, aman dari *
 
 ## Kenapa LokaRPG?
 
-- **Aman untuk event dan save game**, melindungi skrip, variabel, nama karakter, pilihan bercabang, serta struktur data game agar tidak rusak atau *crash*.
+- **Aman untuk event dan save game**, melindungi skrip, variabel, nama karakter, pilihan bercabang, serta struktur data game agar tidak rusak atau *crash* (termasuk pesan pertarungan `Skills.json` `message1..2` dan `States.json` `message1..4` pada *bucket* `BATTLE_LOG`).
 - **Teks rapi dan anti-terpotong**, mengukur lebar font layar game secara nyata dan membagi dialog panjang otomatis menjadi maksimal 4 baris per kotak.
-- **Bahasa Indonesia yang mengalir**, mengubah terjemahan kaku seperti *Anda*, *gawai*, atau *studi saya* menjadi dialog natural lengkap dengan audit QA otomatis.
+- **Bahasa Indonesia yang mengalir**, mengubah terjemahan kaku seperti *Anda*, *gawai*, atau *studi saya* menjadi dialog natural lengkap dengan audit QA otomatis, dukungan *scoping* `buckets` per istilah glosarium, serta aturan kustom (`--glossary` & `--qa-rules`).
 - **Mode Gratis (`$0`), Mode Hybrid, atau Mode AI Penuh**, langsung berjalan tanpa API key lewat Mode Gratis (butuh internet), gabungkan efisiensi dan kualitas dengan Mode Hybrid, atau hubungkan Gemini, DeepSeek, Groq, OpenRouter, Mistral, endpoint OpenAI-Compatible, maupun **Ollama** lokal untuk terjemahan 100% offline setelah model diunduh.
-- **Tinggal klik lewat Web UI lokal**, berjalan di browser komputer sendiri tanpa mengunggah file game ke server luar, dilengkapi **Live Telemetry Web UI**, **Pause/Resume lintas-mode**, serta ekspor `patch-id.zip`, suntingan manual `review.xlsx`, dan `patch-delta.json` yang aman dibagikan ke komunitas.
+- **Tinggal klik lewat Web UI lokal**, berjalan di browser komputer sendiri tanpa mengunggah file game ke server luar, dilengkapi unggah glosarium kustom (`--glossary`) & aturan QA (`--qa-rules`) dengan tombol unduh *starter template* YAML dan validasi *inline* untuk **Mode Gratis**, **Hybrid**, dan **AI Cerdas**, **Live Telemetry Web UI**, **Pause/Resume lintas-mode**, serta ekspor `patch-id.zip`, suntingan manual `review.xlsx` (termasuk opsi `--collapsed-review`), dan `patch-delta.json` yang aman dibagikan ke komunitas.
 
 ## Contoh Dialog Sebelum & Sesudah (`EN → ID`)
 
@@ -63,8 +63,8 @@ Setelah browser terbuka, pilih folder game RPG Maker MV atau MZ Anda, tentukan *
 
 | Engine | Status | Prefix Patch | Catatan &amp; Batasan |
 |---|---|---|---|
-| **RPG Maker MV** | Didukung penuh (`EN → ID`) | `www/data/` (atau `data/`) | Mendukung 4-line wrap, `YEP_*`/`MOG_*`/`MPP_ChoiceEX`, `System.json`, dan `patch-delta.json`. |
-| **RPG Maker MZ** | Didukung (`Fase 1 & 2`, `EN → ID`) | `data/` | Mendukung `System.json → advanced`, `101[4]` `speakerName`, `VisuMZ_0_CoreEngine`/`VisuMZ_1_MessageCore` (tag &amp; layout), `GALV_MessageBustsMZ`, `FOSSIL`, `DKTools_Localization`, `CGMZ_MenuCommandWindow`, dan `touchUI`/`autosave`. Aset `.png_` serta plugin command `357`/`657` dipindai *read-only* untuk proteksi logika dan dilewati dari terjemahan agar aman. |
+| **RPG Maker MV** | Didukung penuh (`EN → ID`) | `www/data/` (atau `data/`) | Mendukung 4-line wrap, `YEP_*`/`MOG_*`/`MPP_ChoiceEX`, `System.json`, pesan pertarungan `Skills.json`/`States.json` (`BATTLE_LOG`), dan `patch-delta.json`. |
+| **RPG Maker MZ** | Didukung (`Fase 1 & 2`, `EN → ID`) | `data/` | Mendukung `System.json → advanced`, `Skills.json`/`States.json` (`BATTLE_LOG`), `101[4]` `speakerName`, `VisuMZ_0_CoreEngine`/`VisuMZ_1_MessageCore` (tag &amp; layout), `GALV_MessageBustsMZ`, `FOSSIL`, `DKTools_Localization`, `CGMZ_MenuCommandWindow`, dan `touchUI`/`autosave`. Aset `.png_` serta plugin command `357`/`657` dipindai *read-only* untuk proteksi logika dan dilewati dari terjemahan agar aman. |
 | **RPG Maker VX Ace / XP** | Direncanakan (`v1.0`) | - | Masuk roadmap keluarga RPG Maker lintas bahasa (`EN / JP / ZH → ID`). |
 
 > **Cara Pasang Patch:**
@@ -93,11 +93,13 @@ Setelah instal lewat `pip install lokarpg` (atau `pip install -e ".[dev]"` dari 
 ```bash
 lokarpg scan "<game_dir>" --provider gemini
 lokarpg translate "<game_dir>" --mode free --register santai
-lokarpg translate "<game_dir>" --mode hybrid --provider gemini --billing-tier free --register santai
+lokarpg translate "<game_dir>" --mode hybrid --provider gemini --billing-tier free --register santai --glossary glossary.yaml --qa-rules qa_rules.yaml
 lokarpg translate "<game_dir>" --resume "<job_id>" --mode free
-lokarpg export "<game_dir>" --zip out/patch-id.zip --delta out/patch-delta.json --xlsx out/review.xlsx
+lokarpg export "<game_dir>" --zip out/patch-id.zip --delta out/patch-delta.json --xlsx out/review.xlsx --collapsed-review
 lokarpg apply-delta "<game_v1_1>" out/patch-delta.json --out out/patch-v1_1.zip
 ```
+
+Flag `--collapsed-review` menggabungkan baris `Review` yang identik pada `review.xlsx` (dengan kolom `occurrence_count` &amp; `unit_ids`), dan `import_review_xlsx` otomatis melakukan *fan-out* terjemahan ke seluruh `unit_id` anggota grup saat re-impor. Istilah pada berkas `--glossary` juga mendukung daftar `buckets` opsional (misalnya `["UI_MENU", "BATTLE_LOG"]`) untuk membatasi cakupan konteks istilah polisemik.
 
 </details>
 
@@ -158,7 +160,7 @@ Lihat metodologi uji, contoh keluaran `www/data/`, **Feature Comparison Matrix**
 ## Developer
 
 <details>
-<summary>Untuk Developer & Testing (440 tests passed)</summary>
+<summary>Untuk Developer & Testing (476 tests passed)</summary>
 
 Suite pengujian berjalan 100% offline di Python `3.11`, `3.12`, dan `3.13`:
 
@@ -175,7 +177,7 @@ python benchmarks/run_real_tools_benchmark.py --export-judge-pack
 ## Kontributor
 
 <a href="https://github.com/isyanpcr/LokaRPG/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=isyanpcr/LokaRPG" alt="Kontributor LokaRPG" />
+  <img src="https://contrib.rocks/image?repo=isyanpcr/LokaRPG&v=2" alt="Kontributor LokaRPG" />
 </a>
 
 ## Lisensi

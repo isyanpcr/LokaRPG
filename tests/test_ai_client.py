@@ -344,3 +344,190 @@ def test_ai_client_retries_timeout_and_transport_error_and_refunds_tokens(
     assert exhaust_breaker._failures == 1
     assert exhaust_telemetry.pacer_wait_seconds == pytest.approx(0.0)
     assert exhaust_pacer._tpm_tokens == pytest.approx(120.0)
+
+
+def test_resolve_thinking_suppression_capability_matrix() -> None:
+    from lokarpg.translators.ai_client import resolve_thinking_suppression
+
+    assert resolve_thinking_suppression("gemini", "gemini-2.5-flash") == (
+        "generationConfig.thinkingConfig",
+        {"thinkingBudget": 0},
+    )
+    assert resolve_thinking_suppression("gemini", "gemini-3.8-flash") == (
+        "generationConfig.thinkingConfig",
+        {"thinkingLevel": "minimal"},
+    )
+    assert resolve_thinking_suppression("gemini", "gemini-4.0-flash") == (
+        "generationConfig.thinkingConfig",
+        {"thinkingLevel": "minimal"},
+    )
+    assert resolve_thinking_suppression("gemini", "gemini-2.5-pro") is None
+    assert resolve_thinking_suppression("gemini", "gemma-4-31b-it") is None
+
+    assert resolve_thinking_suppression("openrouter", "deepseek/deepseek-v4-flash-0731") == (
+        "reasoning",
+        {"enabled": False},
+    )
+    assert resolve_thinking_suppression("openrouter", "google/gemma-4-26b-a4b-it:free") == (
+        "reasoning",
+        {"enabled": False},
+    )
+    assert resolve_thinking_suppression("openrouter", "tencent/hy4-flash:free") == (
+        "reasoning",
+        {"enabled": False},
+    )
+    assert resolve_thinking_suppression("openrouter", "google/gemini-3.5-flash-lite") == (
+        "reasoning",
+        {"enabled": False},
+    )
+    assert resolve_thinking_suppression("openrouter", "openrouter/free") is None
+    assert resolve_thinking_suppression("openrouter", "google/gemini-2.5-pro") is None
+
+    assert resolve_thinking_suppression("groq", "qwen/qwen3.8-27b") == (
+        "reasoning_effort",
+        "none",
+    )
+    assert resolve_thinking_suppression("groq", "openai/gpt-oss-120b") == (
+        "reasoning_effort",
+        "low",
+    )
+    assert resolve_thinking_suppression("deepseek", "deepseek-flash") == (
+        "thinking",
+        {"type": "disabled"},
+    )
+    assert resolve_thinking_suppression("openai_compat", "gpt-6-luna") == (
+        "reasoning",
+        {"effort": "none"},
+    )
+    assert resolve_thinking_suppression("ollama", "qwen3:8b") == ("think", False)
+
+
+def test_thinking_400_fallback_cross_instance_cache_and_thoughts_tokens() -> None:
+    from lokarpg.translators.ai_client import clear_thinking_param_unsupported_cache
+
+    clear_thinking_param_unsupported_cache()
+    try:
+        # 1. Groq reasoning_effort 400 fallback + cross-instance module cache reuse.
+        seen_bodies: list[dict[str, object]] = []
+
+        def groq_handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            seen_bodies.append(body)
+            if "reasoning_effort" in body:
+                return httpx.Response(
+                    400,
+                    json={"error": {"message": "Unsupported parameter: reasoning_effort"}},
+                )
+            return httpx.Response(
+                200,
+                json={"choices": [{"finish_reason": "stop", "message": {"content": "Siap!"}}]},
+            )
+
+        async def run_cross_instance() -> tuple[str, str]:
+            _, clock, sleep_fn = _fake_clock_and_sleep()
+            cfg = AIProviderConfig(
+                provider="groq",
+                model_id="qwen/qwen3.8-27b",
+                api_key=SecretStr("gsk-cross-instance-123"),
+            )
+            async with AIClient(
+                cfg,
+                transport=httpx.MockTransport(groq_handler),
+                sleep_fn=sleep_fn,
+                clock=clock,
+                max_retries=0,
+            ) as c1:
+                r1 = await c1.complete(system_prompt="s", user_prompt="u1", stage="profiler")
+            async with AIClient(
+                cfg,
+                transport=httpx.MockTransport(groq_handler),
+                sleep_fn=sleep_fn,
+                clock=clock,
+                max_retries=0,
+            ) as c2:
+                r2 = await c2.complete(system_prompt="s", user_prompt="u2", stage="translator")
+            return r1.text, r2.text
+
+        t1, t2 = asyncio.run(run_cross_instance())
+        assert t1 == "Siap." or t1 == "Siap!"
+        assert t2 == "Siap!"
+        assert len(seen_bodies) == 3
+        assert "reasoning_effort" in seen_bodies[0]
+        assert "reasoning_effort" not in seen_bodies[1]
+        assert "reasoning_effort" not in seen_bodies[2]
+
+        # 2. clear_thinking_param_unsupported_cache() resets module cache; enable_thinking error also triggers.
+        clear_thinking_param_unsupported_cache()
+        enable_seen: list[dict[str, object]] = []
+
+        def enable_thinking_handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            enable_seen.append(body)
+            if "reasoning_effort" in body:
+                return httpx.Response(
+                    400,
+                    json={"error": {"message": "enable_thinking is not supported on this route"}},
+                )
+            return httpx.Response(
+                200,
+                json={"choices": [{"finish_reason": "stop", "message": {"content": "Aman!"}}]},
+            )
+
+        async def run_after_clear() -> str:
+            _, clock, sleep_fn = _fake_clock_and_sleep()
+            cfg = AIProviderConfig(
+                provider="groq",
+                model_id="qwen/qwen3.8-27b",
+                api_key=SecretStr("gsk-after-clear-123"),
+            )
+            async with AIClient(
+                cfg,
+                transport=httpx.MockTransport(enable_thinking_handler),
+                sleep_fn=sleep_fn,
+                clock=clock,
+                max_retries=0,
+            ) as c3:
+                res = await c3.complete(system_prompt="s", user_prompt="u3", stage="translator")
+                return res.text
+
+        assert asyncio.run(run_after_clear()) == "Aman!"
+        assert len(enable_seen) == 2
+        assert "reasoning_effort" in enable_seen[0]
+        assert "reasoning_effort" not in enable_seen[1]
+
+        # 3. Gemini thoughtsTokenCount adds to output_tokens.
+        def gemini_thoughts_handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "candidates": [
+                        {"finishReason": "STOP", "content": {"parts": [{"text": "Halo!"}]}}
+                    ],
+                    "usageMetadata": {
+                        "promptTokenCount": 20,
+                        "candidatesTokenCount": 5,
+                        "thoughtsTokenCount": 35,
+                    },
+                },
+            )
+
+        async def run_thoughts_usage() -> tuple[int, int]:
+            _, clock, sleep_fn = _fake_clock_and_sleep()
+            cfg = AIProviderConfig(
+                provider="gemini",
+                model_id="gemini-3.8-flash",
+                api_key=SecretStr("AIzaThoughtsTest123"),
+            )
+            async with AIClient(
+                cfg,
+                transport=httpx.MockTransport(gemini_thoughts_handler),
+                sleep_fn=sleep_fn,
+                clock=clock,
+                max_retries=0,
+            ) as client:
+                res = await client.complete(system_prompt="s", user_prompt="u", stage="translator")
+                return res.input_tokens, res.output_tokens
+
+        assert asyncio.run(run_thoughts_usage()) == (20, 40)
+    finally:
+        clear_thinking_param_unsupported_cache()

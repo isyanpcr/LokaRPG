@@ -26,6 +26,12 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from lokarpg import __version__
 from lokarpg._paths import WEB_STATIC_DIR, WEB_TEMPLATES_DIR
 from lokarpg.core.builder import OutputBuildError
+from lokarpg.core.custom_rules import (
+    STARTER_GLOSSARY_YAML,
+    STARTER_QA_RULES_YAML,
+    parse_custom_glossary_text,
+    parse_custom_qa_rules_text,
+)
 from lokarpg.core.models import (
     AIProviderKind,
     BillingTier,
@@ -57,6 +63,7 @@ from lokarpg.web.job_manager import (
 )
 from lokarpg.web.security import (
     DEFAULT_WEB_PORT,
+    MAX_RULES_YAML_BYTES,
     MAX_XLSX_BYTES,
     MAX_ZIP_BYTES,
     CredentialStore,
@@ -126,6 +133,13 @@ class _StartJobBody(BaseModel):
     base_url: str | None = None
     billing_tier: BillingTier = "free"
     profile_yaml: str | None = None
+    custom_glossary_yaml: str | None = Field(default=None, max_length=524_288)
+    custom_qa_rules_yaml: str | None = Field(default=None, max_length=524_288)
+
+
+class _CustomRulesValidateBody(BaseModel):
+    kind: Literal["glossary", "qa_rules"]
+    content: str
 
 
 class _ResumeJobBody(BaseModel):
@@ -442,6 +456,40 @@ def create_app(
             "style_guide_hash": prof.style_guide_hash(),
         }
 
+    @app.get("/api/templates/{kind}")
+    async def download_custom_rules_template(kind: Literal["glossary", "qa_rules"]) -> Response:
+        content = STARTER_GLOSSARY_YAML if kind == "glossary" else STARTER_QA_RULES_YAML
+        return Response(
+            content=content,
+            media_type="text/yaml; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{kind}_starter.yaml"'},
+        )
+
+    @app.post("/api/custom-rules/validate")
+    async def validate_custom_rules(body: _CustomRulesValidateBody) -> JSONResponse:
+        if len(body.content.encode("utf-8")) > MAX_RULES_YAML_BYTES:
+            return JSONResponse(
+                {"detail": "Custom rules YAML exceeds 512 KB limit"},
+                status_code=413,
+            )
+        try:
+            if body.kind == "glossary":
+                terms = parse_custom_glossary_text(body.content)
+                return JSONResponse({"valid": True, "summary": {"terms": len(terms)}})
+            rules = parse_custom_qa_rules_text(body.content)
+            return JSONResponse(
+                {
+                    "valid": True,
+                    "summary": {
+                        "avoid": len(rules.prompt_avoid_words),
+                        "replacements": len(rules.replacements),
+                        "forbidden": len(rules.qa_forbidden_words),
+                    },
+                }
+            )
+        except (ValueError, TypeError, yaml.YAMLError) as exc:
+            return JSONResponse({"detail": sanitize_error_text(str(exc))}, status_code=400)
+
     @app.post("/api/jobs", response_model=JobSnapshot)
     async def start_translation_job(body: _StartJobBody) -> JobSnapshot:
         return await manager.start_job(
@@ -453,6 +501,8 @@ def create_app(
             base_url=body.base_url,
             billing_tier=body.billing_tier,
             profile_yaml=body.profile_yaml,
+            custom_glossary_yaml=body.custom_glossary_yaml,
+            custom_qa_rules_yaml=body.custom_qa_rules_yaml,
         )
 
     @app.post("/api/jobs/{job_id}/pause", response_model=JobSnapshot)

@@ -10,7 +10,11 @@ import pytest
 
 from lokarpg.core.models import BatchTranslationResult, TextUnit, TranslationItem
 from lokarpg.core.qa import check_unit_qa
-from lokarpg.l10n.en_id.postedit import DEFAULT_DEITY_NYA_WHITELIST, PostEditor
+from lokarpg.l10n.en_id.postedit import (
+    DEFAULT_DEITY_NYA_WHITELIST,
+    PostEditor,
+    strip_trailing_ellipsis_punct_garbage,
+)
 from lokarpg.translators.free_google import FreeGoogleTranslator, ShortPhraseDict
 
 
@@ -836,7 +840,9 @@ def test_postedit_v032_sp_prefix_interrobang_negation_and_double_clitics() -> No
     assert editor.postedit("Jangan JANGAN pergi!", bucket="DIALOGUE") == "JANGAN pergi!"
     assert editor.postedit("Tidak TIDAK mungkin!", bucket="DIALOGUE") == "TIDAK mungkin!"
     assert editor.postedit("Aku tidak tidak tahu.", bucket="DIALOGUE") == "Aku tidak tahu."
-    assert editor.postedit("Dia nggak nggak mau.", bucket="DIALOGUE") == "Dia nggak mau."
+    assert editor.postedit("Dia nggak nggak mau.", bucket="DIALOGUE", speaker="Hero") == (
+        "Dia nggak mau."
+    )
     assert editor.postedit("Ini bukan bukan salahku.", bucket="DIALOGUE") == "Ini bukan salahku."
     for intact_neg in (
         "Jangan-jangan dia pelakunya.",
@@ -1188,3 +1194,247 @@ def test_santai_zero_rpd_rules_strict_scope_and_guards() -> None:
             editor.postedit(stiff_sample, bucket=other_bucket, speaker="Hero")  # type: ignore[arg-type]
             == stiff_sample
         )
+
+
+def test_battle_log_leading_space_lowercase_guard() -> None:
+    editor = PostEditor(default_register="santai")
+    assert (
+        editor.postedit(" Menyerang!", bucket="BATTLE_LOG", source_text=" attacks!")
+        == " menyerang!"
+    )
+    assert (
+        editor.postedit(" Menggunakan %1!", bucket="BATTLE_LOG", source_text=" casts %1!")
+        == " menggunakan %1!"
+    )
+    # Leading whitespace is preserved even with tabs or multiple spaces.
+    assert (
+        editor.postedit("  Melompat!", bucket="BATTLE_LOG", source_text="  jumps!") == "  melompat!"
+    )
+    # Preserve STAT_ACRONYMS, ALL CAPS, and protected_terms.
+    assert (
+        editor.postedit(" HP berkurang!", bucket="BATTLE_LOG", source_text=" loses HP!")
+        == " HP berkurang!"
+    )
+    assert editor.postedit(" KO!", bucket="BATTLE_LOG", source_text=" is knocked out!") == " KO!"
+    assert (
+        editor.postedit(
+            " Fireball meleset!",
+            bucket="BATTLE_LOG",
+            source_text=" fireball misses!",
+            protected_terms=("Fireball",),
+        )
+        == " Fireball meleset!"
+    )
+    # MZ %1/%2 non-leading-space or capitalized source lines stay untouched.
+    assert (
+        editor.postedit("%1 keracunan!", bucket="BATTLE_LOG", source_text="%1 is poisoned!")
+        == "%1 keracunan!"
+    )
+    assert (
+        editor.postedit("Serangan berhasil!", bucket="BATTLE_LOG", source_text="Attack succeeded!")
+        == "Serangan berhasil!"
+    )
+
+
+def test_deterministic_narrator_slang_cleanup_and_cross_token_quotes() -> None:
+    from lokarpg.core.models import GameStyleProfile, PronounRule
+
+    editor = PostEditor(default_register="santai")
+
+    # 1. NARRATOR in DIALOGUE cleans up nggak / gak -> tidak preserving case.
+    assert (
+        editor.postedit("Dia nggak mau pergi.", bucket="DIALOGUE", speaker="NARRATOR")
+        == "Dia tidak mau pergi."
+    )
+    assert (
+        editor.postedit("Gak ada siapa-siapa.", bucket="DIALOGUE", speaker="NARRATOR")
+        == "Tidak ada siapa-siapa."
+    )
+
+    # 2. Cross-token escape quote tracking: text inside quotes stays "nggak", outside becomes "tidak".
+    assert (
+        editor.postedit(
+            'Dia berbisik, "\\c[2]Aku nggak mau.\\c[0]"',
+            bucket="DIALOGUE",
+            speaker="NARRATOR",
+        )
+        == 'Dia berbisik, "\\c[2]Aku nggak mau.\\c[0]"'
+    )
+    assert (
+        editor.postedit(
+            'Dia nggak ragu berkata, "\\c[2]Aku nggak mau,\\c[0]" lalu nggak menoleh.',
+            bucket="DIALOGUE",
+            speaker="NARRATOR",
+        )
+        == 'Dia tidak ragu berkata, "\\c[2]Aku nggak mau,\\c[0]" lalu tidak menoleh.'
+    )
+
+    # 3. Unbalanced (odd count) double quotes skip cleanup completely.
+    assert (
+        editor.postedit(
+            'Dia nggak berbisik, "\\c[2]Aku nggak mau.\\c[0]',
+            bucket="DIALOGUE",
+            speaker="NARRATOR",
+        )
+        == 'Dia nggak berbisik, "\\c[2]Aku nggak mau.\\c[0]'
+    )
+
+    # 4. tier_3_sangat_gaul for NARRATOR or non-NARRATOR speakers keep "nggak".
+    tier3_profile = GameStyleProfile(
+        genre_and_tone="Comedy",
+        pronoun_matrix={
+            "NARRATOR": PronounRule(
+                self_pronoun="aku",
+                other_pronoun="kamu",
+                tone="gaul",
+                casualness_tier="tier_3_sangat_gaul",
+            )
+        },
+    )
+    assert (
+        editor.postedit(
+            "Dia nggak mau pergi.",
+            bucket="DIALOGUE",
+            speaker="NARRATOR",
+            style_profile=tier3_profile,
+        )
+        == "Dia nggak mau pergi."
+    )
+    assert (
+        editor.postedit("Aku nggak mau pergi.", bucket="DIALOGUE", speaker="Lyra")
+        == "Aku nggak mau pergi."
+    )
+
+    # 5. "banget", "nih", "tuh" must NOT be rewritten by narrator slang cleanup.
+    assert (
+        editor.postedit(
+            "Itu keren banget, nih dan tuh lihat saja!",
+            bucket="DIALOGUE",
+            speaker="NARRATOR",
+        )
+        == "Itu keren banget, nih dan tuh lihat saja!"
+    )
+
+    # 6. CHOICE and SCROLL with NARRATOR also clean up nggak/gak -> tidak.
+    assert (
+        editor.postedit("Nggak usah pergi", bucket="CHOICE", speaker="NARRATOR")
+        == "Tidak usah pergi"
+    )
+    assert (
+        editor.postedit("Dia gak kembali.", bucket="SCROLL", speaker="NARRATOR")
+        == "Dia tidak kembali."
+    )
+    assert (
+        editor.postedit(
+            "Dia nggak kembali.",
+            bucket="SCROLL",
+            speaker="NARRATOR",
+            style_profile=tier3_profile,
+        )
+        == "Dia nggak kembali."
+    )
+
+
+def test_medal_to_medan_guard_in_posteditor() -> None:
+    """Fix Medal->Medan MT hallucination only when source mentions medal without terrain words."""
+    editor = PostEditor(default_register="santai")
+    assert (
+        editor.postedit("Medan Teka-teki Mudah", bucket="UI_MENU", source_text="Easy Puzzle Medal")
+        == "Medali Teka-teki Mudah"
+    )
+    assert (
+        editor.postedit(
+            "Kau mendapat medan emas.", bucket="DIALOGUE", source_text="Got gold medal."
+        )
+        == "Kau mendapat medali emas."
+    )
+    assert editor.postedit("MEDAN", bucket="UI_MENU", source_text="MEDAL") == "MEDALI"
+    # Guard must stay inactive when source mentions battlefield/field/terrain/arena/plain/medan
+    # or does not mention medal at all.
+    assert (
+        editor.postedit("Medan Perang", bucket="UI_MENU", source_text="Battlefield Medal")
+        == "Medan Perang"
+    )
+    assert (
+        editor.postedit("Medan Magnet", bucket="UI_MENU", source_text="Magnetic Field")
+        == "Medan Magnet"
+    )
+    assert (
+        editor.postedit("Medan pertempuran.", bucket="DIALOGUE", source_text="Cross the terrain.")
+        == "Medan pertempuran."
+    )
+
+
+def test_strip_trailing_ellipsis_punct_garbage_and_posteditor_integration() -> None:
+    """Strip stray short lowercase ASCII suffix after ..!/...!/..?/...? when source matches."""
+    editor = PostEditor(default_register="santai")
+
+    # Helper direct checks: cleaned cases.
+    assert (
+        strip_trailing_ellipsis_punct_garbage("M-maaf, Luma..!iran", "S-sorry, Luma..!")
+        == "M-maaf, Luma..!"
+    )
+    assert strip_trailing_ellipsis_punct_garbage("Celeste..!j", "Celeste..!") == "Celeste..!"
+    assert strip_trailing_ellipsis_punct_garbage("Luma...!j", "Luma..!") == "Luma...!"
+    assert strip_trailing_ellipsis_punct_garbage("Luma...?j", "Luma..?") == "Luma...?"
+    assert strip_trailing_ellipsis_punct_garbage('"Luma..!j"', '"Luma..!"') == '"Luma..!"'
+    assert strip_trailing_ellipsis_punct_garbage(r"Luma..!j\.", r"Luma..!\.") == r"Luma..!\."
+    assert (
+        strip_trailing_ellipsis_punct_garbage(r"Luma..!j\C[0]", r"Luma..!\C[0]") == r"Luma..!\C[0]"
+    )
+    assert strip_trailing_ellipsis_punct_garbage(r"Luma..!j\^", r"Luma..!\^") == r"Luma..!\^"
+
+    # PostEditor.postedit integration checks: cleaned cases.
+    assert (
+        editor.postedit("M-maaf, Luma..!iran", bucket="DIALOGUE", source_text="S-sorry, Luma..!")
+        == "M-maaf, Luma..!"
+    )
+    assert (
+        editor.postedit("Celeste..!j", bucket="DIALOGUE", source_text="Celeste..!") == "Celeste..!"
+    )
+    assert editor.postedit("Luma...!j", bucket="DIALOGUE", source_text="Luma..!") == "Luma...!"
+    assert editor.postedit('"Luma..!j"', bucket="DIALOGUE", source_text='"Luma..!"') == '"Luma..!"'
+    assert (
+        editor.postedit(r"Luma..!j\.", bucket="DIALOGUE", source_text=r"Luma..!\.") == r"Luma..!\."
+    )
+    assert (
+        editor.postedit(r"Luma..!j\C[0]", bucket="DIALOGUE", source_text=r"Luma..!\C[0]")
+        == r"Luma..!\C[0]"
+    )
+
+    # Guard must NOT modify valid or non-matching cases.
+    assert (
+        editor.postedit("Luma..! Ayo pergi", bucket="DIALOGUE", source_text="Luma..! Let's go")
+        == "Luma..! Ayo pergi"
+    )
+    assert (
+        editor.postedit(
+            r"Wait..!just\C[0] kidding",
+            bucket="DIALOGUE",
+            source_text=r"Wait..!just\C[0] kidding",
+        )
+        == r"Wait..!just\C[0] kidding"
+    )
+    assert (
+        editor.postedit(
+            r"Wait..!just\C[0] kidding",
+            bucket="DIALOGUE",
+            source_text="Wait..!",
+        )
+        == r"Wait..!just\C[0] kidding"
+    )
+    assert (
+        strip_trailing_ellipsis_punct_garbage("Tunggu..!aku\npergi", "Wait..!")
+        == "Tunggu..!aku\npergi"
+    )
+    assert (
+        editor.postedit("Tunggu..!dia\npergi", bucket="DIALOGUE", source_text="Wait..!\ngo")
+        == "Tunggu..!dia\npergi"
+    )
+    assert (
+        editor.postedit("Tunggu..!dia\npergi", bucket="DIALOGUE", source_text="Wait..!")
+        == "Tunggu..!dia\npergi"
+    )
+    assert editor.postedit("Luma..!j", bucket="DIALOGUE", source_text="Luma!") == "Luma..!j"
+    assert editor.postedit("Luma..?j", bucket="DIALOGUE", source_text="Luma..!") == "Luma..?j"
+    assert editor.postedit("Luma..!j", bucket="DIALOGUE", source_text=None) == "Luma..!j"
