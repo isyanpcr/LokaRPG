@@ -1251,7 +1251,8 @@ def test_deterministic_narrator_slang_cleanup_and_cross_token_quotes() -> None:
         == "Tidak ada siapa-siapa."
     )
 
-    # 2. Cross-token escape quote tracking: text inside quotes stays "nggak", outside becomes "tidak".
+    # 2. Cross-token escape quote tracking: text inside quotes stays "nggak", outside becomes
+    # "tidak".
     assert (
         editor.postedit(
             'Dia berbisik, "\\c[2]Aku nggak mau.\\c[0]"',

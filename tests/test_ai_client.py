@@ -456,7 +456,8 @@ def test_thinking_400_fallback_cross_instance_cache_and_thoughts_tokens() -> Non
         assert "reasoning_effort" not in seen_bodies[1]
         assert "reasoning_effort" not in seen_bodies[2]
 
-        # 2. clear_thinking_param_unsupported_cache() resets module cache; enable_thinking error also triggers.
+        # 2. clear_thinking_param_unsupported_cache() resets module cache; enable_thinking error
+        # also triggers.
         clear_thinking_param_unsupported_cache()
         enable_seen: list[dict[str, object]] = []
 

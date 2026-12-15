@@ -3755,7 +3755,8 @@ def test_collapsed_review_cross_sheet_conflict_and_cli_flag(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    # 1. Cross-sheet conflict between collapsed Review unit_ids and Quarantined skips conflicted uid.
+    # 1. Cross-sheet conflict between collapsed Review unit_ids and Quarantined skips
+    # conflicted uid.
     conflict_xlsx = tmp_path / "conflict.xlsx"
     wb = openpyxl.Workbook()
     ws_rev = wb.active
@@ -3936,7 +3937,8 @@ def test_qa_narrator_exempt_from_stiff_dialogue_and_adj_sekali_warnings() -> Non
     sample_src = "However, that castle looked very big."
     sample_dst = "Namun kastil tersebut tampak besar sekali."
 
-    # 1. Default style_profile=None and non-tier_3 NARRATOR profiles must NOT warn (DIALOGUE/CHOICE).
+    # 1. Default style_profile=None and non-tier_3 NARRATOR profiles must NOT warn
+    # (DIALOGUE/CHOICE).
     non_gaul_profiles: tuple[GameStyleProfile | None, ...] = (
         None,
         GameStyleProfile(

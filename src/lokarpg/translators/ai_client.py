@@ -1766,7 +1766,8 @@ class AIClient:
                 and _is_thinking_param_error(resp, self.config.provider)
                 and _strip_thinking_param(body, self.config.provider)
             ):
-                # Remember unsupported thinking params per (provider, model) across session & instances.
+                # Remember unsupported thinking params per (provider, model) across session &
+                # instances.
                 self.pacer.reconcile_tokens(-est_tokens)
                 thinking_retried = True
                 unsupported_key = self._thinking_model_key()

@@ -5061,7 +5061,8 @@ def test_ai_strict_thinking_allowlist_and_400_session_fallback() -> None:
 
         clear_thinking_param_unsupported_cache()
 
-        # 5. Unrelated HTTP 400 (e.g. json_schema/response_format unsupported) must NOT be intercepted.
+        # 5. Unrelated HTTP 400 (e.g. json_schema/response_format unsupported) must NOT be
+        # intercepted.
         unrelated_calls = 0
 
         def unrelated_400_handler(request: httpx.Request) -> httpx.Response:
@@ -7803,7 +7804,10 @@ def test_ai_compact_io_target_rows_and_json_separators() -> None:
 
 
 def test_normalized_pronoun_matrix_lookup_and_hash_stability() -> None:
-    """Case-insensitive & face:-prefix normalized lookup without stripping _<index> or altering hashes."""
+    """Case-insensitive & face:-prefix normalized lookup without stripping _<index>.
+
+    Also avoids altering existing style profile hashes.
+    """
     from lokarpg.core.models import DirectedPronounRule, GameStyleProfile, PronounRule
 
     prof = GameStyleProfile(
@@ -7858,7 +7862,10 @@ def test_normalized_pronoun_matrix_lookup_and_hash_stability() -> None:
 
 
 def test_profiler_two_phase_speaker_stratified_and_narrator_only_sampling() -> None:
-    """Two-phase sampling guarantees recurring non-NARRATOR speakers + arc coverage + NARRATOR-only safety."""
+    """Two-phase sampling guarantees recurring non-NARRATOR speakers and arc coverage.
+
+    Also enforces NARRATOR-only sampling safety.
+    """
     from lokarpg.core.models import (
         DatabaseTerms,
         ParsedProject,
@@ -8133,7 +8140,8 @@ def test_pack_micro_scenes_selective_intra_file_row_contexts() -> None:
         "e2_0": (None, "[Guard] Cached line after ev2."),
     }
 
-    # Verify prompt serialization preserves no global <prev_context>/<next_context> and injects row prev/next.
+    # Verify prompt serialization preserves no global <prev_context>/<next_context> and injects
+    # row prev/next.
     prepared = [
         _PreparedItem(
             index=idx,
@@ -8217,7 +8225,8 @@ def test_filter_batch_glossary_buckets_and_stat_ui_prompt_annotation() -> None:
         "Will": GlossaryTerm(target="Tekad", mode="translate"),
         "Silverbrook": GlossaryTerm(target="Silverbrook", mode="keep"),
     }
-    # Bucket filtering: DIALOGUE excludes UI_MENU/BATTLE_LOG-only "Reason", keeps "Will" & "Silverbrook".
+    # Bucket filtering: DIALOGUE excludes UI_MENU/BATTLE_LOG-only "Reason", keeps "Will" &
+    # "Silverbrook".
     dlg_filtered = filter_batch_glossary(
         glossary,
         ["What is the reason and will in Silverbrook?"],
@@ -8318,7 +8327,10 @@ def test_effective_protected_terms_respects_glossary_buckets() -> None:
 
 
 def test_ai_narrator_speaker_pronouns_injection_and_subbatch_cleanup() -> None:
-    """Inject neutral NARRATOR rule into <speaker_pronouns> and deterministically clean AI output."""
+    """Inject neutral NARRATOR rule into <speaker_pronouns> and clean AI output.
+
+    Applies deterministic narrator slang cleanup.
+    """
     from lokarpg.core.models import GameStyleProfile, PronounRule
     from lokarpg.core.shield import shield_text
     from lokarpg.translators.ai_translator import _PreparedItem
@@ -8468,7 +8480,7 @@ def test_ai_narrator_speaker_pronouns_injection_and_subbatch_cleanup() -> None:
 
 
 def test_ai_medal_medan_guard_source_conditional() -> None:
-    """Fix Medal->Medan mistranslation in AITranslator unless source mentions field/terrain/medan."""
+    """Fix Medal->Medan mistranslation in AITranslator unless source has terrain words."""
     cfg = AIProviderConfig(
         provider="openai_compat",
         model_id="gpt-4o-mini",

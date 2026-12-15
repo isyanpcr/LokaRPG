@@ -3564,7 +3564,8 @@ def test_free_battle_log_short_phrases_and_medal_medan_guard() -> None:
     res = asyncio.run(run())
     by_id = {r.unit_id: r for r in res.results}
 
-    # Standard MV/MZ BATTLE_LOG phrases hit ShortPhraseDict (0 HTTP calls) and preserve MV leading space.
+    # Standard MV/MZ BATTLE_LOG phrases hit ShortPhraseDict (0 HTTP calls) and preserve MV
+    # leading space.
     assert " attacks!" not in http_calls and "attacks!" not in http_calls
     assert "guards." not in http_calls
     assert "casts %1!" not in http_calls

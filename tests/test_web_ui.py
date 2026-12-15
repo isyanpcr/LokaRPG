@@ -571,15 +571,37 @@ global.fetch = async (url, opts) => {
     if (!validateOk) {
       return { ok: false, status: 400, json: async () => ({ detail: "Invalid YAML" }) };
     }
-    return { ok: true, status: 200, json: async () => ({ valid: true, summary: { terms: 1, avoid: 1, replacements: 0, forbidden: 0 } }) };
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        valid: true,
+        summary: { terms: 1, avoid: 1, replacements: 0, forbidden: 0 },
+      }),
+    };
   }
   if (url === "/api/jobs") {
     const parsed = JSON.parse(opts.body);
     postedJobs.push(parsed);
-    return { ok: true, status: 200, json: async () => ({ job_id: "job-cr-" + postedJobs.length, status: "queued", phase: "preparing", phase_steps: [] }) };
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        job_id: "job-cr-" + postedJobs.length,
+        status: "queued",
+        phase: "preparing",
+        phase_steps: [],
+      }),
+    };
   }
   if (url.endsWith("/events")) {
-    return { ok: true, status: 200, body: { getReader: () => ({ read: async () => ({ done: true }), cancel: async () => {} }) } };
+    return {
+      ok: true,
+      status: 200,
+      body: {
+        getReader: () => ({ read: async () => ({ done: true }), cancel: async () => {} }),
+      },
+    };
   }
   return { ok: true, status: 200, json: async () => ({}) };
 };
@@ -603,9 +625,13 @@ eval(code);
 
   // Valid custom glossary & qa rules pass in both free and ai modes.
   validateOk = true;
-  ids["input-custom-glossary"].files = [{ name: "g.yaml", size: 20, text: async () => "Potion: Ramuan\n" }];
+  ids["input-custom-glossary"].files = [
+    { name: "g.yaml", size: 20, text: async () => "Potion: Ramuan\n" },
+  ];
   await ids["input-custom-glossary"].dispatchEvent({ type: "change" });
-  ids["input-custom-qa-rules"].files = [{ name: "q.yaml", size: 25, text: async () => "prompt_avoid_words:\n  - yakni\n" }];
+  ids["input-custom-qa-rules"].files = [
+    { name: "q.yaml", size: 25, text: async () => "prompt_avoid_words:\n  - yakni\n" },
+  ];
   await ids["input-custom-qa-rules"].dispatchEvent({ type: "change" });
   await new Promise((r) => setTimeout(r, 15));
 

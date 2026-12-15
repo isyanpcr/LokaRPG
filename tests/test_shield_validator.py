@@ -1535,7 +1535,7 @@ def test_strip_stutters_recognizes_english_contractions() -> None:
 
 
 def test_ai_color_tag_stray_trailing_space_guard() -> None:
-    """Remove stray single LLM-inserted space after \\C[n] only when source had no trailing space."""
+    """Remove stray single LLM-inserted space after \\C[n] when source had none."""
     # Source has NO space after \C[2]: stray single space before word must be stripped.
     p_tight = shield_text(r"Use \C[2]Fireball\C[0] now!", mode="ai")
     assert p_tight.masked_text == "Use <C1>Fireball<C2> now!"

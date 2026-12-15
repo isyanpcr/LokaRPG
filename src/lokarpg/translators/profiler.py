@@ -218,7 +218,8 @@ def build_profiler_sample(parsed: ParsedProject, max_samples: int = 36) -> list[
     picked_ids: set[str] = set()
     chosen: list[TextUnit] = []
 
-    # Phase A: Speaker-stratified quota (up to half of max_samples) for recurring non-NARRATOR speakers.
+    # Phase A: Speaker-stratified quota (up to half of max_samples) for recurring non-NARRATOR
+    # speakers.
     if max_samples >= 4:
         speaker_budget = max_samples // 2
         by_speaker: dict[str, list[TextUnit]] = {}
