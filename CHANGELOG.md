@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.3](https://github.com/isyanpcr/LokaRPG/compare/v0.3.2...v0.3.3) (2026-12-15)
+
+
+### Bug Fixes
+
+* v0.3.3 token efficiency, battle log routing, narrator register, custom rules UI, collapsed review, and QA polish ([1d3638c](https://github.com/isyanpcr/LokaRPG/commit/1d3638c02f5ea6e11d2dd1d13b7f56cae444c3d6))
+
 ## [0.3.2](https://github.com/isyanpcr/LokaRPG/compare/v0.3.1...v0.3.2) (2026-12-14)
 
 
