@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.3.4](https://github.com/isyanpcr/LokaRPG/compare/v0.3.3...v0.3.4) (2026-12-16)
+
+
+### Features
+
+* overhaul Web UI and CLI, add multi-key pool, self-hosted fonts, previews, and fix CodeQL [#39](https://github.com/isyanpcr/LokaRPG/issues/39) ([036235b](https://github.com/isyanpcr/LokaRPG/commit/036235bae83a473dc798bd764c584d330f317256))
+
+
+### Bug Fixes
+
+* eliminate telemetry test race, resolve CodeQL [#40](https://github.com/isyanpcr/LokaRPG/issues/40) hashing alert, and drop duplicate itch previews ([36a6f66](https://github.com/isyanpcr/LokaRPG/commit/36a6f6694a75f1273e85cd851a1715fc582c40f1))
+
+
+### Miscellaneous Chores
+
+* pin release version to 0.3.4 ([9cf4d1a](https://github.com/isyanpcr/LokaRPG/commit/9cf4d1af3038c8238ff56bbf6ea50f88a6ca92e0))
+
 ## [0.3.3](https://github.com/isyanpcr/LokaRPG/compare/v0.3.2...v0.3.3) (2026-12-15)
 
 
