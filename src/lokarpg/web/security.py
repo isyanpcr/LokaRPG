@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import hmac
 import io
 import json
@@ -169,8 +168,9 @@ def _mask_api_key(raw_key: str) -> str:
     return f"{cleaned[:4]}...{cleaned[-4:]}"
 
 
-def _legacy_key_id(raw_key: str) -> str:
-    return f"kr-{hashlib.sha256(raw_key.encode('utf-8')).hexdigest()[:8]}"
+def _legacy_key_id(provider: str, index: int | None = None) -> str:
+    base = f"kr-legacy-{provider}"
+    return base if index is None or index == 0 else f"{base}-{index}"
 
 
 class CredentialStore:
@@ -197,7 +197,12 @@ class CredentialStore:
         """Return True when a functional OS keyring backend is configured."""
         return self._keyring is not None and not self._keyring_broken
 
-    def _parse_keyring_payload(self, raw: str) -> list[_StoredKeyEntry]:
+    def _parse_keyring_payload(
+        self,
+        raw: str,
+        *,
+        provider: AIProviderKind,
+    ) -> list[_StoredKeyEntry]:
         cleaned = raw.strip()
         if not cleaned:
             return []
@@ -208,7 +213,7 @@ class CredentialStore:
                 data = None
             if isinstance(data, dict) and isinstance(data.get("keys"), list):
                 parsed: list[_StoredKeyEntry] = []
-                for item in data["keys"]:
+                for idx, item in enumerate(data["keys"]):
                     if not isinstance(item, dict):
                         continue
                     key_val = item.get("key")
@@ -219,7 +224,7 @@ class CredentialStore:
                     k_id = (
                         kid.strip()
                         if isinstance(kid, str) and kid.strip()
-                        else _legacy_key_id(k_clean)
+                        else _legacy_key_id(provider, idx)
                     )
                     lbl = item.get("label")
                     k_lbl = lbl.strip() if isinstance(lbl, str) else ""
@@ -228,7 +233,13 @@ class CredentialStore:
                 return parsed
         with self._lock:
             self._known_secrets.add(cleaned)
-        return [_StoredKeyEntry(id=_legacy_key_id(cleaned), secret=SecretStr(cleaned), label="")]
+        return [
+            _StoredKeyEntry(
+                id=_legacy_key_id(provider),
+                secret=SecretStr(cleaned),
+                label="",
+            )
+        ]
 
     def _read_keyring_entries(self, provider: AIProviderKind) -> list[_StoredKeyEntry]:
         if not self.keyring_available or provider == "ollama":
@@ -241,7 +252,7 @@ class CredentialStore:
         if not isinstance(raw, str) or not raw.strip():
             return []
         with self._lock:
-            return self._parse_keyring_payload(raw)
+            return self._parse_keyring_payload(raw, provider=provider)
 
     def _write_keyring_entries(
         self,

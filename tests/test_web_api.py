@@ -2465,8 +2465,12 @@ def test_credential_store_multi_key_pool_keyring_compat_masking_and_cap() -> Non
     assert st1.configured is True
     assert st1.key_count == 1
     assert len(st1.masked_keys) == 1
+    assert st1.masked_keys[0].id == "kr-legacy-gemini"
     assert st1.masked_keys[0].masked_preview == "AIza...3456"
     assert "AIzaLegacyPlain123456" not in st1.model_dump_json()
+    legacy_by_id = store.get_key_by_id("gemini", "kr-legacy-gemini")
+    assert legacy_by_id is not None
+    assert legacy_by_id.get_secret_value() == "AIzaLegacyPlain123456"
 
     # Add second key to pool and verify keyring persistence across reload.
     added = store.add_key("gemini", "AIzaBackupPoolKey9876", persist=True, label="Cadangan 1")

@@ -746,15 +746,35 @@ def test_instant_hits_excluded_from_work_rate_and_first_two_chunks_use_cumulativ
 @pytest.mark.anyio
 async def test_subscribe_list_jobs_fresh_elapsed_and_active_started_at_ms(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import lokarpg.web.job_manager as jm_mod
+
+    orig_chunk = jm_mod._chunk_translation_items
+    monkeypatch.setattr(
+        jm_mod,
+        "_chunk_translation_items",
+        lambda items, *, max_chunk_items=20: orig_chunk(
+            items,
+            max_chunk_items=min(max_chunk_items, 4),
+        ),
+    )
+
     game_dir = _copy_fixture_game(tmp_path / "game_live_clock")
     first_call = asyncio.Event()
     release_gate = asyncio.Event()
+    resume_started = asyncio.Event()
+    resume_release_gate = asyncio.Event()
+    phase = "initial"
 
     class _GatedTransport(httpx.AsyncBaseTransport):
         async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-            first_call.set()
-            await release_gate.wait()
+            if phase == "initial":
+                first_call.set()
+                await release_gate.wait()
+            elif phase == "resumed":
+                resume_started.set()
+                await resume_release_gate.wait()
             qs = parse_qs(request.content.decode("utf-8")).get("q", [])
             return httpx.Response(200, json=[f"ID:{q}" for q in qs])
 
@@ -764,7 +784,7 @@ async def test_subscribe_list_jobs_fresh_elapsed_and_active_started_at_ms(
         snap = await manager.start_job(scan_id=scan.scan_id, mode="free")
         job_id = snap.job_id
 
-        await asyncio.wait_for(first_call.wait(), timeout=2.0)
+        await asyncio.wait_for(first_call.wait(), timeout=5.0)
         stale_snapshot_elapsed = manager._get_job(job_id).snapshot.elapsed_seconds
         await asyncio.sleep(0.20)
 
@@ -789,7 +809,7 @@ async def test_subscribe_list_jobs_fresh_elapsed_and_active_started_at_ms(
         manager.pause_job(job_id)
         release_gate.set()
         paused_snap = manager.get_snapshot(job_id)
-        for _ in range(50):
+        for _ in range(100):
             paused_snap = manager.get_snapshot(job_id)
             if paused_snap.status == "paused":
                 break
@@ -804,20 +824,15 @@ async def test_subscribe_list_jobs_fresh_elapsed_and_active_started_at_ms(
         assert still_paused.active_started_at_ms is None
 
         # Resume shifts active_started_at_ms forward by the paused duration.
-        first_call.clear()
-        release_gate.clear()
+        phase = "resumed"
         manager.resume_job(job_id)
+        await asyncio.wait_for(resume_started.wait(), timeout=5.0)
         resumed_snap = manager.get_snapshot(job_id)
-        for _ in range(50):
-            resumed_snap = manager.get_snapshot(job_id)
-            if resumed_snap.status == "running":
-                break
-            await asyncio.sleep(0.02)
         assert resumed_snap.status == "running"
         assert isinstance(resumed_snap.active_started_at_ms, int)
         assert resumed_snap.active_started_at_ms >= start_anchor_1 + 100
 
-        release_gate.set()
+        resume_release_gate.set()
         for _ in range(100):
             final_snap = manager.get_snapshot(job_id)
             if final_snap.status in ("completed", "failed", "cancelled"):
@@ -827,4 +842,5 @@ async def test_subscribe_list_jobs_fresh_elapsed_and_active_started_at_ms(
         assert final_snap.active_started_at_ms is None
     finally:
         release_gate.set()
+        resume_release_gate.set()
         await manager.shutdown()
