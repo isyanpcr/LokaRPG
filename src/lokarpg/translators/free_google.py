@@ -1070,8 +1070,18 @@ class FreeGoogleTranslator:
             (),
         )
 
-    async def translate_batch(self, items: Sequence[TranslationItem]) -> BatchTranslationResult:
+    async def translate_batch(
+        self,
+        items: Sequence[TranslationItem],
+        *,
+        on_progress: Callable[[int, str], None] | None = None,
+    ) -> BatchTranslationResult:
         """Translate items via cache, short-phrase bypass, clients5/gtx, and 3-tier fallback."""
+
+        def _emit_prog(delta: int, fname: str) -> None:
+            if on_progress is not None and delta > 0:
+                on_progress(delta, fname)
+
         stats: dict[str, int] = {
             "short_phrase_hits": 0,
             "cache_hits": 0,
@@ -1088,6 +1098,8 @@ class FreeGoogleTranslator:
         states_by_unit: dict[str, NormalizationState] = {}
 
         non_noise: list[tuple[TranslationItem, NormalizationState, str]] = []
+        skip_count = 0
+        last_skip_file = ""
         for item in items:
             state = normalize_for_translation(item.source_text, bucket=item.bucket)
             states_by_unit[item.unit_id] = state
@@ -1098,14 +1110,19 @@ class FreeGoogleTranslator:
                     translated_text=item.source_text,
                     origin="draft_mt",
                 )
+                skip_count += 1
+                last_skip_file = item.file_name
             else:
                 non_noise.append((item, state, self._build_key(item, "free_html")))
+        _emit_prog(skip_count, last_skip_file)
 
         batch_cached: dict[str, CacheEntry] = {}
         if self.cache is not None and non_noise:
             batch_cached = self.cache.get_translations_batch([k for _, _, k in non_noise])
 
         tm_memo: dict[tuple[str, str], CacheEntry | None] = {}
+        instant_count = 0
+        last_instant_file = ""
         for item, state, cache_key in non_noise:
             if self.cache is not None:
                 cached = batch_cached.get(cache_key)
@@ -1140,6 +1157,8 @@ class FreeGoogleTranslator:
                         qa_flags=cached.qa_flags,
                         from_cache=True,
                     )
+                    instant_count += 1
+                    last_instant_file = item.file_name
                     continue
 
             static_hit = self.short_phrases.lookup(state.normalized_body, item.bucket)
@@ -1169,6 +1188,8 @@ class FreeGoogleTranslator:
                     origin="draft_mt",
                     qa_flags=("short_phrase_dict",),
                 )
+                instant_count += 1
+                last_instant_file = item.file_name
                 continue
 
             if _is_nonverbal_onomatopoeia(state.normalized_body):
@@ -1180,6 +1201,8 @@ class FreeGoogleTranslator:
                     origin="draft_mt",
                     qa_flags=("nonverbal_onomatopoeia",),
                 )
+                instant_count += 1
+                last_instant_file = item.file_name
                 continue
 
             if _is_expressive_vocalization(state.normalized_body):
@@ -1193,6 +1216,8 @@ class FreeGoogleTranslator:
                         origin="draft_mt",
                         qa_flags=("expressive_vocalization",),
                     )
+                    instant_count += 1
+                    last_instant_file = item.file_name
                     continue
 
             base_key = make_dedup_key(
@@ -1203,6 +1228,8 @@ class FreeGoogleTranslator:
             )
             terms_key = tuple(sorted(self._effective_protected_terms(item)))
             dedup_groups.setdefault((*base_key, terms_key), []).append(item)
+
+        _emit_prog(instant_count, last_instant_file)
 
         unique_reps = [group[0] for group in dedup_groups.values()]
         tier1_payloads: list[ShieldedPayload] = [
@@ -1275,6 +1302,7 @@ class FreeGoogleTranslator:
                                 translated_text=candidate,
                                 origin="draft_mt",
                             )
+                            _emit_prog(1, member.file_name)
                             continue
                         last_issues = validation.issues
 
@@ -1298,6 +1326,7 @@ class FreeGoogleTranslator:
                         quarantined=True,
                         issues=last_issues,
                     )
+                    _emit_prog(1, member.file_name)
 
         if tier2_pending:
             tier2_raw = await self._translate_texts(
@@ -1354,6 +1383,7 @@ class FreeGoogleTranslator:
                                 origin="draft_mt",
                                 qa_flags=("fallback_free_plain",),
                             )
+                            _emit_prog(1, member.file_name)
                             continue
                         last_issues = validation.issues
 
@@ -1378,6 +1408,7 @@ class FreeGoogleTranslator:
                         quarantined=True,
                         issues=last_issues,
                     )
+                _emit_prog(1, member.file_name)
 
         new_cache_entries: list[CacheEntry] = []
         for sp_item in (*short_phrase_items, *nonverbal_items):

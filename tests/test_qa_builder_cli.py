@@ -1180,8 +1180,14 @@ def test_cli_ascii_banner_tty_quiet_json_and_run_bat(
     import sys
 
     import lokarpg
-    from lokarpg.cli import build_ascii_banner
+    from lokarpg.cli import build_ascii_banner, build_cli_header
 
+    header_line = build_cli_header()
+    assert "\n" not in header_line
+    assert len(header_line) <= 76
+    assert f"v{lokarpg.__version__}" in header_line
+
+    # Compatibility helper build_ascii_banner() remains pure ASCII and intact.
     banner = build_ascii_banner()
     lines = banner.splitlines()
     assert len(lines) >= 5
@@ -1195,25 +1201,30 @@ def test_cli_ascii_banner_tty_quiet_json_and_run_bat(
         def isatty(self) -> bool:
             return True
 
-    # 1. Interactive TTY normal command shows ASCII banner cleanly.
+    # 1. Interactive TTY normal command shows clean single-line header.
     tty_out = _FakeTTY()
     monkeypatch.setattr(sys, "stdout", tty_out)
     assert cli_main(["scan", str(game_root)]) == 0
-    assert banner.splitlines()[0] in tty_out.getvalue()
+    assert f"LokaRPG v{lokarpg.__version__}" in tty_out.getvalue()
 
-    # 2. Interactive --help shows ASCII banner cleanly before parser help exits.
+    # 2. Interactive --help shows single-line header cleanly before parser help exits.
     tty_help = _FakeTTY()
     monkeypatch.setattr(sys, "stdout", tty_help)
     with pytest.raises(SystemExit) as help_exc:
         cli_main(["--help"])
     assert help_exc.value.code == 0
-    assert banner.splitlines()[0] in tty_help.getvalue()
+    assert f"LokaRPG v{lokarpg.__version__}" in tty_help.getvalue()
 
-    # 3. --quiet / -q and --json suppress banner even on interactive TTY.
+    # 3. --quiet / -q, --no-color, and --json suppress header/ANSI cleanly on TTY.
     tty_quiet = _FakeTTY()
     monkeypatch.setattr(sys, "stdout", tty_quiet)
     assert cli_main(["-q", "scan", str(game_root)]) == 0
-    assert banner.splitlines()[0] not in tty_quiet.getvalue()
+    assert f"LokaRPG v{lokarpg.__version__}" not in tty_quiet.getvalue()
+
+    tty_nocolor = _FakeTTY()
+    monkeypatch.setattr(sys, "stdout", tty_nocolor)
+    assert cli_main(["--no-color", "scan", str(game_root)]) == 0
+    assert "\x1b[" not in tty_nocolor.getvalue()
 
     tty_json = _FakeTTY()
     monkeypatch.setattr(sys, "stdout", tty_json)
@@ -1221,24 +1232,23 @@ def test_cli_ascii_banner_tty_quiet_json_and_run_bat(
     json_payload = json.loads(tty_json.getvalue())
     assert json_payload["translatable_units"] >= 1
 
-    # 4. Non-TTY piped stdout suppresses banner automatically.
+    # 4. Non-TTY piped stdout suppresses header automatically.
     assert cli_main(["scan", str(game_root)]) == 0
-    assert banner.splitlines()[0] not in capsys.readouterr().out
+    assert f"LokaRPG v{lokarpg.__version__}" not in capsys.readouterr().out
 
-    # 5. LOKARPG_NO_BANNER=1 suppresses banner even on interactive TTY.
+    # 5. LOKARPG_NO_BANNER=1 suppresses header even on interactive TTY.
     tty_env = _FakeTTY()
     monkeypatch.setattr(sys, "stdout", tty_env)
     monkeypatch.setenv("LOKARPG_NO_BANNER", "1")
     assert cli_main(["scan", str(game_root)]) == 0
-    assert banner.splitlines()[0] not in tty_env.getvalue()
+    assert f"LokaRPG v{lokarpg.__version__}" not in tty_env.getvalue()
     monkeypatch.delenv("LOKARPG_NO_BANNER", raising=False)
 
-    # 6. run.bat contains safe pure-ASCII banner lines and sets LOKARPG_NO_BANNER=1.
+    # 6. run.bat stays pure ASCII, avoids giant ASCII art, and sets LOKARPG_NO_BANNER=1.
     repo_root = Path(__file__).resolve().parent.parent
     run_bat = (repo_root / "run.bat").read_text(encoding="utf-8")
     assert all(ord(ch) <= 0x7E or ch in "\r\n" for ch in run_bat)
-    assert "LokaRPG" in run_bat
-    assert "_|" in run_bat or "/ ___|" in run_bat or "____" in run_bat
+    assert "LokaRPG - RPG Maker MV ^& MZ (EN -^> ID) Localizer" in run_bat
     assert "LOKARPG_NO_BANNER=1" in run_bat
 
 
@@ -4009,3 +4019,88 @@ def test_qa_narrator_exempt_from_stiff_dialogue_and_adj_sekali_warnings() -> Non
             only_codes=narr_codes,
         )
         assert {i.code for i in char_issues} == narr_codes
+
+
+def test_cli_translate_multi_provider_fallback_flag(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from lokarpg.cli import build_parser
+    from lokarpg.translators.ai_client import DEFAULT_RATE_LIMITS_BY_PROVIDER
+
+    parser = build_parser()
+    parsed_args = parser.parse_args(
+        [
+            "translate",
+            "game",
+            "--mode",
+            "ai",
+            "--provider",
+            "gemini",
+            "--fallback",
+            "groq:openai/gpt-oss-20b",
+            "--fallback",
+            "deepseek",
+        ]
+    )
+    assert parsed_args.fallback == ["groq:openai/gpt-oss-20b", "deepseek"]
+
+    monkeypatch.setitem(DEFAULT_RATE_LIMITS_BY_PROVIDER, "gemini", (60000, None))
+    monkeypatch.setitem(DEFAULT_RATE_LIMITS_BY_PROVIDER, "groq", (60000, None))
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaCliPrimary111111")
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_CliFallback222222")
+
+    game_copy = _copy_fixture_game(tmp_path / "cli_fb_game")
+    db_path = tmp_path / "cli_fb.db"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if request.url.host == "generativelanguage.googleapis.com":
+            sys_txt = body.get("systemInstruction", {}).get("parts", [{}])[0].get("text", "")
+            if "localization director" in sys_txt:
+                prof = {"genre_and_tone": "Fantasi", "pronoun_entries": [], "glossary_entries": []}
+                return httpx.Response(
+                    200,
+                    json={"candidates": [{"content": {"parts": [{"text": json.dumps(prof)}]}}]},
+                )
+            return httpx.Response(429, json={"error": {"message": "Requests per day exceeded"}})
+
+        user_txt = body["messages"][-1]["content"]
+        items_block = user_txt.split("TARGET ITEMS TO TRANSLATE:\n", 1)[-1]
+        rows = [
+            json.loads(line) for line in items_block.splitlines() if line.strip().startswith("{")
+        ]
+        lines = "\n".join(json.dumps({"id": r["id"], "text": f"Groq: {r['text']}"}) for r in rows)
+        return httpx.Response(
+            200,
+            json={"choices": [{"finish_reason": "stop", "message": {"content": lines}}]},
+        )
+
+    rc = cli_main(
+        [
+            "translate",
+            str(game_copy),
+            "--mode",
+            "ai",
+            "--provider",
+            "gemini",
+            "--fallback",
+            "groq:openai/gpt-oss-20b",
+            "--db",
+            str(db_path),
+        ],
+        transport=httpx.MockTransport(handler),
+    )
+    assert rc == 0
+    assert (game_copy / ".rpgmv_id" / "style_profile.yaml").is_file()
+
+    with TranslationCache(db_path) as cache:
+        job = cache.get_latest_job_for_project(game_copy)
+        assert job is not None
+        assert job.status == "completed"
+        assert job.provider == "groq"
+        prof = inspect_project(game_copy)
+        prs = extract_project(prof)
+        resolved, quar = resolve_cached_translations(prs, cache, job_id=job.job_id)
+        assert not quar
+        assert resolved

@@ -741,3 +741,90 @@ def test_instant_hits_excluded_from_work_rate_and_first_two_chunks_use_cumulativ
     )
     assert ls.work_chunks == 3
     assert ls.ewma_rate == pytest.approx(0.25 * 5.0 + 0.75 * 10.0, abs=1e-6)
+
+
+@pytest.mark.anyio
+async def test_subscribe_list_jobs_fresh_elapsed_and_active_started_at_ms(
+    tmp_path: Path,
+) -> None:
+    game_dir = _copy_fixture_game(tmp_path / "game_live_clock")
+    first_call = asyncio.Event()
+    release_gate = asyncio.Event()
+
+    class _GatedTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            first_call.set()
+            await release_gate.wait()
+            qs = parse_qs(request.content.decode("utf-8")).get("q", [])
+            return httpx.Response(200, json=[f"ID:{q}" for q in qs])
+
+    manager = JobManager(transport=_GatedTransport(), keepalive_interval=0.05)
+    try:
+        scan = await manager.register_scan(project_path=game_dir)
+        snap = await manager.start_job(scan_id=scan.scan_id, mode="free")
+        job_id = snap.job_id
+
+        await asyncio.wait_for(first_call.wait(), timeout=2.0)
+        stale_snapshot_elapsed = manager._get_job(job_id).snapshot.elapsed_seconds
+        await asyncio.sleep(0.20)
+
+        # subscribe() must send live elapsed_seconds (not stale job.snapshot=0.0).
+        initial_payload: dict[str, Any] = {}
+        async for evt_name, raw in manager.subscribe(job_id):
+            if evt_name == "snapshot":
+                initial_payload = json.loads(raw)
+                break
+
+        assert initial_payload["status"] == "running"
+        assert initial_payload["elapsed_seconds"] >= stale_snapshot_elapsed + 0.12
+        start_anchor_1 = initial_payload.get("active_started_at_ms")
+        assert isinstance(start_anchor_1, int) and start_anchor_1 > 0
+
+        listed = [j for j in manager.list_jobs() if j.job_id == job_id]
+        assert len(listed) == 1
+        assert listed[0].elapsed_seconds >= stale_snapshot_elapsed + 0.12
+        assert isinstance(listed[0].active_started_at_ms, int)
+
+        # Pause freezes active_started_at_ms to None and stops elapsed growth.
+        manager.pause_job(job_id)
+        release_gate.set()
+        paused_snap = manager.get_snapshot(job_id)
+        for _ in range(50):
+            paused_snap = manager.get_snapshot(job_id)
+            if paused_snap.status == "paused":
+                break
+            await asyncio.sleep(0.02)
+        assert paused_snap.status == "paused"
+        assert paused_snap.active_started_at_ms is None
+        paused_elapsed = paused_snap.elapsed_seconds
+
+        await asyncio.sleep(0.15)
+        still_paused = manager.get_snapshot(job_id)
+        assert still_paused.elapsed_seconds == pytest.approx(paused_elapsed, abs=0.005)
+        assert still_paused.active_started_at_ms is None
+
+        # Resume shifts active_started_at_ms forward by the paused duration.
+        first_call.clear()
+        release_gate.clear()
+        manager.resume_job(job_id)
+        resumed_snap = manager.get_snapshot(job_id)
+        for _ in range(50):
+            resumed_snap = manager.get_snapshot(job_id)
+            if resumed_snap.status == "running":
+                break
+            await asyncio.sleep(0.02)
+        assert resumed_snap.status == "running"
+        assert isinstance(resumed_snap.active_started_at_ms, int)
+        assert resumed_snap.active_started_at_ms >= start_anchor_1 + 100
+
+        release_gate.set()
+        for _ in range(100):
+            final_snap = manager.get_snapshot(job_id)
+            if final_snap.status in ("completed", "failed", "cancelled"):
+                break
+            await asyncio.sleep(0.02)
+        assert final_snap.status == "completed"
+        assert final_snap.active_started_at_ms is None
+    finally:
+        release_gate.set()
+        await manager.shutdown()

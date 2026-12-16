@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import logging
+import mimetypes
 import secrets
 import signal
 import sqlite3
@@ -37,6 +39,7 @@ from lokarpg.core.models import (
     BillingTier,
     CostEstimate,
     CredentialStatus,
+    FallbackProviderEntry,
     JobSnapshot,
     OllamaStatusResponse,
     ProjectInspectionError,
@@ -51,6 +54,7 @@ from lokarpg.translators.ai_client import (
     check_ollama_status,
     get_provider_catalog_payload,
     sanitize_error_text,
+    test_provider_api_key,
 )
 from lokarpg.translators.base import TranslationBackendError
 from lokarpg.translators.profiler import AIProfilerError
@@ -79,14 +83,17 @@ FolderPickerFn = Callable[[], Awaitable[str | None] | str | None]
 _PROVIDER_ADAPTER: TypeAdapter[AIProviderKind] = TypeAdapter(AIProviderKind)
 _TK_PICKER_LOCK = threading.Lock()
 _STATIC_DIR = WEB_STATIC_DIR
+logger = logging.getLogger(__name__)
 _FAVICON_PATH = _STATIC_DIR / "img" / "favicon.ico"
 _TEMPLATE_PATH = WEB_TEMPLATES_DIR / "index.html"
+mimetypes.add_type("font/woff2", ".woff2")
 _STATIC_MEDIA_TYPES: dict[str, str] = {
     ".css": "text/css; charset=utf-8",
     ".ico": "image/x-icon",
     ".js": "application/javascript; charset=utf-8",
     ".png": "image/png",
     ".svg": "image/svg+xml",
+    ".woff2": "font/woff2",
 }
 
 
@@ -102,6 +109,97 @@ def _safe_json_for_html_script(value: str) -> str:
     return json.dumps(value).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
 
 
+_NOT_FOUND_MESSAGES: tuple[tuple[type[BaseException], str], ...] = (
+    (
+        ScanNotFoundError,
+        "Data pemindaian game tidak ditemukan. Silakan pindai ulang folder atau file ZIP game.",
+    ),
+    (
+        JobNotFoundError,
+        "Data tugas terjemahan tidak ditemukan. Muat ulang halaman atau mulai tugas baru.",
+    ),
+)
+
+_BAD_REQUEST_MESSAGES: tuple[tuple[type[BaseException], str], ...] = (
+    (
+        UnsafeArchiveError,
+        "Arsip ZIP tidak aman atau melebihi batas ukuran atau jumlah file yang diizinkan.",
+    ),
+    (
+        ProjectInspectionError,
+        "Folder game tidak memiliki data RPG Maker MV/MZ yang valid (www/data atau data).",
+    ),
+    (
+        UnsupportedModelStageError,
+        (
+            "Model AI yang dipilih tidak mendukung tahap analisis gaya bahasa (Stage 1). "
+            "Silakan pilih model lain."
+        ),
+    ),
+    (
+        yaml.YAMLError,
+        "Format YAML/JSON tidak valid. Periksa kembali penulisan tanda baca dan indentasi.",
+    ),
+    (
+        zipfile.BadZipFile,
+        "File ZIP rusak atau bukan arsip ZIP yang valid.",
+    ),
+    (
+        InvalidFileException,
+        "File Excel (.xlsx) rusak atau formatnya tidak didukung.",
+    ),
+    (
+        ET.ParseError,
+        "Format file XML atau dokumen tidak valid atau rusak.",
+    ),
+    (
+        sqlite3.Error,
+        "Terjadi gangguan saat membaca atau menyimpan basis data cache lokal.",
+    ),
+    (
+        OSError,
+        "Gagal mengakses file atau folder yang dipilih. Periksa keberadaan dan izin aksesnya.",
+    ),
+)
+
+_BACKEND_ERROR_MESSAGES: tuple[tuple[type[BaseException], str], ...] = (
+    (
+        AIRefusalError,
+        "Penyedia AI menolak memproses permintaan ini. Coba ganti model atau sesuaikan aturan.",
+    ),
+    (
+        AIProfilerError,
+        (
+            "Analisis gaya bahasa (Auto-Profiler) gagal dijalankan. "
+            "Periksa koneksi, kunci API, atau pilih model lain."
+        ),
+    ),
+    (
+        TranslationBackendError,
+        (
+            "Layanan penerjemahan mengalami gangguan saat menghubungi penyedia. "
+            "Silakan coba lagi beberapa saat lagi."
+        ),
+    ),
+    (
+        OutputBuildError,
+        "Gagal menyusun file hasil terjemahan. Silakan coba jalankan ulang pembuatan output.",
+    ),
+)
+
+
+def _resolve_static_error_detail(
+    exc: BaseException,
+    mapping: tuple[tuple[type[BaseException], str], ...],
+    default: str,
+) -> str:
+    """Map an exception instance to a static Indonesian message without exposing `exc`."""
+    for exc_type, detail in mapping:
+        if isinstance(exc, exc_type):
+            return detail
+    return default
+
+
 class _ScanJsonBody(BaseModel):
     project_path: str = Field(min_length=1)
     provider: AIProviderKind = "gemini"
@@ -112,6 +210,19 @@ class _CredentialBody(BaseModel):
     provider: AIProviderKind
     api_key: str = Field(min_length=1)
     persist: Literal["session", "keyring"] = "session"
+
+
+class _CredentialTestBody(BaseModel):
+    provider: AIProviderKind
+    api_key: str | None = None
+    key_id: str | None = None
+    base_url: str | None = None
+
+
+class _AddPoolKeyBody(BaseModel):
+    api_key: str = Field(min_length=1)
+    persist: Literal["session", "keyring"] | bool = "session"
+    label: str | None = Field(default=None, max_length=48)
 
 
 class _ProfileBody(BaseModel):
@@ -132,6 +243,7 @@ class _StartJobBody(BaseModel):
     model: str | None = None
     base_url: str | None = None
     billing_tier: BillingTier = "free"
+    fallback_chain: list[FallbackProviderEntry] = Field(default_factory=list, max_length=5)
     profile_yaml: str | None = None
     custom_glossary_yaml: str | None = Field(default=None, max_length=524_288)
     custom_qa_rules_yaml: str | None = Field(default=None, max_length=524_288)
@@ -286,11 +398,34 @@ def create_app(
     @app.exception_handler(ScanNotFoundError)
     @app.exception_handler(JobNotFoundError)
     async def _handle_not_found(_req: Request, exc: LookupError) -> JSONResponse:
-        return JSONResponse({"detail": sanitize_error_text(str(exc))}, status_code=404)
+        logger.warning(
+            "Resource tidak ditemukan (%s): %s",
+            type(exc).__name__,
+            sanitize_error_text(str(exc)),
+        )
+        detail = _resolve_static_error_detail(
+            exc,
+            _NOT_FOUND_MESSAGES,
+            "Data yang diminta tidak ditemukan.",
+        )
+        return JSONResponse({"detail": detail}, status_code=404)
 
     @app.exception_handler(JobConflictError)
     async def _handle_conflict(_req: Request, exc: JobConflictError) -> JSONResponse:
-        return JSONResponse({"detail": sanitize_error_text(str(exc))}, status_code=409)
+        logger.warning(
+            "Konflik status tugas (%s): %s",
+            type(exc).__name__,
+            sanitize_error_text(str(exc)),
+        )
+        return JSONResponse(
+            {
+                "detail": (
+                    "Permintaan tidak dapat dijalankan karena ada tugas terjemahan yang "
+                    "sedang aktif atau status tugas sudah berubah."
+                )
+            },
+            status_code=409,
+        )
 
     @app.exception_handler(UnsafeArchiveError)
     @app.exception_handler(ProjectInspectionError)
@@ -305,14 +440,34 @@ def create_app(
     @app.exception_handler(TypeError)
     @app.exception_handler(ValueError)
     async def _handle_bad_request(_req: Request, exc: Exception) -> JSONResponse:
-        return JSONResponse({"detail": sanitize_error_text(str(exc))}, status_code=400)
+        logger.warning(
+            "Permintaan tidak valid (%s): %s",
+            type(exc).__name__,
+            sanitize_error_text(str(exc)),
+        )
+        detail = _resolve_static_error_detail(
+            exc,
+            _BAD_REQUEST_MESSAGES,
+            "Permintaan tidak valid. Periksa kembali input, file, atau pengaturan yang dipilih.",
+        )
+        return JSONResponse({"detail": detail}, status_code=400)
 
     @app.exception_handler(AIProfilerError)
     @app.exception_handler(AIRefusalError)
     @app.exception_handler(TranslationBackendError)
     @app.exception_handler(OutputBuildError)
     async def _handle_backend_error(_req: Request, exc: Exception) -> JSONResponse:
-        return JSONResponse({"detail": sanitize_error_text(str(exc))}, status_code=502)
+        logger.warning(
+            "Kesalahan layanan pemrosesan (%s): %s",
+            type(exc).__name__,
+            sanitize_error_text(str(exc)),
+        )
+        detail = _resolve_static_error_detail(
+            exc,
+            _BACKEND_ERROR_MESSAGES,
+            "Layanan pemrosesan mengalami gangguan sementara. Silakan coba lagi nanti.",
+        )
+        return JSONResponse({"detail": detail}, status_code=502)
 
     @app.get("/favicon.ico", include_in_schema=False)
     async def favicon() -> Response:
@@ -336,7 +491,7 @@ def create_app(
         )
         csp = (
             f"default-src 'self'; script-src 'self' 'nonce-{nonce}'; "
-            "style-src 'self'; img-src 'self' data:; connect-src 'self'; "
+            "style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; "
             "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
         )
         return HTMLResponse(content=html, headers={"Content-Security-Policy": csp})
@@ -384,23 +539,36 @@ def create_app(
             return await res
         return res
 
+    def _guard_no_running_job(action: str) -> None:
+        check_fn = getattr(manager, "ensure_no_running_job", None)
+        if callable(check_fn):
+            check_fn(action)
+
     @app.post("/api/pick-folder")
     async def pick_folder_route() -> dict[str, str | None]:
+        _guard_no_running_job("memilih folder game")
         chosen = await _pick_folder_async()
         return {"path": str(chosen) if chosen else None}
 
     @app.post("/api/scan", response_model=WebScanSummary)
     async def scan_project(request: Request) -> WebScanSummary:
+        _guard_no_running_job("memindai folder atau ZIP baru")
         content_type = request.headers.get("content-type", "").lower()
         if "multipart/form-data" in content_type:
             form = await request.form()
             upload = form.get("file")
             if not isinstance(upload, UploadFile) and not hasattr(upload, "read"):
-                raise ValueError("Missing uploaded ZIP file in multipart form")
+                raise HTTPException(
+                    status_code=400,
+                    detail="File ZIP belum dipilih atau tidak ditemukan pada formulir.",
+                )
             raw_provider = form.get("provider")
             provider_str = "gemini" if raw_provider is None else raw_provider
             if not isinstance(provider_str, str) or not provider_str.strip():
-                raise ValueError("Invalid provider form field")
+                raise HTTPException(
+                    status_code=400,
+                    detail="Pilihan penyedia AI tidak valid.",
+                )
             provider = _PROVIDER_ADAPTER.validate_python(provider_str.strip())
             model_raw = form.get("model")
             model_id = (
@@ -432,16 +600,66 @@ def create_app(
 
     @app.post("/api/credentials", response_model=CredentialStatus)
     async def save_credential(body: _CredentialBody) -> CredentialStatus:
+        _guard_no_running_job("mengubah kunci API")
         store.set_key(body.provider, body.api_key, persist=body.persist)
         return store.get_status(body.provider)
 
     @app.delete("/api/credentials/{provider}", response_model=CredentialStatus)
     async def remove_credential(provider: AIProviderKind) -> CredentialStatus:
+        _guard_no_running_job("menghapus kunci API")
         store.delete_key(provider)
+        return store.get_status(provider)
+
+    @app.post("/api/credentials/test")
+    async def test_credential(body: _CredentialTestBody) -> dict[str, Any]:
+        effective_transport = (
+            transport if transport is not None else getattr(manager, "transport", None)
+        )
+        target_key: Any = None
+        if body.api_key is not None and body.api_key.strip():
+            target_key = body.api_key.strip()
+        elif body.key_id is not None and body.key_id.strip():
+            target_key = store.get_key_by_id(body.provider, body.key_id)
+            if target_key is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="API key tidak ditemukan di penyimpanan.",
+                )
+        elif body.provider != "ollama":
+            target_key = store.get_key(body.provider)
+            if target_key is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Masukkan atau pilih API key terlebih dahulu.",
+                )
+        return await test_provider_api_key(
+            body.provider,
+            target_key,
+            base_url=body.base_url,
+            transport=effective_transport,
+        )
+
+    @app.post("/api/credentials/{provider}/keys", response_model=CredentialStatus)
+    async def add_pool_credential(
+        provider: AIProviderKind,
+        body: _AddPoolKeyBody,
+    ) -> CredentialStatus:
+        _guard_no_running_job("menambah kunci API cadangan")
+        store.add_key(provider, body.api_key, persist=body.persist, label=body.label)
+        return store.get_status(provider)
+
+    @app.delete("/api/credentials/{provider}/keys/{key_id}", response_model=CredentialStatus)
+    async def remove_pool_credential(
+        provider: AIProviderKind,
+        key_id: str,
+    ) -> CredentialStatus:
+        _guard_no_running_job("menghapus kunci API cadangan")
+        store.remove_key(provider, key_id)
         return store.get_status(provider)
 
     @app.post("/api/profile")
     async def build_style_profile(body: _ProfileBody) -> dict[str, str]:
+        _guard_no_running_job("menjalankan analisis gaya bahasa")
         prof = await manager.run_profiler(
             scan_id=body.scan_id,
             provider=body.provider,
@@ -487,8 +705,36 @@ def create_app(
                     },
                 }
             )
-        except (ValueError, TypeError, yaml.YAMLError) as exc:
-            return JSONResponse({"detail": sanitize_error_text(str(exc))}, status_code=400)
+        except yaml.YAMLError as exc:
+            logger.warning(
+                "Validasi aturan kustom (%s) gagal karena YAML tidak valid: %s",
+                body.kind,
+                sanitize_error_text(str(exc)),
+            )
+            return JSONResponse(
+                {
+                    "detail": (
+                        "Format YAML/JSON tidak valid. Periksa kembali penulisan "
+                        "tanda kutip, titik dua, dan indentasi."
+                    )
+                },
+                status_code=400,
+            )
+        except (ValueError, TypeError) as exc:
+            logger.warning(
+                "Validasi aturan kustom (%s) ditolak (%s): %s",
+                body.kind,
+                type(exc).__name__,
+                sanitize_error_text(str(exc)),
+            )
+            detail = (
+                "Format glosarium kustom tidak valid. Pastikan setiap entri memiliki "
+                "istilah sumber dan terjemahan yang benar."
+                if body.kind == "glossary"
+                else "Format aturan QA kustom tidak valid. Periksa struktur YAML/JSON "
+                "serta pola regex yang dimasukkan."
+            )
+            return JSONResponse({"detail": detail}, status_code=400)
 
     @app.post("/api/jobs", response_model=JobSnapshot)
     async def start_translation_job(body: _StartJobBody) -> JobSnapshot:
@@ -500,6 +746,7 @@ def create_app(
             model_id=body.model,
             base_url=body.base_url,
             billing_tier=body.billing_tier,
+            fallback_chain=body.fallback_chain,
             profile_yaml=body.profile_yaml,
             custom_glossary_yaml=body.custom_glossary_yaml,
             custom_qa_rules_yaml=body.custom_qa_rules_yaml,
@@ -605,8 +852,16 @@ def create_app(
         return await manager.get_job_summary(job_id)
 
     @app.get("/api/jobs/{job_id}/download/{artifact}")
-    async def download_job_artifact(job_id: str, artifact: ArtifactKind) -> FileResponse:
-        path, filename, media_type = await manager.get_artifact_path(job_id, artifact)
+    async def download_job_artifact(
+        job_id: str,
+        artifact: ArtifactKind,
+        collapsed: bool = False,
+    ) -> FileResponse:
+        path, filename, media_type = await manager.get_artifact_path(
+            job_id,
+            artifact,
+            collapsed=collapsed,
+        )
         return FileResponse(path=path, filename=filename, media_type=media_type)
 
     @app.post("/api/jobs/{job_id}/import-xlsx")
@@ -617,7 +872,10 @@ def create_app(
             label="Uploaded XLSX file",
         )
         if not raw_bytes:
-            raise ValueError("Uploaded XLSX file is empty")
+            raise HTTPException(
+                status_code=400,
+                detail="File Excel (.xlsx) yang diunggah kosong.",
+            )
         imported = await manager.import_xlsx_for_job(job_id, raw_bytes)
         return {"imported_rows": imported}
 

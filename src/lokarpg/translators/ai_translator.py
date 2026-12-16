@@ -87,6 +87,7 @@ from lokarpg.translators.ai_client import (
     AIClient,
     AIOutputFormat,
     AIProviderConfig,
+    KeyPoolState,
     count_tokens_estimate,
     detect_textual_refusal,
     is_translategemma,
@@ -1072,6 +1073,7 @@ class AITranslator:
         circuit_breaker: CircuitBreaker | None = None,
         rate_limiter: AsyncRateLimiter | None = None,
         pacer: TokenBucketPacer | None = None,
+        key_pool: KeyPoolState | None = None,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock: Callable[[], float] = time.monotonic,
         rng: Callable[[], float] = random.random,
@@ -1091,6 +1093,7 @@ class AITranslator:
         speaker_role_cache: dict[str, str] | None = None,
         custom_qa_rules: CustomQARules | None = None,
         max_cooldown_cycles: int = 3,
+        raise_on_breaker_exhausted: bool = False,
         cancel_event: asyncio.Event | None = None,
         on_cooldown_wait: Callable[[float, int, int, str], Awaitable[None] | None] | None = None,
     ) -> None:
@@ -1106,6 +1109,7 @@ class AITranslator:
             circuit_breaker=circuit_breaker,
             rate_limiter=rate_limiter,
             pacer=pacer,
+            key_pool=key_pool,
             sleep_fn=sleep_fn,
             clock=clock,
             rng=rng,
@@ -1116,6 +1120,7 @@ class AITranslator:
             client._sleep_fn if (client is not None and sleep_fn is asyncio.sleep) else sleep_fn
         )
         self.max_cooldown_cycles = max(0, max_cooldown_cycles)
+        self.raise_on_breaker_exhausted = raise_on_breaker_exhausted
         self._cancel_event = cancel_event
         self._on_cooldown_wait = on_cooldown_wait
         self.max_batch_items = max(1, max_batch_items)
@@ -2008,6 +2013,8 @@ class AITranslator:
                     raise
                 except CircuitBreakerOpenError as exc:
                     if cooldown_cycle >= max_cycles:
+                        if self.raise_on_breaker_exhausted and not all_have_fallback:
+                            raise
                         transport_error = str(exc)
                         break
                     wait_sec = self._resolve_cooldown_wait_seconds(
@@ -2053,6 +2060,15 @@ class AITranslator:
                             on_cooldown_wait=active_cooldown_cb,
                         )
                         continue
+                    if (
+                        self.raise_on_breaker_exhausted
+                        and not all_have_fallback
+                        and self._client.circuit_breaker.state == "open"
+                    ):
+                        raise CircuitBreakerOpenError(
+                            self._client.remaining_cooldown_seconds(),
+                            str(exc),
+                        ) from exc
                     transport_error = str(exc)
                     transport_status = exc.status_code
                     break
@@ -2931,6 +2947,8 @@ class AITranslator:
                 if self._client.circuit_breaker.state == "open" and (
                     all_repair_have_fallback or not can_wait_repair
                 ):
+                    if self.raise_on_breaker_exhausted and not all_repair_have_fallback:
+                        raise CircuitBreakerOpenError(self._client.remaining_cooldown_seconds())
                     fb_open_commits: list[tuple[TranslationItem, TranslatedItemResult]] = []
                     for cand in repair_queue:
                         if cand.qa_fallback is not None:
@@ -2981,6 +2999,10 @@ class AITranslator:
                             if self._client.circuit_breaker.state == "open" and (
                                 chunk_all_fallback or not can_wait_repair
                             ):
+                                if self.raise_on_breaker_exhausted and not chunk_all_fallback:
+                                    raise CircuitBreakerOpenError(
+                                        self._client.remaining_cooldown_seconds()
+                                    )
                                 fb_chunk_commits: list[
                                     tuple[TranslationItem, TranslatedItemResult]
                                 ] = []

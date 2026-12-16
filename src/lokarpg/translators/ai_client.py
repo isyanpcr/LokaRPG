@@ -617,6 +617,151 @@ async def check_ollama_status(
     )
 
 
+async def test_provider_api_key(
+    provider: AIProviderKind,
+    api_key: str | SecretStr | None,
+    *,
+    base_url: str | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+    timeout: float = 6.0,
+) -> dict[str, Any]:
+    """Validate an AI provider API key using a lightweight 0-token metadata endpoint."""
+    raw_secret = api_key.get_secret_value() if isinstance(api_key, SecretStr) else (api_key or "")
+    secret = raw_secret.strip()
+
+    if provider == "ollama":
+        t0 = time.monotonic()
+        ollama_res = await check_ollama_status(
+            base_url,
+            transport=transport,
+            timeout=timeout,
+        )
+        latency_ms = max(0, round((time.monotonic() - t0) * 1000.0))
+        if ollama_res.reachable:
+            st_code: int | None = 200
+            st_label = "valid"
+        elif ollama_res.error_code == "invalid_url":
+            st_code = None
+            st_label = "error"
+        else:
+            st_code = None
+            st_label = "unreachable"
+        return {
+            "valid": ollama_res.reachable,
+            "status": st_label,
+            "status_code": st_code,
+            "detail": ollama_res.message,
+            "latency_ms": latency_ms,
+        }
+
+    if not secret:
+        return {
+            "valid": False,
+            "status": "invalid",
+            "status_code": None,
+            "detail": "API key tidak boleh kosong.",
+            "latency_ms": 0,
+        }
+
+    raw_base = (base_url or "").strip() or _DEFAULT_BASE_URLS[provider]
+    try:
+        validated = _validate_provider_base_url(raw_base, provider)
+    except ValueError as exc:
+        return {
+            "valid": False,
+            "status": "error",
+            "status_code": None,
+            "detail": sanitize_error_text(str(exc), secret),
+            "latency_ms": 0,
+        }
+    assert validated is not None
+    norm_base = validated.rstrip("/")
+    if provider in ("groq", "deepseek", "mistral", "openai_compat") and norm_base.lower().endswith(
+        "/chat/completions"
+    ):
+        norm_base = norm_base[: -len("/chat/completions")].rstrip("/")
+
+    headers: dict[str, str] = {}
+    urls: list[str]
+    if provider == "gemini":
+        headers["x-goog-api-key"] = secret
+        urls = [f"{norm_base}/models?pageSize=1"]
+    elif provider == "openrouter":
+        headers["Authorization"] = f"Bearer {secret}"
+        headers["HTTP-Referer"] = "https://github.com/isyanpcr/LokaRPG"
+        headers["X-Title"] = "LokaRPG"
+        urls = [f"{norm_base}/key", f"{norm_base}/models"]
+    else:
+        headers["Authorization"] = f"Bearer {secret}"
+        urls = [f"{norm_base}/models"]
+
+    t0 = time.monotonic()
+    resp: httpx.Response | None = None
+    try:
+        async with httpx.AsyncClient(
+            transport=transport,
+            timeout=timeout,
+            follow_redirects=False,
+        ) as client:
+            for idx, url in enumerate(urls):
+                resp = await client.get(url, headers=headers)
+                if provider == "openrouter" and resp.status_code == 404 and idx + 1 < len(urls):
+                    continue
+                break
+    except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPError) as exc:
+        latency_ms = max(0, round((time.monotonic() - t0) * 1000.0))
+        return {
+            "valid": False,
+            "status": "unreachable",
+            "status_code": None,
+            "detail": sanitize_error_text(str(exc), secret) or "Koneksi provider gagal.",
+            "latency_ms": latency_ms,
+        }
+
+    latency_ms = max(0, round((time.monotonic() - t0) * 1000.0))
+    assert resp is not None
+    code = resp.status_code
+    if code == 200:
+        return {
+            "valid": True,
+            "status": "valid",
+            "status_code": 200,
+            "detail": "API key valid.",
+            "latency_ms": latency_ms,
+        }
+    if code == 429:
+        return {
+            "valid": True,
+            "status": "rate_limited",
+            "status_code": 429,
+            "detail": "API key valid, tetapi sedang terkena batas laju (HTTP 429).",
+            "latency_ms": latency_ms,
+        }
+
+    upper_body = resp.text.upper()
+    is_bad_key_400 = code == 400 and any(
+        tok in upper_body for tok in ("API_KEY_INVALID", "PERMISSION_DENIED", "INVALID_API_KEY")
+    )
+    if code in (401, 403) or is_bad_key_400:
+        return {
+            "valid": False,
+            "status": "invalid",
+            "status_code": code,
+            "detail": f"API key tidak valid atau ditolak (HTTP {code}).",
+            "latency_ms": latency_ms,
+        }
+
+    snippet = sanitize_error_text(resp.text, secret)[:160].strip()
+    detail = f"HTTP {code}: {snippet}" if snippet else f"HTTP {code}"
+    return {
+        "valid": False,
+        "status": "error",
+        "status_code": code,
+        "detail": detail,
+        "latency_ms": latency_ms,
+    }
+
+
 class AIProviderConfig(BaseModel):
     """Validated configuration for cloud or local Ollama AI providers."""
 
@@ -626,6 +771,7 @@ class AIProviderConfig(BaseModel):
     model_id: str
     billing_tier: BillingTier = "free"
     api_key: SecretStr | None = None
+    api_keys: tuple[SecretStr, ...] = ()
     base_url: str | None = None
     temperature: float = Field(default=0.2, ge=0.0, le=2.0)
     concurrency: int | None = Field(default=None, ge=1)
@@ -704,6 +850,21 @@ class AIProviderConfig(BaseModel):
             return _strip_ollama_suffixes(raw)
         return raw.rstrip("/")
 
+    def resolved_api_keys(self) -> tuple[SecretStr, ...]:
+        """Return deduplicated API keys combining `api_key` and `api_keys`."""
+        out: list[SecretStr] = []
+        seen: set[str] = set()
+        candidates: list[SecretStr] = []
+        if self.api_key is not None:
+            candidates.append(self.api_key)
+        candidates.extend(self.api_keys)
+        for cand in candidates:
+            val = cand.get_secret_value().strip()
+            if val and val not in seen:
+                seen.add(val)
+                out.append(cand)
+        return tuple(out)
+
     def to_safe_config(self) -> dict[str, Any]:
         """Serialize non-secret provider metadata cleanly for SQLite job logs."""
         return {
@@ -715,7 +876,7 @@ class AIProviderConfig(BaseModel):
             "concurrency": self.resolved_concurrency(),
             "timeout_seconds": self.resolved_timeout(),
             "output_format": self.output_format,
-            "auth_configured": self.api_key is not None,
+            "auth_configured": bool(self.resolved_api_keys()),
         }
 
 
@@ -1295,6 +1456,121 @@ def build_token_bucket_pacer(
     )
 
 
+@dataclass
+class _KeySlotState:
+    index: int
+    secret: SecretStr
+    pacer: TokenBucketPacer
+    circuit_breaker: CircuitBreaker
+    disabled_reason: Literal["quota_rpd", "payment_required", "auth_error"] | None = None
+    last_error: BaseException | None = None
+
+
+class KeyPoolState:
+    """Shared per-key rotation, pacer, and circuit-breaker state across pipeline stages."""
+
+    def __init__(
+        self,
+        config: AIProviderConfig,
+        *,
+        sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        clock: Callable[[], float] = time.monotonic,
+        rng: Callable[[], float] = random.random,
+        on_event: Callable[[str], None] | None = None,
+    ) -> None:
+        keys = config.resolved_api_keys()
+        self.slots: list[_KeySlotState] = [
+            _KeySlotState(
+                index=idx,
+                secret=secret,
+                pacer=build_token_bucket_pacer(config, sleep_fn=sleep_fn, clock=clock),
+                circuit_breaker=CircuitBreaker(clock=clock, rng=rng),
+            )
+            for idx, secret in enumerate(keys)
+        ]
+        self.active_index: int = 0
+        self._lock = threading.Lock()
+        self._on_event = on_event
+
+    def _emit_event(self, message: str) -> None:
+        if self._on_event is not None:
+            try:
+                self._on_event(message)
+            except Exception:  # noqa: BLE001
+                return
+
+    def enabled_count(self) -> int:
+        with self._lock:
+            return sum(1 for slot in self.slots if slot.disabled_reason is None)
+
+    def select_slot(self) -> _KeySlotState:
+        with self._lock:
+            enabled = [slot for slot in self.slots if slot.disabled_reason is None]
+            if not enabled:
+                for slot in reversed(self.slots):
+                    if slot.last_error is not None:
+                        raise slot.last_error
+                raise DailyQuotaExhaustedError(
+                    "Semua API key untuk provider ini telah habis atau tidak valid."
+                )
+            total = len(self.slots)
+            for offset in range(total):
+                cand = self.slots[(self.active_index + offset) % total]
+                if cand.disabled_reason is None and cand.circuit_breaker.state != "open":
+                    self.active_index = cand.index
+                    return cand
+            best = min(enabled, key=lambda s: s.circuit_breaker.remaining_cooldown_seconds())
+            self.active_index = best.index
+            return best
+
+    def mark_disabled(
+        self,
+        slot: _KeySlotState,
+        reason: Literal["quota_rpd", "payment_required", "auth_error"],
+        err: BaseException,
+    ) -> bool:
+        """Disable `slot` permanently for this pool; return True if another key remains."""
+        next_idx: int | None = None
+        with self._lock:
+            slot.disabled_reason = reason
+            slot.last_error = err
+            enabled = [s for s in self.slots if s.disabled_reason is None]
+            if not enabled:
+                return False
+            total = len(self.slots)
+            for offset in range(1, total + 1):
+                cand = self.slots[(slot.index + offset) % total]
+                if cand.disabled_reason is None:
+                    self.active_index = cand.index
+                    next_idx = cand.index
+                    break
+        if next_idx is not None:
+            self._emit_event(
+                f"Kunci API #{slot.index + 1} dinonaktifkan ({reason}); "
+                f"beralih ke Kunci #{next_idx + 1}."
+            )
+        return True
+
+    def rotate_after_rate_limit(self, slot: _KeySlotState) -> bool:
+        """Rotate to another non-open enabled key after 429 RPM/TPM; return True if rotated."""
+        next_idx: int | None = None
+        with self._lock:
+            total = len(self.slots)
+            for offset in range(1, total):
+                cand = self.slots[(slot.index + offset) % total]
+                if cand.disabled_reason is None and cand.circuit_breaker.state != "open":
+                    self.active_index = cand.index
+                    next_idx = cand.index
+                    break
+        if next_idx is not None:
+            self._emit_event(
+                f"Kunci API #{slot.index + 1} terkena batas sementara; "
+                f"beralih ke Kunci #{next_idx + 1}."
+            )
+            return True
+        return False
+
+
 class AIClient:
     """Unified httpx-based client for OpenAI-compatible, Gemini REST, and Ollama."""
 
@@ -1307,6 +1583,7 @@ class AIClient:
         circuit_breaker: CircuitBreaker | None = None,
         rate_limiter: AsyncRateLimiter | None = None,
         pacer: TokenBucketPacer | None = None,
+        key_pool: KeyPoolState | None = None,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock: Callable[[], float] = time.monotonic,
         rng: Callable[[], float] = random.random,
@@ -1321,7 +1598,25 @@ class AIClient:
         )
         self.telemetry = telemetry or BackendTelemetry()
         eff_concurrency = config.resolved_concurrency()
-        self.circuit_breaker = circuit_breaker or CircuitBreaker(clock=clock, rng=rng)
+        resolved_keys = config.resolved_api_keys()
+        if key_pool is not None and len(key_pool.slots) > 1:
+            self._key_pool: KeyPoolState | None = key_pool
+        elif len(resolved_keys) > 1:
+            self._key_pool = KeyPoolState(config, sleep_fn=sleep_fn, clock=clock, rng=rng)
+        else:
+            self._key_pool = None
+
+        if self._key_pool is not None:
+            first_slot = self._key_pool.select_slot()
+            self.circuit_breaker = circuit_breaker or first_slot.circuit_breaker
+            self.pacer = pacer or first_slot.pacer
+        else:
+            self.circuit_breaker = circuit_breaker or CircuitBreaker(clock=clock, rng=rng)
+            self.pacer = pacer or build_token_bucket_pacer(
+                config,
+                sleep_fn=sleep_fn,
+                clock=clock,
+            )
         self.rate_limiter = rate_limiter or AsyncRateLimiter(
             max_concurrency=eff_concurrency,
             min_delay=0.0,
@@ -1330,11 +1625,6 @@ class AIClient:
             clock=clock,
             rng=rng,
             on_wait=self._record_pacer_wait,
-        )
-        self.pacer = pacer or build_token_bucket_pacer(
-            config,
-            sleep_fn=sleep_fn,
-            clock=clock,
         )
         self.telemetry.current_rpm = self.pacer.rpm
         self._sleep_fn = sleep_fn
@@ -1365,7 +1655,20 @@ class AIClient:
             await self._client.aclose()
 
     def _secret_value(self) -> str | None:
-        return self.config.api_key.get_secret_value() if self.config.api_key else None
+        keys = self.config.resolved_api_keys()
+        return keys[0].get_secret_value() if keys else None
+
+    def _apply_auth_headers(self, headers: dict[str, str], secret: str | None) -> dict[str, str]:
+        updated = dict(headers)
+        updated.pop("x-goog-api-key", None)
+        updated.pop("Authorization", None)
+        if not secret:
+            return updated
+        if self.config.provider == "gemini":
+            updated["x-goog-api-key"] = secret
+        elif self.config.provider != "ollama":
+            updated["Authorization"] = f"Bearer {secret}"
+        return updated
 
     def _build_request(
         self,
@@ -1673,16 +1976,18 @@ class AIClient:
         attempt = 0
         thinking_retried = False
         skip_pacer_once = False
+        fast_rotations = 0
 
         async def _backoff_and_sleep(
             status_code: int,
             parsed_delay: float | None,
             rpm_after: float | None,
+            cur_attempt: int,
         ) -> None:
             delay = (
                 parsed_delay
                 if parsed_delay is not None
-                else min(8.0, 1.0 * (2**attempt)) + 0.25 * self._rng()
+                else min(8.0, 1.0 * (2**cur_attempt)) + 0.25 * self._rng()
             )
             self.telemetry.retry_count += 1
             self.telemetry.retry_backoff_seconds += delay
@@ -1691,23 +1996,31 @@ class AIClient:
             await self._sleep_fn(delay)
 
         while attempt <= eff_max_retries:
-            self.circuit_breaker.ensure_closed()
+            slot = self._key_pool.select_slot() if self._key_pool is not None else None
+            active_breaker = slot.circuit_breaker if slot is not None else self.circuit_breaker
+            active_pacer = slot.pacer if slot is not None else self.pacer
+            active_secret = slot.secret.get_secret_value() if slot is not None else secret
+            req_headers = (
+                self._apply_auth_headers(headers, active_secret) if slot is not None else headers
+            )
+
+            active_breaker.ensure_closed()
 
             if skip_pacer_once:
                 skip_pacer_once = False
-                self.pacer.reconcile_tokens(est_tokens)
+                active_pacer.reconcile_tokens(est_tokens)
             else:
-                self.telemetry.pacer_wait_seconds += await self.pacer.acquire(est_tokens)
+                self.telemetry.pacer_wait_seconds += await active_pacer.acquire(est_tokens)
             transport_exc: httpx.TransportError | None = None
             resp: httpx.Response | None = None
             async with self.rate_limiter:
                 self.telemetry.requests_count += 1
                 net_start = self._clock()
                 try:
-                    resp = await self._client.post(url, headers=headers, json=body)
+                    resp = await self._client.post(url, headers=req_headers, json=body)
                 except httpx.TimeoutException as exc:
                     if self.config.provider == "ollama":
-                        base = sanitize_error_text(self.config.resolved_base_url(), secret)
+                        base = sanitize_error_text(self.config.resolved_base_url(), active_secret)
                         raise TranslationBackendError(
                             f"Ollama tidak merespons (timeout) di {base}. Pastikan aplikasi "
                             "Ollama berjalan atau pilih model lebih ringan; jika belum "
@@ -1719,7 +2032,7 @@ class AIClient:
                     transport_exc = exc
                 except httpx.TransportError as exc:
                     if self.config.provider == "ollama":
-                        base = sanitize_error_text(self.config.resolved_base_url(), secret)
+                        base = sanitize_error_text(self.config.resolved_base_url(), active_secret)
                         raise TranslationBackendError(
                             f"Ollama belum terpasang atau belum berjalan di {base}. Buka "
                             "aplikasi Ollama atau unduh di https://ollama.com/download.",
@@ -1730,7 +2043,7 @@ class AIClient:
                     transport_exc = exc
                 except httpx.HTTPError as exc:
                     if self.config.provider == "ollama":
-                        base = sanitize_error_text(self.config.resolved_base_url(), secret)
+                        base = sanitize_error_text(self.config.resolved_base_url(), active_secret)
                         raise TranslationBackendError(
                             f"Ollama belum terpasang atau belum berjalan di {base}. Buka "
                             "aplikasi Ollama atau unduh di https://ollama.com/download.",
@@ -1738,20 +2051,20 @@ class AIClient:
                             retryable=False,
                             fail_fast=True,
                         ) from None
-                    self.pacer.reconcile_tokens(-est_tokens)
-                    msg = sanitize_error_text(str(exc), secret)
+                    active_pacer.reconcile_tokens(-est_tokens)
+                    msg = sanitize_error_text(str(exc), active_secret)
                     raise TranslationBackendError(f"AI transport error: {msg}") from None
                 finally:
                     self.telemetry.api_network_seconds += max(0.0, self._clock() - net_start)
 
             if transport_exc is not None:
-                self.pacer.reconcile_tokens(-est_tokens)
+                active_pacer.reconcile_tokens(-est_tokens)
                 if attempt < eff_max_retries:
-                    await _backoff_and_sleep(0, None, None)
+                    await _backoff_and_sleep(0, None, None, attempt)
                     attempt += 1
                     continue
-                self.circuit_breaker.record_failure()
-                msg = sanitize_error_text(str(transport_exc), secret)
+                active_breaker.record_failure()
+                msg = sanitize_error_text(str(transport_exc), active_secret)
                 raise TranslationBackendError(
                     f"AI transport error: {msg}",
                     status_code=None,
@@ -1768,7 +2081,7 @@ class AIClient:
             ):
                 # Remember unsupported thinking params per (provider, model) across session &
                 # instances.
-                self.pacer.reconcile_tokens(-est_tokens)
+                active_pacer.reconcile_tokens(-est_tokens)
                 thinking_retried = True
                 unsupported_key = self._thinking_model_key()
                 self._thinking_param_unsupported.add(unsupported_key)
@@ -1778,18 +2091,26 @@ class AIClient:
                 continue
 
             if _is_daily_quota_exhausted(resp):
-                self.pacer.reconcile_tokens(-est_tokens)
-                raise DailyQuotaExhaustedError(
+                active_pacer.reconcile_tokens(-est_tokens)
+                rpd_err = DailyQuotaExhaustedError(
                     (
                         "Kuota harian AI (RPD) habis. Progres tersimpan di cache "
                         "dan bisa dilanjutkan lagi nanti."
                     ),
                     status_code=resp.status_code,
                 )
+                if (
+                    self._key_pool is not None
+                    and slot is not None
+                    and self._key_pool.mark_disabled(slot, "quota_rpd", rpd_err)
+                ):
+                    skip_pacer_once = False
+                    continue
+                raise rpd_err
 
             if _is_payment_or_quota_exhausted(resp):
-                self.pacer.reconcile_tokens(-est_tokens)
-                detail = sanitize_error_text(resp.text, secret)[:160].strip()
+                active_pacer.reconcile_tokens(-est_tokens)
+                detail = sanitize_error_text(resp.text, active_secret)[:160].strip()
                 msg = (
                     f"Kredit atau kuota berbayar AI habis / memerlukan pembayaran "
                     f"(HTTP {resp.status_code}). Progres tersimpan di cache dan bisa "
@@ -1797,23 +2118,41 @@ class AIClient:
                 )
                 if detail:
                     msg = f"{msg} [{detail}]"
-                raise PaymentRequiredError(msg, status_code=resp.status_code)
+                pay_err = PaymentRequiredError(msg, status_code=resp.status_code)
+                if (
+                    self._key_pool is not None
+                    and slot is not None
+                    and self._key_pool.mark_disabled(slot, "payment_required", pay_err)
+                ):
+                    skip_pacer_once = False
+                    continue
+                raise pay_err
 
             if resp.status_code in _RATE_LIMIT_STATUSES:
                 self.telemetry.rate_limit_429_count += 1
-                self.pacer.reconcile_tokens(-est_tokens)
-                self.pacer.throttle_on_rate_limit()
-                self.telemetry.current_rpm = self.pacer.rpm
+                active_pacer.reconcile_tokens(-est_tokens)
+                active_pacer.throttle_on_rate_limit()
+                self.telemetry.current_rpm = active_pacer.rpm
+                if (
+                    self._key_pool is not None
+                    and slot is not None
+                    and fast_rotations < max(0, self._key_pool.enabled_count() - 1)
+                    and self._key_pool.rotate_after_rate_limit(slot)
+                ):
+                    fast_rotations += 1
+                    skip_pacer_once = False
+                    continue
                 if attempt < eff_max_retries:
                     await _backoff_and_sleep(
                         resp.status_code,
                         _parse_retry_delay_seconds(resp),
-                        self.pacer.rpm,
+                        active_pacer.rpm,
+                        attempt,
                     )
                     attempt += 1
                     skip_pacer_once = True
                     continue
-                self.circuit_breaker.record_failure()
+                active_breaker.record_failure()
                 raise TranslationBackendError(
                     f"AI provider rate limited (HTTP {resp.status_code})",
                     status_code=resp.status_code,
@@ -1821,16 +2160,17 @@ class AIClient:
                 )
 
             if resp.status_code in _TRANSIENT_SERVER_STATUSES:
-                self.pacer.reconcile_tokens(-est_tokens)
+                active_pacer.reconcile_tokens(-est_tokens)
                 if attempt < eff_max_retries:
                     await _backoff_and_sleep(
                         resp.status_code,
                         _parse_retry_delay_seconds(resp),
                         None,
+                        attempt,
                     )
                     attempt += 1
                     continue
-                self.circuit_breaker.record_failure()
+                active_breaker.record_failure()
                 raise TranslationBackendError(
                     f"AI provider temporarily unavailable (HTTP {resp.status_code})",
                     status_code=resp.status_code,
@@ -1838,7 +2178,7 @@ class AIClient:
                 )
 
             if self.config.provider == "ollama" and resp.status_code == 404:
-                self.pacer.reconcile_tokens(-est_tokens)
+                active_pacer.reconcile_tokens(-est_tokens)
                 err_payload = _unwrap_error_payload(resp)
                 err_parts = [resp.text]
                 if isinstance(err_payload, dict):
@@ -1854,7 +2194,7 @@ class AIClient:
                         retryable=False,
                         fail_fast=True,
                     )
-                snippet = sanitize_error_text(resp.text, secret)[:200]
+                snippet = sanitize_error_text(resp.text, active_secret)[:200]
                 raise TranslationBackendError(
                     f"AI provider HTTP {resp.status_code}: {snippet}",
                     status_code=resp.status_code,
@@ -1863,27 +2203,36 @@ class AIClient:
                 )
 
             if resp.status_code >= 500 or resp.status_code != 200:
-                self.pacer.reconcile_tokens(-est_tokens)
-                snippet = sanitize_error_text(resp.text, secret)[:200]
-                raise TranslationBackendError(
+                active_pacer.reconcile_tokens(-est_tokens)
+                snippet = sanitize_error_text(resp.text, active_secret)[:200]
+                http_err = TranslationBackendError(
                     f"AI provider HTTP {resp.status_code}: {snippet}",
                     status_code=resp.status_code,
                     retryable=resp.status_code >= 500,
                 )
+                if (
+                    resp.status_code == 401
+                    and self._key_pool is not None
+                    and slot is not None
+                    and self._key_pool.mark_disabled(slot, "auth_error", http_err)
+                ):
+                    skip_pacer_once = False
+                    continue
+                raise http_err
 
             try:
                 payload = resp.json()
             except ValueError as exc:
-                self.pacer.reconcile_tokens(-est_tokens)
+                active_pacer.reconcile_tokens(-est_tokens)
                 raise TranslationBackendError("AI provider returned non-JSON HTTP body") from exc
 
-            self.circuit_breaker.record_success()
+            active_breaker.record_success()
             result = self._parse_response(payload)
-            self.pacer.record_success()
-            self.telemetry.current_rpm = self.pacer.rpm
+            active_pacer.record_success()
+            self.telemetry.current_rpm = active_pacer.rpm
             actual_tokens = result.input_tokens + result.output_tokens
             if actual_tokens > 0:
-                self.pacer.reconcile_tokens(actual_tokens - est_tokens)
+                active_pacer.reconcile_tokens(actual_tokens - est_tokens)
             return result
 
         raise TranslationBackendError("Exhausted AI provider retries", retryable=True)

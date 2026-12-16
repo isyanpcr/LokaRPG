@@ -3,99 +3,35 @@
 from __future__ import annotations
 
 import argparse
-import asyncio
-import copy
-import json
-import logging
 import os
-import secrets
+import re
 import sys
-import tempfile
-import uuid
-import webbrowser
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, get_args
-
-import httpx
-from pydantic import SecretStr
+from typing import TYPE_CHECKING, Any
 
 from lokarpg import __version__
-from lokarpg.core.builder import (
-    OutputBuildError,
-    apply_delta_patch,
-    build_coverage_report,
-    build_patch_zip,
-    export_delta_patch,
-    export_mtool_json,
-    export_review_xlsx,
-    import_mtool_json,
-    import_review_xlsx,
-    resolve_cached_translations,
+from lokarpg.cli_ui import (
+    CliConsole,
+    CliProgress,
+    LokaHelpFormatter,
+    format_clock_mmss,
+    group_qa_flagged_rows,
+    safe_configure_stdio,
 )
-from lokarpg.core.cache import TranslationCache
-from lokarpg.core.custom_rules import (
-    compute_free_rules_hash,
-    load_custom_glossary,
-    load_custom_qa_rules,
-    merge_custom_glossary,
+
+if TYPE_CHECKING:
+    import httpx
+    from pydantic import SecretStr
+
+    from lokarpg.core.cache import TranslationCache
+    from lokarpg.core.models import AIProviderKind, GameStyleProfile, TranslationItem
+
+_DEFAULT_WEB_HOST = "127.0.0.1"
+_DEFAULT_WEB_PORT = 18470
+_FALLBACK_SECRET_RE = re.compile(
+    r"(AIza[0-9A-Za-z_\-]{12,}|sk-[A-Za-z0-9_\-]{10,}|gsk_[A-Za-z0-9_\-]{10,})"
 )
-from lokarpg.core.layout import apply_layout
-from lokarpg.core.models import (
-    AIProviderKind,
-    BillingTier,
-    CacheSecurityError,
-    EncryptedOrCorruptDataError,
-    GameStyleProfile,
-    JobUnitStatus,
-    NotMVProjectError,
-    SystemTranslationReport,
-    TranslatedItemResult,
-    TranslationItem,
-    TranslationMode,
-    UnitProgressRecord,
-)
-from lokarpg.core.qa import run_qa
-from lokarpg.core.shield import is_common_english_term, normalize_for_translation
-from lokarpg.engines.rm_json.inspector import inspect_project
-from lokarpg.engines.rm_json.parser import (
-    extract_project,
-    resolve_system_command_protection,
-    translate_system_json,
-)
-from lokarpg.l10n.en_id.postedit import (
-    PostEditor,
-    RegisterKind,
-    build_free_style_guide_hash,
-    derive_free_register,
-)
-from lokarpg.translators.ai_client import (
-    DEFAULT_MODEL_BY_PROVIDER,
-    ENV_KEY_BY_PROVIDER,
-    AIProviderConfig,
-    AIRefusalError,
-    UnsupportedModelStageError,
-    build_token_bucket_pacer,
-    estimate_translation_cost,
-    recommended_batch_sizing,
-    sanitize_error_text,
-)
-from lokarpg.translators.ai_translator import (
-    AITranslator,
-    classify_hybrid_route,
-    translation_items_from_parsed,
-)
-from lokarpg.translators.base import PauseableBackendError, TranslationBackendError
-from lokarpg.translators.free_google import FreeGoogleTranslator
-from lokarpg.translators.profiler import AIProfilerError, GameStyleProfiler
-from lokarpg.web.security import (
-    DEFAULT_WEB_HOST,
-    DEFAULT_WEB_PORT,
-    CredentialStore,
-    SecretRedactingFilter,
-    find_available_port,
-)
-from lokarpg.web.server import create_app
 
 _ASCII_BANNER_ART = (
     " _          _         ____  ____   ____ \n"
@@ -106,8 +42,26 @@ _ASCII_BANNER_ART = (
 )
 
 
+class _MissingApiKeyError(ValueError):
+    """Structured error carrying provider name and expected env key names."""
+
+    def __init__(self, provider: str, expected_keys: str) -> None:
+        self.provider = provider
+        self.expected_keys = expected_keys
+        super().__init__(
+            f"Kunci API untuk penyedia '{provider}' belum terpasang ({expected_keys})."
+        )
+
+
+def build_cli_header(version: str | None = None, *, ascii_only: bool = False) -> str:
+    """Return a clean single-line LokaRPG header safe for 80-column terminals."""
+    ver = version or __version__
+    sep = "-" if ascii_only else "\u00b7"
+    return f"LokaRPG v{ver} {sep} Penerjemah Game RPG Maker MV & MZ (EN -> ID)"
+
+
 def build_ascii_banner(version: str | None = None) -> str:
-    """Return a pure 7-bit ASCII banner (<= 72 columns) with the active version."""
+    """Compatibility helper returning a pure 7-bit ASCII banner (<= 72 columns)."""
     ver = version or __version__
     tagline = f"  LokaRPG v{ver} - RPG Maker MV/MZ (EN -> ID) Localizer"
     return f"{_ASCII_BANNER_ART}\n{tagline}\n"
@@ -133,10 +87,26 @@ def _should_show_banner(
     return not _has_banner_suppressor(raw_args)
 
 
-_resolve_cached_translations = resolve_cached_translations
+def _resolve_cached_translations(*args: Any, **kwargs: Any) -> Any:
+    from lokarpg.core.builder import resolve_cached_translations
+
+    return resolve_cached_translations(*args, **kwargs)
+
+
+def _sanitize_cli_text(text: str) -> str:
+    try:
+        from lokarpg.translators.ai_client import sanitize_error_text
+
+        return sanitize_error_text(text)
+    except Exception:  # noqa: BLE001
+        return _FALLBACK_SECRET_RE.sub("[REDACTED]", text)
 
 
 def _resolve_api_key(provider: AIProviderKind) -> SecretStr | None:
+    from pydantic import SecretStr
+
+    from lokarpg.translators.ai_client import ENV_KEY_BY_PROVIDER
+
     for env_name in ENV_KEY_BY_PROVIDER.get(provider, ()):
         raw = os.environ.get(env_name, "").strip()
         if raw:
@@ -150,11 +120,20 @@ def _default_work_dir(game_dir: Path) -> Path:
 
 def _load_style_profile(profile_path: Path | None) -> GameStyleProfile | None:
     if profile_path is not None and profile_path.is_file():
+        from lokarpg.core.models import GameStyleProfile
+
         return GameStyleProfile.load_yaml(profile_path)
     return None
 
 
 def _cmd_scan(args: argparse.Namespace) -> int:
+    import json
+
+    from lokarpg.engines.rm_json.inspector import inspect_project
+    from lokarpg.engines.rm_json.parser import extract_project
+    from lokarpg.translators.ai_client import DEFAULT_MODEL_BY_PROVIDER, estimate_translation_cost
+    from lokarpg.translators.ai_translator import translation_items_from_parsed
+
     profile = inspect_project(Path(args.game_dir))
     parsed = extract_project(profile)
     provider: AIProviderKind = args.provider
@@ -180,19 +159,67 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(summary, ensure_ascii=False, indent=2))
     else:
-        print(f"[{profile.engine_display_name}] Game: {profile.game_title} ({profile.data_dir})")
-        print(
-            f"Units: {len(items)} | Dialogues: {len(parsed.dialogue_blocks)} | "
-            f"Choices: {len(parsed.choice_groups)} | Scrolls: {len(parsed.scroll_blocks)}"
+        console = CliConsole(
+            no_color=bool(getattr(args, "no_color", False)),
+            quiet=bool(getattr(args, "quiet", False)),
+            verbose=bool(getattr(args, "verbose", False)),
+            no_progress=bool(getattr(args, "no_progress", False)),
         )
-        print(
-            f"Estimated AI cost ({provider}/{model_id}): "
-            f"${cost.min_usd:.6f} - ${cost.max_usd:.6f} ({cost.input_tokens} in tokens)"
+        console.rule("Hasil Pindai Game")
+        console.kv_grid(
+            [
+                ("Game", f"{profile.game_title} ({profile.engine_display_name})"),
+                ("Folder data", str(profile.data_dir)),
+                (
+                    "Total teks",
+                    (
+                        f"{len(items)} ({len(parsed.dialogue_blocks)} dialog, "
+                        f"{len(parsed.choice_groups)} pilihan, "
+                        f"{len(parsed.scroll_blocks)} teks gulir)"
+                    ),
+                ),
+                (
+                    "Skrip aman",
+                    f"{parsed.logic_scan.untouched_english_like_total} baris dilindungi",
+                ),
+                (
+                    "Perkiraan AI",
+                    (
+                        f"${cost.min_usd:.4f} - ${cost.max_usd:.4f} "
+                        f"({provider}: {model_id}, {cost.input_tokens} token)"
+                    ),
+                ),
+            ]
         )
+        if not console.quiet:
+            console.rule("Langkah Berikutnya")
+            console.print(f'  Gratis Otomatis : lokarpg translate "{args.game_dir}" --mode free')
+            console.print(
+                f'  Campuran Pintar : lokarpg translate "{args.game_dir}" '
+                f"--mode hybrid --provider {provider}"
+            )
     return 0
 
 
+def _parse_fallback_spec(raw: str) -> tuple[AIProviderKind, str | None]:
+    cleaned = raw.strip()
+    if not cleaned:
+        raise ValueError("Isian penyedia cadangan (--fallback) tidak boleh kosong.")
+    if ":" in cleaned:
+        prov_part, model_part = cleaned.split(":", 1)
+        prov_str = prov_part.strip()
+        model_id = model_part.strip() or None
+    else:
+        prov_str = cleaned
+        model_id = None
+    if prov_str not in _PROVIDER_CHOICES:
+        raise ValueError(f"Penyedia cadangan tidak dikenal: {prov_str!r}")
+    return prov_str, model_id  # type: ignore[return-value]
+
+
 def _is_pauseable_cli_error(exc: BaseException) -> bool:
+    from lokarpg.translators.base import PauseableBackendError, TranslationBackendError
+
     if getattr(exc, "fail_fast", False):
         return False
     return isinstance(exc, PauseableBackendError) or (
@@ -207,6 +234,9 @@ def _sync_cli_partial_progress(
     key_for_item: dict[str, str],
 ) -> tuple[int, int]:
     """Sync any cached translations from `active_items` into `job_unit_progress`."""
+    from lokarpg.core.models import UnitProgressRecord
+    from lokarpg.core.shield import normalize_for_translation
+
     if not active_items or not key_for_item:
         return 0, len(active_items)
     prog_map = cache.get_unit_progress_map(job_id)
@@ -254,6 +284,66 @@ async def _run_translate_async(
     *,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> int:
+    import asyncio
+    import inspect
+    import json
+    import time
+    import uuid
+    from typing import get_args
+
+    from lokarpg.core.cache import TranslationCache
+    from lokarpg.core.custom_rules import (
+        compute_free_rules_hash,
+        load_custom_glossary,
+        load_custom_qa_rules,
+        merge_custom_glossary,
+    )
+    from lokarpg.core.models import (
+        AIProviderKind,
+        BillingTier,
+        JobUnitStatus,
+        TranslatedItemResult,
+        TranslationMode,
+        UnitProgressRecord,
+    )
+    from lokarpg.core.shield import is_common_english_term, normalize_for_translation
+    from lokarpg.engines.rm_json.inspector import inspect_project
+    from lokarpg.engines.rm_json.parser import extract_project
+    from lokarpg.l10n.en_id.postedit import (
+        PostEditor,
+        RegisterKind,
+        build_free_style_guide_hash,
+        derive_free_register,
+    )
+    from lokarpg.translators.ai_client import (
+        DEFAULT_MODEL_BY_PROVIDER,
+        ENV_KEY_BY_PROVIDER,
+        AIProviderConfig,
+        KeyPoolState,
+        build_token_bucket_pacer,
+        recommended_batch_sizing,
+        sanitize_error_text,
+    )
+    from lokarpg.translators.ai_translator import (
+        AITranslator,
+        classify_hybrid_route,
+        translation_items_from_parsed,
+    )
+    from lokarpg.translators.base import (
+        CircuitBreakerOpenError,
+        PauseableBackendError,
+        TranslationBackendError,
+    )
+    from lokarpg.translators.free_google import FreeGoogleTranslator
+    from lokarpg.translators.profiler import GameStyleProfiler
+
+    started_at = time.monotonic()
+    console = CliConsole(
+        no_color=bool(getattr(args, "no_color", False)),
+        quiet=bool(getattr(args, "quiet", False)),
+        verbose=bool(getattr(args, "verbose", False)),
+        no_progress=bool(getattr(args, "no_progress", False)),
+    )
     custom_glossary_arg = getattr(args, "glossary", None)
     custom_qa_rules_arg = getattr(args, "qa_rules", None)
     custom_glossary = (
@@ -268,502 +358,710 @@ async def _run_translate_async(
     db_path = Path(args.db) if args.db else work_dir / "cache.db"
     profile_path = Path(args.profile) if args.profile else work_dir / "style_profile.yaml"
 
-    project_profile = inspect_project(game_dir)
-    parsed = extract_project(project_profile)
-    items = translation_items_from_parsed(parsed)
-    resume_job_id: str | None = getattr(args, "resume", None)
+    with CliProgress(console) as progress:
+        progress.start_stage(1, "Pindai Game")
+        project_profile = inspect_project(game_dir)
+        parsed = extract_project(project_profile)
+        items = translation_items_from_parsed(parsed)
+        resume_job_id: str | None = getattr(args, "resume", None)
 
-    valid_providers = set(get_args(AIProviderKind))
-    req_billing_tier: Any = getattr(args, "billing_tier", None)
-    created_job = False
-    with TranslationCache(db_path) as cache:
-        eff_base_url: str | None = args.base_url
-        if resume_job_id:
-            existing_job = cache.get_job(resume_job_id)
-            if existing_job is None:
-                raise ValueError(f"Unknown job_id: {resume_job_id}")
-            if existing_job.status in ("completed", "cancelled"):
-                raise ValueError(
-                    f"Cannot resume job {resume_job_id} in status {existing_job.status!r}"
-                )
-            job_id = resume_job_id
-            created_job = True
-            prev_cfg: dict[str, Any] = {}
-            if existing_job.config_json:
-                with_cfg = json.loads(existing_job.config_json)
-                if isinstance(with_cfg, dict):
-                    prev_cfg = with_cfg
-            if args.mode is not None:
-                mode: TranslationMode = args.mode
-            elif existing_job.mode == "free_html":
-                mode = "free"
-            elif existing_job.mode == "hybrid":
-                mode = "hybrid"
-            else:
-                mode = "ai"
-
-            if args.provider is not None:
-                provider: AIProviderKind = args.provider
-            elif existing_job.provider in valid_providers:
-                provider = existing_job.provider  # type: ignore[assignment]
-            else:
-                provider = "gemini"
-
-            if args.model is not None:
-                req_model: str | None = args.model
-            elif (
-                (args.provider is not None and args.provider != existing_job.provider)
-                or existing_job.mode in ("free", "free_html")
-                or not existing_job.model_id
-                or existing_job.model_id == "clients5+gtx"
-            ):
-                req_model = DEFAULT_MODEL_BY_PROVIDER[provider]
-            else:
-                req_model = existing_job.model_id
-
-            if (
-                eff_base_url is None
-                and provider in ("ollama", "openai_compat")
-                and prev_cfg.get("provider") == provider
-                and isinstance(prev_cfg.get("base_url"), str)
-            ):
-                eff_base_url = prev_cfg["base_url"]
-
-            if req_billing_tier in ("free", "paid"):
-                billing_tier: BillingTier = req_billing_tier
-            elif prev_cfg.get("billing_tier") in ("free", "paid"):
-                billing_tier = prev_cfg["billing_tier"]
-            else:
-                billing_tier = "free"
-
-            register: RegisterKind | None = args.register
-            if register is None:
-                prev_reg = (
-                    prev_cfg.get("free_register") if mode == "free" else prev_cfg.get("register")
-                )
-                if prev_reg in ("santai", "netral", "formal"):
-                    register = prev_reg
-            resumable_ids = {r.unit_id for r in cache.get_resumable_units(job_id)}
-            active_items = [it for it in items if it.unit_id in resumable_ids]
-        else:
-            if args.mode is None:
-                raise ValueError("--mode is required unless --resume is provided")
-            mode = args.mode
-            provider = args.provider or "gemini"
-            req_model = args.model
-            billing_tier = req_billing_tier if req_billing_tier in ("free", "paid") else "free"
-            register = args.register
-            job_id = f"job-{uuid.uuid4().hex[:12]}"
-            active_items = list(items)
-
-        ai_cfg: AIProviderConfig | None = None
-        if mode in ("ai", "hybrid"):
-            model_id = req_model or DEFAULT_MODEL_BY_PROVIDER[provider]
-            api_key = _resolve_api_key(provider)
-            if provider != "ollama" and eff_base_url is None and api_key is None:
-                expected = ", ".join(ENV_KEY_BY_PROVIDER.get(provider, ()))
-                raise ValueError(
-                    f"Missing API key environment variable ({expected}) for provider '{provider}'"
-                )
-            ai_cfg = AIProviderConfig(
-                provider=provider,
-                model_id=model_id,
-                api_key=api_key,
-                base_url=eff_base_url,
-                billing_tier=billing_tier,
-            )
-
-        key_for_item: dict[str, str] = {}
-        try:
-            if resume_job_id and not active_items:
-                cache.update_job_status(job_id, "completed")
-                print(f"Job {job_id} already has 0 pending units (db={db_path})")
-                return 0
-
-            if mode == "free":
-                free_profile = _load_style_profile(profile_path)
-                if custom_glossary:
-                    free_profile = merge_custom_glossary(free_profile, custom_glossary)
-                free_register: RegisterKind = derive_free_register(register, free_profile)
-                free_glossary_hash = compute_free_rules_hash(free_profile, custom_qa_rules)
-                free_keep_terms = (
-                    tuple(
-                        term
-                        for term, entry in free_profile.glossary.items()
-                        if entry.mode == "keep" and not is_common_english_term(term)
+        valid_providers = set(get_args(AIProviderKind))
+        req_billing_tier: Any = getattr(args, "billing_tier", None)
+        created_job = False
+        with TranslationCache(db_path) as cache:
+            eff_base_url: str | None = args.base_url
+            if resume_job_id:
+                existing_job = cache.get_job(resume_job_id)
+                if existing_job is None:
+                    raise ValueError(f"ID tugas tidak ditemukan: {resume_job_id}")
+                if existing_job.status in ("completed", "cancelled"):
+                    raise ValueError(
+                        f"Tugas {resume_job_id} tidak bisa dilanjutkan karena berstatus "
+                        f"{existing_job.status!r}"
                     )
-                    if free_profile
-                    else ()
-                )
-                post_editor = PostEditor(
-                    default_register=free_register,
-                    extra_replacements=custom_qa_rules.replacements if custom_qa_rules else (),
-                )
-                async with FreeGoogleTranslator(
-                    cache=cache,
-                    transport=transport,
-                    post_editor=post_editor,
-                    glossary_hash=free_glossary_hash,
-                    glossary_keep_terms=free_keep_terms,
-                    style_profile=free_profile,
-                    style_guide_hash=build_free_style_guide_hash(free_register, free_profile),
-                ) as free_tr:
-                    cfg_meta: dict[str, Any] = {"mode": "free", "register": free_register}
-                    key_for_item = {
-                        item.unit_id: free_tr._build_key(item, "free_html") for item in active_items
-                    }
-                    if not resume_job_id:
-                        cache.create_job(
-                            job_id,
-                            project_profile.project_root,
-                            mode="free_html",
-                            provider=free_tr.provider_name,
-                            model_id=free_tr.model_id,
-                            config=cfg_meta,
-                            total_units=len(items),
-                        )
-                        created_job = True
-                        cache.register_job_units(
-                            job_id,
-                            [
-                                UnitProgressRecord(
-                                    job_id=job_id,
-                                    unit_id=it.unit_id,
-                                    file_name=it.file_name,
-                                    cache_key=key_for_item[it.unit_id],
-                                    status="pending",
-                                )
-                                for it in items
-                            ],
-                        )
-                    else:
-                        cache.update_job_config(
-                            job_id,
-                            mode="free_html",
-                            provider=free_tr.provider_name,
-                            model_id=free_tr.model_id,
-                            config=cfg_meta,
-                        )
-                        cache.update_job_status(job_id, "running")
-                    batch_res = await free_tr.translate_batch(active_items)
-                    results_by_unit = {r.unit_id: r for r in batch_res.results}
-            elif mode == "ai":
-                assert ai_cfg is not None
-                shared_pacer = build_token_bucket_pacer(ai_cfg)
-                style_profile = _load_style_profile(profile_path)
-                if style_profile is None:
-                    profiler = GameStyleProfiler(ai_cfg, transport=transport, pacer=shared_pacer)
-                    style_profile = await profiler.profile_project(parsed)
-                    profile_path.parent.mkdir(parents=True, exist_ok=True)
-                    style_profile.save_yaml(profile_path)
-                if custom_glossary:
-                    style_profile = merge_custom_glossary(style_profile, custom_glossary)
-                if custom_qa_rules and custom_qa_rules.prompt_avoid_words:
-                    merged_avoid = tuple(
-                        dict.fromkeys(
-                            (*style_profile.prompt_avoid_words, *custom_qa_rules.prompt_avoid_words)
-                        )
-                    )
-                    style_profile = style_profile.model_copy(
-                        update={"prompt_avoid_words": merged_avoid}
-                    )
+                job_id = resume_job_id
+                created_job = True
+                prev_cfg: dict[str, Any] = {}
+                if existing_job.config_json:
+                    with_cfg = json.loads(existing_job.config_json)
+                    if isinstance(with_cfg, dict):
+                        prev_cfg = with_cfg
+                if args.mode is not None:
+                    mode: TranslationMode = args.mode
+                elif existing_job.mode == "free_html":
+                    mode = "free"
+                elif existing_job.mode == "hybrid":
+                    mode = "hybrid"
+                else:
+                    mode = "ai"
 
-                sizing = recommended_batch_sizing(ai_cfg)
-                async with AITranslator(
-                    ai_cfg,
-                    style_profile=style_profile,
-                    cache=cache,
-                    transport=transport,
-                    pacer=shared_pacer,
-                    max_batch_items=sizing.max_batch_items,
-                    max_batch_tokens=sizing.max_batch_tokens,
-                    micro_scene_max_items=sizing.micro_scene_max_items,
-                    register=register,
-                    custom_qa_rules=custom_qa_rules,
-                ) as ai_tr:
-                    safe_cfg: dict[str, Any] = ai_cfg.to_safe_config()
-                    safe_cfg["mode"] = "ai"
-                    safe_cfg["register"] = register or "profile"
-                    key_for_item = {it.unit_id: ai_tr._build_key(it) for it in active_items}
-                    if not resume_job_id:
-                        cache.create_job(
-                            job_id,
-                            project_profile.project_root,
-                            mode="ai_cerdas",
-                            provider=ai_cfg.provider,
-                            model_id=ai_cfg.model_id,
-                            config=safe_cfg,
-                            total_units=len(items),
-                        )
-                        created_job = True
-                        cache.register_job_units(
-                            job_id,
-                            [
-                                UnitProgressRecord(
-                                    job_id=job_id,
-                                    unit_id=it.unit_id,
-                                    file_name=it.file_name,
-                                    cache_key=key_for_item[it.unit_id],
-                                    status="pending",
-                                )
-                                for it in items
-                            ],
-                        )
-                    else:
-                        cache.update_job_config(
-                            job_id,
-                            mode="ai_cerdas",
-                            provider=ai_cfg.provider,
-                            model_id=ai_cfg.model_id,
-                            config=safe_cfg,
-                        )
-                        cache.update_job_status(job_id, "running")
-                    batch_res = await ai_tr.translate_batch(active_items, context_items=items)
-                    results_by_unit = {r.unit_id: r for r in batch_res.results}
-            else:
-                # Hybrid mode: route non-dialogue / short-phrase / nonverbal to Free, rest to AI.
-                assert ai_cfg is not None
-                shared_pacer = build_token_bucket_pacer(ai_cfg)
-                ai_needed = any(
-                    not normalize_for_translation(it.source_text).skip_translation
-                    and classify_hybrid_route(it) == "ai"
-                    for it in active_items
-                )
-                style_profile = _load_style_profile(profile_path)
-                if style_profile is None and ai_needed:
-                    profiler = GameStyleProfiler(ai_cfg, transport=transport, pacer=shared_pacer)
-                    style_profile = await profiler.profile_project(parsed)
-                    profile_path.parent.mkdir(parents=True, exist_ok=True)
-                    style_profile.save_yaml(profile_path)
-                if custom_glossary:
-                    style_profile = merge_custom_glossary(style_profile, custom_glossary)
-                if (
-                    style_profile is not None
-                    and custom_qa_rules
-                    and custom_qa_rules.prompt_avoid_words
+                if args.provider is not None:
+                    provider: AIProviderKind = args.provider
+                elif existing_job.provider in valid_providers:
+                    provider = existing_job.provider  # type: ignore[assignment]
+                else:
+                    provider = "gemini"
+
+                if args.model is not None:
+                    req_model: str | None = args.model
+                elif (
+                    (args.provider is not None and args.provider != existing_job.provider)
+                    or existing_job.mode in ("free", "free_html")
+                    or not existing_job.model_id
+                    or existing_job.model_id == "clients5+gtx"
                 ):
-                    merged_avoid = tuple(
-                        dict.fromkeys(
-                            (*style_profile.prompt_avoid_words, *custom_qa_rules.prompt_avoid_words)
+                    req_model = DEFAULT_MODEL_BY_PROVIDER[provider]
+                else:
+                    req_model = existing_job.model_id
+
+                if (
+                    eff_base_url is None
+                    and provider in ("ollama", "openai_compat")
+                    and prev_cfg.get("provider") == provider
+                    and isinstance(prev_cfg.get("base_url"), str)
+                ):
+                    eff_base_url = prev_cfg["base_url"]
+
+                if req_billing_tier in ("free", "paid"):
+                    billing_tier: BillingTier = req_billing_tier
+                elif prev_cfg.get("billing_tier") in ("free", "paid"):
+                    billing_tier = prev_cfg["billing_tier"]
+                else:
+                    billing_tier = "free"
+
+                register: RegisterKind | None = args.register
+                if register is None:
+                    prev_reg = (
+                        prev_cfg.get("free_register")
+                        if mode == "free"
+                        else prev_cfg.get("register")
+                    )
+                    if prev_reg in ("santai", "netral", "formal"):
+                        register = prev_reg
+                resumable_ids = {r.unit_id for r in cache.get_resumable_units(job_id)}
+                active_items = [it for it in items if it.unit_id in resumable_ids]
+            else:
+                if args.mode is None:
+                    raise ValueError(
+                        "Pilih cara terjemah dengan '--mode' (atau gunakan '--resume <job_id>')."
+                    )
+                mode = args.mode
+                provider = args.provider or "gemini"
+                req_model = args.model
+                billing_tier = req_billing_tier if req_billing_tier in ("free", "paid") else "free"
+                register = args.register
+                job_id = f"job-{uuid.uuid4().hex[:12]}"
+                active_items = list(items)
+
+            ai_cfg: AIProviderConfig | None = None
+            fallback_cfgs: list[AIProviderConfig] = []
+            if mode in ("ai", "hybrid"):
+                model_id = req_model or DEFAULT_MODEL_BY_PROVIDER[provider]
+                api_key = _resolve_api_key(provider)
+                if provider != "ollama" and eff_base_url is None and api_key is None:
+                    expected = ", ".join(ENV_KEY_BY_PROVIDER.get(provider, ()))
+                    raise _MissingApiKeyError(provider, expected)
+                ai_cfg = AIProviderConfig(
+                    provider=provider,
+                    model_id=model_id,
+                    api_key=api_key,
+                    base_url=eff_base_url,
+                    billing_tier=billing_tier,
+                )
+                for fb_raw in getattr(args, "fallback", ()) or ():
+                    fb_prov, fb_model = _parse_fallback_spec(fb_raw)
+                    fb_key = _resolve_api_key(fb_prov)
+                    if fb_prov != "ollama" and fb_key is None:
+                        expected = ", ".join(ENV_KEY_BY_PROVIDER.get(fb_prov, ()))
+                        raise _MissingApiKeyError(fb_prov, expected)
+                    fallback_cfgs.append(
+                        AIProviderConfig(
+                            provider=fb_prov,
+                            model_id=fb_model or DEFAULT_MODEL_BY_PROVIDER[fb_prov],
+                            api_key=fb_key,
                         )
                     )
-                    style_profile = style_profile.model_copy(
-                        update={"prompt_avoid_words": merged_avoid}
-                    )
 
-                free_register = derive_free_register(register, style_profile)
-                hybrid_glossary_hash = compute_free_rules_hash(style_profile, custom_qa_rules)
-                hybrid_keep_terms = (
-                    tuple(
-                        term
-                        for term, entry in style_profile.glossary.items()
-                        if entry.mode == "keep" and not is_common_english_term(term)
+            mode_labels = {
+                "free": "Gratis Otomatis",
+                "hybrid": "Campuran Pintar",
+                "ai": "AI Penuh",
+            }
+            mode_display = mode_labels.get(mode, mode)
+            progress.set_total(len(active_items))
+
+            def _on_free_progress(delta: int, fname: str) -> None:
+                progress.update(delta=delta, current_file=fname)
+
+            def _on_ai_subbatch_done(count: int, fname: str | None) -> None:
+                progress.update(delta=count, current_file=fname or "")
+
+            def _on_ai_cooldown(wait_sec: float, cycle: int, max_cycles: int, reason: str) -> None:
+                progress.notify(
+                    f"Jeda batas kuota ({reason}), menunggu {wait_sec:.0f} dtk "
+                    f"(siklus {cycle}/{max_cycles})...",
+                    kind="warn",
+                )
+
+            def _invoke_free(free_tr: Any, sub: Sequence[Any]) -> Any:
+                if "on_progress" in inspect.signature(free_tr.translate_batch).parameters:
+                    return free_tr.translate_batch(sub, on_progress=_on_free_progress)
+                return free_tr.translate_batch(sub)
+
+            def _invoke_ai(ai_tr: Any, sub: Sequence[Any]) -> Any:
+                sig = inspect.signature(ai_tr.translate_batch).parameters
+                kw: dict[str, Any] = {"context_items": items}
+                if "on_subbatch_done" in sig:
+                    kw["on_subbatch_done"] = _on_ai_subbatch_done
+                if "on_cooldown_wait" in sig:
+                    kw["on_cooldown_wait"] = _on_ai_cooldown
+                return ai_tr.translate_batch(sub, **kw)
+
+            key_for_item: dict[str, str] = {}
+            try:
+                if resume_job_id and not active_items:
+                    cache.update_job_status(job_id, "completed")
+                    console.status(
+                        "ok",
+                        f"Tugas {job_id} sudah selesai sebelumnya (0 teks tersisa).",
                     )
-                    if style_profile
-                    else ()
-                )
-                post_editor = PostEditor(
-                    default_register=free_register,
-                    extra_replacements=custom_qa_rules.replacements if custom_qa_rules else (),
-                )
-                sizing = recommended_batch_sizing(ai_cfg)
-                async with (
-                    FreeGoogleTranslator(
+                    return 0
+
+                if mode == "free":
+                    free_profile = _load_style_profile(profile_path)
+                    if custom_glossary:
+                        free_profile = merge_custom_glossary(free_profile, custom_glossary)
+                    free_register: RegisterKind = derive_free_register(register, free_profile)
+                    free_glossary_hash = compute_free_rules_hash(free_profile, custom_qa_rules)
+                    free_keep_terms = (
+                        tuple(
+                            term
+                            for term, entry in free_profile.glossary.items()
+                            if entry.mode == "keep" and not is_common_english_term(term)
+                        )
+                        if free_profile
+                        else ()
+                    )
+                    post_editor = PostEditor(
+                        default_register=free_register,
+                        extra_replacements=custom_qa_rules.replacements if custom_qa_rules else (),
+                    )
+                    async with FreeGoogleTranslator(
                         cache=cache,
                         transport=transport,
                         post_editor=post_editor,
-                        glossary_hash=hybrid_glossary_hash,
-                        glossary_keep_terms=hybrid_keep_terms,
-                        style_profile=style_profile,
-                        style_guide_hash=build_free_style_guide_hash(free_register, style_profile),
-                    ) as free_tr,
-                    AITranslator(
-                        ai_cfg,
-                        style_profile=style_profile,
-                        cache=cache,
-                        transport=transport,
-                        pacer=shared_pacer,
-                        max_batch_items=sizing.max_batch_items,
-                        max_batch_tokens=sizing.max_batch_tokens,
-                        micro_scene_max_items=sizing.micro_scene_max_items,
-                        register=register,
-                        custom_qa_rules=custom_qa_rules,
-                    ) as ai_tr,
-                ):
-                    safe_cfg = ai_cfg.to_safe_config()
-                    safe_cfg["mode"] = "hybrid"
-                    safe_cfg["register"] = register or "profile"
-                    safe_cfg["free_register"] = free_register
-
-                    free_sub: list[TranslationItem] = []
-                    ai_sub: list[TranslationItem] = []
-                    results_by_unit: dict[str, TranslatedItemResult] = {}
-                    for it in active_items:
-                        if normalize_for_translation(it.source_text).skip_translation:
-                            key_for_item[it.unit_id] = free_tr._build_key(it, "free_html")
-                            results_by_unit[it.unit_id] = TranslatedItemResult(
-                                unit_id=it.unit_id,
-                                source_text=it.source_text,
-                                translated_text=it.source_text,
-                                origin="draft_mt",
+                        glossary_hash=free_glossary_hash,
+                        glossary_keep_terms=free_keep_terms,
+                        style_profile=free_profile,
+                        style_guide_hash=build_free_style_guide_hash(free_register, free_profile),
+                    ) as free_tr:
+                        cfg_meta: dict[str, Any] = {"mode": "free", "register": free_register}
+                        key_for_item = {
+                            item.unit_id: free_tr._build_key(item, "free_html")
+                            for item in active_items
+                        }
+                        if not resume_job_id:
+                            cache.create_job(
+                                job_id,
+                                project_profile.project_root,
+                                mode="free_html",
+                                provider=free_tr.provider_name,
+                                model_id=free_tr.model_id,
+                                config=cfg_meta,
+                                total_units=len(items),
                             )
-                        elif classify_hybrid_route(it) == "free":
-                            key_for_item[it.unit_id] = free_tr._build_key(it, "free_html")
-                            free_sub.append(it)
+                            created_job = True
+                            cache.register_job_units(
+                                job_id,
+                                [
+                                    UnitProgressRecord(
+                                        job_id=job_id,
+                                        unit_id=it.unit_id,
+                                        file_name=it.file_name,
+                                        cache_key=key_for_item[it.unit_id],
+                                        status="pending",
+                                    )
+                                    for it in items
+                                ],
+                            )
                         else:
-                            key_for_item[it.unit_id] = ai_tr._build_key(it)
-                            ai_sub.append(it)
-
-                    if not resume_job_id:
-                        cache.create_job(
-                            job_id,
-                            project_profile.project_root,
-                            mode="hybrid",
-                            provider=ai_cfg.provider,
-                            model_id=ai_cfg.model_id,
-                            config=safe_cfg,
-                            total_units=len(items),
+                            cache.update_job_config(
+                                job_id,
+                                mode="free_html",
+                                provider=free_tr.provider_name,
+                                model_id=free_tr.model_id,
+                                config=cfg_meta,
+                            )
+                            cache.update_job_status(job_id, "running")
+                        progress.start_stage(
+                            3, "Terjemah", detail=f"{mode_display} - {len(active_items)} teks"
                         )
-                        created_job = True
-                        cache.register_job_units(
-                            job_id,
-                            [
-                                UnitProgressRecord(
-                                    job_id=job_id,
-                                    unit_id=it.unit_id,
-                                    file_name=it.file_name,
-                                    cache_key=key_for_item[it.unit_id],
-                                    status="pending",
+                        batch_res = await _invoke_free(free_tr, active_items)
+                        results_by_unit = {r.unit_id: r for r in batch_res.results}
+                else:
+                    assert ai_cfg is not None
+                    cfg_chain = [ai_cfg, *fallback_cfgs]
+                    style_profile = _load_style_profile(profile_path)
+                    results_by_unit = {}
+
+                    for chain_idx, active_cfg in enumerate(cfg_chain):
+                        has_more = chain_idx + 1 < len(cfg_chain)
+                        if not active_items:
+                            break
+                        shared_pacer = build_token_bucket_pacer(active_cfg)
+                        shared_key_pool = (
+                            KeyPoolState(
+                                active_cfg,
+                                on_event=lambda ev: progress.notify(ev, kind="warn"),
+                            )
+                            if len(active_cfg.resolved_api_keys()) > 1
+                            else None
+                        )
+                        sizing = recommended_batch_sizing(active_cfg)
+                        try:
+                            if mode == "ai":
+                                if style_profile is None:
+                                    progress.start_stage(2, "Profil & Glosarium")
+                                    profiler = GameStyleProfiler(
+                                        active_cfg, transport=transport, pacer=shared_pacer
+                                    )
+                                    style_profile = await profiler.profile_project(parsed)
+                                    profile_path.parent.mkdir(parents=True, exist_ok=True)
+                                    style_profile.save_yaml(profile_path)
+                                if custom_glossary:
+                                    style_profile = merge_custom_glossary(
+                                        style_profile, custom_glossary
+                                    )
+                                if custom_qa_rules and custom_qa_rules.prompt_avoid_words:
+                                    merged_avoid = tuple(
+                                        dict.fromkeys(
+                                            (
+                                                *style_profile.prompt_avoid_words,
+                                                *custom_qa_rules.prompt_avoid_words,
+                                            )
+                                        )
+                                    )
+                                    style_profile = style_profile.model_copy(
+                                        update={"prompt_avoid_words": merged_avoid}
+                                    )
+
+                                async with AITranslator(
+                                    active_cfg,
+                                    style_profile=style_profile,
+                                    cache=cache,
+                                    transport=transport,
+                                    pacer=shared_pacer,
+                                    key_pool=shared_key_pool,
+                                    max_batch_items=sizing.max_batch_items,
+                                    max_batch_tokens=sizing.max_batch_tokens,
+                                    micro_scene_max_items=sizing.micro_scene_max_items,
+                                    register=register,
+                                    custom_qa_rules=custom_qa_rules,
+                                    raise_on_breaker_exhausted=has_more,
+                                ) as ai_tr:
+                                    safe_cfg: dict[str, Any] = active_cfg.to_safe_config()
+                                    safe_cfg["mode"] = "ai"
+                                    safe_cfg["register"] = register or "profile"
+                                    for it in active_items:
+                                        key_for_item[it.unit_id] = ai_tr._build_key(it)
+                                    if not created_job:
+                                        cache.create_job(
+                                            job_id,
+                                            project_profile.project_root,
+                                            mode="ai_cerdas",
+                                            provider=active_cfg.provider,
+                                            model_id=active_cfg.model_id,
+                                            config=safe_cfg,
+                                            total_units=len(items),
+                                        )
+                                        created_job = True
+                                        cache.register_job_units(
+                                            job_id,
+                                            [
+                                                UnitProgressRecord(
+                                                    job_id=job_id,
+                                                    unit_id=it.unit_id,
+                                                    file_name=it.file_name,
+                                                    cache_key=key_for_item[it.unit_id],
+                                                    status="pending",
+                                                )
+                                                for it in items
+                                            ],
+                                        )
+                                    else:
+                                        cache.update_job_config(
+                                            job_id,
+                                            mode="ai_cerdas",
+                                            provider=active_cfg.provider,
+                                            model_id=active_cfg.model_id,
+                                            config=safe_cfg,
+                                        )
+                                        cache.update_job_status(job_id, "running")
+                                    progress.start_stage(
+                                        3,
+                                        "Terjemah",
+                                        detail=f"{mode_display} ({active_cfg.provider})",
+                                    )
+                                    batch_res = await _invoke_ai(ai_tr, active_items)
+                                    for r in batch_res.results:
+                                        results_by_unit[r.unit_id] = r
+                            else:
+                                ai_needed = any(
+                                    not normalize_for_translation(it.source_text).skip_translation
+                                    and classify_hybrid_route(it) == "ai"
+                                    for it in active_items
                                 )
-                                for it in items
-                            ],
-                        )
-                    else:
-                        cache.update_job_config(
-                            job_id,
-                            mode="hybrid",
-                            provider=ai_cfg.provider,
-                            model_id=ai_cfg.model_id,
-                            config=safe_cfg,
-                        )
-                        cache.update_job_status(job_id, "running")
+                                if style_profile is None and ai_needed:
+                                    progress.start_stage(2, "Profil & Glosarium")
+                                    profiler = GameStyleProfiler(
+                                        active_cfg, transport=transport, pacer=shared_pacer
+                                    )
+                                    style_profile = await profiler.profile_project(parsed)
+                                    profile_path.parent.mkdir(parents=True, exist_ok=True)
+                                    style_profile.save_yaml(profile_path)
+                                if custom_glossary:
+                                    style_profile = merge_custom_glossary(
+                                        style_profile, custom_glossary
+                                    )
+                                if (
+                                    style_profile is not None
+                                    and custom_qa_rules
+                                    and custom_qa_rules.prompt_avoid_words
+                                ):
+                                    merged_avoid = tuple(
+                                        dict.fromkeys(
+                                            (
+                                                *style_profile.prompt_avoid_words,
+                                                *custom_qa_rules.prompt_avoid_words,
+                                            )
+                                        )
+                                    )
+                                    style_profile = style_profile.model_copy(
+                                        update={"prompt_avoid_words": merged_avoid}
+                                    )
 
-                    quarantined_stat = 0
-                    if free_sub:
-                        free_res = await free_tr.translate_batch(free_sub)
-                        quarantined_stat += free_res.stats.get("quarantined", 0)
-                        for r in free_res.results:
-                            results_by_unit[r.unit_id] = r
-                    if ai_sub:
-                        ai_res = await ai_tr.translate_batch(ai_sub, context_items=items)
-                        quarantined_stat += ai_res.stats.get("quarantined", 0)
-                        for r in ai_res.results:
-                            results_by_unit[r.unit_id] = r
+                                free_register = derive_free_register(register, style_profile)
+                                hybrid_glossary_hash = compute_free_rules_hash(
+                                    style_profile, custom_qa_rules
+                                )
+                                hybrid_keep_terms = (
+                                    tuple(
+                                        term
+                                        for term, entry in style_profile.glossary.items()
+                                        if entry.mode == "keep" and not is_common_english_term(term)
+                                    )
+                                    if style_profile
+                                    else ()
+                                )
+                                post_editor = PostEditor(
+                                    default_register=free_register,
+                                    extra_replacements=(
+                                        custom_qa_rules.replacements if custom_qa_rules else ()
+                                    ),
+                                )
+                                async with (
+                                    FreeGoogleTranslator(
+                                        cache=cache,
+                                        transport=transport,
+                                        post_editor=post_editor,
+                                        glossary_hash=hybrid_glossary_hash,
+                                        glossary_keep_terms=hybrid_keep_terms,
+                                        style_profile=style_profile,
+                                        style_guide_hash=build_free_style_guide_hash(
+                                            free_register, style_profile
+                                        ),
+                                    ) as free_tr,
+                                    AITranslator(
+                                        active_cfg,
+                                        style_profile=style_profile,
+                                        cache=cache,
+                                        transport=transport,
+                                        pacer=shared_pacer,
+                                        key_pool=shared_key_pool,
+                                        max_batch_items=sizing.max_batch_items,
+                                        max_batch_tokens=sizing.max_batch_tokens,
+                                        micro_scene_max_items=sizing.micro_scene_max_items,
+                                        register=register,
+                                        custom_qa_rules=custom_qa_rules,
+                                        raise_on_breaker_exhausted=has_more,
+                                    ) as ai_tr,
+                                ):
+                                    safe_cfg = active_cfg.to_safe_config()
+                                    safe_cfg["mode"] = "hybrid"
+                                    safe_cfg["register"] = register or "profile"
+                                    safe_cfg["free_register"] = free_register
+
+                                    free_sub: list[Any] = []
+                                    ai_sub: list[Any] = []
+                                    for it in active_items:
+                                        if normalize_for_translation(
+                                            it.source_text
+                                        ).skip_translation:
+                                            key_for_item[it.unit_id] = free_tr._build_key(
+                                                it, "free_html"
+                                            )
+                                            results_by_unit[it.unit_id] = TranslatedItemResult(
+                                                unit_id=it.unit_id,
+                                                source_text=it.source_text,
+                                                translated_text=it.source_text,
+                                                origin="draft_mt",
+                                            )
+                                        elif classify_hybrid_route(it) == "free":
+                                            key_for_item[it.unit_id] = free_tr._build_key(
+                                                it, "free_html"
+                                            )
+                                            free_sub.append(it)
+                                        else:
+                                            key_for_item[it.unit_id] = ai_tr._build_key(it)
+                                            ai_sub.append(it)
+
+                                    if not created_job:
+                                        cache.create_job(
+                                            job_id,
+                                            project_profile.project_root,
+                                            mode="hybrid",
+                                            provider=active_cfg.provider,
+                                            model_id=active_cfg.model_id,
+                                            config=safe_cfg,
+                                            total_units=len(items),
+                                        )
+                                        created_job = True
+                                        cache.register_job_units(
+                                            job_id,
+                                            [
+                                                UnitProgressRecord(
+                                                    job_id=job_id,
+                                                    unit_id=it.unit_id,
+                                                    file_name=it.file_name,
+                                                    cache_key=key_for_item[it.unit_id],
+                                                    status="pending",
+                                                )
+                                                for it in items
+                                            ],
+                                        )
+                                    else:
+                                        cache.update_job_config(
+                                            job_id,
+                                            mode="hybrid",
+                                            provider=active_cfg.provider,
+                                            model_id=active_cfg.model_id,
+                                            config=safe_cfg,
+                                        )
+                                        cache.update_job_status(job_id, "running")
+
+                                    progress.start_stage(
+                                        3,
+                                        "Terjemah",
+                                        detail=f"{mode_display} ({active_cfg.provider})",
+                                    )
+                                    if free_sub:
+                                        free_res = await _invoke_free(free_tr, free_sub)
+                                        for r in free_res.results:
+                                            results_by_unit[r.unit_id] = r
+                                    if ai_sub:
+                                        ai_res = await _invoke_ai(ai_tr, ai_sub)
+                                        for r in ai_res.results:
+                                            results_by_unit[r.unit_id] = r
+                            break
+                        except (
+                            PauseableBackendError,
+                            TranslationBackendError,
+                            CircuitBreakerOpenError,
+                        ) as exc:
+                            can_fb = has_more and (
+                                _is_pauseable_cli_error(exc)
+                                or isinstance(exc, CircuitBreakerOpenError)
+                            )
+                            if not can_fb:
+                                ai_cfg = active_cfg
+                                raise
+                            if created_job:
+                                _sync_cli_partial_progress(
+                                    cache, job_id, active_items, key_for_item
+                                )
+                                resumable_ids = {
+                                    r.unit_id for r in cache.get_resumable_units(job_id)
+                                }
+                                active_items = [it for it in items if it.unit_id in resumable_ids]
+                            next_cfg = cfg_chain[chain_idx + 1]
+                            progress.notify(
+                                f"Kuota {active_cfg.provider} habis/bermasalah, beralih ke "
+                                f"{next_cfg.provider} ({next_cfg.model_id}): "
+                                f"{sanitize_error_text(str(exc))}",
+                                kind="warn",
+                            )
+                            continue
+
                     from lokarpg.core.models import BatchTranslationResult
 
+                    final_results = tuple(
+                        results_by_unit[it.unit_id] for it in items if it.unit_id in results_by_unit
+                    )
                     batch_res = BatchTranslationResult(
-                        results=tuple(results_by_unit[it.unit_id] for it in active_items),
-                        stats={"quarantined": quarantined_stat},
+                        results=final_results,
+                        stats={"quarantined": sum(1 for r in final_results if r.quarantined)},
                     )
+                    active_items = [it for it in items if it.unit_id in results_by_unit]
 
-            progress_updates: list[UnitProgressRecord] = []
-            for it in active_items:
-                res = results_by_unit[it.unit_id]
-                is_noise = normalize_for_translation(it.source_text).skip_translation
-                if res.quarantined:
-                    status: JobUnitStatus = "quarantined"
-                    detail = ",".join(res.qa_flags) if res.qa_flags else "quarantined"
-                elif is_noise:
-                    status = "skipped"
-                    detail = "skip_translation"
-                else:
-                    status = "translated"
-                    detail = None
-                progress_updates.append(
-                    UnitProgressRecord(
-                        job_id=job_id,
-                        unit_id=it.unit_id,
-                        file_name=it.file_name,
-                        cache_key=key_for_item[it.unit_id],
-                        status=status,
-                        error_detail=detail,
-                    )
-                )
-            cache.mark_unit_progress(progress_updates)
-
-            all_progress = cache.list_job_progress(job_id)
-            total_quarantined = sum(1 for r in all_progress if r.status == "quarantined")
-            total_translated = sum(1 for r in all_progress if r.status == "translated")
-            total_non_skipped = total_quarantined + total_translated
-            if total_non_skipped > 0 and total_translated == 0:
-                cache.update_job_status(job_id, "failed")
-                print(
-                    f"Error: All {total_non_skipped} translatable units quarantined (db={db_path})",
-                    file=sys.stderr,
-                )
-                return 1
-            cache.update_job_status(job_id, "completed")
-        except (PauseableBackendError, TranslationBackendError) as exc:
-            if not _is_pauseable_cli_error(exc):
-                if created_job:
-                    cache.update_job_status(job_id, "failed")
-                raise
-            if not created_job and ai_cfg is not None:
-                pause_cfg: dict[str, Any] = ai_cfg.to_safe_config()
-                pause_cfg["mode"] = mode
-                pause_cfg["register"] = register or "profile"
-                if mode == "hybrid":
-                    pause_cfg["free_register"] = register or "santai"
-                cache.create_job(
-                    job_id,
-                    project_profile.project_root,
-                    mode="hybrid" if mode == "hybrid" else "ai_cerdas",
-                    provider=ai_cfg.provider,
-                    model_id=ai_cfg.model_id,
-                    config=pause_cfg,
-                    status="paused",
-                    total_units=len(items),
-                )
-                created_job = True
-                cache.register_job_units(
-                    job_id,
-                    [
+                progress_updates: list[UnitProgressRecord] = []
+                for it in active_items:
+                    res = results_by_unit[it.unit_id]
+                    is_noise = normalize_for_translation(it.source_text).skip_translation
+                    if res.quarantined:
+                        status: JobUnitStatus = "quarantined"
+                        detail = ",".join(res.qa_flags) if res.qa_flags else "quarantined"
+                    elif is_noise:
+                        status = "skipped"
+                        detail = "skip_translation"
+                    else:
+                        status = "translated"
+                        detail = None
+                    progress_updates.append(
                         UnitProgressRecord(
                             job_id=job_id,
                             unit_id=it.unit_id,
                             file_name=it.file_name,
-                            cache_key=f"pending:{it.unit_id}",
-                            status="pending",
+                            cache_key=key_for_item[it.unit_id],
+                            status=status,
+                            error_detail=detail,
                         )
-                        for it in items
-                    ],
-                )
-            done_count, total_count = _sync_cli_partial_progress(
-                cache, job_id, active_items, key_for_item
-            )
-            cache.update_job_status(job_id, "paused")
-            print(
-                f"Paused job {job_id} ({done_count}/{total_count} units cached): "
-                f"{sanitize_error_text(str(exc))}\n"
-                f'Resume with: lokarpg translate "{game_dir}" --resume {job_id} '
-                f"(or switch with --mode free --resume {job_id})",
-                file=sys.stderr,
-            )
-            return 1
-        except BaseException:
-            if created_job:
-                cache.update_job_status(job_id, "failed")
-            raise
+                    )
+                cache.mark_unit_progress(progress_updates)
 
+                all_progress = cache.list_job_progress(job_id)
+                total_quarantined = sum(1 for r in all_progress if r.status == "quarantined")
+                total_translated = sum(1 for r in all_progress if r.status == "translated")
+                total_non_skipped = total_quarantined + total_translated
+                if total_non_skipped > 0 and total_translated == 0:
+                    cache.update_job_status(job_id, "failed")
+                    console.error_box(
+                        "Semua teks perlu dicek ulang",
+                        (
+                            f"Seluruh {total_non_skipped} teks terkarantina karena kendala "
+                            "aturan kode game."
+                        ),
+                        "Coba ulangi dengan penyedia AI lain atau periksa log hasil terjemahan.",
+                    )
+                    return 1
+                cache.update_job_status(job_id, "completed")
+            except (PauseableBackendError, TranslationBackendError) as exc:
+                if not _is_pauseable_cli_error(exc):
+                    if created_job:
+                        cache.update_job_status(job_id, "failed")
+                    raise
+                if not created_job and ai_cfg is not None:
+                    pause_cfg: dict[str, Any] = ai_cfg.to_safe_config()
+                    pause_cfg["mode"] = mode
+                    pause_cfg["register"] = register or "profile"
+                    if mode == "hybrid":
+                        pause_cfg["free_register"] = register or "santai"
+                    cache.create_job(
+                        job_id,
+                        project_profile.project_root,
+                        mode="hybrid" if mode == "hybrid" else "ai_cerdas",
+                        provider=ai_cfg.provider,
+                        model_id=ai_cfg.model_id,
+                        config=pause_cfg,
+                        status="paused",
+                        total_units=len(items),
+                    )
+                    created_job = True
+                    cache.register_job_units(
+                        job_id,
+                        [
+                            UnitProgressRecord(
+                                job_id=job_id,
+                                unit_id=it.unit_id,
+                                file_name=it.file_name,
+                                cache_key=f"pending:{it.unit_id}",
+                                status="pending",
+                            )
+                            for it in items
+                        ],
+                    )
+                done_count, total_count = _sync_cli_partial_progress(
+                    cache, job_id, active_items, key_for_item
+                )
+                cache.update_job_status(job_id, "paused")
+                progress.clear_bar()
+                console.error_box(
+                    f"Penerjemahan dijeda sementara ({done_count}/{total_count} teks tersimpan)",
+                    sanitize_error_text(str(exc)),
+                    (
+                        f'Lanjutkan lagi: lokarpg translate "{game_dir}" --resume {job_id} '
+                        f"(atau beralih ke gratis: --mode free --resume {job_id})"
+                    ),
+                )
+                return 1
+            except (KeyboardInterrupt, asyncio.CancelledError) as kb_exc:
+                progress.clear_bar()
+                if created_job:
+                    done_count, total_count = _sync_cli_partial_progress(
+                        cache, job_id, active_items, key_for_item
+                    )
+                    cache.update_job_status(job_id, "paused")
+                    console.status(
+                        "warn",
+                        f"Proses dijeda ({done_count}/{total_count} teks tersimpan). "
+                        f'Lanjutkan nanti: lokarpg translate "{game_dir}" --resume {job_id}',
+                        to_stderr=True,
+                    )
+                raise KeyboardInterrupt() from kb_exc
+            except BaseException:
+                if created_job:
+                    cache.update_job_status(job_id, "failed")
+                raise
+
+    elapsed_str = format_clock_mmss(time.monotonic() - started_at)
     translated_ok = sum(1 for r in batch_res.results if not r.quarantined)
-    print(
-        f"Translated {translated_ok}/{len(active_items)} units "
-        f"(quarantined={batch_res.stats.get('quarantined', 0)}, db={db_path})"
+    cache_hits = sum(1 for r in batch_res.results if getattr(r, "from_cache", False))
+    quarantined_cnt = int(batch_res.stats.get("quarantined", 0))
+    console.rule("Hasil Terjemahan")
+    console.kv_grid(
+        [
+            ("Game", f"{project_profile.game_title} ({project_profile.engine_display_name})"),
+            ("Cara terjemah", mode_display),
+            ("Selesai", f"{translated_ok}/{len(active_items)} teks"),
+            ("Dari memori", str(cache_hits)),
+            ("Perlu dicek", str(quarantined_cnt)),
+            ("Waktu", elapsed_str),
+        ]
     )
+    if not console.quiet:
+        console.rule("Langkah Berikutnya")
+        console.print(f'  Buat file patch siap pasang: lokarpg export "{game_dir}"')
     return 0
 
 
 def _cmd_export(args: argparse.Namespace) -> int:
+    import json
+    import tempfile
+
+    from lokarpg.core.builder import (
+        build_coverage_report,
+        build_patch_zip,
+        export_delta_patch,
+        export_mtool_json,
+        export_review_xlsx,
+    )
+    from lokarpg.core.cache import TranslationCache
+    from lokarpg.core.custom_rules import load_custom_qa_rules
+    from lokarpg.core.layout import apply_layout
+    from lokarpg.core.models import SystemTranslationReport
+    from lokarpg.core.qa import run_qa
+    from lokarpg.engines.rm_json.inspector import inspect_project
+    from lokarpg.engines.rm_json.parser import (
+        extract_project,
+        resolve_system_command_protection,
+        translate_system_json,
+    )
+
+    console = CliConsole(
+        no_color=bool(getattr(args, "no_color", False)),
+        quiet=bool(getattr(args, "quiet", False)),
+        verbose=bool(getattr(args, "verbose", False)),
+        no_progress=bool(getattr(args, "no_progress", False)),
+    )
     custom_qa_rules_arg = getattr(args, "qa_rules", None)
     custom_qa_rules = (
         load_custom_qa_rules(Path(custom_qa_rules_arg)) if custom_qa_rules_arg else None
@@ -773,82 +1071,84 @@ def _cmd_export(args: argparse.Namespace) -> int:
     db_path = Path(args.db) if args.db else work_dir / "cache.db"
     profile_path = Path(args.profile) if args.profile else work_dir / "style_profile.yaml"
 
-    project_profile = inspect_project(game_dir)
-    parsed = extract_project(project_profile)
-    style_profile = _load_style_profile(profile_path)
+    with CliProgress(console) as progress:
+        progress.start_stage(1, "Pindai Game")
+        project_profile = inspect_project(game_dir)
+        parsed = extract_project(project_profile)
+        style_profile = _load_style_profile(profile_path)
 
-    with TranslationCache(db_path) as cache:
-        raw_translations, quarantined_items = _resolve_cached_translations(parsed, cache)
+        with TranslationCache(db_path) as cache:
+            raw_translations, quarantined_items = _resolve_cached_translations(parsed, cache)
 
-    font_override = Path(args.font) if args.font else None
-    force_fallback = bool(args.force_fallback_font)
-    plan = apply_layout(
-        parsed,
-        raw_translations,
-        font_path_override=font_override,
-        force_fallback_font=force_fallback,
-    )
-    qa_report = run_qa(
-        parsed,
-        plan.translations,
-        style_profile=style_profile,
-        extra_forbidden_words=custom_qa_rules.qa_forbidden_words if custom_qa_rules else (),
-    )
-    quarantined_ids = {q.unit_id for q in quarantined_items}
-
-    any_explicit = any((args.zip, args.delta, args.xlsx, args.report, args.mtool))
-    zip_out = (
-        Path(args.zip) if args.zip else (work_dir / "patch-id.zip" if not any_explicit else None)
-    )
-    report_out = (
-        Path(args.report)
-        if args.report
-        else (work_dir / "coverage_report.json" if not any_explicit else None)
-    )
-
-    sys_report: SystemTranslationReport | None = None
-    if zip_out is not None:
-        _, manifest = build_patch_zip(
+        progress.start_stage(4, "Cek Kualitas")
+        font_override = Path(args.font) if args.font else None
+        force_fallback = bool(args.force_fallback_font)
+        plan = apply_layout(
             parsed,
             raw_translations,
-            zip_out,
-            layout_plan=plan,
             font_path_override=font_override,
             force_fallback_font=force_fallback,
         )
-        sys_data = manifest.get("system_report")
-        if isinstance(sys_data, dict):
-            sys_report = SystemTranslationReport.model_validate(sys_data)
-        rel_prefix = manifest.get("data_prefix", "data")
-        print(
-            f"Wrote patch ZIP ({project_profile.engine_display_name}): {zip_out} "
-            f"(ekstrak ke folder utama game untuk menimpa {rel_prefix}/)"
-        )
-
-    if args.delta:
-        delta_path = Path(args.delta)
-        export_delta_patch(parsed, raw_translations, delta_path)
-        print(f"Wrote delta patch: {delta_path}")
-
-    if args.xlsx:
-        xlsx_path = Path(args.xlsx)
-        export_review_xlsx(
+        qa_report = run_qa(
             parsed,
-            raw_translations,
-            xlsx_path,
-            qa_report=qa_report,
-            quarantined_unit_ids=quarantined_ids,
-            quarantined_items=quarantined_items,
-            collapsed=bool(getattr(args, "collapsed_review", False)),
+            plan.translations,
+            style_profile=style_profile,
+            extra_forbidden_words=custom_qa_rules.qa_forbidden_words if custom_qa_rules else (),
         )
-        print(f"Wrote review XLSX: {xlsx_path}")
+        quarantined_ids = {q.unit_id for q in quarantined_items}
 
-    if args.mtool:
-        mtool_path = Path(args.mtool)
-        export_mtool_json(parsed, raw_translations, mtool_path)
-        print(f"Wrote MTool JSON: {mtool_path}")
+        any_explicit = any((args.zip, args.delta, args.xlsx, args.report, args.mtool))
+        zip_out = (
+            Path(args.zip)
+            if args.zip
+            else (work_dir / "patch-id.zip" if not any_explicit else None)
+        )
+        report_out = (
+            Path(args.report)
+            if args.report
+            else (work_dir / "coverage_report.json" if not any_explicit else None)
+        )
 
-    if report_out is not None:
+        progress.start_stage(5, "Rakit Patch")
+        written_files: list[tuple[str, str]] = []
+        sys_report: SystemTranslationReport | None = None
+        if zip_out is not None:
+            _, manifest = build_patch_zip(
+                parsed,
+                raw_translations,
+                zip_out,
+                layout_plan=plan,
+                font_path_override=font_override,
+                force_fallback_font=force_fallback,
+            )
+            sys_data = manifest.get("system_report")
+            if isinstance(sys_data, dict):
+                sys_report = SystemTranslationReport.model_validate(sys_data)
+            written_files.append(("Patch ZIP", str(zip_out)))
+
+        if args.delta:
+            delta_path = Path(args.delta)
+            export_delta_patch(parsed, raw_translations, delta_path)
+            written_files.append(("Patch Ringkas", str(delta_path)))
+
+        if args.xlsx:
+            xlsx_path = Path(args.xlsx)
+            export_review_xlsx(
+                parsed,
+                raw_translations,
+                xlsx_path,
+                qa_report=qa_report,
+                quarantined_unit_ids=quarantined_ids,
+                quarantined_items=quarantined_items,
+                collapsed=bool(getattr(args, "collapsed_review", False)),
+            )
+            written_files.append(("Excel Review", str(xlsx_path)))
+
+        if args.mtool:
+            mtool_path = Path(args.mtool)
+            export_mtool_json(parsed, raw_translations, mtool_path)
+            written_files.append(("MTool JSON", str(mtool_path)))
+
         if sys_report is None:
             sys_path = project_profile.data_dir / "System.json"
             protected_commands, skip_all_commands = resolve_system_command_protection(
@@ -862,6 +1162,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
                     protected_commands=protected_commands,
                     skip_all_commands=skip_all_commands,
                 )
+
         cov = build_coverage_report(
             parsed,
             plan.translations,
@@ -870,17 +1171,76 @@ def _cmd_export(args: argparse.Namespace) -> int:
             system_report=sys_report,
             layout_report=plan.report,
         )
-        report_out.parent.mkdir(parents=True, exist_ok=True)
-        report_out.write_text(
-            json.dumps(cov.model_dump(mode="json"), ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        print(f"Wrote coverage report: {report_out}")
+        if report_out is not None:
+            report_out.parent.mkdir(parents=True, exist_ok=True)
+            report_out.write_text(
+                json.dumps(cov.model_dump(mode="json"), ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            written_files.append(("Laporan JSON", str(report_out)))
 
+    unit_by_id = {u.unit_id: u for u in parsed.units}
+    qa_flagged_items = [
+        {
+            "file_name": unit_by_id[uid].file_name if uid in unit_by_id else "-",
+            "location": unit_by_id[uid].location if uid in unit_by_id else uid,
+            "flags": flags,
+            "translation_id": plan.translations.get(uid, "-"),
+        }
+        for uid, flags in qa_report.unit_flags.items()
+    ]
+    grouped_qa = group_qa_flagged_rows(cov.quarantined_items, qa_flagged_items)
+
+    console.rule("Ringkasan Hasil Patch")
+    summary_rows: list[tuple[str, str]] = [
+        ("Game", f"{project_profile.game_title} ({project_profile.engine_display_name})"),
+        ("Cakupan", f"{cov.translated_percent}% ({cov.translated_units}/{cov.total_units} teks)"),
+        ("Daftar Map Aman", "Ya (Utuh)" if cov.mapinfos_untouched else "Dimodifikasi"),
+        ("Skrip Game Utuh", str(cov.untouched_logic_total)),
+        (
+            "Catatan Kualitas",
+            f"{cov.qa_flagged_count} (Perlu Dicek: {cov.quarantined_count})",
+        ),
+        *written_files,
+    ]
+    console.kv_grid(summary_rows)
+
+    if grouped_qa and not console.quiet:
+        console.rule("Catatan Kualitas (Ringkas)")
+        top_rows = [
+            [grp.file_summary, grp.location_summary, grp.reason_summary, grp.badge]
+            for grp in grouped_qa[:5]
+        ]
+        console.simple_table(["File", "Lokasi", "Catatan", "Jml"], top_rows)
+        if len(grouped_qa) > 5:
+            console.print(f"  ... dan {len(grouped_qa) - 5} kelompok lainnya (lihat review.xlsx).")
+
+    console.rule("Langkah Berikutnya (Cara Pasang Patch)")
+    if project_profile.engine == "mz":
+        console.print(
+            "  Cadangkan folder data/ asli game, lalu ekstrak patch-id.zip ke folder "
+            "utama game (sejajar file .exe) untuk menimpa data/."
+        )
+    else:
+        console.print(
+            "  Cadangkan folder www/data/ asli game, lalu ekstrak patch-id.zip ke folder "
+            "utama game untuk menimpa www/data/ (atau data/ pada proyek datar)."
+        )
     return 0
 
 
 def _cmd_import_xlsx(args: argparse.Namespace) -> int:
+    from lokarpg.core.builder import import_review_xlsx
+    from lokarpg.core.cache import TranslationCache
+    from lokarpg.engines.rm_json.inspector import inspect_project
+    from lokarpg.engines.rm_json.parser import extract_project
+
+    console = CliConsole(
+        no_color=bool(getattr(args, "no_color", False)),
+        quiet=bool(getattr(args, "quiet", False)),
+        verbose=bool(getattr(args, "verbose", False)),
+        no_progress=bool(getattr(args, "no_progress", False)),
+    )
     game_dir = Path(args.game_dir)
     work_dir = _default_work_dir(game_dir)
     db_path = Path(args.db) if args.db else work_dir / "cache.db"
@@ -893,11 +1253,24 @@ def _cmd_import_xlsx(args: argparse.Namespace) -> int:
             parsed=parsed,
             allow_overwrite_human=True,
         )
-    print(f"Imported {count} human-edited translation rows into {db_path}")
+    console.status(
+        "ok", f"{count} suntingan manual dari Excel disimpan ke memori lokal ({db_path})."
+    )
     return 0
 
 
 def _cmd_import_mtool(args: argparse.Namespace) -> int:
+    from lokarpg.core.builder import import_mtool_json
+    from lokarpg.core.cache import TranslationCache
+    from lokarpg.engines.rm_json.inspector import inspect_project
+    from lokarpg.engines.rm_json.parser import extract_project
+
+    console = CliConsole(
+        no_color=bool(getattr(args, "no_color", False)),
+        quiet=bool(getattr(args, "quiet", False)),
+        verbose=bool(getattr(args, "verbose", False)),
+        no_progress=bool(getattr(args, "no_progress", False)),
+    )
     game_dir = Path(args.game_dir)
     work_dir = _default_work_dir(game_dir)
     db_path = Path(args.db) if args.db else work_dir / "cache.db"
@@ -910,11 +1283,19 @@ def _cmd_import_mtool(args: argparse.Namespace) -> int:
             cache=cache,
             allow_overwrite_human=True,
         )
-    print(f"Imported {len(mapped)} MTool entries into {db_path}")
+    console.status("ok", f"{len(mapped)} entri MTool disimpan ke memori lokal ({db_path}).")
     return 0
 
 
 def _cmd_apply_delta(args: argparse.Namespace) -> int:
+    from lokarpg.core.builder import apply_delta_patch
+
+    console = CliConsole(
+        no_color=bool(getattr(args, "no_color", False)),
+        quiet=bool(getattr(args, "quiet", False)),
+        verbose=bool(getattr(args, "verbose", False)),
+        no_progress=bool(getattr(args, "no_progress", False)),
+    )
     out_zip, _, matched = apply_delta_patch(
         Path(args.game_dir),
         Path(args.delta_path),
@@ -922,7 +1303,7 @@ def _cmd_apply_delta(args: argparse.Namespace) -> int:
         font_path_override=Path(args.font) if args.font else None,
         force_fallback_font=bool(args.force_fallback_font),
     )
-    print(f"Applied {matched} delta entries -> {out_zip}")
+    console.status("ok", f"Berhasil memasang {matched} entri patch komunitas -> {out_zip}")
     return 0
 
 
@@ -931,16 +1312,37 @@ def _cmd_web(
     *,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> int:
+    import copy
+    import logging
+    import secrets
+    import webbrowser
+
     import uvicorn
     import uvicorn.config
 
+    from lokarpg.web.security import (
+        DEFAULT_WEB_HOST,
+        CredentialStore,
+        SecretRedactingFilter,
+        find_available_port,
+    )
+    from lokarpg.web.server import create_app
+
+    console = CliConsole(
+        no_color=bool(getattr(args, "no_color", False)),
+        quiet=bool(getattr(args, "quiet", False)),
+        verbose=bool(getattr(args, "verbose", False)),
+        no_progress=bool(getattr(args, "no_progress", False)),
+    )
     host = str(args.host or DEFAULT_WEB_HOST).strip()
     if host not in ("127.0.0.1", "localhost"):
-        raise ValueError(f"Refusing non-loopback host bind {host!r}; use 127.0.0.1 or localhost")
+        raise ValueError(
+            f"Alamat host '{host}' tidak diizinkan demi keamanan. Gunakan 127.0.0.1 atau localhost."
+        )
 
     req_port = int(args.port)
     if not (0 <= req_port <= 65535):
-        raise ValueError(f"Port must be between 0 and 65535, got {req_port}")
+        raise ValueError(f"Nomor port harus antara 0 sampai 65535 (diterima: {req_port}).")
 
     chosen_port = find_available_port(host, preferred=req_port)
     session_token = secrets.token_urlsafe(32)
@@ -965,6 +1367,11 @@ def _cmd_web(
         filters.append("secret_redactor")
         handler_cfg["filters"] = filters
 
+    uv_level = "INFO" if bool(getattr(args, "verbose", False)) else "WARNING"
+    for logger_name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+        if logger_name in log_cfg.get("loggers", {}):
+            log_cfg["loggers"][logger_name]["level"] = uv_level
+
     app = create_app(
         port=chosen_port,
         session_token=session_token,
@@ -972,10 +1379,27 @@ def _cmd_web(
         transport=transport,
     )
     url = f"http://{host}:{chosen_port}"
-    print(f"Starting local server on {url}")
+    if not console.quiet:
+        console.rule("LokaRPG Web UI Aktif")
+        browser_note = (
+            "Tidak dibuka otomatis (--no-browser)"
+            if args.no_browser
+            else "Dibuka otomatis di browser"
+        )
+        console.kv_grid(
+            [
+                ("Buka alamat", url),
+                ("Browser", browser_note),
+                ("Berhenti", "Tekan Ctrl+C atau tutup jendela ini"),
+            ]
+        )
     if not args.no_browser:
         webbrowser.open(url)
-    uvicorn.run(app, host=host, port=chosen_port, log_config=log_cfg)
+    try:
+        uvicorn.run(app, host=host, port=chosen_port, log_config=log_cfg)
+    except KeyboardInterrupt:
+        console.status("ok", "Server LokaRPG ditutup dengan aman. Sampai jumpa!")
+        return 0
     return 0
 
 
@@ -990,19 +1414,58 @@ _PROVIDER_CHOICES = (
 )
 
 
-def build_parser() -> argparse.ArgumentParser:
-    """Create the `mv-id` CLI parser with scan, translate, export, import, and delta."""
-    common_flags = argparse.ArgumentParser(add_help=False)
-    common_flags.add_argument(
+def _add_global_flags(target: argparse.ArgumentParser, *, suppress_defaults: bool) -> None:
+    default_val: Any = argparse.SUPPRESS if suppress_defaults else False
+    target.add_argument(
         "-q",
         "--quiet",
         action="store_true",
-        help="Suppress decorative CLI banner output",
+        default=default_val,
+        help="Tampilan ringkas tanpa header",
+    )
+    target.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        default=default_val,
+        help="Tampilkan catatan rincian proses",
+    )
+    target.add_argument(
+        "--no-color",
+        action="store_true",
+        default=default_val,
+        help="Matikan warna teks terminal",
+    )
+    target.add_argument(
+        "--no-progress",
+        action="store_true",
+        default=default_val,
+        help="Matikan animasi baris progres",
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Create the `lokarpg` / `mv-id` CLI parser with categorized beginner-friendly help."""
+    root_flags = argparse.ArgumentParser(add_help=False)
+    _add_global_flags(root_flags, suppress_defaults=False)
+
+    sub_flags = argparse.ArgumentParser(add_help=False)
+    _add_global_flags(sub_flags, suppress_defaults=True)
+
+    root_epilog = (
+        "Contoh Penggunaan:\n"
+        "  lokarpg web\n"
+        '  lokarpg scan "D:\\Games\\SilverbrookMV"\n'
+        '  lokarpg translate "D:\\Games\\SilverbrookMV" --mode free --register santai\n'
+        '  lokarpg translate "D:\\Games\\SilverbrookMV" --mode hybrid --provider gemini\n'
+        '  lokarpg export "D:\\Games\\SilverbrookMV"\n'
     )
     parser = argparse.ArgumentParser(
         prog="lokarpg",
-        description="RPG Maker MV/MZ EN->ID translation pipeline CLI",
-        parents=[common_flags],
+        description="Penerjemah game RPG Maker MV & MZ ke Bahasa Indonesia (EN -> ID)",
+        epilog=root_epilog,
+        formatter_class=LokaHelpFormatter,
+        parents=[root_flags],
     )
     parser.add_argument(
         "-V",
@@ -1010,128 +1473,325 @@ def build_parser() -> argparse.ArgumentParser:
         action="version",
         version=f"LokaRPG {__version__}",
     )
-    sub = parser.add_subparsers(dest="command", required=True)
-
-    p_scan = sub.add_parser(
-        "scan",
-        aliases=("inspect",),
-        parents=[common_flags],
-        help="Inspect MV/MZ project and estimate translation cost",
+    sub = parser.add_subparsers(
+        dest="command",
+        required=True,
+        title="Daftar Perintah",
+        metavar="PERINTAH",
     )
-    p_scan.add_argument("game_dir", help="Path to unpacked RPG Maker MV/MZ project root")
-    p_scan.add_argument(
-        "--provider",
-        choices=_PROVIDER_CHOICES,
-        default="gemini",
-    )
-    p_scan.add_argument("--model", default=None)
-    p_scan.add_argument("--json", action="store_true", help="Print scan summary as JSON")
-
-    p_tr = sub.add_parser(
-        "translate",
-        parents=[common_flags],
-        help="Translate extracted units into SQLite cache",
-    )
-    p_tr.add_argument("game_dir", help="Path to unpacked RPG Maker MV/MZ project root")
-    p_tr.add_argument("--mode", choices=("free", "ai", "hybrid"), default=None)
-    p_tr.add_argument("--resume", default=None, help="Existing job_id to resume")
-    p_tr.add_argument("--register", choices=("santai", "netral", "formal"), default=None)
-    p_tr.add_argument(
-        "--provider",
-        choices=_PROVIDER_CHOICES,
-        default=None,
-    )
-    p_tr.add_argument("--model", default=None)
-    p_tr.add_argument(
-        "--billing-tier",
-        choices=("free", "paid"),
-        default=None,
-        help="Gemini API billing tier (free=12 RPM, paid=150 RPM)",
-    )
-    p_tr.add_argument("--base-url", default=None)
-    p_tr.add_argument("--db", default=None)
-    p_tr.add_argument("--profile", default=None)
-    p_tr.add_argument(
-        "--glossary",
-        default=None,
-        help="Path to external custom glossary YAML/JSON file",
-    )
-    p_tr.add_argument(
-        "--qa-rules",
-        default=None,
-        help="Path to external custom QA/post-edit rules YAML/JSON file",
-    )
-
-    p_exp = sub.add_parser(
-        "export",
-        parents=[common_flags],
-        help="Run layout + QA and export patch ZIP/delta/XLSX/report",
-    )
-    p_exp.add_argument("game_dir", help="Path to unpacked RPG Maker MV/MZ project root")
-    p_exp.add_argument("--db", default=None)
-    p_exp.add_argument("--profile", default=None)
-    p_exp.add_argument(
-        "--qa-rules",
-        default=None,
-        help="Path to external custom QA rules YAML/JSON file",
-    )
-    p_exp.add_argument("--zip", default=None)
-    p_exp.add_argument("--delta", default=None)
-    p_exp.add_argument("--xlsx", default=None)
-    p_exp.add_argument(
-        "--collapsed-review",
-        action="store_true",
-        help="Collapse identical Review rows in XLSX with occurrence_count and unit_ids",
-    )
-    p_exp.add_argument("--report", default=None)
-    p_exp.add_argument("--mtool", default=None)
-    p_exp.add_argument("--font", default=None)
-    p_exp.add_argument("--force-fallback-font", action="store_true")
-
-    p_imp = sub.add_parser(
-        "import-xlsx",
-        parents=[common_flags],
-        help="Import human-edited review XLSX into cache",
-    )
-    p_imp.add_argument("game_dir", help="Path to unpacked RPG Maker MV/MZ project root")
-    p_imp.add_argument("xlsx_path", help="Path to edited review .xlsx file")
-    p_imp.add_argument("--db", default=None)
-
-    p_mtool = sub.add_parser(
-        "import-mtool",
-        parents=[common_flags],
-        help="Import edited MTool ManualTransFile.json",
-    )
-    p_mtool.add_argument("game_dir", help="Path to unpacked RPG Maker MV/MZ project root")
-    p_mtool.add_argument("mtool_path", help="Path to ManualTransFile.json")
-    p_mtool.add_argument("--db", default=None)
-
-    p_delta = sub.add_parser(
-        "apply-delta",
-        parents=[common_flags],
-        help="Apply community delta JSON to build patch ZIP",
-    )
-    p_delta.add_argument("game_dir", help="Path to unpacked RPG Maker MV/MZ project root")
-    p_delta.add_argument("delta_path", help="Path to patch-delta.json")
-    p_delta.add_argument("--out", required=True, help="Output patch-id.zip path")
-    p_delta.add_argument("--font", default=None)
-    p_delta.add_argument("--force-fallback-font", action="store_true")
 
     p_web = sub.add_parser(
         "web",
         aliases=("serve",),
-        parents=[common_flags],
-        help="Launch local Web UI backend",
+        parents=[sub_flags],
+        formatter_class=LokaHelpFormatter,
+        help="Buka tampilan klik di browser (Direkomendasikan untuk pemula)",
     )
-    p_web.add_argument("--host", default=DEFAULT_WEB_HOST)
-    p_web.add_argument("--port", type=int, default=DEFAULT_WEB_PORT)
+    p_web.add_argument(
+        "--host",
+        default=_DEFAULT_WEB_HOST,
+        help="Alamat lokal server (127.0.0.1 atau localhost)",
+    )
+    p_web.add_argument(
+        "--port",
+        type=int,
+        default=_DEFAULT_WEB_PORT,
+        help="Nomor port lokal (bawaan: 18470)",
+    )
     p_web.add_argument(
         "--no-browser",
         action="store_true",
-        help="Do not open browser automatically",
+        help="Jangan buka tab browser otomatis saat dinyalakan",
+    )
+
+    p_scan = sub.add_parser(
+        "scan",
+        aliases=("inspect",),
+        parents=[sub_flags],
+        formatter_class=LokaHelpFormatter,
+        help="Periksa isi game dan perkiraan biaya terjemahan",
+    )
+    p_scan.add_argument("game_dir", help="Lokasi folder utama game (yang berisi Game.exe)")
+    p_scan.add_argument(
+        "--provider",
+        choices=_PROVIDER_CHOICES,
+        default="gemini",
+        help="Penyedia AI untuk hitung perkiraan biaya",
+    )
+    p_scan.add_argument("--model", default=None, help="Nama model AI pilihan")
+    p_scan.add_argument("--json", action="store_true", help="Tampilkan hasil pindai sebagai JSON")
+
+    tr_epilog = (
+        "Contoh Penggunaan:\n"
+        '  lokarpg translate "D:\\Games\\SilverbrookMV" --mode free --register santai\n'
+        '  lokarpg translate "D:\\Games\\SilverbrookMV" --mode hybrid --provider gemini\n'
+        '  lokarpg translate "D:\\Games\\SilverbrookMV" --resume job-abc123\n'
+    )
+    p_tr = sub.add_parser(
+        "translate",
+        formatter_class=LokaHelpFormatter,
+        epilog=tr_epilog,
+        help="Terjemahkan teks game dan simpan ke memori lokal",
+    )
+    tr_basic = p_tr.add_argument_group("Dasar & Wajib")
+    tr_basic.add_argument("game_dir", help="Lokasi folder utama game (yang berisi Game.exe)")
+    tr_basic.add_argument(
+        "--mode",
+        choices=("free", "ai", "hybrid"),
+        default=None,
+        help=(
+            "Pilih cara terjemah: free = Gratis Otomatis ($0), "
+            "hybrid = Campuran Pintar (cerita AI, menu gratis), ai = AI Penuh"
+        ),
+    )
+    tr_basic.add_argument(
+        "--resume",
+        default=None,
+        help="Lanjutkan proses yang sempat dijeda memakai ID tugas sebelumnya",
+    )
+
+    tr_ai = p_tr.add_argument_group("Mode & Penyedia AI")
+    tr_ai.add_argument(
+        "--provider",
+        choices=_PROVIDER_CHOICES,
+        default=None,
+        help="Penyedia layanan AI (mis. gemini, groq, deepseek, ollama)",
+    )
+    tr_ai.add_argument("--model", default=None, help="Nama model AI khusus (opsional)")
+    tr_ai.add_argument(
+        "--register",
+        choices=("santai", "netral", "formal"),
+        default=None,
+        help="Gaya sapaan dialog: santai (Aku/Kamu), netral, atau formal (Saya/Anda)",
+    )
+    tr_ai.add_argument(
+        "--billing-tier",
+        choices=("free", "paid"),
+        default=None,
+        help="Paket kunci Gemini: free (batas normal) atau paid (lebih cepat)",
+    )
+    tr_ai.add_argument(
+        "--fallback",
+        action="append",
+        default=[],
+        metavar="PROVIDER[:MODEL]",
+        help="Penyedia cadangan otomatis jika kuota utama habis (bisa diulang)",
+    )
+    tr_ai.add_argument(
+        "--base-url",
+        default=None,
+        help="Alamat server AI lokal/kustom (mis. Ollama http://localhost:11434)",
+    )
+
+    tr_qa = p_tr.add_argument_group("Kamus & Kualitas")
+    tr_qa.add_argument(
+        "--glossary",
+        default=None,
+        help="Berkas kamus istilah game tambahan (.yaml atau .json)",
+    )
+    tr_qa.add_argument(
+        "--qa-rules",
+        default=None,
+        help="Berkas aturan kata terlarang & perbaikan otomatis (.yaml/.json)",
+    )
+    tr_qa.add_argument(
+        "--profile",
+        default=None,
+        help="Berkas profil gaya bahasa & sapaan tokoh (style_profile.yaml)",
+    )
+
+    tr_adv = p_tr.add_argument_group("Tampilan & Lanjutan")
+    tr_adv.add_argument(
+        "--db",
+        default=None,
+        help="Lokasi simpan berkas progres lokal (bawaan: .rpgmv_id/cache.db)",
+    )
+    _add_global_flags(tr_adv, suppress_defaults=True)
+
+    exp_epilog = (
+        "Contoh Penggunaan:\n"
+        '  lokarpg export "D:\\Games\\SilverbrookMV"\n'
+        '  lokarpg export "D:\\Games\\SilverbrookMV" --xlsx review.xlsx --collapsed-review\n'
+    )
+    p_exp = sub.add_parser(
+        "export",
+        formatter_class=LokaHelpFormatter,
+        epilog=exp_epilog,
+        help="Rakit patch siap pasang (ZIP), Excel review, dan laporan kualitas",
+    )
+    exp_basic = p_exp.add_argument_group("Dasar & Wajib")
+    exp_basic.add_argument("game_dir", help="Lokasi folder utama game (yang berisi Game.exe)")
+
+    exp_fmt = p_exp.add_argument_group("Format Hasil & Font")
+    exp_fmt.add_argument(
+        "--zip", default=None, help="Simpan berkas patch-id.zip ke lokasi tertentu"
+    )
+    exp_fmt.add_argument(
+        "--delta", default=None, help="Simpan berkas patch ringkas komunitas (.json)"
+    )
+    exp_fmt.add_argument("--xlsx", default=None, help="Simpan berkas suntingan Excel (review.xlsx)")
+    exp_fmt.add_argument(
+        "--collapsed-review",
+        action="store_true",
+        help="Gabungkan kalimat identik dalam satu baris di Excel review",
+    )
+    exp_fmt.add_argument("--report", default=None, help="Simpan ringkasan cakupan & QA (.json)")
+    exp_fmt.add_argument("--mtool", default=None, help="Ekspor format ManualTransFile.json (MTool)")
+    exp_fmt.add_argument(
+        "--font", default=None, help="Pakai berkas font (.ttf/.otf) pilihan untuk hitung baris"
+    )
+    exp_fmt.add_argument(
+        "--force-fallback-font",
+        action="store_true",
+        help="Gunakan perkiraan lebar huruf bawaan tanpa membaca font game",
+    )
+
+    exp_qa = p_exp.add_argument_group("Kamus & Kualitas")
+    exp_qa.add_argument(
+        "--qa-rules",
+        default=None,
+        help="Berkas aturan kata terlarang untuk pemeriksaan akhir (.yaml/.json)",
+    )
+    exp_qa.add_argument(
+        "--profile",
+        default=None,
+        help="Berkas profil gaya bahasa & kamus istilah (style_profile.yaml)",
+    )
+
+    exp_adv = p_exp.add_argument_group("Tampilan & Lanjutan")
+    exp_adv.add_argument(
+        "--db",
+        default=None,
+        help="Lokasi berkas progres terjemahan (bawaan: .rpgmv_id/cache.db)",
+    )
+    _add_global_flags(exp_adv, suppress_defaults=True)
+
+    p_imp = sub.add_parser(
+        "import-xlsx",
+        parents=[sub_flags],
+        formatter_class=LokaHelpFormatter,
+        help="Terapkan hasil suntingan manual dari file Excel review",
+    )
+    p_imp.add_argument("game_dir", help="Lokasi folder utama game (yang berisi Game.exe)")
+    p_imp.add_argument("xlsx_path", help="Lokasi berkas review.xlsx yang sudah disunting")
+    p_imp.add_argument("--db", default=None, help="Lokasi simpan berkas progres lokal")
+
+    p_mtool = sub.add_parser(
+        "import-mtool",
+        parents=[sub_flags],
+        formatter_class=LokaHelpFormatter,
+        help="Impor terjemahan dari file MTool (ManualTransFile.json)",
+    )
+    p_mtool.add_argument("game_dir", help="Lokasi folder utama game (yang berisi Game.exe)")
+    p_mtool.add_argument("mtool_path", help="Lokasi berkas ManualTransFile.json")
+    p_mtool.add_argument("--db", default=None, help="Lokasi simpan berkas progres lokal")
+
+    p_delta = sub.add_parser(
+        "apply-delta",
+        parents=[sub_flags],
+        formatter_class=LokaHelpFormatter,
+        help="Pasang file patch-delta.json ke folder game versi lain",
+    )
+    p_delta.add_argument("game_dir", help="Lokasi folder utama game (yang berisi Game.exe)")
+    p_delta.add_argument("delta_path", help="Lokasi berkas patch-delta.json")
+    p_delta.add_argument("--out", required=True, help="Lokasi tujuan file patch-id.zip baru")
+    p_delta.add_argument("--font", default=None, help="Berkas font (.ttf/.otf) opsional")
+    p_delta.add_argument(
+        "--force-fallback-font",
+        action="store_true",
+        help="Gunakan perkiraan lebar huruf bawaan",
     )
 
     return parser
+
+
+def _format_cli_error(exc: BaseException) -> tuple[str, str, str]:
+    """Map exceptions into gamer-friendly Indonesian (title, cause, solution)."""
+    msg = _sanitize_cli_text(str(exc)).strip()
+    exc_type = type(exc).__name__
+
+    if isinstance(exc, _MissingApiKeyError):
+        return (
+            "Kunci API belum terpasang",
+            f"Penyedia '{exc.provider}' membutuhkan kunci API ({exc.expected_keys}).",
+            (
+                f"Siapkan {exc.expected_keys} sebelum menjalankan, pakai '--mode free' "
+                "(gratis tanpa kunci API), atau jalankan 'lokarpg web' untuk mengaturnya "
+                "lewat browser."
+            ),
+        )
+    if exc_type == "NotMVProjectError":
+        return (
+            "Folder game tidak dikenali",
+            "Folder yang dipilih tidak berisi data RPG Maker MV (www/data/) atau MZ (data/)."
+            + (f" ({msg})" if msg else ""),
+            "Arahkan ke folder utama game (yang berisi Game.exe), lalu ulangi perintah.",
+        )
+    if exc_type == "EncryptedOrCorruptDataError":
+        return (
+            "Data game tidak bisa dibaca",
+            f"Berkas data game tampak masih terkunci/terenkripsi atau rusak. ({msg})",
+            "Pastikan game sudah diekstrak/didekripsi dan file JSON di folder data/ masih utuh.",
+        )
+    if isinstance(exc, FileNotFoundError):
+        return (
+            "File atau folder tidak ditemukan",
+            msg or "Lokasi yang diminta tidak ditemukan.",
+            (
+                'Periksa kembali lokasi dan ejaan nama file/folder (pakai tanda kutip "..." '
+                "jika ada spasi)."
+            ),
+        )
+    if exc_type == "CacheSecurityError":
+        return (
+            "Penyimpanan lokal bermasalah",
+            msg or "Gagal mengakses file progres lokal.",
+            "Periksa izin folder game atau tentukan lokasi simpan lain dengan '--db'.",
+        )
+    if exc_type in (
+        "AIProfilerError",
+        "AIRefusalError",
+        "UnsupportedModelStageError",
+        "TranslationBackendError",
+        "PauseableBackendError",
+        "DailyQuotaExhaustedError",
+        "PaymentRequiredError",
+    ):
+        return (
+            "Layanan AI mengalami kendala",
+            msg or "Sambungan ke layanan AI terputus atau ditolak.",
+            (
+                "Periksa koneksi internet dan kunci API Anda, coba model lain, atau lanjutkan "
+                "dengan '--mode free' / '--fallback'."
+            ),
+        )
+    if exc_type == "OutputBuildError":
+        return (
+            "Gagal menyusun file patch",
+            msg or "Proses pembuatan file hasil mengalami gangguan.",
+            "Pastikan folder data game asli utuh dan folder tujuan bisa ditulisi.",
+        )
+    if isinstance(exc, (ValueError, TypeError, OSError)):
+        return (
+            "Perintah atau pengaturan tidak valid",
+            msg or "Ada isian perintah yang belum tepat.",
+            "Periksa kembali argumen perintah Anda atau jalankan 'lokarpg --help' untuk contoh.",
+        )
+    return (
+        "Terjadi kendala tak terduga",
+        msg or "Proses berhenti karena kesalahan sistem.",
+        (
+            "Ulangi perintah Anda atau jalankan 'lokarpg web'. Tambahkan '-v' bila butuh "
+            "catatan rincian."
+        ),
+    )
+
+
+def _is_interactive_session() -> bool:
+    try:
+        return bool(sys.stdin.isatty() and sys.stdout.isatty())
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def main(
@@ -1139,12 +1799,39 @@ def main(
     *,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> int:
-    """CLI entrypoint for `mv-id`."""
+    """CLI entrypoint for `lokarpg` / `mv-id`."""
+    safe_configure_stdio()
     raw_args = list(argv) if argv is not None else sys.argv[1:]
+    early_quiet = any(tok in ("-q", "--quiet") for tok in raw_args)
+    early_verbose = any(tok in ("-v", "--verbose") for tok in raw_args)
+    early_no_color = "--no-color" in raw_args
+    early_no_progress = "--no-progress" in raw_args
+    console = CliConsole(
+        no_color=early_no_color,
+        quiet=early_quiet,
+        verbose=early_verbose,
+        no_progress=early_no_progress,
+    )
+
+    if not raw_args:
+        if _is_interactive_session():
+            console.quickstart(__version__)
+            return 0
+        console.non_tty_usage()
+        return 2
+
     if _should_show_banner(raw_args):
-        print(build_ascii_banner())
+        console.header(__version__)
+
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
+    console = CliConsole(
+        no_color=bool(getattr(args, "no_color", False)),
+        quiet=bool(getattr(args, "quiet", False)),
+        verbose=bool(getattr(args, "verbose", False)),
+        no_progress=bool(getattr(args, "no_progress", False)),
+    )
+
     if args.command == "translate" and args.mode is None and not args.resume:
         parser.error("the following arguments are required: --mode (unless --resume is provided)")
 
@@ -1152,6 +1839,8 @@ def main(
         if args.command in ("scan", "inspect"):
             return _cmd_scan(args)
         if args.command == "translate":
+            import asyncio
+
             return asyncio.run(_run_translate_async(args, transport=transport))
         if args.command == "export":
             return _cmd_export(args)
@@ -1163,20 +1852,20 @@ def main(
             return _cmd_apply_delta(args)
         if args.command in ("web", "serve"):
             return _cmd_web(args, transport=transport)
-    except (
-        NotMVProjectError,
-        EncryptedOrCorruptDataError,
-        CacheSecurityError,
-        AIProfilerError,
-        AIRefusalError,
-        UnsupportedModelStageError,
-        TranslationBackendError,
-        OutputBuildError,
-        ValueError,
-        TypeError,
-        OSError,
-    ) as exc:
-        print(f"Error: {sanitize_error_text(str(exc))}", file=sys.stderr)
+    except KeyboardInterrupt:
+        if args.command in ("web", "serve"):
+            console.status("ok", "Server LokaRPG ditutup dengan aman. Sampai jumpa!")
+            return 0
+        console.status("warn", "Proses dihentikan oleh pengguna.", to_stderr=True)
+        return 130
+    except Exception as exc:  # noqa: BLE001
+        title, cause, solution = _format_cli_error(exc)
+        detail = None
+        if console.verbose:
+            import traceback
+
+            detail = _sanitize_cli_text(traceback.format_exc())
+        console.error_box(title, cause, solution, detail=detail)
         return 1
 
     parser.print_help(sys.stderr)

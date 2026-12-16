@@ -1,6 +1,85 @@
 (() => {
   "use strict";
 
+  const THEME_STORAGE_KEY = "lokarpg_theme";
+
+  function resolveInitialTheme() {
+    try {
+      const saved =
+        typeof window !== "undefined" &&
+        window.localStorage &&
+        typeof window.localStorage.getItem === "function"
+          ? window.localStorage.getItem(THEME_STORAGE_KEY)
+          : null;
+      if (saved === "light" || saved === "dark") {
+        return saved;
+      }
+    } catch (_err) {
+      // Ignore storage errors in restricted environments.
+    }
+    try {
+      if (
+        typeof window !== "undefined" &&
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-color-scheme: dark)").matches
+      ) {
+        return "dark";
+      }
+    } catch (_err) {
+      // Ignore matchMedia errors in headless stubs.
+    }
+    return "light";
+  }
+
+  function syncThemeToggleButton(theme) {
+    const btn =
+      typeof document !== "undefined" && typeof document.getElementById === "function"
+        ? document.getElementById("btn-theme-toggle")
+        : null;
+    if (!btn) {
+      return;
+    }
+    const isDark = theme === "dark";
+    btn.setAttribute("aria-pressed", isDark ? "true" : "false");
+    btn.setAttribute("aria-label", isDark ? "Ubah ke mode terang" : "Ubah ke mode gelap");
+    const labelEl = document.getElementById("btn-theme-toggle-label");
+    if (labelEl) {
+      labelEl.textContent = isDark ? "Tema Terang" : "Tema Gelap";
+    }
+  }
+
+  function applyTheme(theme, persist = false) {
+    const normalized = theme === "dark" ? "dark" : "light";
+    if (
+      typeof document !== "undefined" &&
+      document.documentElement &&
+      document.documentElement.dataset
+    ) {
+      document.documentElement.dataset.theme = normalized;
+    }
+    if (persist) {
+      try {
+        if (
+          typeof window !== "undefined" &&
+          window.localStorage &&
+          typeof window.localStorage.setItem === "function"
+        ) {
+          window.localStorage.setItem(THEME_STORAGE_KEY, normalized);
+        }
+      } catch (_err) {
+        // Ignore storage write failures.
+      }
+    }
+    syncThemeToggleButton(normalized);
+    return normalized;
+  }
+
+  function initTheme() {
+    return applyTheme(resolveInitialTheme(), false);
+  }
+
+  initTheme();
+
   const TOKEN = typeof window.__LOCAL_TOKEN__ === "string" ? window.__LOCAL_TOKEN__ : "";
   const FALLBACK_PROVIDER_CATALOG = {
     gemini: {
@@ -106,12 +185,18 @@
     jobId: null,
     jobStatus: null,
     engine: "mv",
+    engineDisplayName: "RPG Maker MV",
+    gameTitle: "",
     freeRegister: "santai",
     mode: "free",
     persistMode: "session",
+    persistTouched: false,
+    poolDrawerExpanded: false,
     geminiBillingTier: "free",
     sseController: null,
     isScanning: false,
+    isHydrating: true,
+    isImportingXlsx: false,
     isStartingJob: false,
     isCancellingJob: false,
     isPausingJob: false,
@@ -135,6 +220,7 @@
     customGlossaryError: false,
     customQaRulesYaml: null,
     customQaRulesError: false,
+    fallbackChain: [],
   };
 
   function formatNumber(val) {
@@ -280,10 +366,10 @@
 
     const bd = (snap && snap.timing_breakdown) || {};
     const bdItems = [
-      { label: "Jeda Kuota / Pacer", seconds: Number(bd.pacer_wait_seconds || 0) },
-      { label: "Respons Server API", seconds: Number(bd.api_network_seconds || 0) },
-      { label: "Jeda Retry / 429", seconds: Number(bd.retry_backoff_seconds || 0) },
-      { label: "Proses Lokal CPU & DB", seconds: Number(bd.local_cpu_db_seconds || 0) },
+      { label: "Antre Batas Kecepatan", seconds: Number(bd.pacer_wait_seconds || 0) },
+      { label: "Respons Server AI", seconds: Number(bd.api_network_seconds || 0) },
+      { label: "Jeda Coba Ulang (429)", seconds: Number(bd.retry_backoff_seconds || 0) },
+      { label: "Proses Lokal Komputer", seconds: Number(bd.local_cpu_db_seconds || 0) },
     ];
     const totalBd = bdItems.reduce((sum, item) => sum + Math.max(0, item.seconds), 0);
     const bdNodes = bdItems.map((item) => {
@@ -466,7 +552,7 @@
     byId("live-retries").textContent = "0";
     byId("live-quarantined").textContent = "0";
     byId("live-skipped").textContent = "0";
-    byId("status-connection").textContent = "Siap";
+    byId("status-connection").textContent = "Berjalan Offline (Lokal)";
 
     const pauseBtn = byId("btn-job-pause");
     pauseBtn.classList.remove("hidden");
@@ -492,6 +578,7 @@
     if (backSettingsBtn) {
       backSettingsBtn.classList.add("hidden");
     }
+    applyUiLockState();
   }
 
   const bc =
@@ -538,7 +625,7 @@
     }
     const keyMatch = msg.match(/^Missing API key credentials for provider '([^']+)'/);
     if (keyMatch) {
-      return `API key untuk provider '${keyMatch[1]}' belum diisi. Simpan API key terlebih dahulu di panel Kredensial.`;
+      return `Kunci API untuk penyedia '${keyMatch[1]}' belum diisi. Simpan kunci API terlebih dahulu di bagian Kunci API.`;
     }
     if (
       msg.includes("does not contain an RPG Maker MV") ||
@@ -555,6 +642,17 @@
     }
 
     const lower = msg.toLowerCase();
+    if (
+      lower === "failed to fetch" ||
+      lower.includes("failed to fetch") ||
+      lower.includes("networkerror when attempting to fetch") ||
+      lower.includes("load failed") ||
+      lower === "fetch failed" ||
+      lower.includes("err_connection_refused")
+    ) {
+      return "Server lokal LokaRPG tidak merespons atau sudah dimatikan. Jalankan ulang LokaRPG, lalu segarkan halaman.";
+    }
+
     const provHint = options && typeof options.provider === "string" ? options.provider : "";
     const provSel = byId("ai-provider");
     const isOllamaActive = provHint
@@ -615,6 +713,400 @@
     byId("global-alert").classList.add("hidden");
   }
 
+  let activeResyncHandler = null;
+
+  function getEffectiveLockPhase() {
+    if (state.isHydrating) {
+      return "hydrating";
+    }
+    if (state.isScanning) {
+      return "scanning";
+    }
+    if (state.isStartingJob) {
+      return "running";
+    }
+    const st = state.jobStatus;
+    if (st === "queued" || st === "running") {
+      return "running";
+    }
+    if (st === "paused") {
+      return "paused";
+    }
+    if (state.isImportingXlsx) {
+      return "importing";
+    }
+    return "idle";
+  }
+
+  function isMutationLocked(scope = "all") {
+    const phase = getEffectiveLockPhase();
+    if (phase === "idle") {
+      return false;
+    }
+    if ((scope === "credentials" || scope === "resume") && phase === "paused") {
+      return false;
+    }
+    return true;
+  }
+
+  function applyUiLockState() {
+    const phase = getEffectiveLockPhase();
+    const lockForms = phase !== "idle";
+
+    const fs1 = byId("step-1-fieldset");
+    if (fs1) {
+      fs1.disabled = lockForms;
+    }
+    const fs2 = byId("step-2-fieldset");
+    if (fs2) {
+      fs2.disabled = lockForms;
+    }
+
+    document.querySelectorAll(".step-pill").forEach((btn) => {
+      const num = Number(btn.dataset.step);
+      if (phase === "scanning" || phase === "hydrating") {
+        btn.disabled = true;
+      } else if (phase === "running" || phase === "paused") {
+        btn.disabled = num !== 3;
+      } else {
+        btn.disabled = num > state.maxStep;
+      }
+    });
+
+    const lockBanner = byId("lock-notice-banner");
+    if (lockBanner) {
+      const showBanner = phase === "running" || phase === "paused";
+      lockBanner.classList.toggle("hidden", !showBanner);
+    }
+
+    const importBtn = byId("btn-import-xlsx");
+    const importInput = byId("input-import-xlsx");
+    const lockImport = phase !== "idle" || state.jobStatus !== "completed";
+    if (importBtn) {
+      importBtn.disabled = lockImport;
+    }
+    if (importInput) {
+      importInput.disabled = lockImport;
+    }
+    if (phase !== "idle") {
+      closeOpenCustomSelect(false);
+    }
+    syncAllCustomSelects();
+  }
+
+  const enhancedSelectRegistry = new Map();
+  let openCustomSelectEntry = null;
+  let customSelectGlobalsBound = false;
+
+  function isNodeInDisabledFieldset(el) {
+    let cur = el ? el.parentNode : null;
+    while (cur) {
+      if (cur.tagName === "FIELDSET" && cur.disabled) {
+        return true;
+      }
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+
+  function closeOpenCustomSelect(restoreFocus = false) {
+    if (!openCustomSelectEntry) {
+      return;
+    }
+    const { wrap, trigger, menu } = openCustomSelectEntry;
+    menu.classList.add("hidden");
+    wrap.classList.remove("open-up");
+    trigger.setAttribute("aria-expanded", "false");
+    trigger.removeAttribute("aria-activedescendant");
+    openCustomSelectEntry = null;
+    if (restoreFocus && typeof trigger.focus === "function") {
+      trigger.focus();
+    }
+  }
+
+  function syncCustomSelect(selectEl) {
+    const entry = enhancedSelectRegistry.get(selectEl);
+    if (!entry) {
+      return;
+    }
+    const { trigger, labelSpan, menu } = entry;
+    const opts = Array.from(selectEl.options || []);
+    const selectedOpt =
+      opts.find((o) => o.value === selectEl.value) || opts[selectEl.selectedIndex] || opts[0];
+    labelSpan.textContent = selectedOpt ? selectedOpt.textContent : "";
+
+    const isDisabled = Boolean(selectEl.disabled) || isNodeInDisabledFieldset(trigger);
+    trigger.disabled = isDisabled;
+    if (isDisabled && openCustomSelectEntry === entry) {
+      closeOpenCustomSelect(false);
+    }
+
+    menu.replaceChildren();
+    entry.optionButtons = [];
+    opts.forEach((opt, idx) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.classList.add("loka-select-option");
+      btn.id = `${entry.menuId}-opt-${idx}`;
+      btn.setAttribute("role", "option");
+      const isSelected = selectedOpt ? opt.value === selectedOpt.value : idx === 0;
+      btn.setAttribute("aria-selected", isSelected ? "true" : "false");
+      if (isSelected) {
+        btn.classList.add("is-active");
+      }
+      btn.dataset.value = opt.value;
+      btn.textContent = opt.textContent;
+      btn.addEventListener("click", (ev) => {
+        if (ev && typeof ev.stopPropagation === "function") {
+          ev.stopPropagation();
+        }
+        if (trigger.disabled || selectEl.disabled) {
+          return;
+        }
+        const changed = selectEl.value !== opt.value;
+        selectEl.value = opt.value;
+        closeOpenCustomSelect(true);
+        syncCustomSelect(selectEl);
+        if (changed) {
+          const changeEvt =
+            typeof Event === "function"
+              ? new Event("change", { bubbles: true })
+              : { type: "change" };
+          selectEl.dispatchEvent(changeEvt);
+        }
+      });
+      menu.appendChild(btn);
+      entry.optionButtons.push(btn);
+    });
+  }
+
+  function syncAllCustomSelects() {
+    enhancedSelectRegistry.forEach((_entry, selectEl) => syncCustomSelect(selectEl));
+  }
+
+  function moveCustomSelectActive(entry, delta, absoluteIndex = null) {
+    const buttons = entry.optionButtons || [];
+    if (buttons.length === 0) {
+      return;
+    }
+    let curIdx = buttons.findIndex((b) => b.classList.contains("is-active"));
+    if (curIdx < 0) {
+      curIdx = buttons.findIndex((b) => b.getAttribute("aria-selected") === "true");
+    }
+    let nextIdx;
+    if (absoluteIndex !== null) {
+      nextIdx = Math.max(0, Math.min(buttons.length - 1, absoluteIndex));
+    } else if (curIdx < 0) {
+      nextIdx = delta >= 0 ? 0 : buttons.length - 1;
+    } else {
+      nextIdx = (curIdx + delta + buttons.length) % buttons.length;
+    }
+    buttons.forEach((b, i) => b.classList.toggle("is-active", i === nextIdx));
+    const activeBtn = buttons[nextIdx];
+    entry.trigger.setAttribute("aria-activedescendant", activeBtn.id);
+    if (typeof activeBtn.scrollIntoView === "function") {
+      activeBtn.scrollIntoView({ block: "nearest" });
+    }
+  }
+
+  function openCustomSelectMenu(entry) {
+    if (entry.trigger.disabled || entry.selectEl.disabled) {
+      return;
+    }
+    if (openCustomSelectEntry && openCustomSelectEntry !== entry) {
+      closeOpenCustomSelect(false);
+    }
+    syncCustomSelect(entry.selectEl);
+    const rect =
+      typeof entry.wrap.getBoundingClientRect === "function"
+        ? entry.wrap.getBoundingClientRect()
+        : null;
+    const vh = typeof window !== "undefined" && window.innerHeight ? window.innerHeight : 800;
+    const shouldOpenUp = rect ? vh - rect.bottom < 260 && rect.top > 260 : false;
+    entry.wrap.classList.toggle("open-up", shouldOpenUp);
+    entry.menu.classList.remove("hidden");
+    entry.trigger.setAttribute("aria-expanded", "true");
+    openCustomSelectEntry = entry;
+    const selIdx = (entry.optionButtons || []).findIndex(
+      (b) => b.getAttribute("aria-selected") === "true"
+    );
+    moveCustomSelectActive(entry, 0, selIdx >= 0 ? selIdx : 0);
+  }
+
+  function enhanceCustomSelect(selectEl) {
+    if (
+      !selectEl ||
+      enhancedSelectRegistry.has(selectEl) ||
+      !selectEl.parentNode ||
+      typeof selectEl.parentNode.insertBefore !== "function"
+    ) {
+      return null;
+    }
+    const parent = selectEl.parentNode;
+    const wrap = document.createElement("div");
+    wrap.classList.add("loka-select-wrap");
+    parent.insertBefore(wrap, selectEl);
+    wrap.appendChild(selectEl);
+
+    selectEl.classList.add("loka-select-native");
+    selectEl.tabIndex = -1;
+    selectEl.setAttribute("aria-hidden", "true");
+
+    const baseId = selectEl.id || `select-${enhancedSelectRegistry.size + 1}`;
+    const menuId = `${baseId}-listbox`;
+
+    const trigger = document.createElement("button");
+    trigger.type = "button";
+    trigger.classList.add("loka-select-trigger");
+    trigger.id = `${baseId}-trigger`;
+    trigger.setAttribute("role", "combobox");
+    trigger.setAttribute("aria-haspopup", "listbox");
+    trigger.setAttribute("aria-expanded", "false");
+    trigger.setAttribute("aria-controls", menuId);
+    if (typeof document.querySelector === "function") {
+      const labelEl = document.querySelector(`label[for="${baseId}"]`);
+      if (labelEl && labelEl.textContent) {
+        trigger.setAttribute("aria-label", labelEl.textContent.trim());
+      }
+    }
+
+    const labelSpan = document.createElement("span");
+    labelSpan.classList.add("loka-select-label");
+    trigger.appendChild(labelSpan);
+
+    const menu = document.createElement("div");
+    menu.id = menuId;
+    menu.classList.add("loka-select-menu", "hidden");
+    menu.setAttribute("role", "listbox");
+    menu.tabIndex = -1;
+
+    wrap.append(trigger, menu);
+
+    const entry = {
+      selectEl,
+      wrap,
+      trigger,
+      labelSpan,
+      menu,
+      menuId,
+      optionButtons: [],
+    };
+    enhancedSelectRegistry.set(selectEl, entry);
+
+    selectEl.addEventListener("focus", () => {
+      if (!trigger.disabled && typeof trigger.focus === "function") {
+        trigger.focus();
+      }
+    });
+    selectEl.addEventListener("change", () => syncCustomSelect(selectEl));
+
+    if (typeof MutationObserver === "function") {
+      const observer = new MutationObserver(() => syncCustomSelect(selectEl));
+      observer.observe(selectEl, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+      });
+    }
+
+    trigger.addEventListener("click", (ev) => {
+      if (ev && typeof ev.stopPropagation === "function") {
+        ev.stopPropagation();
+      }
+      if (openCustomSelectEntry === entry) {
+        closeOpenCustomSelect(false);
+      } else {
+        openCustomSelectMenu(entry);
+      }
+    });
+
+    trigger.addEventListener("keydown", (ev) => {
+      if (!ev) {
+        return;
+      }
+      const isOpen = openCustomSelectEntry === entry;
+      if (ev.key === "ArrowDown") {
+        if (typeof ev.preventDefault === "function") ev.preventDefault();
+        if (!isOpen) {
+          openCustomSelectMenu(entry);
+        } else {
+          moveCustomSelectActive(entry, 1);
+        }
+      } else if (ev.key === "ArrowUp") {
+        if (typeof ev.preventDefault === "function") ev.preventDefault();
+        if (!isOpen) {
+          openCustomSelectMenu(entry);
+        } else {
+          moveCustomSelectActive(entry, -1);
+        }
+      } else if (ev.key === "Home" && isOpen) {
+        if (typeof ev.preventDefault === "function") ev.preventDefault();
+        moveCustomSelectActive(entry, 0, 0);
+      } else if (ev.key === "End" && isOpen) {
+        if (typeof ev.preventDefault === "function") ev.preventDefault();
+        moveCustomSelectActive(entry, 0, (entry.optionButtons || []).length - 1);
+      } else if (ev.key === "Enter" || ev.key === " ") {
+        if (isOpen) {
+          if (typeof ev.preventDefault === "function") ev.preventDefault();
+          const activeBtn = (entry.optionButtons || []).find((b) =>
+            b.classList.contains("is-active")
+          );
+          if (activeBtn) {
+            activeBtn.click();
+          } else {
+            closeOpenCustomSelect(true);
+          }
+        }
+      } else if (ev.key === "Escape" && isOpen) {
+        if (typeof ev.preventDefault === "function") ev.preventDefault();
+        closeOpenCustomSelect(true);
+      } else if (ev.key === "Tab" && isOpen) {
+        closeOpenCustomSelect(false);
+      }
+    });
+
+    syncCustomSelect(selectEl);
+    return entry;
+  }
+
+  function initCustomSelects() {
+    [
+      "ai-provider",
+      "ai-model-preset",
+      "fallback-provider-select",
+      "fallback-model-preset",
+      "resume-mode",
+      "resume-provider",
+      "resume-model-preset",
+    ].forEach((id) => enhanceCustomSelect(byId(id)));
+
+    if (!customSelectGlobalsBound) {
+      customSelectGlobalsBound = true;
+      document.addEventListener("click", (ev) => {
+        if (!openCustomSelectEntry) {
+          return;
+        }
+        const target = ev && ev.target;
+        if (
+          target &&
+          typeof openCustomSelectEntry.wrap.contains === "function" &&
+          openCustomSelectEntry.wrap.contains(target)
+        ) {
+          return;
+        }
+        closeOpenCustomSelect(false);
+      });
+      document.addEventListener("keydown", (ev) => {
+        if (ev && ev.key === "Escape" && openCustomSelectEntry) {
+          if (typeof ev.preventDefault === "function") {
+            ev.preventDefault();
+          }
+          closeOpenCustomSelect(true);
+        }
+      });
+    }
+  }
+
   function apiHeaders(extra = {}) {
     return Object.assign({ "X-Local-Token": TOKEN }, extra);
   }
@@ -622,7 +1114,20 @@
   async function apiFetch(url, options = {}) {
     const opts = Object.assign({}, options);
     opts.headers = apiHeaders(options.headers || {});
-    const resp = await fetch(url, opts);
+    let resp;
+    try {
+      resp = await fetch(url, opts);
+    } catch (err) {
+      if (err && err.name === "AbortError") {
+        throw err;
+      }
+      const connEl = byId("status-connection");
+      if (connEl) {
+        connEl.textContent = "Server terputus";
+      }
+      const rawMsg = err && err.message ? err.message : "Failed to fetch";
+      throw new Error(localizeErrorMessage(rawMsg));
+    }
     if (!resp.ok) {
       let detail = `HTTP ${resp.status}`;
       try {
@@ -633,9 +1138,58 @@
       } catch (_err) {
         // Keep status message if response is non-JSON.
       }
-      throw new Error(detail);
+      if (resp.status === 409 && typeof activeResyncHandler === "function") {
+        await activeResyncHandler();
+      }
+      const err = new Error(detail);
+      err.status = resp.status;
+      throw err;
     }
     return resp;
+  }
+
+  function formatActiveModeLabel(snap) {
+    const mode = (snap && snap.mode) || state.mode || "free";
+    if (mode === "free") {
+      return "Gratis Otomatis";
+    }
+    const catalog = state.providerCatalog || FALLBACK_PROVIDER_CATALOG;
+    const provSel = byId("ai-provider");
+    const provId = (snap && snap.provider) || (provSel ? provSel.value : "gemini");
+    const provMeta = catalog[provId] || {};
+    const provLabel = provMeta.label || provId;
+    const modelId = (snap && (snap.model_id || snap.model)) || "";
+    const prefix = mode === "hybrid" ? "Campuran Pintar" : "AI Penuh";
+    return modelId ? `${prefix} · ${provLabel} (${modelId})` : `${prefix} · ${provLabel}`;
+  }
+
+  function updateActiveConfigBar(stepNum, snap) {
+    const bar = byId("active-config-bar");
+    if (!bar) {
+      return;
+    }
+    const visible = stepNum === 3 || stepNum === 4;
+    bar.classList.toggle("hidden", !visible);
+    if (!visible) {
+      return;
+    }
+    const gameEl = byId("active-config-game");
+    if (gameEl) {
+      const scanTitleEl = byId("scan-game-title");
+      const title =
+        state.gameTitle || (scanTitleEl && scanTitleEl.textContent) || "Proyek RPG Maker";
+      const eng =
+        state.engineDisplayName || (state.engine === "mz" ? "RPG Maker MZ" : "RPG Maker MV");
+      gameEl.textContent = `${title} (${eng})`;
+    }
+    const targetEl = byId("active-config-target");
+    if (targetEl) {
+      targetEl.textContent = "EN → ID";
+    }
+    const modeEl = byId("active-config-mode");
+    if (modeEl) {
+      modeEl.textContent = formatActiveModeLabel(snap);
+    }
   }
 
   function goToStep(stepNum) {
@@ -652,8 +1206,9 @@
     document.querySelectorAll(".step-pill").forEach((btn) => {
       const num = Number(btn.dataset.step);
       btn.setAttribute("aria-pressed", num === stepNum ? "true" : "false");
-      btn.disabled = num > state.maxStep;
     });
+    applyUiLockState();
+    updateActiveConfigBar(stepNum, state.lastJobSnap);
     if (stepNum === 2 && (state.mode === "ai" || state.mode === "hybrid")) {
       refreshEstimate();
       const provSel = byId("ai-provider");
@@ -697,11 +1252,13 @@
     }
     state.scanId = summary.scan_id;
     state.engine = summary.engine || "mv";
-    byId("scan-game-title").textContent = summary.game_title || "Proyek RPG Maker MV/MZ";
+    state.gameTitle = summary.game_title || "Proyek RPG Maker MV/MZ";
+    state.engineDisplayName =
+      summary.engine_display_name || (state.engine === "mz" ? "RPG Maker MZ" : "RPG Maker MV");
+    byId("scan-game-title").textContent = state.gameTitle;
     const engineBadge = byId("scan-engine-badge");
     if (engineBadge) {
-      engineBadge.textContent =
-        summary.engine_display_name || (state.engine === "mz" ? "RPG Maker MZ" : "RPG Maker MV");
+      engineBadge.textContent = state.engineDisplayName;
     }
     byId("scan-layout-kind").textContent = summary.layout_kind || "data";
     byId("scan-data-dir").textContent = summary.data_dir || "-";
@@ -719,7 +1276,7 @@
         : summary.display_names_count || 0;
     const compactTotal = byId("scan-compact-total");
     if (compactTotal) {
-      compactTotal.textContent = `${formatNumber(summary.translatable_units)} unit`;
+      compactTotal.textContent = `${formatNumber(summary.translatable_units)} teks`;
     }
     const compactBreakdown = byId("scan-compact-breakdown");
     if (compactBreakdown) {
@@ -727,7 +1284,7 @@
     }
     const detailsSummary = byId("scan-details-summary");
     if (detailsSummary) {
-      detailsSummary.textContent = `Lihat rincian scan, statistik unit & ${formatNumber(plugins.length)} plugin aktif`;
+      detailsSummary.textContent = `Lihat rincian teks game & ${formatNumber(plugins.length)} plugin terdeteksi`;
     }
     const detailsDisclosure = byId("scan-details-disclosure");
     if (detailsDisclosure && !opts.preserveJob) {
@@ -742,13 +1299,13 @@
       const encAssets = summary.encrypted_asset_count || 0;
       if (encAssets > 0) {
         const extLabel = state.engine === "mz" ? ".png_" : ".rpgmvp";
-        noteParts.push(`${formatNumber(encAssets)} aset terenkripsi (${extLabel}) dideteksi read-only`);
+        noteParts.push(`${formatNumber(encAssets)} aset gambar terkunci (${extLabel}) aman tidak diubah`);
       }
       if (state.engine === "mz" || speakerUnits > 0) {
-        noteParts.push(`speakerName 101[4]: ${formatNumber(speakerUnits)} unit`);
+        noteParts.push(`Nama pembicara: ${formatNumber(speakerUnits)} teks`);
       }
       if (state.engine === "mz" || mzSkipped > 0) {
-        noteParts.push(`plugin command 357 dilewati: ${formatNumber(mzSkipped)}`);
+        noteParts.push(`Perintah plugin aman dilewati: ${formatNumber(mzSkipped)}`);
       }
       if (noteParts.length > 0) {
         engineNotes.textContent = `Catatan ${state.engine.toUpperCase()}: ${noteParts.join(" · ")}.`;
@@ -806,16 +1363,16 @@
     const minStr = Number(est.min_usd || 0).toFixed(4);
     const maxStr = Number(est.max_usd || 0).toFixed(4);
     byId("ai-cost-range").textContent = `$${minStr} - $${maxStr}`;
-    byId("ai-cost-tokens").textContent = `${formatNumber(est.input_tokens || 0)} token input`;
+    byId("ai-cost-tokens").textContent = `${formatNumber(est.input_tokens || 0)} token perkiraan`;
     const aiUnits = Number(est.ai_units || 0);
     const freeUnits = Number(est.free_units || 0);
     const hasHybridBreakdown = est.mode === "hybrid" || (freeUnits > 0 && aiUnits > 0);
     const baseNote =
       est.provider === "ollama"
         ? "Lokal 100% gratis (tanpa biaya API)"
-        : `Estimasi (${est.tokenizer_backend || "heuristic"})`;
+        : "Perkiraan awal biaya AI";
     byId("ai-cost-note").textContent = hasHybridBreakdown
-      ? `${formatNumber(aiUnits)} unit AI · ${formatNumber(freeUnits)} unit gratis $0 · ${baseNote}`
+      ? `${formatNumber(aiUnits)} teks AI · ${formatNumber(freeUnits)} teks gratis $0 · ${baseNote}`
       : baseNote;
 
     const rpdEl = byId("ai-cost-rpd");
@@ -827,11 +1384,11 @@
         const hasLimit = limit !== null && limit !== undefined && Number(limit) > 0;
         const overLimit = hasLimit && reqNum > Number(limit);
         if (overLimit) {
-          rpdEl.textContent = `~${formatNumber(reqNum)} / ${formatNumber(limit)} RPD — Melebihi kuota harian; gunakan Mode Hybrid atau cicil lewat Resume.`;
+          rpdEl.textContent = `~${formatNumber(reqNum)} dari ${formatNumber(limit)} batas harian — Melebihi kuota harian; pilih Campuran Pintar atau lanjutkan bertahap.`;
         } else if (hasLimit) {
-          rpdEl.textContent = `~${formatNumber(reqNum)} / ${formatNumber(limit)} RPD`;
+          rpdEl.textContent = `~${formatNumber(reqNum)} dari ${formatNumber(limit)} batas harian`;
         } else {
-          rpdEl.textContent = `~${formatNumber(reqNum)} request AI`;
+          rpdEl.textContent = `~${formatNumber(reqNum)} permintaan AI`;
         }
         rpdEl.classList.toggle("is-warn", overLimit);
         rpdEl.classList.remove("hidden");
@@ -870,6 +1427,175 @@
     return state.credentialsCache;
   }
 
+  function setCredTestBadge(text, variant = "muted") {
+    const badge = byId("cred-test-badge");
+    if (!badge) {
+      return;
+    }
+    badge.textContent = text || "";
+    badge.classList.toggle("hidden", !text);
+    badge.classList.toggle("status-tag-muted", variant === "muted");
+    badge.classList.toggle("status-tag-warn", variant === "warn");
+    badge.classList.toggle("status-tag-danger", variant === "danger");
+  }
+
+  function renderCredentialPool(provider, st) {
+    const listEl = byId("cred-keys-list");
+    if (!listEl) {
+      return;
+    }
+    const keys = st && Array.isArray(st.masked_keys) ? st.masked_keys : [];
+    listEl.replaceChildren();
+    if (keys.length === 0) {
+      listEl.classList.add("hidden");
+      return;
+    }
+    listEl.classList.remove("hidden");
+    keys.forEach((item) => {
+      const row = document.createElement("div");
+      row.className = "cred-key-row";
+
+      const meta = document.createElement("div");
+      meta.className = "cred-key-meta";
+      const code = document.createElement("code");
+      code.textContent = item.masked_preview || "****";
+      const info = document.createElement("small");
+      info.textContent = item.label ? `${item.label} · ${item.source}` : item.source || "";
+      meta.append(code, info);
+
+      const actions = document.createElement("div");
+      actions.className = "cred-key-actions";
+
+      const testBtn = document.createElement("button");
+      testBtn.type = "button";
+      testBtn.className = "btn btn-soft btn-compact";
+      testBtn.textContent = "Tes";
+      testBtn.addEventListener("click", () => {
+        if (isMutationLocked()) {
+          return;
+        }
+        testCredentialForProvider(provider, { keyId: item.id, triggerBtn: testBtn });
+      });
+      actions.appendChild(testBtn);
+
+      if (item.source !== "env") {
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "btn btn-text-danger btn-compact";
+        delBtn.textContent = "Hapus";
+        delBtn.addEventListener("click", async () => {
+          if (isMutationLocked()) {
+            return;
+          }
+          hideAlert();
+          try {
+            await apiFetch(
+              `/api/credentials/${encodeURIComponent(provider)}/keys/${encodeURIComponent(item.id)}`,
+              { method: "DELETE" }
+            );
+            await Promise.all([refreshCredentials(), refreshResumeCredentials()]);
+          } catch (err) {
+            showAlert(err.message);
+          }
+        });
+        actions.appendChild(delBtn);
+      }
+
+      row.append(meta, actions);
+      listEl.appendChild(row);
+    });
+  }
+
+  async function testCredentialForProvider(provider, opts = {}) {
+    hideAlert();
+    const { keyInputEl = null, keyId = null, triggerBtn = null } = opts;
+    const payload = { provider, base_url: getAiBaseUrl(provider) };
+    if (keyId) {
+      payload.key_id = keyId;
+    } else if (keyInputEl && keyInputEl.value.trim()) {
+      payload.api_key = keyInputEl.value.trim();
+    }
+    setBusy(triggerBtn, true);
+    setCredTestBadge("Menguji...", "muted");
+    try {
+      const resp = await apiFetch("/api/credentials/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const res = await resp.json();
+      if (res.status === "valid") {
+        const lat = typeof res.latency_ms === "number" ? ` (${res.latency_ms}ms)` : "";
+        setCredTestBadge(`Valid${lat}`, "ok");
+      } else if (res.status === "rate_limited") {
+        setCredTestBadge("Limit 429", "warn");
+      } else if (res.status === "invalid") {
+        setCredTestBadge("Tidak Valid", "danger");
+        if (res.detail) {
+          showAlert(res.detail);
+        }
+      } else {
+        setCredTestBadge("Tidak Terjangkau", "warn");
+        if (res.detail) {
+          showAlert(res.detail);
+        }
+      }
+    } catch (err) {
+      setCredTestBadge("Gagal Tes", "danger");
+      showAlert(err.message);
+    } finally {
+      setBusy(triggerBtn, false);
+    }
+  }
+
+  async function addPoolKeyForProvider(provider, keyInputEl) {
+    hideAlert();
+    const key = keyInputEl ? keyInputEl.value.trim() : "";
+    if (!key) {
+      showAlert("API key tidak boleh kosong.");
+      return;
+    }
+    try {
+      await apiFetch(`/api/credentials/${encodeURIComponent(provider)}/keys`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ api_key: key, persist: state.persistMode }),
+      });
+      if (keyInputEl) {
+        keyInputEl.value = "";
+      }
+      await Promise.all([refreshCredentials(), refreshResumeCredentials()]);
+      showAlert("Key cadangan ditambahkan ke pool.", "info");
+    } catch (err) {
+      showAlert(err.message);
+    }
+  }
+
+  function syncPersistPills(mode) {
+    state.persistMode = mode === "keyring" ? "keyring" : "session";
+    document.querySelectorAll(".persist-pill").forEach((p) => {
+      p.setAttribute("aria-pressed", p.dataset.persist === state.persistMode ? "true" : "false");
+    });
+  }
+
+  function syncCredPoolDrawer(keyCount) {
+    const drawer = byId("cred-pool-drawer");
+    const toggleBtn = byId("btn-toggle-pool-keys");
+    const hasPool = Number(keyCount || 0) > 1;
+    const open = hasPool || state.poolDrawerExpanded;
+    if (drawer) {
+      drawer.classList.toggle("hidden", !open);
+    }
+    if (toggleBtn) {
+      toggleBtn.setAttribute("aria-expanded", open ? "true" : "false");
+      toggleBtn.textContent = hasPool
+        ? `Kunci cadangan aktif (${Number(keyCount)} kunci)`
+        : open
+          ? "Sembunyikan kunci cadangan"
+          : "+ Tambah kunci cadangan (maks 10)";
+    }
+  }
+
   async function refreshCredentials() {
     const provider = byId("ai-provider").value;
     const isOllama = provider === "ollama";
@@ -884,14 +1610,32 @@
     try {
       const all = await fetchCredentialStatuses();
       const st = all[provider];
+      if (!state.persistTouched && st && typeof st.keyring_available === "boolean") {
+        syncPersistPills(st.keyring_available ? "keyring" : "session");
+      }
       const badge = byId("cred-status-badge");
+      const delBtn = byId("btn-delete-cred");
+      const count = Number((st && st.key_count) || 0);
       if (st && st.configured) {
-        badge.textContent = `Tersimpan (${st.source})`;
+        const srcLabel =
+          st.source === "keyring"
+            ? "tersimpan di komputer"
+            : st.source === "env"
+              ? "variabel sistem"
+              : "sesi ini";
+        badge.textContent =
+          count > 1 ? `${count} kunci (${srcLabel})` : `Siap (${srcLabel})`;
         badge.classList.remove("badge-muted", "status-tag-muted");
       } else {
-        badge.textContent = "Belum dikonfigurasi";
+        badge.textContent = "Belum diatur";
         badge.classList.add("badge-muted", "status-tag-muted");
       }
+      if (delBtn) {
+        delBtn.classList.toggle("hidden", count === 0);
+      }
+      syncCredPoolDrawer(count);
+      renderCredentialPool(provider, st);
+      renderFallbackChain();
     } catch (_err) {
       // Ignore transient startup checks before interaction.
     }
@@ -949,7 +1693,7 @@
   }
 
   function getAiStartIdleLabel(mode) {
-    return mode === "hybrid" ? "Mulai Mode Hybrid" : "Mulai Terjemahkan dengan AI";
+    return mode === "hybrid" ? "Mulai Campuran Pintar" : "Mulai dengan AI Penuh";
   }
 
   function setMode(mode) {
@@ -1039,6 +1783,7 @@
       populateProviderSelect(provSel, catalog, preferred, true);
       applyResumeProviderPresets(provSel.value);
     }
+    syncCustomSelect(modeSel);
     const disclosure = byId("resume-switch-disclosure");
     if (disclosure) {
       disclosure.open = Boolean(snap.error);
@@ -1115,9 +1860,33 @@
     byId("live-quarantined").textContent = formatNumber(snap.quarantined_units || 0);
     byId("live-skipped").textContent = formatNumber(snap.skipped_units || 0);
 
+    const prevSnap = state.lastJobSnap;
+    const sameJob = Boolean(prevSnap && prevSnap.job_id === snap.job_id);
+    const wasRunning = Boolean(prevSnap && prevSnap.status === "running");
+    const localRunningElapsed = sameJob && wasRunning ? getLiveElapsedSeconds(prevSnap) : 0;
+
     state.lastJobSnap = snap;
-    state.jobElapsedBase = Math.max(0, Number(snap.elapsed_seconds || 0));
-    state.jobElapsedAnchorMs = Date.now();
+    const serverElapsed = Math.max(0, Number(snap.elapsed_seconds || 0));
+    if (snap.status === "running") {
+      const nowMs = Date.now();
+      let targetElapsed = serverElapsed;
+      if (
+        typeof snap.active_started_at_ms === "number" &&
+        Number.isFinite(snap.active_started_at_ms) &&
+        snap.active_started_at_ms > 0
+      ) {
+        const anchoredSec = Math.max(0, (nowMs - snap.active_started_at_ms) / 1000);
+        targetElapsed = Math.max(serverElapsed, anchoredSec);
+      }
+      if (sameJob && wasRunning && localRunningElapsed > targetElapsed) {
+        targetElapsed = localRunningElapsed;
+      }
+      state.jobElapsedBase = targetElapsed;
+      state.jobElapsedAnchorMs = nowMs;
+    } else {
+      state.jobElapsedBase = serverElapsed;
+      state.jobElapsedAnchorMs = 0;
+    }
     const speedEl = byId("live-speed");
     if (speedEl) {
       speedEl.textContent =
@@ -1219,6 +1988,218 @@
       renderTelemetryPanel("result", snap, Number(snap.elapsed_seconds || 0));
       loadJobSummary(snap.job_id);
     }
+    applyUiLockState();
+    updateActiveConfigBar(state.currentStep, snap);
+  }
+
+  const QA_FLAG_LABELS = {
+    qa_stiff_dialogue_formal_words_warning: "Dialog terasa agak formal/kaku",
+    qa_adj_sekali_warning: "Terlalu sering memakai kata \"sekali\"",
+    qa_hapax_consonant_anomaly: "Ada kata asing / dugaan typo",
+    qa_untranslated_exact: "Belum diterjemahkan (masih bahasa asal)",
+    qa_high_english_overlap: "Masih banyak kata berbahasa Inggris",
+    qa_still_english: "Kalimat masih berbahasa Inggris",
+    qa_length_ratio: "Panjang terjemahan tidak seimbang",
+    qa_empty_translation: "Hasil terjemahan kosong",
+    qa_lost_number: "Angka di teks asli hilang/berubah",
+    qa_punctuation_drift: "Tanda baca berubah drastis",
+    qa_glossary_mismatch: "Istilah tidak sesuai kamus",
+    qa_repetition: "Kata atau frasa berulang tidak wajar",
+    qa_forbidden_word: "Mengandung kata yang dilarang aturan QA",
+    qa_forbidden_format: "Format penulisan tidak sesuai aturan QA",
+    qa_end_punctuation_mismatch: "Tanda baca akhir kalimat berbeda",
+    qa_emoji_parity: "Jumlah simbol/emoji tidak cocok",
+    qa_choice_condition_leak: "Syarat kode pilihan bocor ke teks",
+    qa_glued_entity: "Kata atau nama tokoh menempel tanpa spasi",
+    qa_lowercase_pronoun_boundary: "Huruf kapital kata ganti/awal tidak tepat",
+    qa_tag_leak: "Kode atau tag internal game bocor ke teks",
+    qa_script_leak: "Potongan skrip game bocor ke teks",
+    qa_pronoun_mix: "Kata sapaan/ganti orang tidak konsisten",
+    qa_midword_truncation: "Ada kata yang terpotong di tengah",
+    qa_cek_kata_warning: "Kata tidak baku terdeteksi",
+    qa_narrator_slang_warning: "Narasi memakai kata terlalu santai/slang",
+  };
+
+  const QA_STRUCTURAL_FLAGS = new Set([
+    "qa_tag_leak",
+    "qa_script_leak",
+    "qa_choice_condition_leak",
+    "qa_lost_number",
+    "qa_empty_translation",
+    "qa_midword_truncation",
+    "qa_forbidden_format",
+  ]);
+
+  function humanizeQaFlag(rawFlag, isQuarantine = false) {
+    const raw = String(rawFlag || "").trim();
+    if (!raw) {
+      return isQuarantine ? "Baris dikarantina: kode game dilindungi" : "Catatan kualitas";
+    }
+    if (QA_FLAG_LABELS[raw]) {
+      return QA_FLAG_LABELS[raw];
+    }
+    const lower = raw.toLowerCase();
+    if (isQuarantine) {
+      if (
+        lower.includes("escape") ||
+        lower.includes("placeholder") ||
+        lower.includes("code") ||
+        lower.includes("tag")
+      ) {
+        return "Baris dikarantina: kode/tag game dilindungi";
+      }
+      if (!raw.includes("_")) {
+        return `Karantina: ${raw}`;
+      }
+      const cleaned = raw.replace(/^quarantine_?/i, "").replace(/_/g, " ").trim();
+      return cleaned ? `Karantina: ${cleaned}` : "Baris dikarantina";
+    }
+    if (lower.includes("placeholder") || lower.includes("escape")) {
+      return "Kode atau penanda teks berubah/terlewat";
+    }
+    const stripped = raw
+      .replace(/^qa_/i, "")
+      .replace(/_warning$/i, "")
+      .replace(/_/g, " ")
+      .trim();
+    if (!stripped) {
+      return "Catatan kualitas";
+    }
+    return `Catatan: ${stripped.charAt(0).toUpperCase()}${stripped.slice(1)}`;
+  }
+
+  function isStructuralQaFlags(flags, isQuarantine) {
+    if (isQuarantine) {
+      return true;
+    }
+    return flags.some((flag) => {
+      if (QA_STRUCTURAL_FLAGS.has(flag)) {
+        return true;
+      }
+      const lower = String(flag || "").toLowerCase();
+      return (
+        lower.includes("escape") ||
+        lower.includes("placeholder") ||
+        lower.includes("quarantine") ||
+        lower.includes("tag_leak") ||
+        lower.includes("script_leak")
+      );
+    });
+  }
+
+  function formatQaTranslationPreview(rawText, isStructural) {
+    const raw = rawText === undefined || rawText === null ? "" : String(rawText);
+    if (!raw) {
+      return "-";
+    }
+    if (isStructural) {
+      return raw;
+    }
+    const normalized = raw
+      .replace(/\r\n/g, "\n")
+      .replace(/(?:\\n|\n)<([^>\n]+)>/g, "[$1] ")
+      .replace(/\\(?:fi|fo|[!.|^])/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    return normalized || raw;
+  }
+
+  function buildQaLocationCell(locs, count) {
+    const wrap = document.createElement("div");
+    wrap.className = "qa-loc-cell";
+
+    const locSpan = document.createElement("span");
+    locSpan.className = "qa-loc-text";
+
+    const uniqueLocs = [];
+    const seenLocs = new Set();
+    locs.forEach((loc) => {
+      const val = String(loc || "").trim() || "-";
+      if (!seenLocs.has(val)) {
+        seenLocs.add(val);
+        uniqueLocs.push(val);
+      }
+    });
+
+    let moreCount = 0;
+    const bracketMatches = uniqueLocs.map((loc) => loc.match(/^([^[]+\[)([^\]]+)(\].*)$/));
+    if (
+      uniqueLocs.length > 1 &&
+      bracketMatches.every((m) => m !== null) &&
+      bracketMatches.every(
+        (m) => m[1] === bracketMatches[0][1] && m[3] === bracketMatches[0][3]
+      )
+    ) {
+      const prefix = bracketMatches[0][1];
+      const suffix = bracketMatches[0][3];
+      const indices = bracketMatches.map((m) => m[2].trim());
+      if (indices.length <= 4) {
+        locSpan.textContent = `${prefix}${indices.join(", ")}${suffix}`;
+      } else {
+        locSpan.textContent = `${prefix}${indices.slice(0, 3).join(", ")}${suffix}`;
+        moreCount = indices.length - 3;
+      }
+    } else if (uniqueLocs.length > 3) {
+      locSpan.textContent = uniqueLocs.slice(0, 3).join(", ");
+      moreCount = uniqueLocs.length - 3;
+    } else {
+      locSpan.textContent = uniqueLocs.join(", ") || "-";
+    }
+
+    wrap.appendChild(locSpan);
+
+    if (moreCount > 0) {
+      const moreBadge = document.createElement("span");
+      moreBadge.className = "qa-more-badge";
+      moreBadge.textContent = `+${moreCount} lainnya`;
+      wrap.appendChild(moreBadge);
+    }
+
+    if (count > 1) {
+      const countBadge = document.createElement("span");
+      countBadge.className = "qa-count-badge";
+      countBadge.textContent = `x${count}`;
+      wrap.appendChild(countBadge);
+    }
+
+    return wrap;
+  }
+
+  function groupQaFlaggedRows(quarantinedItems, qaFlaggedItems) {
+    const groups = new Map();
+
+    const addItem = (isQuarantine, file, location, flagsList, rawText) => {
+      const cleanFlags = Array.from(
+        new Set(flagsList.map((f) => String(f || "").trim()).filter(Boolean))
+      );
+      const normText = String(rawText || "").replace(/\r\n/g, "\n").trim();
+      const key = `${isQuarantine ? "q" : "f"}::${cleanFlags.slice().sort().join("|")}::${normText}`;
+      if (!groups.has(key)) {
+        groups.set(key, {
+          isQuarantine,
+          flags: cleanFlags,
+          rawText: rawText || "-",
+          files: [],
+          locations: [],
+          count: 0,
+        });
+      }
+      const g = groups.get(key);
+      g.count += 1;
+      g.files.push(file || "-");
+      g.locations.push(location || "-");
+    };
+
+    (quarantinedItems || []).forEach((q) => {
+      addItem(true, q.file_name, q.location, [q.reason || "quarantine"], "-");
+    });
+
+    (qaFlaggedItems || []).forEach((f) => {
+      const flags = Array.isArray(f.flags) && f.flags.length > 0 ? f.flags : ["qa_warning"];
+      addItem(false, f.file_name, f.location, flags, f.translation_id || "-");
+    });
+
+    return Array.from(groups.values());
   }
 
   async function loadJobSummary(jobId) {
@@ -1246,21 +2227,8 @@
 
       const qaBody = byId("tbody-qa-flagged");
       qaBody.replaceChildren();
-      const flaggedRows = [
-        ...(cov.quarantined_items || []).map((q) => ({
-          file: q.file_name,
-          location: q.location,
-          reason: `Karantina: ${q.reason}`,
-          text: "-",
-        })),
-        ...(data.qa_flagged_items || []).map((f) => ({
-          file: f.file_name,
-          location: f.location,
-          reason: (f.flags || []).join(", "),
-          text: f.translation_id,
-        })),
-      ];
-      if (flaggedRows.length === 0) {
+      const groupedRows = groupQaFlaggedRows(cov.quarantined_items, data.qa_flagged_items);
+      if (groupedRows.length === 0) {
         const tr = document.createElement("tr");
         const td = document.createElement("td");
         td.colSpan = 4;
@@ -1268,27 +2236,61 @@
         tr.appendChild(td);
         qaBody.appendChild(tr);
       } else {
-        flaggedRows.forEach((row) => {
+        groupedRows.forEach((group) => {
           const tr = document.createElement("tr");
-          [row.file, row.location, row.reason, row.text].forEach((val) => {
-            const td = document.createElement("td");
-            td.textContent = val || "-";
-            tr.appendChild(td);
-          });
+
+          // 1. File column
+          const tdFile = document.createElement("td");
+          const uniqueFiles = Array.from(new Set(group.files.filter(Boolean)));
+          if (uniqueFiles.length <= 1) {
+            tdFile.textContent = uniqueFiles[0] || "-";
+          } else {
+            tdFile.textContent = `${uniqueFiles[0]} (+${uniqueFiles.length - 1} file)`;
+            tdFile.title = uniqueFiles.join(", ");
+          }
+
+          // 2. Lokasi column (compressed prefix + count badge + full list tooltip)
+          const tdLoc = document.createElement("td");
+          tdLoc.title = group.locations.join("\n");
+          tdLoc.appendChild(buildQaLocationCell(group.locations, group.count));
+
+          // 3. Catatan column (gamer-friendly Indonesian + raw flag tooltip)
+          const tdReason = document.createElement("td");
+          const friendlyReasons = Array.from(
+            new Set(group.flags.map((fl) => humanizeQaFlag(fl, group.isQuarantine)))
+          );
+          tdReason.textContent = friendlyReasons.join(" · ") || "-";
+          tdReason.title = group.flags.join(", ");
+
+          // 4. Terjemahan (ID) preview column (cleaned for style warnings, raw for code errors)
+          const tdText = document.createElement("td");
+          const structural = isStructuralQaFlags(group.flags, group.isQuarantine);
+          tdText.textContent = formatQaTranslationPreview(group.rawText, structural);
+          tdText.title = group.rawText;
+
+          tr.append(tdFile, tdLoc, tdReason, tdText);
           qaBody.appendChild(tr);
         });
       }
 
       const prevBody = byId("tbody-preview");
       prevBody.replaceChildren();
+      const seenPreviewKeys = new Set();
       (data.preview_samples || []).forEach((item) => {
+        const srcText = String(item.source_en || "");
+        const dstText = String(item.translation_id || "");
+        const dedupKey = `${srcText.trim()}||${dstText.trim()}`;
+        if (seenPreviewKeys.has(dedupKey)) {
+          return;
+        }
+        seenPreviewKeys.add(dedupKey);
         const tr = document.createElement("tr");
         const c1 = document.createElement("td");
         c1.textContent = `${item.speaker} (${item.bucket})`;
         const c2 = document.createElement("td");
-        c2.textContent = item.source_en;
+        c2.textContent = srcText;
         const c3 = document.createElement("td");
-        c3.textContent = item.translation_id;
+        c3.textContent = dstText;
         tr.append(c1, c2, c3);
         prevBody.appendChild(tr);
       });
@@ -1305,13 +2307,21 @@
     }
     const ctrl = new AbortController();
     state.sseController = ctrl;
-    byId("status-connection").textContent = "Terhubung SSE";
+    byId("status-connection").textContent = "Memantau langsung";
 
     const scheduleReconnect = () => {
+      if (state.sseController === ctrl) {
+        state.sseController = null;
+      }
       byId("status-connection").textContent = "Menyambung ulang...";
       setTimeout(() => {
         const isTerminal = ["completed", "cancelled", "failed"].includes(state.jobStatus);
-        if (!ctrl.signal.aborted && state.jobId === jobId && !isTerminal) {
+        if (
+          !ctrl.signal.aborted &&
+          state.jobId === jobId &&
+          !isTerminal &&
+          !state.sseController
+        ) {
           connectJobStream(jobId);
         }
       }, 1500);
@@ -1458,6 +2468,12 @@
       if (yamlText) {
         body.profile_yaml = yamlText;
       }
+      if (Array.isArray(state.fallbackChain) && state.fallbackChain.length > 0) {
+        body.fallback_chain = state.fallbackChain.map((entry) => ({
+          provider: entry.provider,
+          model_id: entry.model_id || null,
+        }));
+      }
     }
 
     const resp = await apiFetch("/api/jobs", {
@@ -1483,8 +2499,10 @@
       return;
     }
     try {
+      const collapsedChk = kind === "xlsx" ? byId("chk-collapsed-review") : null;
+      const suffix = collapsedChk && collapsedChk.checked ? "?collapsed=true" : "";
       const resp = await apiFetch(
-        `/api/jobs/${encodeURIComponent(state.jobId)}/download/${encodeURIComponent(kind)}`
+        `/api/jobs/${encodeURIComponent(state.jobId)}/download/${encodeURIComponent(kind)}${suffix}`
       );
       const blob = await resp.blob();
       const fallbackNames = {
@@ -1530,6 +2548,7 @@
       selectEl.appendChild(opt);
     });
     selectEl.value = current && source[current] ? current : keys[0];
+    syncCustomSelect(selectEl);
   }
 
   function getEffectiveProviderHint(provider, info) {
@@ -1571,6 +2590,7 @@
         models: [],
       };
     const { presetSel, modelInput, hintEl, noticeEl, billingGroupEl } = targets;
+    const customOptLabel = "Model kustom...";
     if (presetSel) {
       presetSel.replaceChildren();
       (info.models || []).forEach((item) => {
@@ -1583,7 +2603,7 @@
       });
       const customOpt = document.createElement("option");
       customOpt.value = "__custom__";
-      customOpt.textContent = "Custom Model ID...";
+      customOpt.textContent = customOptLabel;
       presetSel.appendChild(customOpt);
       presetSel.value = info.default_model || "__custom__";
     }
@@ -1602,6 +2622,7 @@
       noticeEl.textContent = noticeText;
       noticeEl.classList.toggle("hidden", !noticeText);
     }
+    syncCustomSelect(presetSel);
   }
 
   function getSelectedOllamaModel() {
@@ -1651,6 +2672,7 @@
         isOllamaModelInstalled(opt.value, installedModels);
       opt.textContent = installed ? `${base} [Terpasang]` : base;
     });
+    syncCustomSelect(presetSel);
   }
 
   function updateOllamaPullCommand() {
@@ -1831,6 +2853,70 @@
     }
   }
 
+  function applyFallbackProviderPresets(provider) {
+    applyProviderPresetsTo(provider, {
+      presetSel: byId("fallback-model-preset"),
+      modelInput: byId("fallback-model-input"),
+    });
+  }
+
+  function renderFallbackChain() {
+    const listEl = byId("fallback-chain-list");
+    if (!listEl) {
+      return;
+    }
+    listEl.replaceChildren();
+    if (!Array.isArray(state.fallbackChain) || state.fallbackChain.length === 0) {
+      listEl.classList.add("hidden");
+      return;
+    }
+    listEl.classList.remove("hidden");
+    const catalog = state.providerCatalog || FALLBACK_PROVIDER_CATALOG;
+    state.fallbackChain.forEach((entry, idx) => {
+      const row = document.createElement("div");
+      row.className = "cred-key-row";
+
+      const meta = document.createElement("div");
+      meta.className = "cred-key-meta";
+      const label = document.createElement("strong");
+      const provMeta = catalog[entry.provider] || {};
+      label.textContent = `${idx + 1}. ${provMeta.label || entry.provider}`;
+      const modelCode = document.createElement("code");
+      modelCode.textContent = entry.model_id || provMeta.default_model || "-";
+      meta.append(label, modelCode);
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn btn-text-danger btn-compact";
+      delBtn.textContent = "Hapus";
+      delBtn.addEventListener("click", () => {
+        if (isMutationLocked()) {
+          return;
+        }
+        state.fallbackChain.splice(idx, 1);
+        renderFallbackChain();
+      });
+
+      const leftCol = document.createElement("div");
+      leftCol.appendChild(meta);
+      const cacheSt = state.credentialsCache && state.credentialsCache[entry.provider];
+      if (
+        entry.provider !== "ollama" &&
+        state.credentialsCache &&
+        Object.keys(state.credentialsCache).length > 0 &&
+        !(cacheSt && cacheSt.configured)
+      ) {
+        const warnNote = document.createElement("small");
+        warnNote.className = "fallback-key-warn";
+        warnNote.textContent = "Belum ada kunci API — atur terlebih dahulu jika ingin dipakai.";
+        leftCol.appendChild(warnNote);
+      }
+
+      row.append(leftCol, delBtn);
+      listEl.appendChild(row);
+    });
+  }
+
   function applyProviderPresets(provider) {
     applyProviderPresetsTo(provider, {
       presetSel: byId("ai-model-preset"),
@@ -1888,6 +2974,7 @@
                   modelInput.value = prevModel;
                 }
               }
+              syncCustomSelect(presetSel);
             }
           }
           if (aiProvSel.value === "ollama") {
@@ -1906,6 +2993,11 @@
           populateProviderSelect(resumeProvSel, state.providerCatalog, prevResumeProv, true);
           applyResumeProviderPresets(resumeProvSel.value);
         }
+        const fbProvSel = byId("fallback-provider-select");
+        if (fbProvSel) {
+          populateProviderSelect(fbProvSel, state.providerCatalog, fbProvSel.value || "groq", false);
+          applyFallbackProviderPresets(fbProvSel.value);
+        }
       }
     } catch (_err) {
       // Keep bundled fallback catalog if startup fetch fails.
@@ -1913,11 +3005,31 @@
   }
 
   document.addEventListener("DOMContentLoaded", () => {
+    const themeToggleBtn = byId("btn-theme-toggle");
+    if (themeToggleBtn) {
+      syncThemeToggleButton(resolveInitialTheme());
+      themeToggleBtn.addEventListener("click", () => {
+        const current =
+          document.documentElement &&
+          document.documentElement.dataset &&
+          document.documentElement.dataset.theme === "dark"
+            ? "dark"
+            : "light";
+        applyTheme(current === "dark" ? "light" : "dark", true);
+      });
+    }
+
     setGeminiBillingTier(state.geminiBillingTier);
     populateProviderSelect(byId("ai-provider"), state.providerCatalog, byId("ai-provider").value, true);
     applyProviderPresets(byId("ai-provider").value);
     populateProviderSelect(byId("resume-provider"), state.providerCatalog, "gemini", true);
     applyResumeProviderPresets("gemini");
+    const fbProvInit = byId("fallback-provider-select");
+    if (fbProvInit) {
+      populateProviderSelect(fbProvInit, state.providerCatalog, "groq", false);
+      applyFallbackProviderPresets(fbProvInit.value);
+    }
+    initCustomSelects();
     loadProviderCatalog();
     refreshCredentials();
 
@@ -1953,7 +3065,7 @@
         spinner.classList.toggle("hidden", !active);
       }
       if (scanLabel) {
-        scanLabel.textContent = active ? "Memindai…" : "Scan Folder";
+        scanLabel.textContent = active ? "Memindai…" : "Periksa Folder";
       }
       if (pathInput) {
         pathInput.readOnly = active;
@@ -1975,11 +3087,12 @@
     }
 
     async function runScanRequest(requestFactory) {
-      if (state.isScanning) {
+      if (state.isScanning || isMutationLocked()) {
         return;
       }
       hideAlert();
       state.isScanning = true;
+      applyUiLockState();
       const ctrl = new AbortController();
       state.scanAbortController = ctrl;
 
@@ -2045,6 +3158,7 @@
         if (state.scanAbortController === ctrl) {
           state.scanAbortController = null;
         }
+        applyUiLockState();
       }
     }
 
@@ -2058,7 +3172,7 @@
     }
 
     byId("btn-pick-folder").addEventListener("click", async () => {
-      if (state.isScanning) {
+      if (state.isScanning || isMutationLocked()) {
         return;
       }
       hideAlert();
@@ -2088,7 +3202,7 @@
     });
 
     byId("btn-scan-path").addEventListener("click", async () => {
-      if (state.isScanning) {
+      if (state.isScanning || isMutationLocked()) {
         return;
       }
       hideAlert();
@@ -2108,7 +3222,7 @@
     });
 
     byId("btn-scan-zip").addEventListener("click", async () => {
-      if (state.isScanning) {
+      if (state.isScanning || isMutationLocked()) {
         return;
       }
       hideAlert();
@@ -2128,6 +3242,9 @@
     const changeFolderBtn = byId("btn-change-folder");
     if (changeFolderBtn) {
       changeFolderBtn.addEventListener("click", () => {
+        if (isMutationLocked()) {
+          return;
+        }
         goToStep(1);
         const pathInput = byId("input-project-path");
         if (pathInput) {
@@ -2135,10 +3252,18 @@
         }
       });
     }
-    byId("tab-mode-free").addEventListener("click", () => setMode("free"));
+    byId("tab-mode-free").addEventListener("click", () => {
+      if (isMutationLocked()) {
+        return;
+      }
+      setMode("free");
+    });
     const hybridTab = byId("tab-mode-hybrid");
     if (hybridTab) {
       hybridTab.addEventListener("click", () => {
+        if (isMutationLocked()) {
+          return;
+        }
         setMode("hybrid");
         refreshCredentials();
         refreshEstimate();
@@ -2150,6 +3275,9 @@
       });
     }
     byId("tab-mode-ai").addEventListener("click", () => {
+      if (isMutationLocked()) {
+        return;
+      }
       setMode("ai");
       refreshCredentials();
       refreshEstimate();
@@ -2162,6 +3290,9 @@
 
     document.querySelectorAll(".free-register-pill").forEach((btn) => {
       btn.addEventListener("click", () => {
+        if (isMutationLocked()) {
+          return;
+        }
         state.freeRegister = btn.dataset.register || "santai";
         document.querySelectorAll(".free-register-pill").forEach((p) => {
           p.setAttribute("aria-pressed", p === btn ? "true" : "false");
@@ -2169,17 +3300,44 @@
       });
     });
 
-    document.querySelectorAll(".persist-pill").forEach((btn) => {
+    document.querySelectorAll(".slot-option").forEach((btn) => {
       btn.addEventListener("click", () => {
-        state.persistMode = btn.dataset.persist || "session";
-        document.querySelectorAll(".persist-pill").forEach((p) => {
-          p.setAttribute("aria-pressed", p === btn ? "true" : "false");
+        if (isMutationLocked() || btn.getAttribute("aria-disabled") === "true") {
+          return;
+        }
+        const isEngine = Boolean(btn.dataset.engineSlot);
+        const sel = isEngine ? "[data-engine-slot]" : "[data-lang-slot]";
+        document.querySelectorAll(sel).forEach((other) => {
+          other.setAttribute("aria-pressed", other === btn ? "true" : "false");
         });
       });
     });
 
+    document.querySelectorAll(".persist-pill").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (isMutationLocked()) {
+          return;
+        }
+        state.persistTouched = true;
+        syncPersistPills(btn.dataset.persist || "session");
+      });
+    });
+
+    const togglePoolBtn = byId("btn-toggle-pool-keys");
+    if (togglePoolBtn) {
+      togglePoolBtn.addEventListener("click", () => {
+        state.poolDrawerExpanded = !state.poolDrawerExpanded;
+        const st = state.credentialsCache[byId("ai-provider").value];
+        syncCredPoolDrawer((st && st.key_count) || 0);
+      });
+    }
+
     document.querySelectorAll(".billing-tier-pill, .resume-billing-tier-pill").forEach((btn) => {
       btn.addEventListener("click", () => {
+        const lockScope = btn.classList.contains("resume-billing-tier-pill") ? "resume" : "all";
+        if (isMutationLocked(lockScope)) {
+          return;
+        }
         setGeminiBillingTier(btn.dataset.billingTier || "free");
         if (btn.classList.contains("billing-tier-pill")) {
           refreshEstimate();
@@ -2189,6 +3347,7 @@
 
     byId("ai-provider").addEventListener("change", () => {
       const prov = byId("ai-provider").value;
+      setCredTestBadge("", "muted");
       applyProviderPresets(prov);
       refreshCredentials();
       refreshEstimate();
@@ -2296,17 +3455,94 @@
       }
     });
 
+    const fbProvSelect = byId("fallback-provider-select");
+    if (fbProvSelect) {
+      fbProvSelect.addEventListener("change", () => {
+        applyFallbackProviderPresets(fbProvSelect.value);
+      });
+    }
+    const fbPresetSelect = byId("fallback-model-preset");
+    if (fbPresetSelect) {
+      fbPresetSelect.addEventListener("change", () => {
+        const selected = fbPresetSelect.value;
+        const customInput = byId("fallback-model-input");
+        if (selected === "__custom__") {
+          customInput.classList.remove("hidden");
+          customInput.focus();
+        } else {
+          customInput.classList.add("hidden");
+          customInput.value = selected;
+        }
+      });
+    }
+    const addFallbackBtn = byId("btn-add-fallback");
+    if (addFallbackBtn) {
+      addFallbackBtn.addEventListener("click", () => {
+        if (isMutationLocked()) {
+          return;
+        }
+        hideAlert();
+        if (state.fallbackChain.length >= 3) {
+          showAlert("Maksimal 3 provider cadangan dalam rantai failover.");
+          return;
+        }
+        const prov = byId("fallback-provider-select").value;
+        const catalog = state.providerCatalog || FALLBACK_PROVIDER_CATALOG;
+        const rawModel = byId("fallback-model-input").value.trim();
+        const modelId = rawModel || (catalog[prov] && catalog[prov].default_model) || "";
+        const dup = state.fallbackChain.some(
+          (e) => e.provider === prov && (e.model_id || "") === modelId
+        );
+        if (dup) {
+          showAlert("Provider & model cadangan ini sudah ada dalam daftar.");
+          return;
+        }
+        state.fallbackChain.push({ provider: prov, model_id: modelId || null });
+        renderFallbackChain();
+      });
+    }
+
     byId("btn-save-cred").addEventListener("click", async () => {
+      if (isMutationLocked("credentials")) {
+        return;
+      }
       await saveCredentialForProvider(byId("ai-provider").value, byId("ai-api-key"));
     });
 
+    const testCredBtn = byId("btn-test-cred");
+    if (testCredBtn) {
+      testCredBtn.addEventListener("click", async () => {
+        if (isMutationLocked("credentials")) {
+          return;
+        }
+        await testCredentialForProvider(byId("ai-provider").value, {
+          keyInputEl: byId("ai-api-key"),
+          triggerBtn: testCredBtn,
+        });
+      });
+    }
+
+    const addPoolKeyBtn = byId("btn-add-pool-key");
+    if (addPoolKeyBtn) {
+      addPoolKeyBtn.addEventListener("click", async () => {
+        if (isMutationLocked("credentials")) {
+          return;
+        }
+        await addPoolKeyForProvider(byId("ai-provider").value, byId("ai-api-key"));
+      });
+    }
+
     byId("btn-delete-cred").addEventListener("click", async () => {
+      if (isMutationLocked("credentials")) {
+        return;
+      }
       hideAlert();
       const provider = byId("ai-provider").value;
       try {
         await apiFetch(`/api/credentials/${encodeURIComponent(provider)}`, {
           method: "DELETE",
         });
+        setCredTestBadge("", "muted");
         await refreshCredentials();
         showAlert("Kredensial dihapus.", "info");
       } catch (err) {
@@ -2315,7 +3551,7 @@
     });
 
     byId("btn-run-profiler").addEventListener("click", async () => {
-      if (!state.scanId) {
+      if (!state.scanId || isMutationLocked()) {
         return;
       }
       hideAlert();
@@ -2385,10 +3621,11 @@
     }
 
     async function handleStartJobClick(mode) {
-      if (state.isStartingJob) {
+      if (state.isStartingJob || isMutationLocked()) {
         return;
       }
       state.isStartingJob = true;
+      applyUiLockState();
       setStartJobLoadingUi(mode, true);
       try {
         await startJob(mode);
@@ -2397,6 +3634,7 @@
       } finally {
         setStartJobLoadingUi(mode, false);
         state.isStartingJob = false;
+        applyUiLockState();
       }
     }
 
@@ -2421,7 +3659,21 @@
       }
     }
 
+    function openCustomRulesDrawerOnError() {
+      const advDisc = byId("advanced-settings-disclosure");
+      if (advDisc) {
+        advDisc.open = true;
+      }
+      const crDisc = byId("custom-rules-disclosure");
+      if (crDisc) {
+        crDisc.open = true;
+      }
+    }
+
     async function handleCustomRulesUpload(kind, inputEl) {
+      if (isMutationLocked()) {
+        return;
+      }
       const isGlossary = kind === "glossary";
       const file = inputEl.files && inputEl.files[0];
       if (!file) {
@@ -2435,6 +3687,7 @@
           state.customQaRulesError = true;
           state.customQaRulesYaml = null;
         }
+        openCustomRulesDrawerOnError();
         setCustomRulesUi(kind, {
           badgeText: "Terlalu besar",
           warn: true,
@@ -2476,6 +3729,7 @@
           state.customQaRulesError = true;
           state.customQaRulesYaml = null;
         }
+        openCustomRulesDrawerOnError();
         setCustomRulesUi(kind, {
           badgeText: "Tidak valid",
           warn: true,
@@ -2485,6 +3739,9 @@
     }
 
     function clearCustomRules(kind) {
+      if (isMutationLocked()) {
+        return;
+      }
       const isGlossary = kind === "glossary";
       const inputEl = byId(isGlossary ? "input-custom-glossary" : "input-custom-qa-rules");
       if (inputEl) {
@@ -2549,7 +3806,7 @@
     }
 
     async function executeResume(payload) {
-      if (!state.jobId || state.isResumingJob) {
+      if (!state.jobId || state.isResumingJob || isMutationLocked("resume")) {
         return;
       }
       hideAlert();
@@ -2702,6 +3959,9 @@
     const resumeSaveCredBtn = byId("btn-resume-save-cred");
     if (resumeSaveCredBtn) {
       resumeSaveCredBtn.addEventListener("click", async () => {
+        if (isMutationLocked("credentials")) {
+          return;
+        }
         const prov = byId("resume-provider").value;
         await saveCredentialForProvider(prov, byId("resume-api-key"));
       });
@@ -2734,17 +3994,19 @@
     });
 
     byId("btn-import-xlsx").addEventListener("click", async () => {
-      if (!state.jobId) {
+      if (!state.jobId || state.isImportingXlsx || isMutationLocked()) {
         return;
       }
       hideAlert();
       const input = byId("input-import-xlsx");
       const file = input.files && input.files[0];
       if (!file) {
-        showAlert("Pilih file review.xlsx yang sudah disunting terlebih dahulu.");
+        showAlert("Pilih file review.xlsx yang sudah diedit terlebih dahulu.");
         return;
       }
       const btn = byId("btn-import-xlsx");
+      state.isImportingXlsx = true;
+      applyUiLockState();
       setBusy(btn, true);
       try {
         const form = new FormData();
@@ -2757,7 +4019,7 @@
         await loadJobSummary(state.jobId);
         if (data.imported_rows > 0) {
           showAlert(
-            `Berhasil memperbarui ${data.imported_rows} baris suntingan manusia. Silakan unduh ulang patch.`,
+            `Berhasil memperbarui ${data.imported_rows} baris dari review manual. Silakan unduh ulang patch.`,
             "info"
           );
         } else {
@@ -2768,7 +4030,9 @@
       } catch (err) {
         showAlert(err.message);
       } finally {
+        state.isImportingXlsx = false;
         setBusy(btn, false);
+        applyUiLockState();
       }
     });
 
@@ -2818,6 +4082,7 @@
           if (snap.provider === "ollama") {
             updateOllamaPullCommand();
           }
+          syncCustomSelect(presetSel);
         }
       }
       applyJobSnapshot(snap);
@@ -2829,33 +4094,62 @@
       }
     }
 
-    async function restoreSession() {
-      const saved = loadSessionState();
-      if (saved && saved.jobId) {
-        try {
-          await attachJob(saved.jobId);
-          return;
-        } catch (_err) {
-          clearSessionState();
-        }
-      } else if (saved && saved.scanId) {
-        try {
-          const scanResp = await apiFetch(`/api/scans/${encodeURIComponent(saved.scanId)}`);
-          renderScanSummary(await scanResp.json(), { silent: true });
-          return;
-        } catch (_err) {
-          clearSessionState();
-        }
-      }
+    async function resyncActiveJobFromServer() {
       try {
-        const jobsResp = await apiFetch("/api/jobs");
+        const jobsResp = await fetch("/api/jobs", { headers: apiHeaders() });
+        if (!jobsResp.ok) {
+          return;
+        }
         const jobs = await jobsResp.json();
-        const active = jobs.find((j) => ["queued", "running", "paused"].includes(j.status));
+        const active = Array.isArray(jobs)
+          ? jobs.find((j) => ["queued", "running", "paused"].includes(j.status))
+          : null;
         if (active) {
           await attachJob(active.job_id);
+        } else {
+          state.jobStatus = null;
+          applyUiLockState();
         }
       } catch (_err) {
-        // Fresh server session with no active jobs.
+        // Ignore resync errors if backend is unreachable.
+      }
+    }
+    activeResyncHandler = resyncActiveJobFromServer;
+
+    async function restoreSession() {
+      try {
+        const saved = loadSessionState();
+        if (saved && saved.jobId) {
+          try {
+            await attachJob(saved.jobId);
+            return;
+          } catch (_err) {
+            clearSessionState();
+          }
+        } else if (saved && saved.scanId) {
+          try {
+            const scanResp = await apiFetch(`/api/scans/${encodeURIComponent(saved.scanId)}`);
+            renderScanSummary(await scanResp.json(), { silent: true });
+            return;
+          } catch (_err) {
+            clearSessionState();
+          }
+        }
+        try {
+          const jobsResp = await apiFetch("/api/jobs");
+          const jobs = await jobsResp.json();
+          const active = Array.isArray(jobs)
+            ? jobs.find((j) => ["queued", "running", "paused"].includes(j.status))
+            : null;
+          if (active) {
+            await attachJob(active.job_id);
+          }
+        } catch (_err) {
+          // Fresh server session with no active jobs.
+        }
+      } finally {
+        state.isHydrating = false;
+        applyUiLockState();
       }
     }
 
@@ -2903,11 +4197,12 @@
       if (isTerminal) {
         return;
       }
+      updateLiveDurationDisplay();
       try {
         const resp = await apiFetch(`/api/jobs/${encodeURIComponent(state.jobId)}`);
         const snap = await resp.json();
         applyJobSnapshot(snap);
-        if (!["completed", "cancelled", "failed"].includes(snap.status)) {
+        if (!["completed", "cancelled", "failed"].includes(snap.status) && !state.sseController) {
           connectJobStream(state.jobId);
         }
       } catch (_err) {
@@ -2921,6 +4216,16 @@
       }
     });
 
+    if (typeof window.addEventListener === "function") {
+      window.addEventListener("beforeunload", (event) => {
+        if (state.jobStatus === "running" || state.jobStatus === "queued") {
+          event.preventDefault();
+          event.returnValue = "";
+        }
+      });
+    }
+
+    applyUiLockState();
     restoreSession();
   });
 })();

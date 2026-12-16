@@ -1152,6 +1152,28 @@ WebJobPhase = Literal[
 CredentialSource = Literal["session", "keyring", "env", "none"]
 
 
+class MaskedKeyInfo(BaseModel):
+    """Non-secret masked summary for a single stored provider API key."""
+
+    model_config = ConfigDict(frozen=True)
+
+    id: str
+    masked_preview: str
+    source: CredentialSource
+    label: str = ""
+
+
+class FallbackProviderEntry(BaseModel):
+    """Validated fallback provider target used when primary quota or auth fails."""
+
+    model_config = ConfigDict(frozen=True)
+
+    provider: AIProviderKind
+    model_id: str | None = None
+    base_url: str | None = None
+    billing_tier: BillingTier = "free"
+
+
 class CredentialStatus(BaseModel):
     """Non-secret provider credential status without raw key exposure."""
 
@@ -1161,6 +1183,8 @@ class CredentialStatus(BaseModel):
     configured: bool
     source: CredentialSource
     keyring_available: bool
+    key_count: int = 0
+    masked_keys: list[MaskedKeyInfo] = Field(default_factory=list)
 
 
 class OllamaStatusResponse(BaseModel):
@@ -1262,6 +1286,7 @@ class JobSnapshot(BaseModel):
     provider: str
     model_id: str
     billing_tier: BillingTier = "free"
+    fallback_chain_remaining: int = 0
     style_register: str | None = Field(default=None, alias="register")
     status: WebJobStatus
     pause_reason: PauseReason | None = None
@@ -1284,6 +1309,7 @@ class JobSnapshot(BaseModel):
     error: str | None = None
     elapsed_seconds: float = 0.0
     paused_seconds: float = 0.0
+    active_started_at_ms: int | None = None
     units_per_minute: float | None = None
     eta_seconds: float | None = None
     phase_steps: list[PhaseStep] = Field(default_factory=list)

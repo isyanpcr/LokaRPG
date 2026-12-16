@@ -7,6 +7,8 @@
     <link rel="icon" href="/favicon.ico" sizes="any" />
     <link rel="icon" type="image/png" sizes="32x32" href="/static/img/favicon-32x32.png" />
     <link rel="apple-touch-icon" sizes="180x180" href="/static/img/apple-touch-icon.png" />
+    <link rel="preload" as="font" type="font/woff2" href="/static/fonts/plus-jakarta-sans-latin-wght-normal.woff2" crossorigin="anonymous" />
+    <link rel="preload" as="font" type="font/woff2" href="/static/fonts/fraunces-latin-opsz-normal.woff2" crossorigin="anonymous" />
     <link rel="stylesheet" href="/static/styles.css" />
     <script nonce="__CSP_NONCE__">window.__LOCAL_TOKEN__ = __LOCAL_TOKEN_JSON__;</script>
     <script defer src="/static/app.js"></script>
@@ -17,26 +19,67 @@
         <div class="brand-identity">
           <div class="sr-only"><h1>LokaRPG</h1></div>
           <img
-            class="brand-logo"
+            class="brand-logo brand-logo-light"
             src="/static/img/lokarpg_horizontal_light.png"
             alt="LokaRPG"
+            width="192"
+            height="64"
+            decoding="async"
+          />
+          <img
+            class="brand-logo brand-logo-dark"
+            src="/static/img/lokarpg_horizontal_dark.png"
+            alt="LokaRPG"
+            width="192"
+            height="64"
             decoding="async"
           />
           <p class="subtitle">Lokalisasi RPG Maker MV &amp; MZ (EN &rarr; ID)</p>
         </div>
       </div>
       <div class="topbar-meta">
-        <span class="status-dot-badge" id="status-connection">Localhost 127.0.0.1</span>
+        <span class="status-dot-badge" id="status-connection">Berjalan Offline (Lokal)</span>
         <span class="version-label">v__APP_VERSION__</span>
+        <button
+          id="btn-theme-toggle"
+          type="button"
+          class="btn-theme-toggle"
+          aria-label="Ubah ke mode gelap"
+          aria-pressed="false"
+        >
+          <svg class="icon-sm icon-theme-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79z" />
+          </svg>
+          <svg class="icon-sm icon-theme-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4" />
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" />
+          </svg>
+          <span id="btn-theme-toggle-label" class="theme-toggle-label">Tema Gelap</span>
+        </button>
       </div>
     </header>
 
     <nav class="shell stepper" aria-label="Tahapan kerja">
-      <button type="button" class="step-pill" data-step="1" aria-pressed="true">Folder Game</button>
-      <button type="button" class="step-pill" data-step="2" aria-pressed="false" disabled>Siapkan Mode</button>
-      <button type="button" class="step-pill" data-step="3" aria-pressed="false" disabled>Proses</button>
-      <button type="button" class="step-pill" data-step="4" aria-pressed="false" disabled>Hasil</button>
+      <button type="button" class="step-pill" data-step="1" aria-pressed="true"><span class="step-pill-label" data-label="Pilih Game">Pilih Game</span></button>
+      <button type="button" class="step-pill" data-step="2" aria-pressed="false" disabled><span class="step-pill-label" data-label="Atur Terjemahan">Atur Terjemahan</span></button>
+      <button type="button" class="step-pill" data-step="3" aria-pressed="false" disabled><span class="step-pill-label" data-label="Proses">Proses</span></button>
+      <button type="button" class="step-pill" data-step="4" aria-pressed="false" disabled><span class="step-pill-label" data-label="Hasil">Hasil</span></button>
     </nav>
+
+    <aside id="active-config-bar" class="shell active-config-bar hidden" aria-label="Konfigurasi terjemahan aktif">
+      <div class="active-config-item">
+        <span class="active-config-label">Game</span>
+        <strong id="active-config-game" class="active-config-value">-</strong>
+      </div>
+      <div class="active-config-item">
+        <span class="active-config-label">Target</span>
+        <strong id="active-config-target" class="active-config-value">EN &rarr; ID</strong>
+      </div>
+      <div class="active-config-item">
+        <span class="active-config-label">Mode</span>
+        <strong id="active-config-mode" class="active-config-value">-</strong>
+      </div>
+    </aside>
 
     <main class="shell">
       <div class="canvas">
@@ -46,35 +89,71 @@
         </div>
 
         <section id="step-1" class="stage">
-          <div class="stage-head">
-            <h2>Pilih Folder Game</h2>
-            <p class="stage-desc">Arahkan ke folder instalasi RPG Maker MV (<code>www/data/</code>) atau RPG Maker MZ (<code>data/</code>). Folder game asli tidak akan diubah.</p>
-          </div>
+          <fieldset id="step-1-fieldset" class="stage-fieldset">
+            <div class="stage-head">
+              <h2>Pilih Folder Game</h2>
+              <p class="stage-desc">Pilih folder game yang berisi file <code>Game.exe</code> atau folder data game (<code>www/data/</code> untuk MV, <code>data/</code> untuk MZ). File asli game tidak akan diubah.</p>
+            </div>
 
-          <div class="hero-action">
-            <button id="btn-pick-folder" type="button" class="btn btn-primary btn-lg">
-              <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
-              </svg>
-              Pilih Folder Game
-            </button>
-          </div>
+            <div id="target-slots-card" class="section-band target-slots-card">
+              <div class="target-slots-grid">
+                <div class="target-slot-group">
+                  <span class="field-label">Engine Game</span>
+                  <div id="target-engine-group" class="slot-options-wrap" role="group" aria-label="Pilih Engine Game">
+                    <button type="button" class="slot-option" data-engine-slot="rm_mv_mz" aria-pressed="true">RPG Maker MV / MZ</button>
+                    <button type="button" class="slot-option" data-engine-slot="rm_vx_ace" aria-pressed="false" aria-disabled="true" title="Dukungan RPG Maker VX Ace akan hadir gratis di pembaruan mendatang.">RPG Maker VX Ace <span class="badge-soon">Segera</span></button>
+                    <button type="button" class="slot-option" data-engine-slot="godot" aria-pressed="false" aria-disabled="true" title="Dukungan Godot akan hadir gratis di pembaruan mendatang.">Godot <span class="badge-soon">Segera</span></button>
+                    <button type="button" class="slot-option" data-engine-slot="unity" aria-pressed="false" aria-disabled="true" title="Dukungan Unity akan hadir gratis di pembaruan mendatang.">Unity <span class="badge-soon">Segera</span></button>
+                  </div>
+                </div>
+                <div class="target-slot-group">
+                  <span class="field-label">Bahasa Terjemahan</span>
+                  <div id="target-lang-group" class="slot-options-wrap" role="group" aria-label="Pilih Pasangan Bahasa">
+                    <button type="button" class="slot-option" data-lang-slot="en-id" aria-pressed="true">Inggris (EN) &rarr; Indonesia (ID)</button>
+                    <button type="button" class="slot-option" data-lang-slot="jp-id" aria-pressed="false" aria-disabled="true" title="Dukungan bahasa Jepang ke Indonesia akan hadir gratis di pembaruan mendatang.">Jepang (JP) &rarr; Indonesia (ID) <span class="badge-soon">Segera</span></button>
+                    <button type="button" class="slot-option" data-lang-slot="cn-id" aria-pressed="false" aria-disabled="true" title="Dukungan bahasa Mandarin ke Indonesia akan hadir gratis di pembaruan mendatang.">Mandarin (CN) &rarr; Indonesia (ID) <span class="badge-soon">Segera</span></button>
+                  </div>
+                </div>
+              </div>
+              <p class="field-hint">Semua dukungan engine dan bahasa tambahan akan hadir gratis di pembaruan mendatang.</p>
+            </div>
 
-          <div class="divider-row">
-            <span>atau tempel path manual</span>
-          </div>
+            <div class="hero-action">
+              <button id="btn-pick-folder" type="button" class="btn btn-primary btn-lg">
+                <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+                </svg>
+                Pilih Folder Game
+              </button>
+            </div>
 
-          <div class="input-group">
-            <input id="input-project-path" type="text" placeholder="Contoh: D:\Games\SilverbrookMV atau D:\Games\OakvaleMZ" aria-label="Path folder game manual" autocomplete="off" />
-            <button id="btn-scan-path" type="button" class="btn btn-soft">
-              <span class="btn-spinner hidden" aria-hidden="true"></span>
-              <span id="btn-scan-path-label">Scan Folder</span>
-            </button>
-          </div>
+            <div class="divider-row">
+              <span>atau tempel lokasi folder secara manual</span>
+            </div>
+
+            <div class="input-group">
+              <input id="input-project-path" type="text" placeholder="Contoh: D:\Games\SilverbrookMV atau D:\Games\OakvaleMZ" aria-label="Lokasi folder game manual" autocomplete="off" />
+              <button id="btn-scan-path" type="button" class="btn btn-soft">
+                <span class="btn-spinner hidden" aria-hidden="true"></span>
+                <span id="btn-scan-path-label">Periksa Folder</span>
+              </button>
+            </div>
+
+            <details class="disclosure">
+              <summary>Punya file ZIP folder data game? Unggah di sini</summary>
+              <div class="disclosure-body">
+                <p class="hint">Mendukung folder <code>www/data/</code>, <code>data/</code>, maupun file data JSON game (maks 100 MB).</p>
+                <div class="input-group">
+                  <input id="input-zip-file" type="file" accept=".zip" aria-label="Pilih file ZIP data game" />
+                  <button id="btn-scan-zip" type="button" class="btn btn-soft">Periksa ZIP</button>
+                </div>
+              </div>
+            </details>
+          </fieldset>
 
           <div id="scan-status-banner" class="scan-status-banner hidden">
             <div class="scan-banner-top">
-              <span id="scan-status-text" role="status" aria-live="polite">Memindai folder game, membaca file Map &amp; mendeteksi plugin…</span>
+              <span id="scan-status-text" role="status" aria-live="polite">Sedang membaca teks cerita, menu, dan data game…</span>
               <div class="scan-banner-actions">
                 <span id="scan-elapsed" class="scan-elapsed tabular hidden"></span>
                 <button id="btn-cancel-scan" type="button" class="btn-link btn-cancel-scan">Batal</button>
@@ -84,42 +163,35 @@
               <div class="scan-progress-bar"></div>
             </div>
           </div>
-
-          <details class="disclosure">
-            <summary>Alternatif: unggah arsip data.zip</summary>
-            <div class="disclosure-body">
-              <p class="hint">Mendukung struktur <code>www/data/</code>, <code>data/</code>, maupun file JSON datar (maks 100 MB).</p>
-              <div class="input-group">
-                <input id="input-zip-file" type="file" accept=".zip" aria-label="Pilih file data.zip" />
-                <button id="btn-scan-zip" type="button" class="btn btn-soft">Scan ZIP</button>
-              </div>
-            </div>
-          </details>
         </section>
 
         <section id="step-2" class="stage hidden">
-          <div class="scan-summary-bar">
+          <div id="lock-notice-banner" class="lock-notice-banner hidden" role="status" aria-live="polite">
+            Proses terjemahan sedang berjalan atau dijeda. Jeda atau batalkan proses di tahap Proses untuk mengubah pengaturan awal.
+          </div>
+          <fieldset id="step-2-fieldset" class="stage-fieldset">
+            <div class="scan-summary-bar">
             <div class="scan-summary-head">
               <div class="scan-summary-title-group">
-                <h2 id="scan-game-title">Siapkan Mode Terjemahan</h2>
+                <h2 id="scan-game-title">Atur Terjemahan</h2>
                 <span id="scan-engine-badge" class="status-tag">RPG Maker MV</span>
               </div>
-              <button id="btn-change-folder" type="button" class="btn-link">Ganti Folder</button>
+              <button id="btn-change-folder" type="button" class="btn-link">Ganti Game</button>
             </div>
             <p class="scan-compact-metrics">
-              <strong id="scan-compact-total" class="tabular">0 unit</strong>
+              <strong id="scan-compact-total" class="tabular">0 teks</strong>
               <span id="scan-compact-breakdown" class="tabular">(0 dialog &middot; 0 pilihan &middot; 0 map &middot; 0 plugin)</span>
             </p>
             <p id="scan-engine-notes" class="inline-engine-alert hidden" role="status"></p>
           </div>
 
           <details id="scan-details-disclosure" class="disclosure disclosure-chevron">
-            <summary id="scan-details-summary">Lihat rincian scan, statistik unit &amp; 0 plugin aktif</summary>
+            <summary id="scan-details-summary">Lihat rincian teks game &amp; 0 plugin terdeteksi</summary>
             <div class="disclosure-body">
               <p class="hint">Struktur <code id="scan-layout-kind">-</code> &middot; <code id="scan-data-dir">-</code></p>
               <div class="summary-strip">
                 <div class="stat-cell">
-                  <span class="stat-label">Total Unit</span>
+                  <span class="stat-label">Total Teks</span>
                   <strong class="stat-value" id="stat-total-units">0</strong>
                 </div>
                 <div class="stat-cell">
@@ -139,76 +211,46 @@
                   <strong class="stat-value" id="stat-displaynames">0</strong>
                 </div>
                 <div class="stat-cell">
-                  <span class="stat-label">Logic Aman</span>
+                  <span class="stat-label">Skrip Aman</span>
                   <strong class="stat-value" id="stat-protected">0</strong>
                 </div>
               </div>
 
               <div class="meta-block">
-                <span class="field-label">Plugin Aktif Terdeteksi</span>
+                <span class="field-label">Plugin Terdeteksi</span>
                 <div id="scan-plugins-list" class="chip-list"></div>
               </div>
 
               <p class="quiet-note">
-                Skrip dan kondisi berisiko (<code>355/655</code>, <code>357</code>, cabang bersyarat <code>111</code>, dan note) otomatis dilewati agar alur event tetap utuh. Teks dialog hanya dikirim ke layanan terjemahan pilihan Anda, atau tetap offline bila memakai <strong>Ollama Lokal</strong>.
+                Kode logika event, perintah plugin, dan pemicu cerita otomatis dilindungi agar game tidak error saat dimainkan. Teks hanya dikirim ke layanan terjemahan pilihan Anda, atau tetap 100% di komputer Anda bila memakai <strong>Ollama Lokal</strong>.
               </p>
             </div>
           </details>
 
-          <div class="mode-switcher" role="tablist" aria-label="Pilihan Mode Terjemahan">
+          <div class="mode-switcher" role="tablist" aria-label="Pilihan Cara Terjemah">
             <button id="tab-mode-free" type="button" class="mode-tab" role="tab" aria-pressed="true" aria-selected="true">
-              <span class="mode-title">Mode Gratis</span>
-              <span class="mode-sub">100% gratis tanpa API key</span>
+              <span class="mode-title">Gratis Otomatis</span>
+              <span class="mode-sub">Tanpa kunci API</span>
             </button>
             <button id="tab-mode-hybrid" type="button" class="mode-tab" role="tab" aria-pressed="false" aria-selected="false">
               <span class="mode-title-row">
-                <span class="mode-title">Mode Hybrid</span>
-                <span class="mode-badge">Hemat Token</span>
+                <span class="mode-title">Campuran Pintar</span>
+                <span class="mode-badge">Hemat Kuota</span>
               </span>
-              <span class="mode-sub">Dialog AI &middot; Menu &amp; pendek gratis</span>
+              <span class="mode-sub">Cerita pakai AI &middot; Menu &amp; istilah otomatis</span>
             </button>
             <button id="tab-mode-ai" type="button" class="mode-tab" role="tab" aria-pressed="false" aria-selected="false">
-              <span class="mode-title">Mode AI Cerdas</span>
-              <span class="mode-sub">Konteks penuh semua unit</span>
+              <span class="mode-title">AI Penuh</span>
+              <span class="mode-sub">Semua teks diterjemahkan AI</span>
             </button>
           </div>
 
-          <details id="custom-rules-disclosure" class="disclosure">
-            <summary>Aturan Kustom (Opsional): Glosarium &amp; QA</summary>
-            <div class="disclosure-body">
-              <div class="field-block">
-                <div class="band-head">
-                  <label class="field-label" for="input-custom-glossary">Glosarium Kustom (<code>--glossary</code>)</label>
-                  <span id="custom-glossary-badge" class="status-tag status-tag-muted">Opsional</span>
-                </div>
-                <div class="input-group">
-                  <input id="input-custom-glossary" type="file" accept=".yaml,.yml,.json" />
-                  <button id="btn-dl-glossary-template" type="button" class="btn btn-soft btn-compact">Unduh Template</button>
-                  <button id="btn-clear-custom-glossary" type="button" class="btn btn-text-danger btn-compact">Hapus</button>
-                </div>
-                <small id="custom-glossary-error" class="field-error hidden" role="alert"></small>
-              </div>
-              <div class="field-block">
-                <div class="band-head">
-                  <label class="field-label" for="input-custom-qa-rules">Aturan QA &amp; Penggantian (<code>--qa-rules</code>)</label>
-                  <span id="custom-qa-rules-badge" class="status-tag status-tag-muted">Opsional</span>
-                </div>
-                <div class="input-group">
-                  <input id="input-custom-qa-rules" type="file" accept=".yaml,.yml,.json" />
-                  <button id="btn-dl-qa-rules-template" type="button" class="btn btn-soft btn-compact">Unduh Template</button>
-                  <button id="btn-clear-custom-qa-rules" type="button" class="btn btn-text-danger btn-compact">Hapus</button>
-                </div>
-                <small id="custom-qa-rules-error" class="field-error hidden" role="alert"></small>
-              </div>
-            </div>
-          </details>
-
           <div id="panel-mode-free" class="mode-panel">
-            <p class="hint">Memadukan terjemahan Google publik, kamus frasa pendek RPG, dan penyuntingan pasca-terjemah EN &rarr; ID.</p>
+            <p class="hint">Menggunakan terjemahan gratis otomatis, kamus istilah RPG, dan perapian bahasa Indonesia (EN &rarr; ID).</p>
 
             <div class="field-block">
-              <span class="field-label">Gaya Bahasa (Register)</span>
-              <div class="pill-group" role="group" aria-label="Pilih Register Mode Gratis">
+              <span class="field-label">Gaya Bahasa Dialog</span>
+              <div class="pill-group" role="group" aria-label="Pilih Gaya Bahasa Dialog">
                 <button type="button" class="choice-pill free-register-pill" data-register="santai" aria-pressed="true">Santai (Aku/Kamu)</button>
                 <button type="button" class="choice-pill free-register-pill" data-register="netral" aria-pressed="false">Netral</button>
                 <button type="button" class="choice-pill free-register-pill" data-register="formal" aria-pressed="false">Formal (Saya/Anda)</button>
@@ -225,7 +267,7 @@
 
           <div id="panel-mode-ai" class="mode-panel hidden">
             <div id="hybrid-routing-note" class="hybrid-routing-note hidden" role="status" aria-live="polite">
-              <strong>Mode Hybrid Hemat Token:</strong> Dialog utama (<code>DIALOGUE</code>) dan pesan pertempuran (<code>BATTLE_LOG</code>) diterjemahkan dengan AI, sedangkan <code>UI_MENU</code>, <code>CHOICE</code>, <code>SCROLL</code>, serta frasa pendek &amp; onomatope diproses via Mode Gratis ($0).
+              <strong>Mode Campuran Pintar:</strong> Dialog cerita dan narasi pertarungan diterjemahkan dengan AI agar lebih alami, sedangkan menu, pilihan tombol, serta frasa singkat diproses otomatis secara gratis ($0).
             </div>
 
             <div class="form-grid">
@@ -250,40 +292,54 @@
                   <option value="gemini-3.8-flash">gemini-3.8-flash</option>
                   <option value="gemma-4-31b-it">gemma-4-31b-it</option>
                   <option value="gemma-4-26b-a4b-it">gemma-4-26b-a4b-it</option>
-                  <option value="__custom__">Custom Model ID...</option>
+                  <option value="__custom__">Model kustom...</option>
                 </select>
-                <input id="ai-model" type="text" class="hidden" value="gemini-3.5-flash-lite" placeholder="Masukkan custom Model ID" aria-label="Custom Model ID" autocomplete="off" />
-                <small id="ai-model-hint" class="field-hint">Rekomendasi EN&rarr;ID cepat; Free 15 RPM / 250K TPM / 500 RPD.</small>
+                <input id="ai-model" type="text" class="hidden" value="gemini-3.5-flash-lite" placeholder="Masukkan nama Model ID kustom" aria-label="Nama Model ID kustom" autocomplete="off" />
+                <small id="ai-model-hint" class="field-hint">Rekomendasi cepat EN&rarr;ID; batas gratis 500 permintaan/hari.</small>
                 <small id="ai-provider-notice" class="field-hint hidden"></small>
               </div>
             </div>
 
             <div id="gemini-billing-tier-group" class="field-block">
-              <span class="field-label">Tier API Gemini</span>
-              <div class="pill-group compact" role="group" aria-label="Pilih Tier API Gemini">
-                <button type="button" class="choice-pill billing-tier-pill" data-billing-tier="free" aria-pressed="true">Free Tier (12 RPM)</button>
-                <button type="button" class="choice-pill billing-tier-pill" data-billing-tier="paid" aria-pressed="false">Paid Tier (Cepat)</button>
+              <span class="field-label">Paket Kunci Gemini</span>
+              <div class="pill-group compact" role="group" aria-label="Pilih Paket Kunci Gemini">
+                <button type="button" class="choice-pill billing-tier-pill" data-billing-tier="free" aria-pressed="true">Gratis (Batas Normal)</button>
+                <button type="button" class="choice-pill billing-tier-pill" data-billing-tier="paid" aria-pressed="false">Berbayar (Lebih Cepat)</button>
               </div>
             </div>
 
             <div id="base-url-group" class="form-field hidden">
-              <label class="field-label" for="ai-base-url">Base URL (opsional)</label>
+              <label class="field-label" for="ai-base-url">Alamat Server (Opsional)</label>
               <input id="ai-base-url" type="text" placeholder="Contoh: http://localhost:11434" autocomplete="off" />
             </div>
 
             <div id="credential-panel" class="section-band">
               <div class="band-head">
-                <strong>Kredensial API Key</strong>
-                <span id="cred-status-badge" class="status-tag status-tag-muted">Belum dikonfigurasi</span>
+                <strong>Kunci API</strong>
+                <div class="cred-badge-group">
+                  <span id="cred-test-badge" class="status-tag status-tag-muted hidden"></span>
+                  <span id="cred-status-badge" class="status-tag status-tag-muted">Belum diatur</span>
+                </div>
               </div>
               <div class="input-group">
-                <input id="ai-api-key" type="password" placeholder="Tempel API Key (tidak disimpan di SQLite)" autocomplete="off" />
-                <button id="btn-save-cred" type="button" class="btn btn-soft">Simpan Key</button>
-                <button id="btn-delete-cred" type="button" class="btn btn-text-danger">Hapus</button>
+                <input id="ai-api-key" type="password" placeholder="Tempel kunci API di sini (disimpan aman, bukan di database teks)" autocomplete="off" />
+                <button id="btn-test-cred" type="button" class="btn btn-soft btn-compact">Tes Koneksi</button>
+                <button id="btn-save-cred" type="button" class="btn btn-primary">Simpan</button>
+                <button id="btn-delete-cred" type="button" class="btn btn-text-danger hidden">Hapus</button>
               </div>
-              <div class="pill-group compact" role="group" aria-label="Mode penyimpanan kredensial">
-                <button type="button" class="choice-pill persist-pill" data-persist="session" aria-pressed="true">Hanya sesi ini</button>
-                <button type="button" class="choice-pill persist-pill" data-persist="keyring" aria-pressed="false">Simpan di OS Manager</button>
+              <div class="cred-pool-toggle-row">
+                <div class="pill-group compact" role="group" aria-label="Cara penyimpanan kunci API">
+                  <button type="button" class="choice-pill persist-pill" data-persist="keyring" aria-pressed="false">Simpan di komputer ini</button>
+                  <button type="button" class="choice-pill persist-pill" data-persist="session" aria-pressed="true">Hanya sesi ini</button>
+                </div>
+                <button id="btn-toggle-pool-keys" type="button" class="btn-link btn-compact" aria-expanded="false">+ Tambah kunci cadangan (maks 10)</button>
+              </div>
+              <div id="cred-pool-drawer" class="cred-pool-drawer hidden">
+                <div class="band-head">
+                  <span class="hint">Simpan lebih dari satu kunci API untuk rotasi otomatis jika kuota habis.</span>
+                  <button id="btn-add-pool-key" type="button" class="btn btn-soft btn-compact">Simpan sebagai kunci cadangan</button>
+                </div>
+                <div id="cred-keys-list" class="cred-keys-list hidden" aria-live="polite"></div>
               </div>
             </div>
 
@@ -314,34 +370,106 @@
 
             <div class="cost-strip">
               <div>
-                <span class="stat-label">Estimasi Biaya (Min &ndash; Max USD)</span>
+                <span class="stat-label">Perkiraan Biaya (Min &ndash; Max USD)</span>
                 <strong id="ai-cost-range" class="cost-value">$0.0000 &ndash; $0.0000</strong>
               </div>
               <div class="cost-meta">
-                <span id="ai-cost-tokens">0 token input</span>
+                <span id="ai-cost-tokens">0 token perkiraan</span>
                 <span id="ai-cost-rpd" class="cost-rpd hidden"></span>
                 <small id="ai-cost-note"></small>
               </div>
             </div>
 
-            <details id="profiler-disclosure" class="disclosure">
-              <summary>Pengaturan lanjutan: Auto-Profiler &amp; Pronoun Matrix</summary>
-              <div class="disclosure-body">
-                <div class="band-head">
-                  <label class="field-label" for="profile-yaml"><code>style_profile.yaml</code> (Pronoun Matrix &amp; Glosarium)</label>
-                  <button id="btn-run-profiler" type="button" class="btn btn-soft">Jalankan Auto-Profiler</button>
-                </div>
-                <textarea id="profile-yaml" rows="7" placeholder="Jalankan Auto-Profiler atau tempel YAML style_profile untuk mengatur sapaan tokoh dan glosarium..."></textarea>
-              </div>
-            </details>
-
             <div class="primary-actions">
               <button id="btn-start-ai" type="button" class="btn btn-primary">
                 <span class="btn-spinner hidden" aria-hidden="true"></span>
-                <span id="btn-start-ai-label">Mulai Terjemahkan dengan AI</span>
+                <span id="btn-start-ai-label">Mulai dengan AI Penuh</span>
               </button>
             </div>
           </div>
+
+          <details id="advanced-settings-disclosure" class="disclosure advanced-drawer">
+            <summary>Pengaturan Lanjutan</summary>
+            <div class="disclosure-body">
+              <details id="custom-rules-disclosure" class="disclosure">
+                <summary>Kamus Istilah Game &amp; Aturan Kata (Opsional)</summary>
+                <div class="disclosure-body">
+                  <div class="field-block custom-rule-block">
+                    <div class="band-head">
+                      <label class="field-label" for="input-custom-glossary">Kamus Istilah Game</label>
+                      <span id="custom-glossary-badge" class="status-tag status-tag-muted">Opsional</span>
+                    </div>
+                    <div class="custom-rule-controls">
+                      <input id="input-custom-glossary" type="file" accept=".yaml,.yml,.json" />
+                      <div class="custom-rule-actions">
+                        <button id="btn-dl-glossary-template" type="button" class="btn btn-soft">Unduh Contoh</button>
+                        <button id="btn-clear-custom-glossary" type="button" class="btn btn-text-danger">Hapus</button>
+                      </div>
+                    </div>
+                    <small id="custom-glossary-error" class="field-error hidden" role="alert"></small>
+                  </div>
+                  <div class="field-block custom-rule-block">
+                    <div class="band-head">
+                      <label class="field-label" for="input-custom-qa-rules">Aturan Kata Terlarang &amp; Perbaikan</label>
+                      <span id="custom-qa-rules-badge" class="status-tag status-tag-muted">Opsional</span>
+                    </div>
+                    <div class="custom-rule-controls">
+                      <input id="input-custom-qa-rules" type="file" accept=".yaml,.yml,.json" />
+                      <div class="custom-rule-actions">
+                        <button id="btn-dl-qa-rules-template" type="button" class="btn btn-soft">Unduh Contoh</button>
+                        <button id="btn-clear-custom-qa-rules" type="button" class="btn btn-text-danger">Hapus</button>
+                      </div>
+                    </div>
+                    <small id="custom-qa-rules-error" class="field-error hidden" role="alert"></small>
+                  </div>
+                </div>
+              </details>
+
+              <details id="fallback-chain-disclosure" class="disclosure">
+                <summary>Penyedia Cadangan Otomatis (Opsional)</summary>
+                <div class="disclosure-body">
+                  <p class="hint">Jika kuota penyedia utama habis di tengah proses, LokaRPG otomatis pindah ke penyedia cadangan (maks 3) tanpa mengulang analisis dari awal.</p>
+                  <div class="form-grid">
+                    <div class="form-field">
+                      <label class="field-label" for="fallback-provider-select">Penyedia Cadangan</label>
+                      <select id="fallback-provider-select">
+                        <option value="groq">Groq Cloud</option>
+                        <option value="deepseek">DeepSeek</option>
+                        <option value="openrouter">OpenRouter</option>
+                        <option value="gemini">Google Gemini</option>
+                        <option value="openai_compat">OpenAI / OpenAI-Compatible</option>
+                        <option value="mistral">Mistral (Berbayar)</option>
+                        <option value="ollama">Ollama (Lokal Offline)</option>
+                      </select>
+                    </div>
+                    <div class="form-field">
+                      <label class="field-label" for="fallback-model-preset">Model Cadangan</label>
+                      <select id="fallback-model-preset">
+                        <option value="__custom__">Model kustom...</option>
+                      </select>
+                      <input id="fallback-model-input" type="text" class="hidden" placeholder="Masukkan nama Model ID kustom" aria-label="Nama Model ID cadangan" autocomplete="off" />
+                    </div>
+                  </div>
+                  <div class="primary-actions">
+                    <button id="btn-add-fallback" type="button" class="btn btn-soft btn-compact">+ Tambah Penyedia Cadangan</button>
+                  </div>
+                  <div id="fallback-chain-list" class="cred-keys-list hidden" aria-live="polite"></div>
+                </div>
+              </details>
+
+              <details id="profiler-disclosure" class="disclosure">
+                <summary>Analisis Gaya Bahasa &amp; Sapaan Tokoh</summary>
+                <div class="disclosure-body">
+                  <div class="band-head">
+                    <label class="field-label" for="profile-yaml">Daftar Sapaan Tokoh &amp; Gaya Bahasa (YAML)</label>
+                    <button id="btn-run-profiler" type="button" class="btn btn-soft">Analisis Gaya &amp; Tokoh</button>
+                  </div>
+                  <textarea id="profile-yaml" rows="7" placeholder="Klik Analisis Gaya &amp; Tokoh atau tempel aturan YAML sapaan tokoh dan glosarium..."></textarea>
+                </div>
+              </details>
+            </div>
+          </details>
+          </fieldset>
         </section>
 
         <section id="step-3" class="stage hidden">
@@ -367,7 +495,7 @@
 
           <div class="summary-strip">
             <div class="stat-cell">
-              <span class="stat-label">Unit Selesai</span>
+              <span class="stat-label">Teks Selesai</span>
               <strong class="stat-value" id="live-completed">0 / 0</strong>
             </div>
             <div class="stat-cell">
@@ -375,15 +503,15 @@
               <strong class="stat-value" id="live-translated">0</strong>
             </div>
             <div class="stat-cell">
-              <span class="stat-label">Cache Hit</span>
+              <span class="stat-label">Dari Memori</span>
               <strong class="stat-value" id="live-cache-hits">0</strong>
             </div>
             <div class="stat-cell">
-              <span class="stat-label">Retry / Fallback</span>
+              <span class="stat-label">Coba Ulang</span>
               <strong class="stat-value" id="live-retries">0</strong>
             </div>
             <div class="stat-cell">
-              <span class="stat-label">Karantina</span>
+              <span class="stat-label">Perlu Dicek</span>
               <strong class="stat-value" id="live-quarantined">0</strong>
             </div>
             <div class="stat-cell">
@@ -393,36 +521,36 @@
           </div>
 
           <details id="live-telemetry-disclosure" class="disclosure disclosure-chevron telemetry-panel">
-            <summary id="live-telemetry-summary">Rincian Langkah &amp; Waktu &middot; Berjalan 00m 00d (0/5 tahap)</summary>
+            <summary id="live-telemetry-summary">Rincian Proses &amp; Waktu &middot; Berjalan 00m 00d (0/5 tahap)</summary>
             <div class="disclosure-body telemetry-body">
               <div class="telemetry-block">
-                <span class="field-label">Timeline Tahap</span>
+                <span class="field-label">Urutan Tahap</span>
                 <ul id="live-timeline-list" class="telemetry-timeline"></ul>
               </div>
               <div class="telemetry-block">
-                <span class="field-label">Diagnosa Waktu (Penyebab Lama)</span>
+                <span class="field-label">Rincian Pembagian Waktu</span>
                 <div id="live-breakdown-list" class="telemetry-breakdown"></div>
                 <div class="telemetry-metrics-strip">
                   <div class="stat-cell">
-                    <span class="stat-label">Request AI</span>
+                    <span class="stat-label">Permintaan AI</span>
                     <strong class="stat-value" id="live-metric-req-ai">0</strong>
                   </div>
                   <div class="stat-cell">
-                    <span class="stat-label">Request Gratis</span>
+                    <span class="stat-label">Permintaan Gratis</span>
                     <strong class="stat-value" id="live-metric-req-free">0</strong>
                   </div>
                   <div class="stat-cell">
-                    <span class="stat-label">Kena 429</span>
+                    <span class="stat-label">Antre Batas (429)</span>
                     <strong class="stat-value" id="live-metric-429">0</strong>
                   </div>
                   <div class="stat-cell">
-                    <span class="stat-label">RPM Efektif</span>
+                    <span class="stat-label">Kecepatan/Menit</span>
                     <strong class="stat-value" id="live-metric-rpm">&mdash;</strong>
                   </div>
                 </div>
               </div>
               <details id="live-events-disclosure" class="disclosure disclosure-nested">
-                <summary id="live-events-summary">Log Aktivitas Terbaru</summary>
+                <summary id="live-events-summary">Catatan Aktivitas Terbaru</summary>
                 <div class="disclosure-body telemetry-events-body">
                   <ul id="live-events-list" class="telemetry-events"></ul>
                 </div>
@@ -436,25 +564,25 @@
               <span class="status-tag">Progres Tersimpan</span>
             </div>
             <p id="resume-summary-text" class="hint" role="status" aria-live="polite">
-              Penerjemahan dijeda. Progres aman tersimpan di cache.
+              Penerjemahan dijeda. Progres aman tersimpan di memori.
             </p>
             <div class="resume-quick-actions">
               <button id="btn-resume-same" type="button" class="btn btn-primary">
-                Lanjutkan provider saat ini
+                Lanjutkan penyedia saat ini
               </button>
               <button id="btn-resume-free" type="button" class="btn btn-soft">
-                Lanjutkan pakai Mode Gratis ($0)
+                Lanjutkan Gratis Otomatis ($0)
               </button>
             </div>
             <details id="resume-switch-disclosure" class="disclosure">
-              <summary>Ganti Provider / Mode</summary>
+              <summary>Ganti Penyedia / Mode</summary>
               <div id="resume-switch-form" class="disclosure-body resume-switch-form">
                 <div class="form-grid">
                   <div class="form-field">
                     <label class="field-label" for="resume-mode">Mode Terjemahan</label>
                     <select id="resume-mode">
-                      <option value="hybrid">Mode Hybrid (Dialog AI &middot; Menu &amp; pendek gratis)</option>
-                      <option value="ai">Mode AI Cerdas (Semua unit via AI)</option>
+                      <option value="hybrid">Campuran Pintar (Cerita AI &middot; Menu &amp; istilah gratis)</option>
+                      <option value="ai">AI Penuh (Semua teks pakai AI)</option>
                     </select>
                   </div>
                   <div class="form-field">
@@ -473,28 +601,28 @@
                 <div class="form-field">
                   <label class="field-label" for="resume-model-preset">Model AI</label>
                   <select id="resume-model-preset">
-                    <option value="__custom__">Custom Model ID...</option>
+                    <option value="__custom__">Model kustom...</option>
                   </select>
-                  <input id="resume-model" type="text" class="hidden" placeholder="Masukkan custom Model ID" aria-label="Custom Model ID untuk lanjutkan" autocomplete="off" />
+                  <input id="resume-model" type="text" class="hidden" placeholder="Masukkan nama Model ID kustom" aria-label="Nama Model ID kustom untuk lanjutkan" autocomplete="off" />
                   <small id="resume-model-hint" class="field-hint"></small>
                   <small id="resume-provider-notice" class="field-hint hidden"></small>
                 </div>
                 <div id="resume-gemini-billing-tier-group" class="field-block hidden">
-                  <span class="field-label">Tier API Gemini</span>
-                  <div class="pill-group compact" role="group" aria-label="Pilih Tier API Gemini untuk Lanjutkan">
-                    <button type="button" class="choice-pill resume-billing-tier-pill" data-billing-tier="free" aria-pressed="true">Free Tier (12 RPM)</button>
-                    <button type="button" class="choice-pill resume-billing-tier-pill" data-billing-tier="paid" aria-pressed="false">Paid Tier (Cepat)</button>
+                  <span class="field-label">Paket Kunci Gemini</span>
+                  <div class="pill-group compact" role="group" aria-label="Pilih Paket Kunci Gemini untuk Lanjutkan">
+                    <button type="button" class="choice-pill resume-billing-tier-pill" data-billing-tier="free" aria-pressed="true">Gratis (Batas Normal)</button>
+                    <button type="button" class="choice-pill resume-billing-tier-pill" data-billing-tier="paid" aria-pressed="false">Berbayar (Lebih Cepat)</button>
                   </div>
                 </div>
                 <div id="resume-base-url-group" class="form-field hidden">
-                  <label class="field-label" for="resume-base-url">Base URL (opsional)</label>
+                  <label class="field-label" for="resume-base-url">Alamat Server (Opsional)</label>
                   <input id="resume-base-url" type="text" placeholder="Contoh: http://localhost:11434" autocomplete="off" />
                 </div>
                 <div id="resume-cred-group" class="form-field hidden">
-                  <label class="field-label" for="resume-api-key">API Key Provider</label>
+                  <label class="field-label" for="resume-api-key">Kunci API Penyedia</label>
                   <div class="input-group">
-                    <input id="resume-api-key" type="password" placeholder="Tempel API Key untuk provider ini" autocomplete="off" />
-                    <button id="btn-resume-save-cred" type="button" class="btn btn-soft">Simpan Key</button>
+                    <input id="resume-api-key" type="password" placeholder="Tempel kunci API untuk penyedia ini" autocomplete="off" />
+                    <button id="btn-resume-save-cred" type="button" class="btn btn-primary">Simpan</button>
                   </div>
                 </div>
                 <div class="primary-actions">
@@ -517,7 +645,7 @@
         <section id="step-4" class="stage hidden">
           <div class="stage-head">
             <h2>Patch Siap Diunduh</h2>
-            <p class="stage-desc">Periksa cakupan terjemahan dan kualitas QA sebelum memasang patch ke folder game.</p>
+            <p class="stage-desc">Periksa hasil cakupan dan kualitas terjemahan sebelum memasang patch ke folder game.</p>
           </div>
 
           <div class="summary-strip">
@@ -526,59 +654,59 @@
               <strong class="stat-value" id="cov-percent">0%</strong>
             </div>
             <div class="stat-cell">
-              <span class="stat-label">Unit Terjemah</span>
+              <span class="stat-label">Teks Terjemah</span>
               <strong class="stat-value" id="cov-units">0 / 0</strong>
             </div>
             <div class="stat-cell">
-              <span class="stat-label">Flag QA</span>
+              <span class="stat-label">Catatan Kualitas</span>
               <strong class="stat-value" id="cov-qa-flags">0</strong>
             </div>
             <div class="stat-cell">
-              <span class="stat-label">Karantina</span>
+              <span class="stat-label">Perlu Dicek</span>
               <strong class="stat-value" id="cov-quarantined">0</strong>
             </div>
             <div class="stat-cell">
-              <span class="stat-label">MapInfos Aman</span>
+              <span class="stat-label">Daftar Map Aman</span>
               <strong class="stat-value" id="cov-mapinfos">-</strong>
             </div>
             <div class="stat-cell">
-              <span class="stat-label">Logic Utuh</span>
+              <span class="stat-label">Skrip Game Utuh</span>
               <strong class="stat-value" id="cov-logic">0</strong>
             </div>
           </div>
           <p id="cov-asset-note" class="stage-desc hidden"></p>
 
           <details id="result-telemetry-disclosure" class="disclosure disclosure-chevron telemetry-panel">
-            <summary id="result-telemetry-summary">Total waktu: 00m 00d &middot; Lihat rincian langkah</summary>
+            <summary id="result-telemetry-summary">Total waktu: 00m 00d &middot; Lihat rincian proses</summary>
             <div class="disclosure-body telemetry-body">
               <div class="telemetry-block">
-                <span class="field-label">Timeline Tahap</span>
+                <span class="field-label">Urutan Tahap</span>
                 <ul id="result-timeline-list" class="telemetry-timeline"></ul>
               </div>
               <div class="telemetry-block">
-                <span class="field-label">Diagnosa Waktu (Penyebab Lama)</span>
+                <span class="field-label">Rincian Pembagian Waktu</span>
                 <div id="result-breakdown-list" class="telemetry-breakdown"></div>
                 <div class="telemetry-metrics-strip">
                   <div class="stat-cell">
-                    <span class="stat-label">Request AI</span>
+                    <span class="stat-label">Permintaan AI</span>
                     <strong class="stat-value" id="result-metric-req-ai">0</strong>
                   </div>
                   <div class="stat-cell">
-                    <span class="stat-label">Request Gratis</span>
+                    <span class="stat-label">Permintaan Gratis</span>
                     <strong class="stat-value" id="result-metric-req-free">0</strong>
                   </div>
                   <div class="stat-cell">
-                    <span class="stat-label">Kena 429</span>
+                    <span class="stat-label">Antre Batas (429)</span>
                     <strong class="stat-value" id="result-metric-429">0</strong>
                   </div>
                   <div class="stat-cell">
-                    <span class="stat-label">RPM Efektif</span>
+                    <span class="stat-label">Kecepatan/Menit</span>
                     <strong class="stat-value" id="result-metric-rpm">&mdash;</strong>
                   </div>
                 </div>
               </div>
               <details id="result-events-disclosure" class="disclosure disclosure-nested">
-                <summary id="result-events-summary">Log Aktivitas Terbaru</summary>
+                <summary id="result-events-summary">Catatan Aktivitas Terbaru</summary>
                 <div class="disclosure-body telemetry-events-body">
                   <ul id="result-events-list" class="telemetry-events"></ul>
                 </div>
@@ -599,33 +727,37 @@
           <p id="install-guide-box" class="quiet-note">Panduan pasang: cadangkan folder data asli, lalu ekstrak patch-id.zip ke folder utama game.</p>
 
           <details id="secondary-exports" class="disclosure">
-            <summary>Opsi ekspor &amp; sunting manual</summary>
+            <summary>Format Lain &amp; Review Manual (Excel)</summary>
             <div class="disclosure-body">
               <div class="export-links">
-                <button type="button" class="btn-link btn-download" data-artifact="delta">Unduh Delta Patch (.json)</button>
+                <button type="button" class="btn-link btn-download" data-artifact="delta">Unduh Patch Ringkas (.json)</button>
                 <button type="button" class="btn-link btn-download" data-artifact="xlsx">Unduh review.xlsx</button>
                 <button type="button" class="btn-link btn-download" data-artifact="mtool">Unduh ManualTransFile.json</button>
-                <button type="button" class="btn-link btn-download" data-artifact="report">Unduh Coverage JSON</button>
+                <button type="button" class="btn-link btn-download" data-artifact="report">Unduh Laporan JSON</button>
               </div>
+              <label class="checkbox-inline" for="chk-collapsed-review">
+                <input id="chk-collapsed-review" type="checkbox" />
+                <span>Gabungkan teks yang sama dalam satu baris</span>
+              </label>
               <div class="section-divider"></div>
-              <p class="hint">Sunting kolom <code>translation_id</code> di <code>review.xlsx</code>, lalu unggah kembali untuk memperbarui <code>patch-id.zip</code> tanpa menghapus hasil suntingan manusia.</p>
+              <p class="hint">Edit kolom <code>translation_id</code> di <code>review.xlsx</code>, lalu unggah kembali untuk memperbarui <code>patch-id.zip</code> tanpa menimpa hasil edit manual Anda.</p>
               <div class="input-group">
-                <input id="input-import-xlsx" type="file" accept=".xlsx" aria-label="Pilih file review.xlsx yang telah disunting" />
-                <button id="btn-import-xlsx" type="button" class="btn btn-soft">Unggah &amp; Rebuild</button>
+                <input id="input-import-xlsx" type="file" accept=".xlsx" aria-label="Pilih file review.xlsx yang sudah diedit" />
+                <button id="btn-import-xlsx" type="button" class="btn btn-soft">Terapkan Perubahan Excel</button>
               </div>
             </div>
           </details>
 
           <div class="table-section">
-            <h3>Baris Karantina &amp; Peringatan QA</h3>
+            <h3>Teks yang Perlu Diperiksa</h3>
             <div class="table-wrap">
               <table>
                 <thead>
                   <tr>
                     <th>File</th>
                     <th>Lokasi</th>
-                    <th>Flag / Alasan</th>
-                    <th>Terjemahan ID</th>
+                    <th>Catatan</th>
+                    <th>Terjemahan (ID)</th>
                   </tr>
                 </thead>
                 <tbody id="tbody-qa-flagged"></tbody>
@@ -634,7 +766,7 @@
           </div>
 
           <div class="table-section">
-            <h3>Sampel Pratinjau (EN vs ID)</h3>
+            <h3>Contoh Sebelum vs Sesudah (EN vs ID)</h3>
             <div class="table-wrap">
               <table>
                 <thead>

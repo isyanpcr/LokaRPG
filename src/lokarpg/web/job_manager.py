@@ -46,6 +46,7 @@ from lokarpg.core.models import (
     AIProviderKind,
     BillingTier,
     CostEstimate,
+    FallbackProviderEntry,
     GameStyleProfile,
     GlossaryTerm,
     JobEventEntry,
@@ -83,6 +84,7 @@ from lokarpg.translators.ai_client import (
     DEFAULT_MODEL_BY_PROVIDER,
     AIClient,
     AIProviderConfig,
+    KeyPoolState,
     build_token_bucket_pacer,
     estimate_translation_cost,
     recommended_batch_sizing,
@@ -376,6 +378,7 @@ class _ManagedJob:
     style_profile: GameStyleProfile | None
     artifact_dir: Path
     billing_tier: BillingTier = "free"
+    fallback_chain: list[FallbackProviderEntry] = field(default_factory=list)
     persist_style_profile: bool = False
     custom_glossary: dict[str, GlossaryTerm] | None = None
     custom_qa_rules: CustomQARules | None = None
@@ -457,6 +460,12 @@ def _classify_pause_reason(exc: BaseException) -> PauseReason | None:
     if isinstance(exc, TranslationBackendError) and exc.status_code == 401:
         return "auth_error"
     return None
+
+
+def _is_failover_eligible(exc: BaseException) -> bool:
+    if getattr(exc, "fail_fast", False):
+        return False
+    return _classify_pause_reason(exc) is not None or isinstance(exc, CircuitBreakerOpenError)
 
 
 def _compute_progress_pct(completed: int, total: int) -> int:
@@ -794,9 +803,15 @@ class JobManager:
             retry_count=max(retry_val, ft.retry_count + at.retry_count),
             effective_rpm=at.current_rpm,
         )
+        active_started_at_ms = (
+            int(time.time() * 1000.0 - elapsed_seconds * 1000.0)
+            if eff_status == "running" and t.started_at is not None
+            else None
+        )
         return {
             "elapsed_seconds": elapsed_seconds,
             "paused_seconds": paused_seconds,
+            "active_started_at_ms": active_started_at_ms,
             "units_per_minute": units_per_minute,
             "eta_seconds": eta_seconds,
             "phase_steps": [t.phases[pid].snapshot(cur) for pid, _ in _PHASE_STEP_LABELS],
@@ -867,6 +882,37 @@ class JobManager:
         updated = job.snapshot.model_copy(update=merged_changes)
         self._broadcast(job, event_name, updated)
 
+    def has_running_job(self) -> _ManagedJob | None:
+        """Return the active job in `queued` or `running` status, if any."""
+        for job in self._jobs.values():
+            if job.snapshot.status in ("queued", "running"):
+                return job
+        return None
+
+    def has_active_job_for_db(
+        self,
+        db_path: Path,
+        *,
+        exclude_job_id: str | None = None,
+    ) -> bool:
+        """Return True if any queued/running/paused job targets the same cache DB."""
+        target = os.path.normcase(os.path.abspath(str(db_path)))
+        for job in self._jobs.values():
+            if exclude_job_id is not None and job.snapshot.job_id == exclude_job_id:
+                continue
+            if job.snapshot.status not in _ACTIVE_STATUSES:
+                continue
+            if os.path.normcase(os.path.abspath(str(job.workspace.db_path))) == target:
+                return True
+        return False
+
+    def ensure_no_running_job(self, action_label: str = "mengubah pengaturan") -> None:
+        """Raise JobConflictError if any job is currently queued or running."""
+        if self.has_running_job() is not None:
+            raise JobConflictError(
+                f"Tidak dapat {action_label} saat proses terjemahan sedang berjalan."
+            )
+
     async def register_scan(
         self,
         *,
@@ -876,6 +922,7 @@ class JobManager:
         model_id: str | None = None,
     ) -> WebScanSummary:
         """Inspect an unpacked MV directory or uploaded `data.zip` and register its scan."""
+        self.ensure_no_running_job("memindai folder atau ZIP baru")
         if (project_path is None) == (zip_bytes is None):
             raise ValueError("Provide exactly one of `project_path` or uploaded `zip_bytes`")
 
@@ -987,7 +1034,9 @@ class JobManager:
 
     def list_jobs(self) -> list[JobSnapshot]:
         """Return snapshots ordered from most recently created to oldest."""
-        return [job.snapshot for job in reversed(list(self._jobs.values()))]
+        return [
+            self.get_snapshot(job.snapshot.job_id) for job in reversed(list(self._jobs.values()))
+        ]
 
     async def estimate_cost(
         self,
@@ -1023,13 +1072,14 @@ class JobManager:
             if base_url is not None and provider in ("ollama", "openai_compat")
             else None
         )
-        api_key = self.credential_store.get_key(provider)
-        if provider not in ("ollama", "openai_compat") and api_key is None:
+        keys = tuple(self.credential_store.get_keys(provider))
+        if provider not in ("ollama", "openai_compat") and not keys:
             raise ValueError(f"Missing API key credentials for provider '{provider}'")
         return AIProviderConfig(
             provider=provider,
             model_id=resolved_model,
-            api_key=api_key,
+            api_key=keys[0] if keys else None,
+            api_keys=keys,
             base_url=clean_base_url,
             billing_tier=billing_tier,
         )
@@ -1044,6 +1094,7 @@ class JobManager:
         billing_tier: BillingTier = "free",
     ) -> GameStyleProfile:
         """Run Stage 1 Auto-Profiler for a scanned workspace and persist `style_profile.yaml`."""
+        self.ensure_no_running_job("menjalankan analisis gaya bahasa")
         ws = self._get_workspace(scan_id)
         ai_cfg = self._build_ai_config(
             provider,
@@ -1071,21 +1122,30 @@ class JobManager:
         model_id: str | None = None,
         base_url: str | None = None,
         billing_tier: BillingTier = "free",
+        fallback_chain: Sequence[FallbackProviderEntry] = (),
         profile_yaml: str | None = None,
         custom_glossary_yaml: str | None = None,
         custom_qa_rules_yaml: str | None = None,
     ) -> JobSnapshot:
         """Register a non-blocking job in `preparing` phase and launch its daemon worker."""
         if self.is_shutting_down:
-            raise JobConflictError("Server is shutting down")
+            raise JobConflictError("Server sedang dimatikan.")
+        self.ensure_no_running_job("memulai terjemahan baru")
         ws = self._get_workspace(scan_id)
+        if self.has_active_job_for_db(ws.db_path):
+            raise JobConflictError(
+                "Masih ada proses terjemahan yang dijeda untuk game ini. "
+                "Lanjutkan atau batalkan proses tersebut terlebih dahulu."
+            )
         loop = asyncio.get_running_loop()
         self._loop = loop
 
+        normalized_chain = list(fallback_chain)
         if mode == "free":
             resolved_model = "clients5+gtx"
             eff_provider: AIProviderKind = "gemini"
             eff_provider_label = "google_free"
+            normalized_chain = []
         else:
             ai_cfg = self._build_ai_config(
                 provider,
@@ -1093,6 +1153,13 @@ class JobManager:
                 base_url,
                 billing_tier=billing_tier,
             )
+            for fb in normalized_chain:
+                self._build_ai_config(
+                    fb.provider,
+                    fb.model_id,
+                    fb.base_url,
+                    billing_tier=fb.billing_tier,
+                )
             resolved_model = ai_cfg.model_id
             eff_provider = provider
             eff_provider_label = provider
@@ -1138,6 +1205,7 @@ class JobManager:
             provider=eff_provider_label,
             model_id=resolved_model,
             billing_tier=billing_tier,
+            fallback_chain_remaining=len(normalized_chain),
             style_register=register,
             status="queued",
             total_units=len(ws.items),
@@ -1158,6 +1226,7 @@ class JobManager:
             style_profile=parsed_profile,
             artifact_dir=ws.work_dir / "web_exports" / job_id,
             billing_tier=billing_tier,
+            fallback_chain=normalized_chain,
             persist_style_profile=persist_style_profile,
             custom_glossary=parsed_custom_glossary,
             custom_qa_rules=parsed_custom_qa_rules,
@@ -1369,18 +1438,53 @@ class JobManager:
             or sync.stop_event.is_set()
         )
 
+    def _try_advance_fallback(self, job: _ManagedJob, exc: BaseException) -> bool:
+        """Switch to next configured fallback provider if eligible; return True if switched."""
+        if not job.fallback_chain or not _is_failover_eligible(exc):
+            return False
+        next_fb = job.fallback_chain.pop(0)
+        next_cfg = self._build_ai_config(
+            next_fb.provider,
+            next_fb.model_id,
+            next_fb.base_url,
+            billing_tier=next_fb.billing_tier,
+        )
+        old_provider = job.provider
+        job.provider = next_cfg.provider
+        job.model_id = next_cfg.model_id
+        job.base_url = next_fb.base_url
+        job.billing_tier = next_fb.billing_tier
+        job.backend_dirty = True
+        self._append_job_event(
+            job,
+            f"Failover otomatis dari {old_provider} ke {next_cfg.provider} ({next_cfg.model_id})",
+            level="warn",
+        )
+        self._update_snapshot(
+            job,
+            provider=next_cfg.provider,
+            model_id=next_cfg.model_id,
+            billing_tier=next_fb.billing_tier,
+            fallback_chain_remaining=len(job.fallback_chain),
+            retries=job.snapshot.retries + 1,
+            phase_detail=f"Failover ke {next_cfg.provider} ({next_cfg.model_id})...",
+        )
+        return True
+
     async def _record_hybrid_pause_exc(
         self,
         sync: _HybridBatchSync,
         exc: BaseException,
+        *,
+        allow_breaker_failover: bool = False,
     ) -> None:
         reason = _classify_pause_reason(exc)
-        if reason is None:
+        if reason is None and not (allow_breaker_failover and _is_failover_eligible(exc)):
             sync.stop_event.set()
             raise exc
         async with sync.progress_lock:
             if sync.pause_exc is None:
-                sync.pause_exc = (exc, reason)
+                sync.pause_exc = (exc, reason or "quota_rpd")
         sync.stop_event.set()
 
     async def _commit_hybrid_chunk(
@@ -1607,10 +1711,12 @@ class JobManager:
                         on_subbatch_done=_on_subbatch_done,
                     ),
                 )
-            except (PauseableBackendError, TranslationBackendError) as exc:
+            except (PauseableBackendError, TranslationBackendError, CircuitBreakerOpenError) as exc:
                 async with sync.progress_lock:
                     state.in_flight_ai_completed = 0
-                await self._record_hybrid_pause_exc(sync, exc)
+                await self._record_hybrid_pause_exc(
+                    sync, exc, allow_breaker_failover=bool(job.fallback_chain)
+                )
                 return
             except BaseException:
                 state.in_flight_ai_completed = 0
@@ -1717,11 +1823,12 @@ class JobManager:
                 state.retries += _extract_retry_count(chunk_res.stats)
                 merged_results = {r.unit_id: r for r in chunk_res.results}
                 state.active_chunk = None
-            except (PauseableBackendError, TranslationBackendError) as exc:
+            except (PauseableBackendError, TranslationBackendError, CircuitBreakerOpenError) as exc:
                 state.active_chunk = None
                 state.in_flight_ai_completed = 0
                 reason = _classify_pause_reason(exc)
-                if reason is None:
+                can_failover = bool(job.fallback_chain) and _is_failover_eligible(exc)
+                if reason is None and not can_failover:
                     raise
                 (
                     state.completed,
@@ -1729,6 +1836,10 @@ class JobManager:
                     state.quarantined,
                     state.skipped,
                 ) = await self._sync_partial_chunk_progress(job, cache, chunk, key_for_item)
+                if can_failover and self._try_advance_fallback(job, exc):
+                    return "rebuild"
+                if reason is None:
+                    raise
                 if await pause_on_error(exc, reason):
                     return "cancelled"
                 return "rebuild"
@@ -1932,6 +2043,8 @@ class JobManager:
                     ) = await self._sync_partial_chunk_progress(
                         job, cache, interrupted_items, key_for_item
                     )
+                if self._try_advance_fallback(job, exc):
+                    return "rebuild"
                 if await pause_on_error(exc, reason):
                     return "cancelled"
                 return "rebuild"
@@ -2010,13 +2123,13 @@ class JobManager:
             or stop_event.is_set()
         )
 
-    def _build_artifacts_sync(
+    def _resolve_export_qa_state(
         self,
         job: _ManagedJob,
         *,
         cache: TranslationCache | None = None,
         on_phase: Callable[[str, str, int], None] | None = None,
-    ) -> None:
+    ) -> tuple[dict[str, str], Any, Any, set[str], list[Any]]:
         ws = job.workspace
 
         def emit(phase: str, detail: str, pct: int) -> None:
@@ -2050,6 +2163,42 @@ class JobManager:
             ),
         )
         quarantined_ids = {q.unit_id for q in quarantined_items}
+        return raw_translations, plan, qa_report, quarantined_ids, quarantined_items
+
+    def _build_collapsed_xlsx_sync(self, job: _ManagedJob) -> Path:
+        raw_translations, _, qa_report, quarantined_ids, quarantined_items = (
+            self._resolve_export_qa_state(job)
+        )
+        job.artifact_dir.mkdir(parents=True, exist_ok=True)
+        collapsed_path = job.artifact_dir / "review_collapsed.xlsx"
+        export_review_xlsx(
+            job.workspace.parsed,
+            raw_translations,
+            collapsed_path,
+            qa_report=qa_report,
+            quarantined_unit_ids=quarantined_ids,
+            quarantined_items=quarantined_items,
+            collapsed=True,
+        )
+        return collapsed_path
+
+    def _build_artifacts_sync(
+        self,
+        job: _ManagedJob,
+        *,
+        cache: TranslationCache | None = None,
+        on_phase: Callable[[str, str, int], None] | None = None,
+    ) -> None:
+        ws = job.workspace
+
+        def emit(phase: str, detail: str, pct: int) -> None:
+            self._raise_if_aborted(job)
+            if on_phase is not None:
+                on_phase(phase, detail, pct)
+
+        raw_translations, plan, qa_report, quarantined_ids, quarantined_items = (
+            self._resolve_export_qa_state(job, cache=cache, on_phase=on_phase)
+        )
 
         job.artifact_dir.mkdir(parents=True, exist_ok=True)
         zip_path = job.artifact_dir / "patch-id.zip"
@@ -2120,9 +2269,15 @@ class JobManager:
                 break
 
         previews: list[WebPreviewSample] = []
+        seen_previews: set[tuple[str, str]] = set()
         for unit in ws.parsed.units:
             if unit.protected_logic or unit.unsupported or unit.unit_id not in raw_translations:
                 continue
+            trans_text = raw_translations[unit.unit_id]
+            dedup_key = (unit.source_text.strip(), trans_text.strip())
+            if dedup_key in seen_previews:
+                continue
+            seen_previews.add(dedup_key)
             previews.append(
                 WebPreviewSample(
                     unit_id=unit.unit_id,
@@ -2130,7 +2285,7 @@ class JobManager:
                     speaker=unit.speaker,
                     bucket=unit.bucket,
                     source_en=unit.source_text,
-                    translation_id=raw_translations[unit.unit_id],
+                    translation_id=trans_text,
                     flags=qa_report.unit_flags.get(unit.unit_id, ()),
                 )
             )
@@ -2296,6 +2451,11 @@ class JobManager:
                     else None
                 )
                 shared_pacer = build_token_bucket_pacer(ai_cfg) if ai_cfg is not None else None
+                shared_key_pool = (
+                    KeyPoolState(ai_cfg)
+                    if ai_cfg is not None and len(ai_cfg.resolved_api_keys()) > 1
+                    else None
+                )
 
                 if (
                     job.mode in ("ai", "hybrid")
@@ -2323,6 +2483,7 @@ class JobManager:
                         ai_cfg,
                         transport=self.transport,
                         pacer=shared_pacer,
+                        key_pool=shared_key_pool,
                         telemetry=job.telemetry.ai_telemetry,
                     ) as profiler_client:
                         profiler = GameStyleProfiler(ai_cfg, client=profiler_client)
@@ -2338,6 +2499,9 @@ class JobManager:
                                 TranslationBackendError,
                                 CircuitBreakerOpenError,
                             ) as exc:
+                                if self._try_advance_fallback(job, exc):
+                                    stage1_paused_resume = True
+                                    break
                                 reason = _classify_pause_reason(exc)
                                 if reason is None:
                                     if (
@@ -2548,12 +2712,15 @@ class JobManager:
                                 cache=cache,
                                 transport=self.transport,
                                 pacer=shared_pacer,
+                                key_pool=shared_key_pool,
                                 max_batch_items=sizing.max_batch_items,
                                 max_batch_tokens=sizing.max_batch_tokens,
                                 micro_scene_max_items=sizing.micro_scene_max_items,
                                 register=job.register,
                                 custom_qa_rules=job.custom_qa_rules,
                                 telemetry=job.telemetry.ai_telemetry,
+                                max_cooldown_cycles=3,
+                                raise_on_breaker_exhausted=bool(job.fallback_chain),
                                 cancel_event=job.cancel_event,
                                 on_cooldown_wait=_on_ai_cooldown_wait,
                             )
@@ -3025,7 +3192,7 @@ class JobManager:
         try:
             if self.is_shutting_down:
                 return
-            initial_snap = job.snapshot
+            initial_snap = self.get_snapshot(job_id)
             yield ("snapshot", initial_snap.model_dump_json())
             if initial_snap.status in _TERMINAL_STATUSES or self.is_shutting_down:
                 return
@@ -3055,9 +3222,14 @@ class JobManager:
         """Import edited `.xlsx` rows as `human_edit` and invalidate cached export artifacts."""
         job = self._get_job(job_id)
         if job.snapshot.status in _ACTIVE_STATUSES:
-            raise JobConflictError("Cannot import XLSX while translation job is active")
-
+            raise JobConflictError(
+                "Tidak dapat mengimpor Excel saat proses terjemahan sedang aktif."
+            )
         ws = job.workspace
+        if self.has_active_job_for_db(ws.db_path, exclude_job_id=job_id):
+            raise JobConflictError(
+                "Tidak dapat mengimpor Excel karena ada proses terjemahan aktif untuk game ini."
+            )
 
         def _import_sync() -> int:
             with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as tmp_f:
@@ -3088,6 +3260,7 @@ class JobManager:
                 await stack.enter_async_context(target_job.artifact_lock)
             imported = await _run_in_daemon_thread(_import_sync)
             for target_job in affected_jobs:
+                target_job.artifact_paths.pop("xlsx_collapsed", None)
                 self._update_snapshot(target_job, artifacts_dirty=True)
             return imported
 
@@ -3095,6 +3268,8 @@ class JobManager:
         self,
         job_id: str,
         artifact: ArtifactKind,
+        *,
+        collapsed: bool = False,
     ) -> tuple[Path, str, str]:
         """Return `(path, filename, media_type)` rebuilding dirty artifacts cleanly if needed."""
         job = self._get_job(job_id)
@@ -3103,7 +3278,9 @@ class JobManager:
                 f"Artifacts unavailable while job is in status {job.snapshot.status!r}"
             )
 
+        target_key = "xlsx_collapsed" if (artifact == "xlsx" and collapsed) else artifact
         async with job.artifact_lock:
+            rebuilt_base = False
             if (
                 not job.snapshot.artifacts_ready
                 or job.snapshot.artifacts_dirty
@@ -3111,11 +3288,22 @@ class JobManager:
                 or not job.artifact_paths[artifact].is_file()
             ):
                 await _run_in_daemon_thread(self._build_artifacts_sync, job)
+                rebuilt_base = True
+            if target_key == "xlsx_collapsed" and (
+                "xlsx_collapsed" not in job.artifact_paths
+                or not job.artifact_paths["xlsx_collapsed"].is_file()
+            ):
+                collapsed_path = await _run_in_daemon_thread(
+                    self._build_collapsed_xlsx_sync,
+                    job,
+                )
+                job.artifact_paths["xlsx_collapsed"] = collapsed_path
+            if rebuilt_base:
                 self._broadcast(job, "snapshot", job.snapshot)
 
         filename, media_type = _ARTIFACT_META[artifact]
         artifact_root = os.path.normpath(str(job.artifact_dir.resolve()))
-        resolved_artifact = job.artifact_paths[artifact].resolve()
+        resolved_artifact = job.artifact_paths[target_key].resolve()
         resolved_str = os.path.normpath(str(resolved_artifact))
         if os.path.commonpath([artifact_root, resolved_str]) != artifact_root:
             raise JobConflictError("Resolved artifact path escaped job artifact directory")

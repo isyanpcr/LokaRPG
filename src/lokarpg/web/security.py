@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import io
+import json
 import logging
 import os
 import posixpath
 import re
+import secrets
 import socket
 import stat
 import threading
 import zipfile
 from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, get_args
 
@@ -22,7 +26,7 @@ from pydantic import SecretStr
 from starlette.datastructures import Headers, MutableHeaders, QueryParams
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from lokarpg.core.models import AIProviderKind, CredentialSource, CredentialStatus
+from lokarpg.core.models import AIProviderKind, CredentialSource, CredentialStatus, MaskedKeyInfo
 from lokarpg.engines.rm_json.inspector import resolve_mv_layout
 from lokarpg.translators.ai_client import ENV_KEY_BY_PROVIDER, sanitize_error_text
 
@@ -33,6 +37,7 @@ MAX_ZIP_BYTES = 100 * 1024 * 1024
 MAX_XLSX_BYTES = 25 * 1024 * 1024
 MAX_RULES_YAML_BYTES = 512 * 1024
 MAX_ZIP_FILES = 5000
+MAX_KEYS_PER_PROVIDER = 10
 
 _UNSET = object()
 _PROVIDERS: tuple[AIProviderKind, ...] = tuple(get_args(AIProviderKind))
@@ -150,6 +155,24 @@ def _load_default_keyring() -> Any | None:
     return keyring
 
 
+@dataclass(frozen=True)
+class _StoredKeyEntry:
+    id: str
+    secret: SecretStr
+    label: str = ""
+
+
+def _mask_api_key(raw_key: str) -> str:
+    cleaned = raw_key.strip()
+    if len(cleaned) <= 8:
+        return "*" * max(4, len(cleaned))
+    return f"{cleaned[:4]}...{cleaned[-4:]}"
+
+
+def _legacy_key_id(raw_key: str) -> str:
+    return f"kr-{hashlib.sha256(raw_key.encode('utf-8')).hexdigest()[:8]}"
+
+
 class CredentialStore:
     """Tiered API key store: in-memory session -> OS keyring -> environment variables."""
 
@@ -160,14 +183,13 @@ class CredentialStore:
         environ: Mapping[str, str] | None = None,
     ) -> None:
         self._lock = threading.RLock()
-        self._session: dict[str, SecretStr] = {}
+        self._session: dict[str, list[_StoredKeyEntry]] = {}
         self._known_secrets: set[str] = set()
         self._environ: Mapping[str, str] = os.environ if environ is None else environ
         self._keyring = _load_default_keyring() if keyring_backend is _UNSET else keyring_backend
         self._keyring_broken = self._keyring is None
         for p in _PROVIDERS:
-            env_k = self._read_env(p)
-            if env_k is not None:
+            for env_k in self._read_env_list(p):
                 self._known_secrets.add(env_k.get_secret_value())
 
     @property
@@ -175,71 +197,270 @@ class CredentialStore:
         """Return True when a functional OS keyring backend is configured."""
         return self._keyring is not None and not self._keyring_broken
 
-    def _read_keyring(self, provider: AIProviderKind) -> SecretStr | None:
+    def _parse_keyring_payload(self, raw: str) -> list[_StoredKeyEntry]:
+        cleaned = raw.strip()
+        if not cleaned:
+            return []
+        if cleaned.startswith("{"):
+            try:
+                data = json.loads(cleaned)
+            except ValueError:
+                data = None
+            if isinstance(data, dict) and isinstance(data.get("keys"), list):
+                parsed: list[_StoredKeyEntry] = []
+                for item in data["keys"]:
+                    if not isinstance(item, dict):
+                        continue
+                    key_val = item.get("key")
+                    if not isinstance(key_val, str) or not key_val.strip():
+                        continue
+                    k_clean = key_val.strip()
+                    kid = item.get("id")
+                    k_id = (
+                        kid.strip()
+                        if isinstance(kid, str) and kid.strip()
+                        else _legacy_key_id(k_clean)
+                    )
+                    lbl = item.get("label")
+                    k_lbl = lbl.strip() if isinstance(lbl, str) else ""
+                    self._known_secrets.add(k_clean)
+                    parsed.append(_StoredKeyEntry(id=k_id, secret=SecretStr(k_clean), label=k_lbl))
+                return parsed
+        with self._lock:
+            self._known_secrets.add(cleaned)
+        return [_StoredKeyEntry(id=_legacy_key_id(cleaned), secret=SecretStr(cleaned), label="")]
+
+    def _read_keyring_entries(self, provider: AIProviderKind) -> list[_StoredKeyEntry]:
         if not self.keyring_available or provider == "ollama":
-            return None
+            return []
         try:
             raw = self._keyring.get_password(KEYRING_SERVICE_NAME, provider)
         except (_KeyringError, OSError, RuntimeError, ValueError):
             self._keyring_broken = True
-            return None
-        if isinstance(raw, str) and raw.strip():
-            cleaned = raw.strip()
-            with self._lock:
-                self._known_secrets.add(cleaned)
-            return SecretStr(cleaned)
-        return None
+            return []
+        if not isinstance(raw, str) or not raw.strip():
+            return []
+        with self._lock:
+            return self._parse_keyring_payload(raw)
 
-    def _read_env(self, provider: AIProviderKind) -> SecretStr | None:
+    def _write_keyring_entries(
+        self,
+        provider: AIProviderKind,
+        entries: list[_StoredKeyEntry],
+    ) -> bool:
+        if not self.keyring_available or provider == "ollama":
+            return False
+        if not entries:
+            try:
+                self._keyring.delete_password(KEYRING_SERVICE_NAME, provider)
+            except (_KeyringError, OSError, RuntimeError, ValueError):
+                pass
+            return True
+        if len(entries) == 1 and not entries[0].label:
+            payload = entries[0].secret.get_secret_value()
+        else:
+            payload = json.dumps(
+                {
+                    "v": 1,
+                    "keys": [
+                        {
+                            "id": e.id,
+                            "key": e.secret.get_secret_value(),
+                            "label": e.label,
+                        }
+                        for e in entries
+                    ],
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+        try:
+            self._keyring.set_password(KEYRING_SERVICE_NAME, provider, payload)
+            return True
+        except (_KeyringError, OSError, RuntimeError, ValueError):
+            self._keyring_broken = True
+            return False
+
+    def _read_keyring(self, provider: AIProviderKind) -> SecretStr | None:
+        entries = self._read_keyring_entries(provider)
+        return entries[0].secret if entries else None
+
+    def _read_env_list(self, provider: AIProviderKind) -> list[SecretStr]:
+        out: list[SecretStr] = []
+        seen: set[str] = set()
         for env_name in ENV_KEY_BY_PROVIDER.get(provider, ()):
             raw = self._environ.get(env_name, "").strip()
-            if raw:
-                return SecretStr(raw)
-        return None
+            if not raw:
+                continue
+            for part in raw.split(","):
+                cleaned = part.strip()
+                if cleaned and cleaned not in seen:
+                    seen.add(cleaned)
+                    out.append(SecretStr(cleaned))
+        return out
+
+    def _read_env(self, provider: AIProviderKind) -> SecretStr | None:
+        items = self._read_env_list(provider)
+        return items[0] if items else None
+
+    @staticmethod
+    def _normalize_persist(
+        persist: Literal["session", "keyring"] | bool,
+    ) -> Literal["session", "keyring"]:
+        if isinstance(persist, bool):
+            return "keyring" if persist else "session"
+        return persist
 
     def set_key(
         self,
         provider: AIProviderKind,
         api_key: str,
         *,
-        persist: Literal["session", "keyring"] = "session",
+        persist: Literal["session", "keyring"] | bool = "session",
     ) -> Literal["session", "keyring"]:
-        """Store an API key in session memory or OS keyring, falling back cleanly."""
+        """Store a single primary API key in session memory or OS keyring."""
         if provider == "ollama":
             raise ValueError("Ollama runs locally and does not use API keys")
         cleaned = api_key.strip()
         if not cleaned:
             raise ValueError("API key must not be empty")
+        mode = self._normalize_persist(persist)
+        entry = _StoredKeyEntry(id=f"k-{secrets.token_hex(4)}", secret=SecretStr(cleaned))
         with self._lock:
             self._known_secrets.add(cleaned)
-            if persist == "keyring" and self.keyring_available:
-                try:
-                    self._keyring.set_password(KEYRING_SERVICE_NAME, provider, cleaned)
-                    self._session.pop(provider, None)
-                    return "keyring"
-                except (_KeyringError, OSError, RuntimeError, ValueError):
-                    self._keyring_broken = True
-            self._session[provider] = SecretStr(cleaned)
+            if mode == "keyring" and self._write_keyring_entries(provider, [entry]):
+                self._session.pop(provider, None)
+                return "keyring"
+            self._session[provider] = [entry]
             return "session"
 
-    def get_key(self, provider: AIProviderKind) -> SecretStr | None:
-        """Resolve provider key with strict precedence: session -> keyring -> env."""
+    def add_key(
+        self,
+        provider: AIProviderKind,
+        api_key: str,
+        *,
+        persist: Literal["session", "keyring"] | bool = True,
+        label: str | None = None,
+    ) -> MaskedKeyInfo:
+        """Append an API key to a provider's pool (capped at 10 keys)."""
         if provider == "ollama":
-            return None
+            raise ValueError("Ollama runs locally and does not use API keys")
+        cleaned = api_key.strip()
+        if not cleaned:
+            raise ValueError("API key must not be empty")
+        clean_label = (label or "").strip()[:48]
+        mode = self._normalize_persist(persist)
         with self._lock:
-            if provider in self._session:
-                return self._session[provider]
-        kr = self._read_keyring(provider)
-        if kr is not None:
-            return kr
-        env_key = self._read_env(provider)
-        if env_key is not None:
-            with self._lock:
-                self._known_secrets.add(env_key.get_secret_value())
-        return env_key
+            self._known_secrets.add(cleaned)
+            sess_entries = list(self._session.get(provider, ()))
+            kr_entries = self._read_keyring_entries(provider)
+            for src_name, pool in (("session", sess_entries), ("keyring", kr_entries)):
+                for existing in pool:
+                    if existing.secret.get_secret_value() == cleaned:
+                        return MaskedKeyInfo(
+                            id=existing.id,
+                            masked_preview=_mask_api_key(cleaned),
+                            source=src_name,  # type: ignore[arg-type]
+                            label=existing.label or clean_label,
+                        )
+            total_stored = len(sess_entries) + len(kr_entries)
+            if total_stored >= MAX_KEYS_PER_PROVIDER:
+                raise ValueError(
+                    f"Maksimal {MAX_KEYS_PER_PROVIDER} API key per provider ({provider})."
+                )
+            new_entry = _StoredKeyEntry(
+                id=f"k-{secrets.token_hex(4)}",
+                secret=SecretStr(cleaned),
+                label=clean_label,
+            )
+            if mode == "keyring" and self.keyring_available:
+                updated_kr = [*kr_entries, new_entry]
+                if self._write_keyring_entries(provider, updated_kr):
+                    return MaskedKeyInfo(
+                        id=new_entry.id,
+                        masked_preview=_mask_api_key(cleaned),
+                        source="keyring",
+                        label=clean_label,
+                    )
+            sess_entries.append(new_entry)
+            self._session[provider] = sess_entries
+            return MaskedKeyInfo(
+                id=new_entry.id,
+                masked_preview=_mask_api_key(cleaned),
+                source="session",
+                label=clean_label,
+            )
+
+    def remove_key(self, provider: AIProviderKind, key_id: str) -> None:
+        """Remove a single key from session or OS keyring pool by `key_id`."""
+        target_id = key_id.strip()
+        if not target_id:
+            raise ValueError("key_id must not be empty")
+        with self._lock:
+            sess_entries = list(self._session.get(provider, ()))
+            new_sess = [e for e in sess_entries if e.id != target_id]
+            if len(new_sess) != len(sess_entries):
+                if new_sess:
+                    self._session[provider] = new_sess
+                else:
+                    self._session.pop(provider, None)
+                return
+            kr_entries = self._read_keyring_entries(provider)
+            new_kr = [e for e in kr_entries if e.id != target_id]
+            if len(new_kr) != len(kr_entries):
+                self._write_keyring_entries(provider, new_kr)
+                return
+        raise ValueError(f"Unknown key_id {key_id!r} for provider {provider!r}")
+
+    def _collect_entries(
+        self,
+        provider: AIProviderKind,
+    ) -> list[tuple[CredentialSource, _StoredKeyEntry]]:
+        if provider == "ollama":
+            return []
+        with self._lock:
+            sess_entries = list(self._session.get(provider, ()))
+            kr_entries = self._read_keyring_entries(provider)
+            env_secrets = self._read_env_list(provider)
+            for s in env_secrets:
+                self._known_secrets.add(s.get_secret_value())
+
+        combined: list[tuple[CredentialSource, _StoredKeyEntry]] = []
+        seen_vals: set[str] = set()
+        for src_name, entries in (("session", sess_entries), ("keyring", kr_entries)):
+            for entry in entries:
+                val = entry.secret.get_secret_value()
+                if val in seen_vals:
+                    continue
+                seen_vals.add(val)
+                combined.append((src_name, entry))
+        for idx, env_secret in enumerate(env_secrets):
+            val = env_secret.get_secret_value()
+            if val in seen_vals:
+                continue
+            seen_vals.add(val)
+            combined.append(("env", _StoredKeyEntry(id=f"env-{idx}", secret=env_secret)))
+        return combined
+
+    def get_keys(self, provider: AIProviderKind) -> list[SecretStr]:
+        """Return deduplicated API keys for `provider` (session -> keyring -> env)."""
+        return [entry.secret for _, entry in self._collect_entries(provider)]
+
+    def get_key_by_id(self, provider: AIProviderKind, key_id: str) -> SecretStr | None:
+        """Resolve a single SecretStr by its non-secret `key_id`."""
+        target_id = key_id.strip()
+        for _, entry in self._collect_entries(provider):
+            if entry.id == target_id:
+                return entry.secret
+        return None
+
+    def get_key(self, provider: AIProviderKind) -> SecretStr | None:
+        """Resolve primary provider key with precedence: session -> keyring -> env."""
+        keys = self.get_keys(provider)
+        return keys[0] if keys else None
 
     def delete_key(self, provider: AIProviderKind) -> None:
-        """Remove provider credentials from session memory and OS keyring."""
+        """Remove all provider credentials from session memory and OS keyring."""
         with self._lock:
             self._session.pop(provider, None)
         if self.keyring_available:
@@ -249,21 +470,25 @@ class CredentialStore:
                 pass
 
     def get_status(self, provider: AIProviderKind) -> CredentialStatus:
-        """Return non-secret credential availability and effective source."""
-        source: CredentialSource = "none"
-        with self._lock:
-            has_session = provider in self._session
-        if has_session:
-            source = "session"
-        elif self._read_keyring(provider) is not None:
-            source = "keyring"
-        elif self._read_env(provider) is not None:
-            source = "env"
+        """Return non-secret credential availability, key count, and masked previews."""
+        entries = self._collect_entries(provider)
+        source: CredentialSource = entries[0][0] if entries else "none"
+        masked = [
+            MaskedKeyInfo(
+                id=entry.id,
+                masked_preview=_mask_api_key(entry.secret.get_secret_value()),
+                source=src,
+                label=entry.label,
+            )
+            for src, entry in entries
+        ]
         return CredentialStatus(
             provider=provider,
-            configured=source != "none",
+            configured=bool(entries),
             source=source,
             keyring_available=self.keyring_available,
+            key_count=len(masked),
+            masked_keys=masked,
         )
 
     def list_statuses(self) -> dict[str, CredentialStatus]:

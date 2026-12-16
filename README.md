@@ -26,8 +26,40 @@ Penerjemah otomatis game RPG Maker ke Bahasa Indonesia yang natural, aman dari *
 - **Aman untuk event dan save game**, melindungi skrip, variabel, nama karakter, pilihan bercabang, serta struktur data game agar tidak rusak atau *crash* (termasuk pesan pertarungan `Skills.json` `message1..2` dan `States.json` `message1..4` pada *bucket* `BATTLE_LOG`).
 - **Teks rapi dan anti-terpotong**, mengukur lebar font layar game secara nyata dan membagi dialog panjang otomatis menjadi maksimal 4 baris per kotak.
 - **Bahasa Indonesia yang mengalir**, mengubah terjemahan kaku seperti *Anda*, *gawai*, atau *studi saya* menjadi dialog natural lengkap dengan audit QA otomatis, dukungan *scoping* `buckets` per istilah glosarium, serta aturan kustom (`--glossary` & `--qa-rules`).
-- **Mode Gratis (`$0`), Mode Hybrid, atau Mode AI Penuh**, langsung berjalan tanpa API key lewat Mode Gratis (butuh internet), gabungkan efisiensi dan kualitas dengan Mode Hybrid, atau hubungkan Gemini, DeepSeek, Groq, OpenRouter, Mistral, endpoint OpenAI-Compatible, maupun **Ollama** lokal untuk terjemahan 100% offline setelah model diunduh.
-- **Tinggal klik lewat Web UI lokal**, berjalan di browser komputer sendiri tanpa mengunggah file game ke server luar, dilengkapi unggah glosarium kustom (`--glossary`) & aturan QA (`--qa-rules`) dengan tombol unduh *starter template* YAML dan validasi *inline* untuk **Mode Gratis**, **Hybrid**, dan **AI Cerdas**, **Live Telemetry Web UI**, **Pause/Resume lintas-mode**, serta ekspor `patch-id.zip`, suntingan manual `review.xlsx` (termasuk opsi `--collapsed-review`), dan `patch-delta.json` yang aman dibagikan ke komunitas.
+- **Mode Gratis (`$0`), Mode Hybrid, atau Mode AI Penuh**, langsung berjalan tanpa API key lewat Mode Gratis (butuh internet), gabungkan efisiensi dan kualitas dengan Mode Hybrid, atau hubungkan Gemini, DeepSeek, Groq, OpenRouter, Mistral, endpoint OpenAI-Compatible, maupun **Ollama** lokal untuk terjemahan 100% offline setelah model diunduh, lengkap dengan **Tes API Key (0 token)**, **Multi-Key Pool** (rotasi otomatis per provider), dan **Multi-Provider Fallback Chain** (failover otomatis lintas provider lewat Web UI maupun CLI `--fallback`).
+- **Tinggal klik lewat Web UI lokal**, berjalan di browser komputer sendiri tanpa mengunggah file game ke server luar, hadir dengan **tema Terang/Gelap Brand Kit LokaRPG** dan **penguncian pengaturan saat proses berjalan (*state-locking*)**, unggah glosarium kustom (`--glossary`) & aturan QA (`--qa-rules`) dengan tombol unduh *starter template* YAML dan validasi *inline* untuk **Mode Gratis**, **Hybrid**, dan **AI Cerdas**, **Live Telemetry Web UI**, **Pause/Resume lintas-mode**, serta ekspor `patch-id.zip`, suntingan manual `review.xlsx` (termasuk opsi checkbox *Collapsed Review* di Web UI & `--collapsed-review` di CLI), dan `patch-delta.json` yang aman dibagikan ke komunitas.
+- **CLI/CMD ramah pemula**, mendukung `lokarpg` (dan alias `mv-id`) dengan panduan cepat interaktif, bantuan `--help` terkategori berbahasa Indonesia, bar progres multi-tahap 1-baris aman 80 kolom Windows CMD (`cp1252` & `NO_COLOR`), pesan error "Penyebab & Solusi" tanpa raw traceback, serta ringkasan QA ter-dedup dan panduan pasang patch MV/MZ.
+
+## Pratinjau Web UI
+
+<p align="center">
+  <img src="docs/previews/lokarpg_demo.gif" alt="Demo Web UI LokaRPG: memilih folder game, mengatur Mode Hybrid, memantau proses terjemahan, membuka hasil patch, lalu beralih ke Tema Gelap" width="800" />
+</p>
+
+| Tema Terang | Tema Gelap |
+|---|---|
+| <img src="docs/previews/01_pilih_game_light.png" alt="Tahap Pilih Game LokaRPG dalam Tema Terang" width="100%" /> | <img src="docs/previews/05_pilih_game_dark.png" alt="Tahap Pilih Game LokaRPG dalam Tema Gelap" width="100%" /> |
+
+<details>
+<summary>Lihat tangkapan layar alur lengkap (Atur Terjemahan, Proses, &amp; Hasil)</summary>
+
+**Atur Terjemahan:** pilih Mode Gratis, Hybrid, atau AI Penuh, tes API key, dan cek perkiraan biaya sebelum mulai.
+
+<img src="docs/previews/02_atur_terjemahan_light.png" alt="Tahap Atur Terjemahan LokaRPG dengan Mode Hybrid, provider Gemini, API key tersamar, dan perkiraan biaya" width="100%" />
+
+**Proses:** progres langsung, urutan tahap, rincian waktu, dan catatan aktivitas terbaru.
+
+<img src="docs/previews/03_proses_light.png" alt="Tahap Proses LokaRPG di 64% dengan urutan tahap, rincian pembagian waktu, dan catatan aktivitas terbuka" width="100%" />
+
+**Hasil (Tema Terang):** cakupan terjemahan, catatan QA, contoh `EN → ID`, dan tombol unduh `patch-id.zip`.
+
+<img src="docs/previews/04_hasil_light.png" alt="Tahap Hasil LokaRPG dalam Tema Terang dengan cakupan 99.6%, tabel QA bersih, dan tombol unduh patch" width="100%" />
+
+**Hasil (Tema Gelap):** tampilan yang sama dengan palet gelap Brand Kit LokaRPG.
+
+<img src="docs/previews/06_hasil_dark.png" alt="Tahap Hasil LokaRPG dalam Tema Gelap dengan ringkasan cakupan dan tombol unduh patch" width="100%" />
+
+</details>
 
 ## Contoh Dialog Sebelum & Sesudah (`EN → ID`)
 
@@ -160,7 +192,7 @@ Lihat metodologi uji, contoh keluaran `www/data/`, **Feature Comparison Matrix**
 ## Developer
 
 <details>
-<summary>Untuk Developer & Testing (476 tests passed)</summary>
+<summary>Untuk Developer & Testing (505 tests passed)</summary>
 
 Suite pengujian berjalan 100% offline di Python `3.11`, `3.12`, dan `3.13`:
 

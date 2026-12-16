@@ -1021,3 +1021,65 @@ async def test_ai_subbatch_cancel_mid_chunk_no_error_or_state_corruption(
     final_snap = jm.get_snapshot(snap.job_id)
     assert final_snap.status == "cancelled"
     assert 0 <= final_snap.completed_units <= final_snap.total_units
+
+
+@pytest.mark.anyio
+async def test_hybrid_multi_provider_fallback_preserves_free_progress(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from lokarpg.core.models import FallbackProviderEntry
+
+    monkeypatch.setitem(DEFAULT_RATE_LIMITS_BY_PROVIDER, "gemini", (60000, None))
+    monkeypatch.setitem(DEFAULT_RATE_LIMITS_BY_PROVIDER, "groq", (60000, None))
+    game_root = _build_synthetic_mv_game(
+        tmp_path / "hybrid_fallback_game",
+        num_events=12,
+        choices_per_event=1,
+        dialogues_per_event=2,
+    )
+    store = _make_gemini_cred_store()
+    store.set_key("groq", "gsk_HybridFallback2222", persist="session")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host in {"clients5.google.com", "translate.googleapis.com"}:
+            queries = parse_qs(request.content.decode("utf-8"))["q"]
+            return httpx.Response(200, json=[f"Gratis: {q}" for q in queries])
+        if request.url.host == "generativelanguage.googleapis.com":
+            return httpx.Response(402, json={"error": {"message": "Payment required"}})
+        body = json.loads(request.content.decode("utf-8"))
+        user_txt = body["messages"][-1]["content"]
+        items_block = user_txt.split("TARGET ITEMS TO TRANSLATE:\n", 1)[-1]
+        rows = [
+            json.loads(line) for line in items_block.splitlines() if line.strip().startswith("{")
+        ]
+        lines = "\n".join(json.dumps({"id": r["id"], "text": f"Groq: {r['text']}"}) for r in rows)
+        return httpx.Response(
+            200,
+            json={"choices": [{"finish_reason": "stop", "message": {"content": lines}}]},
+        )
+
+    jm = JobManager(
+        credential_store=store,
+        transport=httpx.MockTransport(handler),
+        keepalive_interval=0.05,
+    )
+    scan = await jm.register_scan(project_path=game_root, provider="gemini")
+    snap = await jm.start_job(
+        scan_id=scan.scan_id,
+        mode="hybrid",
+        provider="gemini",
+        model_id="gemini-3.5-flash-lite",
+        profile_yaml=GameStyleProfile(genre_and_tone="Fantasi").to_yaml(),
+        fallback_chain=[FallbackProviderEntry(provider="groq", model_id="openai/gpt-oss-20b")],
+    )
+    job = jm._get_job(snap.job_id)
+    assert job.task is not None
+    await asyncio.wait_for(job.task, timeout=10.0)
+
+    final = jm.get_snapshot(snap.job_id)
+    assert final.status == "completed"
+    assert final.provider == "groq"
+    assert final.completed_units == final.total_units
+    assert final.quarantined_units == 0
+    assert final.fallback_chain_remaining == 0

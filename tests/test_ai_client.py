@@ -532,3 +532,275 @@ def test_thinking_400_fallback_cross_instance_cache_and_thoughts_tokens() -> Non
         assert asyncio.run(run_thoughts_usage()) == (20, 40)
     finally:
         clear_thinking_param_unsupported_cache()
+
+
+def test_provider_api_key_validation_endpoints_and_ssrf_guards() -> None:
+    from lokarpg.translators.ai_client import test_provider_api_key
+
+    seen_requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_requests.append(request)
+        url_str = str(request.url)
+        host = request.url.host
+        if host == "generativelanguage.googleapis.com":
+            assert "key=" not in url_str
+            key_hdr = request.headers.get("x-goog-api-key", "")
+            if key_hdr == "AIzaValidKey123456":
+                return httpx.Response(200, json={"models": [{"name": "models/gemini"}]})
+            if key_hdr == "AIzaRateLimitedKey":
+                return httpx.Response(429, json={"error": {"message": "Rate limit"}})
+            if key_hdr == "AIzaBadBody400Key":
+                return httpx.Response(
+                    400,
+                    json={"error": {"status": "INVALID_ARGUMENT", "message": "API_KEY_INVALID"}},
+                )
+            return httpx.Response(401, json={"error": {"message": "Unauthorized"}})
+        if host == "openrouter.ai":
+            auth = request.headers.get("authorization", "")
+            if request.url.path.endswith("/key"):
+                if auth == "Bearer sk-or-fallback-models":
+                    return httpx.Response(404, json={"error": "Not found"})
+                return httpx.Response(200, json={"data": {"label": "ok"}})
+            if request.url.path.endswith("/models"):
+                return httpx.Response(200, json={"data": []})
+        if host in ("api.groq.com", "api.deepseek.com", "api.example.invalid"):
+            auth = request.headers.get("authorization", "")
+            if auth == "Bearer gsk_valid_secret":
+                return httpx.Response(200, json={"data": [{"id": "m1"}]})
+            return httpx.Response(401, json={"error": {"message": f"Bad token {auth}"}})
+        if host == "127.0.0.1":
+            return httpx.Response(200, json={"models": [{"name": "gemma4:12b"}]})
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+
+    async def exercise() -> None:
+        res_ok = await test_provider_api_key("gemini", "AIzaValidKey123456", transport=transport)
+        assert res_ok["valid"] is True
+        assert res_ok["status"] == "valid"
+        assert res_ok["status_code"] == 200
+        assert "AIzaValidKey123456" not in res_ok["detail"]
+
+        res_429 = await test_provider_api_key("gemini", "AIzaRateLimitedKey", transport=transport)
+        assert res_429["valid"] is True
+        assert res_429["status"] == "rate_limited"
+        assert res_429["status_code"] == 429
+
+        res_400 = await test_provider_api_key("gemini", "AIzaBadBody400Key", transport=transport)
+        assert res_400["valid"] is False
+        assert res_400["status"] == "invalid"
+        assert res_400["status_code"] == 400
+
+        res_or = await test_provider_api_key("openrouter", "sk-or-ok", transport=transport)
+        assert res_or["valid"] is True
+        assert res_or["status"] == "valid"
+
+        res_or_fb = await test_provider_api_key(
+            "openrouter", "sk-or-fallback-models", transport=transport
+        )
+        assert res_or_fb["valid"] is True
+        assert res_or_fb["status"] == "valid"
+
+        res_groq = await test_provider_api_key("groq", "gsk_valid_secret", transport=transport)
+        assert res_groq["valid"] is True
+
+        res_ds_bad = await test_provider_api_key(
+            "deepseek", "sk-leak-check-9999", transport=transport
+        )
+        assert res_ds_bad["valid"] is False
+        assert res_ds_bad["status"] == "invalid"
+        assert "sk-leak-check-9999" not in res_ds_bad["detail"]
+
+        res_compat = await test_provider_api_key(
+            "openai_compat",
+            "gsk_valid_secret",
+            base_url="https://api.example.invalid/v1/chat/completions",
+            transport=transport,
+        )
+        assert res_compat["valid"] is True
+        assert seen_requests[-1].url.path == "/v1/models"
+
+        res_ollama = await test_provider_api_key(
+            "ollama", None, base_url="http://127.0.0.1:11434", transport=transport
+        )
+        assert res_ollama["valid"] is True
+        assert res_ollama["status"] == "valid"
+
+        calls_before = len(seen_requests)
+        for bad_url in (
+            "http://169.254.169.254/latest/meta-data",
+            "file:///etc/passwd",
+            "http://api.public.example.com/v1",
+        ):
+            res_ssrf = await test_provider_api_key(
+                "openai_compat", "sk-any", base_url=bad_url, transport=transport
+            )
+            assert res_ssrf["valid"] is False
+            assert res_ssrf["status"] == "error"
+            assert res_ssrf["status_code"] is None
+        assert len(seen_requests) == calls_before
+
+    asyncio.run(exercise())
+
+
+def test_ai_client_multi_key_rotation_rpd_401_402_rpm_and_exhaustion() -> None:
+    from lokarpg.translators.base import DailyQuotaExhaustedError, PaymentRequiredError
+
+    # 1. RPD on key1 -> rotates to key2 & remembers dead key1 on subsequent call.
+    seen_keys_rpd: list[str] = []
+
+    def rpd_handler(request: httpx.Request) -> httpx.Response:
+        k = request.headers.get("x-goog-api-key", "")
+        seen_keys_rpd.append(k)
+        if k == "AIzaKeyOneRPD000001":
+            return httpx.Response(
+                429,
+                json={
+                    "error": {
+                        "message": "Quota exceeded for quota metric 'Requests per day'",
+                        "details": [
+                            {
+                                "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                                "violations": [{"quotaId": "GenerateRequestsPerDayPerProject"}],
+                            }
+                        ],
+                    }
+                },
+            )
+        return _gemini_ok_response("Dari Key 2!")
+
+    _, clock, sleep_fn = _fake_clock_and_sleep()
+    cfg_rpd = AIProviderConfig(
+        provider="gemini",
+        model_id="gemini-3.5-flash-lite",
+        api_keys=(SecretStr("AIzaKeyOneRPD000001"), SecretStr("AIzaKeyTwoOK0000002")),
+    )
+
+    async def run_rpd() -> tuple[str, str]:
+        async with AIClient(
+            cfg_rpd,
+            transport=httpx.MockTransport(rpd_handler),
+            sleep_fn=sleep_fn,
+            clock=clock,
+            rng=lambda: 0.0,
+        ) as client:
+            r1 = await client.complete(system_prompt="s", user_prompt="u1", stage="translator")
+            r2 = await client.complete(system_prompt="s", user_prompt="u2", stage="translator")
+            return r1.text, r2.text
+
+    assert asyncio.run(run_rpd()) == ("Dari Key 2!", "Dari Key 2!")
+    assert seen_keys_rpd == [
+        "AIzaKeyOneRPD000001",
+        "AIzaKeyTwoOK0000002",
+        "AIzaKeyTwoOK0000002",
+    ]
+
+    # 2. 401 -> 402 -> success on key3.
+    seen_keys_auth: list[str] = []
+
+    def auth_pay_handler(request: httpx.Request) -> httpx.Response:
+        k = request.headers.get("x-goog-api-key", "")
+        seen_keys_auth.append(k)
+        if k == "AIzaBad401Key00001":
+            return httpx.Response(401, json={"error": {"message": "Invalid key"}})
+        if k == "AIzaPay402Key00002":
+            return httpx.Response(402, json={"error": {"message": "Payment required"}})
+        return _gemini_ok_response("Dari Key 3!")
+
+    cfg_3 = AIProviderConfig(
+        provider="gemini",
+        model_id="gemini-3.5-flash-lite",
+        api_keys=(
+            SecretStr("AIzaBad401Key00001"),
+            SecretStr("AIzaPay402Key00002"),
+            SecretStr("AIzaGoodKey0000003"),
+        ),
+    )
+
+    async def run_3() -> str:
+        async with AIClient(
+            cfg_3,
+            transport=httpx.MockTransport(auth_pay_handler),
+            sleep_fn=sleep_fn,
+            clock=clock,
+            rng=lambda: 0.0,
+        ) as client:
+            res = await client.complete(system_prompt="s", user_prompt="u", stage="translator")
+            return res.text
+
+    assert asyncio.run(run_3()) == "Dari Key 3!"
+    assert seen_keys_auth == [
+        "AIzaBad401Key00001",
+        "AIzaPay402Key00002",
+        "AIzaGoodKey0000003",
+    ]
+
+    # 3. 429 RPM on key1 throttles key1 pacer & rotates immediately to fresh key2.
+    rpm_seen: list[str] = []
+    sleeps_rpm, clock_rpm, sleep_rpm = _fake_clock_and_sleep()
+
+    def rpm_handler(request: httpx.Request) -> httpx.Response:
+        k = request.headers.get("x-goog-api-key", "")
+        rpm_seen.append(k)
+        if k == "AIzaRpmKey10000001":
+            return httpx.Response(
+                429, headers={"Retry-After": "10"}, json={"error": {"message": "Too many"}}
+            )
+        return _gemini_ok_response("Key 2 cepat!")
+
+    cfg_rpm = AIProviderConfig(
+        provider="gemini",
+        model_id="gemini-3.5-flash-lite",
+        api_keys=(SecretStr("AIzaRpmKey10000001"), SecretStr("AIzaRpmKey20000002")),
+    )
+
+    async def run_rpm() -> str:
+        async with AIClient(
+            cfg_rpm,
+            transport=httpx.MockTransport(rpm_handler),
+            sleep_fn=sleep_rpm,
+            clock=clock_rpm,
+            rng=lambda: 0.0,
+            max_retries=1,
+        ) as client:
+            res = await client.complete(system_prompt="s", user_prompt="u", stage="translator")
+            return res.text
+
+    assert asyncio.run(run_rpm()) == "Key 2 cepat!"
+    assert rpm_seen == ["AIzaRpmKey10000001", "AIzaRpmKey20000002"]
+    assert sleeps_rpm == []
+
+    # 4. All keys exhausted -> raises DailyQuotaExhaustedError / PaymentRequiredError.
+    def all_rpd(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            429,
+            json={"error": {"message": "Requests per day exceeded"}},
+        )
+
+    async def run_all_rpd() -> None:
+        async with AIClient(
+            cfg_rpd,
+            transport=httpx.MockTransport(all_rpd),
+            sleep_fn=sleep_fn,
+            clock=clock,
+        ) as client:
+            with pytest.raises(DailyQuotaExhaustedError):
+                await client.complete(system_prompt="s", user_prompt="u", stage="translator")
+
+    asyncio.run(run_all_rpd())
+
+    def all_402(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(402, json={"error": {"message": "Payment required"}})
+
+    async def run_all_402() -> None:
+        async with AIClient(
+            cfg_rpd,
+            transport=httpx.MockTransport(all_402),
+            sleep_fn=sleep_fn,
+            clock=clock,
+        ) as client:
+            with pytest.raises(PaymentRequiredError):
+                await client.complete(system_prompt="s", user_prompt="u", stage="translator")
+
+    asyncio.run(run_all_402())

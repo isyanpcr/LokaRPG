@@ -2306,3 +2306,771 @@ async def test_web_custom_rules_templates_validation_and_job_wiring(
 
     assert not (work_dir / "custom_glossary.yaml").exists()
     assert not (work_dir / "custom_qa_rules.yaml").exists()
+
+
+@pytest.mark.anyio
+async def test_web_download_collapsed_review_xlsx_and_import_invalidation(
+    tmp_path: Path,
+) -> None:
+    game_root = _copy_fixture_game(tmp_path / "collapsed_xlsx_game")
+    map_path = game_root / "www" / "data" / "Map001.json"
+    map_data = json.loads(map_path.read_text(encoding="utf-8"))
+    dup_events: list[dict[str, Any] | None] = [None]
+    for ev_id in (1, 2, 3):
+        dup_events.append(
+            {
+                "id": ev_id,
+                "name": f"EV{ev_id:03d}",
+                "pages": [
+                    {
+                        "list": [
+                            {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2]},
+                            {
+                                "code": 401,
+                                "indent": 0,
+                                "parameters": ["Welcome to Silverbrook!"],
+                            },
+                            {"code": 0, "indent": 0, "parameters": []},
+                        ]
+                    }
+                ],
+            }
+        )
+    map_data["events"] = dup_events
+    map_path.write_text(json.dumps(map_data), encoding="utf-8")
+
+    def free_handler(request: httpx.Request) -> httpx.Response:
+        queries = parse_qs(request.content.decode("utf-8"))["q"]
+        return httpx.Response(200, json=[f"ID:{q}" for q in queries])
+
+    jm = JobManager(transport=httpx.MockTransport(free_handler), keepalive_interval=0.05)
+    app = create_app(port=18470, session_token="col-tok", job_manager=jm)
+    headers = _auth_headers("col-tok")
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:18470",
+        ) as client,
+    ):
+        scan_id = (
+            await client.post(
+                "/api/scan",
+                headers=headers,
+                json={"project_path": str(game_root)},
+            )
+        ).json()["scan_id"]
+        job_id = (
+            await client.post(
+                "/api/jobs",
+                headers=headers,
+                json={"scan_id": scan_id, "mode": "free", "register": "santai"},
+            )
+        ).json()["job_id"]
+
+        job = jm._get_job(job_id)
+        assert job.task is not None
+        await asyncio.wait_for(job.task, timeout=10.0)
+
+        # Default download (collapsed=False) preserves standard non-collapsed schema.
+        normal_resp = await client.get(f"/api/jobs/{job_id}/download/xlsx", headers=headers)
+        assert normal_resp.status_code == 200
+        wb_norm = openpyxl.load_workbook(io.BytesIO(normal_resp.content))
+        ws_norm = wb_norm["Review"]
+        norm_headers = [
+            ws_norm.cell(row=1, column=c).value for c in range(1, ws_norm.max_column + 1)
+        ]
+        assert "unit_ids" not in norm_headers
+        dup_norm_rows = [
+            r
+            for r in range(2, ws_norm.max_row + 1)
+            if ws_norm.cell(row=r, column=6).value == "Welcome to Silverbrook!"
+        ]
+        assert len(dup_norm_rows) == 3
+        wb_norm.close()
+
+        # Collapsed download groups identical rows with occurrence_count & ';'-joined unit_ids.
+        col_resp = await client.get(
+            f"/api/jobs/{job_id}/download/xlsx?collapsed=true", headers=headers
+        )
+        assert col_resp.status_code == 200
+        wb_col = openpyxl.load_workbook(io.BytesIO(col_resp.content))
+        ws_col = wb_col["Review"]
+        col_headers = [ws_col.cell(row=1, column=c).value for c in range(1, ws_col.max_column + 1)]
+        assert "occurrence_count" in col_headers
+        assert "unit_ids" in col_headers
+        occ_col = col_headers.index("occurrence_count") + 1
+        uids_col = col_headers.index("unit_ids") + 1
+        dup_col_rows = [
+            r
+            for r in range(2, ws_col.max_row + 1)
+            if ws_col.cell(row=r, column=6).value == "Welcome to Silverbrook!"
+        ]
+        assert len(dup_col_rows) == 1
+        row_idx = dup_col_rows[0]
+        assert str(ws_col.cell(row=row_idx, column=occ_col).value) == "3"
+        joined_ids = str(ws_col.cell(row=row_idx, column=uids_col).value or "")
+        assert len(joined_ids.split(";")) == 3
+
+        # Edit collapsed row, import, and re-download collapsed=true -> reflects updated edit.
+        ws_col.cell(row=row_idx, column=7, value="Selamat datang di Silverbrook!")
+        edited_buf = io.BytesIO()
+        wb_col.save(edited_buf)
+        wb_col.close()
+
+        imp_resp = await client.post(
+            f"/api/jobs/{job_id}/import-xlsx",
+            headers=headers,
+            files={
+                "file": (
+                    "review.xlsx",
+                    edited_buf.getvalue(),
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                )
+            },
+        )
+        assert imp_resp.status_code == 200
+        assert imp_resp.json()["imported_rows"] == 3
+
+        col_after = await client.get(
+            f"/api/jobs/{job_id}/download/xlsx?collapsed=true", headers=headers
+        )
+        assert col_after.status_code == 200
+        wb_after = openpyxl.load_workbook(io.BytesIO(col_after.content))
+        ws_after = wb_after["Review"]
+        after_vals = [
+            ws_after.cell(row=r, column=7).value
+            for r in range(2, ws_after.max_row + 1)
+            if ws_after.cell(row=r, column=6).value == "Welcome to Silverbrook!"
+        ]
+        wb_after.close()
+        assert after_vals == ["Selamat datang di Silverbrook!"]
+
+
+def test_credential_store_multi_key_pool_keyring_compat_masking_and_cap() -> None:
+    from lokarpg.web.security import KEYRING_SERVICE_NAME
+
+    fake_kr = _FakeKeyring()
+    # Pre-seed legacy plain string format in keyring.
+    fake_kr.set_password(KEYRING_SERVICE_NAME, "gemini", "AIzaLegacyPlain123456")
+    store = CredentialStore(keyring_backend=fake_kr, environ={})
+
+    legacy_key = store.get_key("gemini")
+    assert legacy_key is not None
+    assert legacy_key.get_secret_value() == "AIzaLegacyPlain123456"
+    assert [k.get_secret_value() for k in store.get_keys("gemini")] == ["AIzaLegacyPlain123456"]
+
+    st1 = store.get_status("gemini")
+    assert st1.configured is True
+    assert st1.key_count == 1
+    assert len(st1.masked_keys) == 1
+    assert st1.masked_keys[0].masked_preview == "AIza...3456"
+    assert "AIzaLegacyPlain123456" not in st1.model_dump_json()
+
+    # Add second key to pool and verify keyring persistence across reload.
+    added = store.add_key("gemini", "AIzaBackupPoolKey9876", persist=True, label="Cadangan 1")
+    assert added.masked_preview == "AIza...9876"
+    reloaded = CredentialStore(keyring_backend=fake_kr, environ={})
+    assert [k.get_secret_value() for k in reloaded.get_keys("gemini")] == [
+        "AIzaLegacyPlain123456",
+        "AIzaBackupPoolKey9876",
+    ]
+    st2 = reloaded.get_status("gemini")
+    assert st2.key_count == 2
+    assert "AIzaLegacyPlain123456" not in st2.model_dump_json()
+    assert "AIzaBackupPoolKey9876" not in st2.model_dump_json()
+
+    filt = SecretRedactingFilter(secret_getter=reloaded.iter_active_secrets)
+    rec = logging.LogRecord(
+        "x", logging.INFO, "", 0, "k1=AIzaLegacyPlain123456 k2=AIzaBackupPoolKey9876", (), None
+    )
+    filt.filter(rec)
+    msg = rec.getMessage()
+    assert "AIzaLegacyPlain123456" not in msg
+    assert "AIzaBackupPoolKey9876" not in msg
+
+    # Remove first key by id -> leaves only second key.
+    reloaded.remove_key("gemini", st2.masked_keys[0].id)
+    assert [k.get_secret_value() for k in reloaded.get_keys("gemini")] == ["AIzaBackupPoolKey9876"]
+
+    # Cap at 10 keys per provider.
+    for idx in range(2, 11):
+        reloaded.add_key("gemini", f"AIzaCapKeyNumber{idx:04d}", persist="session")
+    assert reloaded.get_status("gemini").key_count == 10
+    with pytest.raises(ValueError):
+        reloaded.add_key("gemini", "AIzaCapKeyOverflow11", persist="session")
+
+
+@pytest.mark.anyio
+async def test_web_api_credential_test_pool_endpoints_and_stage12_pool_sharing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from lokarpg.translators.ai_client import DEFAULT_RATE_LIMITS_BY_PROVIDER
+
+    monkeypatch.setitem(DEFAULT_RATE_LIMITS_BY_PROVIDER, "gemini", (60000, None))
+    game_root = _copy_fixture_game(tmp_path / "pool_api_game")
+    fake_kr = _FakeKeyring()
+    store = CredentialStore(keyring_backend=fake_kr, environ={})
+
+    stage_keys_seen: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/models") and request.method == "GET":
+            k = request.headers.get("x-goog-api-key", "")
+            if k == "AIzaTestGoodKey123456":
+                return httpx.Response(200, json={"models": []})
+            return httpx.Response(401, json={"error": {"message": f"Invalid {k}"}})
+        body = json.loads(request.content.decode("utf-8"))
+        k = request.headers.get("x-goog-api-key", "")
+        sys_txt = body.get("systemInstruction", {}).get("parts", [{}])[0].get("text", "")
+        stage = "profiler" if "localization director" in sys_txt else "translator"
+        stage_keys_seen.append((stage, k))
+        if k == "AIzaStage1DeadKey0001":
+            return httpx.Response(401, json={"error": {"message": "Revoked key"}})
+        if stage == "profiler":
+            payload = {
+                "genre_and_tone": "Fantasi",
+                "pronoun_entries": [],
+                "glossary_entries": [],
+            }
+            return httpx.Response(
+                200,
+                json={"candidates": [{"content": {"parts": [{"text": json.dumps(payload)}]}}]},
+            )
+        user_text = body["contents"][0]["parts"][0]["text"]
+        items_block = user_text.split("TARGET ITEMS TO TRANSLATE:\n", 1)[-1]
+        rows = [
+            json.loads(line) for line in items_block.splitlines() if line.strip().startswith("{")
+        ]
+        trans = [{"id": r["id"], "text": f"ID: {r['text']}"} for r in rows]
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {"content": {"parts": [{"text": json.dumps({"translations": trans})}]}}
+                ]
+            },
+        )
+
+    jm = JobManager(credential_store=store, transport=httpx.MockTransport(handler))
+    app = create_app(
+        port=18470,
+        session_token="pool-tok",
+        credential_store=store,
+        job_manager=jm,
+        transport=httpx.MockTransport(handler),
+    )
+    headers = _auth_headers("pool-tok")
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:18470",
+        ) as client,
+    ):
+        # 1. Test unsaved key directly.
+        t_good = await client.post(
+            "/api/credentials/test",
+            headers=headers,
+            json={"provider": "gemini", "api_key": "AIzaTestGoodKey123456"},
+        )
+        assert t_good.status_code == 200
+        assert t_good.json()["valid"] is True
+        assert "AIzaTestGoodKey123456" not in t_good.text
+
+        t_bad = await client.post(
+            "/api/credentials/test",
+            headers=headers,
+            json={"provider": "gemini", "api_key": "AIzaBadSecretKey99999"},
+        )
+        assert t_bad.status_code == 200
+        assert t_bad.json()["valid"] is False
+        assert "AIzaBadSecretKey99999" not in t_bad.text
+
+        # 2. Add two keys to pool & test stored key by key_id without raw key in request/response.
+        add1 = await client.post(
+            "/api/credentials/gemini/keys",
+            headers=headers,
+            json={"api_key": "AIzaStage1DeadKey0001", "persist": "keyring", "label": "Utama"},
+        )
+        assert add1.status_code == 200
+        assert add1.json()["key_count"] == 1
+        assert "AIzaStage1DeadKey0001" not in add1.text
+
+        add2 = await client.post(
+            "/api/credentials/gemini/keys",
+            headers=headers,
+            json={"api_key": "AIzaTestGoodKey123456", "persist": "keyring", "label": "Cadangan"},
+        )
+        assert add2.status_code == 200
+        st = add2.json()
+        assert st["key_count"] == 2
+        assert len(st["masked_keys"]) == 2
+        assert "AIzaTestGoodKey123456" not in add2.text
+
+        key2_id = st["masked_keys"][1]["id"]
+        t_stored = await client.post(
+            "/api/credentials/test",
+            headers=headers,
+            json={"provider": "gemini", "key_id": key2_id},
+        )
+        assert t_stored.status_code == 200
+        assert t_stored.json()["valid"] is True
+        assert "AIzaTestGoodKey123456" not in t_stored.text
+
+        # 3. Run job: key1 dies with 401 in Stage 1 -> rotates to key2 -> Stage 2 skips key1!
+        scan_id = (
+            await client.post(
+                "/api/scan",
+                headers=headers,
+                json={"project_path": str(game_root), "provider": "gemini"},
+            )
+        ).json()["scan_id"]
+        job_id = (
+            await client.post(
+                "/api/jobs",
+                headers=headers,
+                json={"scan_id": scan_id, "mode": "ai", "provider": "gemini"},
+            )
+        ).json()["job_id"]
+        job = jm._get_job(job_id)
+        assert job.task is not None
+        await asyncio.wait_for(job.task, timeout=10.0)
+        assert jm.get_snapshot(job_id).status == "completed"
+        translator_keys = [k for stg, k in stage_keys_seen if stg == "translator"]
+        assert translator_keys and all(k == "AIzaTestGoodKey123456" for k in translator_keys)
+
+        # 4. Delete key #1 by key_id -> leaves key #2.
+        key1_id = st["masked_keys"][0]["id"]
+        del_one = await client.delete(f"/api/credentials/gemini/keys/{key1_id}", headers=headers)
+        assert del_one.status_code == 200
+        assert del_one.json()["key_count"] == 1
+        assert del_one.json()["masked_keys"][0]["id"] == key2_id
+
+
+@pytest.mark.anyio
+async def test_web_api_multi_provider_fallback_stage2_stage1_and_exhausted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from lokarpg.core.builder import resolve_cached_translations
+    from lokarpg.core.cache import TranslationCache
+    from lokarpg.core.models import GameStyleProfile
+    from lokarpg.engines.rm_json.inspector import inspect_project
+    from lokarpg.engines.rm_json.parser import extract_project
+    from lokarpg.translators.ai_client import DEFAULT_RATE_LIMITS_BY_PROVIDER
+
+    monkeypatch.setitem(DEFAULT_RATE_LIMITS_BY_PROVIDER, "gemini", (60000, None))
+    monkeypatch.setitem(DEFAULT_RATE_LIMITS_BY_PROVIDER, "groq", (60000, None))
+    monkeypatch.setitem(DEFAULT_RATE_LIMITS_BY_PROVIDER, "deepseek", (60000, None))
+
+    game_root = _copy_fixture_game(tmp_path / "fallback_game")
+    map_path = game_root / "www" / "data" / "Map001.json"
+    map_data = json.loads(map_path.read_text(encoding="utf-8"))
+    events_list: list[dict[str, Any] | None] = [None]
+    for ev_id in range(1, 5):
+        events_list.append(
+            {
+                "id": ev_id,
+                "name": f"EV{ev_id:03d}",
+                "pages": [
+                    {
+                        "list": [
+                            {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2]},
+                            {
+                                "code": 401,
+                                "indent": 0,
+                                "parameters": [f"Fallback dialogue line {ev_id} in Silverbrook."],
+                            },
+                            {"code": 0, "indent": 0, "parameters": []},
+                        ]
+                    }
+                ],
+            }
+        )
+    map_data["events"] = events_list
+    map_path.write_text(json.dumps(map_data), encoding="utf-8")
+
+    store = CredentialStore(keyring_backend=_FakeKeyring(), environ={})
+    store.set_key("gemini", "AIzaFbGeminiKey111111", persist="session")
+    store.set_key("groq", "gsk_FbGroqKey22222222", persist="session")
+    store.set_key("deepseek", "sk-fb-deepseek-333333", persist="session")
+
+    mode = {"scenario": "stage2_rpd", "gemini_calls": 0, "profiler_calls": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        body = json.loads(request.content.decode("utf-8"))
+        if host == "generativelanguage.googleapis.com":
+            sys_txt = body.get("systemInstruction", {}).get("parts", [{}])[0].get("text", "")
+            if "localization director" in sys_txt:
+                mode["profiler_calls"] += 1
+                if mode["scenario"] == "stage1_402":
+                    return httpx.Response(402, json={"error": {"message": "No credits"}})
+                payload = {
+                    "genre_and_tone": "Fantasi",
+                    "pronoun_entries": [],
+                    "glossary_entries": [],
+                }
+                return httpx.Response(
+                    200,
+                    json={"candidates": [{"content": {"parts": [{"text": json.dumps(payload)}]}}]},
+                )
+            if mode["scenario"] == "all_exhausted":
+                return httpx.Response(402, json={"error": {"message": "Gemini out of credits"}})
+            mode["gemini_calls"] += 1
+            return httpx.Response(
+                429,
+                json={"error": {"message": "Requests per day limit reached"}},
+            )
+
+        # OpenAI-compatible (Groq / DeepSeek)
+        msgs = body.get("messages", [])
+        sys_txt = msgs[0]["content"] if msgs else ""
+        if "localization director" in sys_txt:
+            mode["profiler_calls"] += 1
+            payload = {
+                "genre_and_tone": "Fantasi",
+                "pronoun_entries": [],
+                "glossary_entries": [],
+            }
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {"finish_reason": "stop", "message": {"content": json.dumps(payload)}}
+                    ]
+                },
+            )
+        if mode["scenario"] == "all_exhausted":
+            return httpx.Response(
+                429,
+                json={"error": {"message": "Daily limit exceeded"}},
+            )
+        user_txt = msgs[-1]["content"]
+        items_block = user_txt.split("TARGET ITEMS TO TRANSLATE:\n", 1)[-1]
+        rows = [
+            json.loads(line) for line in items_block.splitlines() if line.strip().startswith("{")
+        ]
+        lines = "\n".join(json.dumps({"id": r["id"], "text": f"{host}: {r['text']}"}) for r in rows)
+        return httpx.Response(
+            200,
+            json={"choices": [{"finish_reason": "stop", "message": {"content": lines}}]},
+        )
+
+    jm = JobManager(credential_store=store, transport=httpx.MockTransport(handler))
+    app = create_app(
+        port=18470,
+        session_token="fb-tok",
+        credential_store=store,
+        job_manager=jm,
+    )
+    headers = _auth_headers("fb-tok")
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:18470",
+        ) as client,
+    ):
+        scan_id = (
+            await client.post(
+                "/api/scan",
+                headers=headers,
+                json={"project_path": str(game_root), "provider": "gemini"},
+            )
+        ).json()["scan_id"]
+
+        # SSRF validation on fallback_chain base_url fails fast with 400.
+        bad_fb = await client.post(
+            "/api/jobs",
+            headers=headers,
+            json={
+                "scan_id": scan_id,
+                "mode": "ai",
+                "provider": "gemini",
+                "fallback_chain": [
+                    {
+                        "provider": "openai_compat",
+                        "model_id": "gpt-6-luna",
+                        "base_url": "http://169.254.169.254/v1",
+                    }
+                ],
+            },
+        )
+        assert bad_fb.status_code == 400
+
+        # 1. Stage 2 failover: Gemini hits 429 RPD -> failover to Groq without re-running Stage 1.
+        prof = GameStyleProfile(genre_and_tone="Fantasi", default_register="santai")
+        j1_resp = await client.post(
+            "/api/jobs",
+            headers=headers,
+            json={
+                "scan_id": scan_id,
+                "mode": "ai",
+                "provider": "gemini",
+                "profile_yaml": prof.to_yaml(),
+                "fallback_chain": [{"provider": "groq", "model_id": "openai/gpt-oss-20b"}],
+            },
+        )
+        assert j1_resp.status_code == 200
+        assert j1_resp.json()["fallback_chain_remaining"] == 1
+        j1_id = j1_resp.json()["job_id"]
+        job1 = jm._get_job(j1_id)
+        assert job1.task is not None
+        await asyncio.wait_for(job1.task, timeout=10.0)
+
+        snap1 = jm.get_snapshot(j1_id)
+        assert snap1.status == "completed"
+        assert snap1.provider == "groq"
+        assert snap1.fallback_chain_remaining == 0
+        assert mode["profiler_calls"] == 0
+        assert "AIzaFbGeminiKey111111" not in snap1.model_dump_json()
+        assert "gsk_FbGroqKey22222222" not in snap1.model_dump_json()
+
+        parsed = extract_project(inspect_project(game_root))
+        ws = jm._get_workspace(scan_id)
+        with TranslationCache(ws.db_path) as cache:
+            resolved, quar = resolve_cached_translations(parsed, cache, job_id=j1_id)
+        assert not quar
+        eligible = [u for u in parsed.units if not u.protected_logic and not u.unsupported]
+        assert len(resolved) == len(eligible)
+
+        # 2. Stage 1 failover: Gemini 402 on profiling -> DeepSeek runs Stage 1 & Stage 2.
+        ws.style_profile_path.unlink(missing_ok=True)
+        mode["scenario"] = "stage1_402"
+        mode["profiler_calls"] = 0
+        j2_resp = await client.post(
+            "/api/jobs",
+            headers=headers,
+            json={
+                "scan_id": scan_id,
+                "mode": "ai",
+                "provider": "gemini",
+                "fallback_chain": [{"provider": "deepseek", "model_id": "deepseek-flash"}],
+            },
+        )
+        assert j2_resp.status_code == 200
+        j2_id = j2_resp.json()["job_id"]
+        job2 = jm._get_job(j2_id)
+        assert job2.task is not None
+        await asyncio.wait_for(job2.task, timeout=10.0)
+        snap2 = jm.get_snapshot(j2_id)
+        assert snap2.status == "completed"
+        assert snap2.provider == "deepseek"
+        assert mode["profiler_calls"] == 2
+
+        # 3. Exhausted chain pauses cleanly with last provider's pause_reason (uncached models).
+        mode["scenario"] = "all_exhausted"
+        j3_resp = await client.post(
+            "/api/jobs",
+            headers=headers,
+            json={
+                "scan_id": scan_id,
+                "mode": "ai",
+                "provider": "gemini",
+                "model": "gemini-3.8-flash",
+                "profile_yaml": prof.to_yaml(),
+                "fallback_chain": [{"provider": "groq", "model_id": "qwen/qwen3.8-27b"}],
+            },
+        )
+        j3_id = j3_resp.json()["job_id"]
+        for _ in range(100):
+            s3 = jm.get_snapshot(j3_id)
+            if s3.status == "paused":
+                break
+            await asyncio.sleep(0.02)
+        assert jm.get_snapshot(j3_id).status == "paused"
+        assert jm.get_snapshot(j3_id).pause_reason == "quota_rpd"
+
+
+@pytest.mark.anyio
+async def test_web_api_conflict_409_guards_while_job_running(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from lokarpg.translators.ai_client import DEFAULT_RATE_LIMITS_BY_PROVIDER
+
+    monkeypatch.setitem(DEFAULT_RATE_LIMITS_BY_PROVIDER, "gemini", (60000, None))
+    game_root = _copy_fixture_game(tmp_path / "conflict_409_game")
+    store = CredentialStore(keyring_backend=_FakeKeyring(), environ={})
+    store.set_key("gemini", "AIzaConflictInitKey11111", persist="session")
+
+    first_started = asyncio.Event()
+    release_gate = asyncio.Event()
+
+    class _GatedTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            if request.url.host in {"clients5.google.com", "translate.googleapis.com"}:
+                first_started.set()
+                await release_gate.wait()
+                queries = parse_qs(request.content.decode("utf-8"))["q"]
+                return httpx.Response(200, json=[f"ID: {q}" for q in queries])
+            return httpx.Response(200, json={})
+
+    jm = JobManager(
+        credential_store=store,
+        transport=_GatedTransport(),
+        keepalive_interval=0.05,
+    )
+    app = create_app(
+        port=18470,
+        session_token="c409-tok",
+        credential_store=store,
+        job_manager=jm,
+        folder_picker=lambda: str(game_root),
+    )
+    headers = _auth_headers("c409-tok")
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:18470",
+        ) as client,
+    ):
+        scan_id = (
+            await client.post(
+                "/api/scan",
+                headers=headers,
+                json={"project_path": str(game_root), "provider": "gemini"},
+            )
+        ).json()["scan_id"]
+
+        # Create a completed job first so we can verify import-xlsx conflict while a new job runs.
+        done_job_id = (
+            await client.post(
+                "/api/jobs",
+                headers=headers,
+                json={"scan_id": scan_id, "mode": "free", "register": "santai"},
+            )
+        ).json()["job_id"]
+        release_gate.set()
+        done_job = jm._get_job(done_job_id)
+        assert done_job.task is not None
+        await asyncio.wait_for(done_job.task, timeout=10.0)
+        assert jm.get_snapshot(done_job_id).status == "completed"
+
+        # Now start a second job gated in running state (distinct register avoids cache hits).
+        first_started.clear()
+        release_gate.clear()
+        running_job_id = (
+            await client.post(
+                "/api/jobs",
+                headers=headers,
+                json={"scan_id": scan_id, "mode": "free", "register": "formal"},
+            )
+        ).json()["job_id"]
+        await asyncio.wait_for(first_started.wait(), timeout=2.0)
+
+        # 1. While job is running, all mutation routes must reject with HTTP 409.
+        assert (
+            await client.post(
+                "/api/jobs",
+                headers=headers,
+                json={"scan_id": scan_id, "mode": "free"},
+            )
+        ).status_code == 409
+
+        assert (
+            await client.post(
+                "/api/scan",
+                headers=headers,
+                json={"project_path": str(game_root)},
+            )
+        ).status_code == 409
+
+        # Multipart ZIP scan must fail with 409 BEFORE extracting/parsing invalid ZIP payload.
+        assert (
+            await client.post(
+                "/api/scan",
+                headers=headers,
+                files={"file": ("bad.zip", b"not-a-zip", "application/zip")},
+            )
+        ).status_code == 409
+
+        assert (await client.post("/api/pick-folder", headers=headers)).status_code == 409
+
+        assert (
+            await client.post(
+                "/api/profile",
+                headers=headers,
+                json={"scan_id": scan_id, "provider": "gemini"},
+            )
+        ).status_code == 409
+
+        assert (
+            await client.post(
+                "/api/credentials",
+                headers=headers,
+                json={"provider": "gemini", "api_key": "AIzaBlocked123", "persist": "session"},
+            )
+        ).status_code == 409
+
+        assert (await client.delete("/api/credentials/gemini", headers=headers)).status_code == 409
+
+        assert (
+            await client.post(
+                "/api/credentials/gemini/keys",
+                headers=headers,
+                json={"api_key": "AIzaBlockedPool123", "persist": "session"},
+            )
+        ).status_code == 409
+
+        key_id = store.get_status("gemini").masked_keys[0].id
+        assert (
+            await client.delete(f"/api/credentials/gemini/keys/{key_id}", headers=headers)
+        ).status_code == 409
+
+        assert (
+            await client.post(
+                f"/api/jobs/{done_job_id}/import-xlsx",
+                headers=headers,
+                files={"file": ("review.xlsx", b"dummy", "application/octet-stream")},
+            )
+        ).status_code == 409
+
+        # 2. Pause running job: credential mutations are ALLOWED (200),
+        #    while starting another job on the same workspace DB is blocked (409).
+        await client.post(f"/api/jobs/{running_job_id}/pause", headers=headers)
+        release_gate.set()
+        for _ in range(50):
+            if jm.get_snapshot(running_job_id).status == "paused":
+                break
+            await asyncio.sleep(0.02)
+        assert jm.get_snapshot(running_job_id).status == "paused"
+
+        add_pool = await client.post(
+            "/api/credentials/gemini/keys",
+            headers=headers,
+            json={"api_key": "AIzaPausedAllowedPool99", "persist": "session"},
+        )
+        assert add_pool.status_code == 200
+        new_kid = add_pool.json()["masked_keys"][-1]["id"]
+        assert (
+            await client.delete(f"/api/credentials/gemini/keys/{new_kid}", headers=headers)
+        ).status_code == 200
+        assert (
+            await client.post(
+                "/api/credentials",
+                headers=headers,
+                json={"provider": "gemini", "api_key": "AIzaPausedUpdated99", "persist": "session"},
+            )
+        ).status_code == 200
+
+        assert (
+            await client.post(
+                "/api/jobs",
+                headers=headers,
+                json={"scan_id": scan_id, "mode": "free"},
+            )
+        ).status_code == 409
+
+        await client.post(f"/api/jobs/{running_job_id}/cancel", headers=headers)
+        running_job = jm._get_job(running_job_id)
+        assert running_job.task is not None
+        await asyncio.wait_for(running_job.task, timeout=5.0)
