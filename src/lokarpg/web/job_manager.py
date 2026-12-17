@@ -435,7 +435,7 @@ def _count_route_units(
     ai_count = 0
     free_count = 0
     for it in items:
-        if normalize_for_translation(it.source_text).skip_translation:
+        if normalize_for_translation(it.source_text, bucket=it.bucket).skip_translation:
             continue
         if mode == "free":
             free_count += 1
@@ -504,7 +504,7 @@ def _build_progress_updates(
     d_skipped = 0
     for it in chunk:
         res = merged_results[it.unit_id]
-        is_noise = normalize_for_translation(it.source_text).skip_translation
+        is_noise = normalize_for_translation(it.source_text, bucket=it.bucket).skip_translation
         if res.quarantined:
             u_status: Literal["translated", "quarantined", "skipped"] = "quarantined"
             d_quarantined += 1
@@ -979,6 +979,12 @@ class JobManager:
             1 for b in parsed.dialogue_blocks if b.speaker_name_unit_id is not None
         )
         map_files_count = sum(1 for name in profile.data_files if _MAP_FILE_RE.fullmatch(name))
+        ext_info = profile.external_localization
+        has_active_ext = ext_info is not None and bool(ext_info.selected_source_language)
+        ext_file = ext_info.file_rel_path if has_active_ext and ext_info is not None else None
+        dialogue_count = len(parsed.dialogue_blocks)
+        if has_active_ext and dialogue_count == 0:
+            dialogue_count = sum(1 for u in parsed.units if u.bucket == "DIALOGUE")
         self._workspaces[scan_id] = _WorkspaceEntry(
             scan_id=scan_id,
             project_root=profile.project_root,
@@ -1001,7 +1007,7 @@ class JobManager:
             data_dir=str(profile.data_dir),
             layout_kind=layout_kind,
             translatable_units=len(items),
-            dialogue_blocks=len(parsed.dialogue_blocks),
+            dialogue_blocks=dialogue_count,
             choice_groups=len(parsed.choice_groups),
             scroll_blocks=len(parsed.scroll_blocks),
             display_names_count=len(parsed.display_names),
@@ -1016,6 +1022,7 @@ class JobManager:
             model_id=resolved_model,
             estimated_cost=cost,
             style_profile_yaml=existing_yaml,
+            external_localization_file=ext_file,
         )
         self._workspaces[scan_id].summary = summary
         return summary
@@ -1214,6 +1221,12 @@ class JobManager:
             phase="preparing",
             phase_detail=_PREPARING_PHASE_DETAIL,
             progress_percent=0,
+            external_localization_file=(
+                ws.profile.external_localization.file_rel_path
+                if ws.profile.external_localization is not None
+                and ws.profile.external_localization.selected_source_language
+                else None
+            ),
         )
         job = _ManagedJob(
             workspace=ws,
@@ -1327,7 +1340,7 @@ class JobManager:
             item_key = key_for_item.get(it.unit_id)
             if item_key is None:
                 continue
-            is_noise = normalize_for_translation(it.source_text).skip_translation
+            is_noise = normalize_for_translation(it.source_text, bucket=it.bucket).skip_translation
             if is_noise:
                 updates.append(
                     UnitProgressRecord(
@@ -1595,7 +1608,8 @@ class JobManager:
                     for res in merged.values()
                     if res.quarantined
                     and not normalize_for_translation(
-                        item_map[res.unit_id].source_text
+                        item_map[res.unit_id].source_text,
+                        bucket=item_map[res.unit_id].bucket,
                     ).skip_translation
                 ]
                 if retry_items:
@@ -1856,7 +1870,8 @@ class JobManager:
                     for res in merged_results.values()
                     if res.quarantined
                     and not normalize_for_translation(
-                        item_map[res.unit_id].source_text
+                        item_map[res.unit_id].source_text,
+                        bucket=item_map[res.unit_id].bucket,
                     ).skip_translation
                 ]
                 if retry_items:
@@ -1935,7 +1950,7 @@ class JobManager:
             free_items: list[TranslationItem] = []
             ai_items: list[TranslationItem] = []
             for it in state.pending_units:
-                if normalize_for_translation(it.source_text).skip_translation:
+                if normalize_for_translation(it.source_text, bucket=it.bucket).skip_translation:
                     skip_items.append(it)
                 elif classify_hybrid_route(it) == "free":
                     free_items.append(it)

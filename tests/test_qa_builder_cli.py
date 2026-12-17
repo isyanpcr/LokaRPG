@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import zipfile
 from pathlib import Path
 from urllib.parse import parse_qs
@@ -963,7 +964,6 @@ def test_qa_v02_forbidden_words_formats_end_punct_emoji_and_hapax_audit() -> Non
         "Dia mengalami kelekatan aneh.",
         "Bau selerang itu menyengat.",
         "Aku tidak bisa tetemu dengannya.",
-        "Dia berjalan cepat sekali.",
         "Cek gawai baru aku sekarang.",
         "Ayo ambil swafoto bersama.",
     ):
@@ -1115,7 +1115,6 @@ def test_qa_rulebook_expanded_forbidden_words_and_hyphen_formats() -> None:
         "Buka browsertku dulu sebentar.",
         "Ayo berangkat selarang juga.",
         "Aku nggak bakal sudi ikut campur.",
-        "Ide itu bodoh sekali tau.",
         "Jangan jadi orang dungu begitu.",
     ):
         u = _make_unit("fw_rb", "Check this natural RPG dialogue line right now.")
@@ -2314,6 +2313,335 @@ def test_build_patch_zip_in_memory_invariant_catches_tampering_identically(
         assert str(mem_exc.value) == str(file_exc.value)
 
 
+def test_build_patch_zip_handles_orig_102_402_desync_and_anomalies(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import lokarpg.core.builder as builder_mod
+
+    # Case 1: orig 102/402 desync healed when choice is translated.
+    game_heal = _create_multi_event_game(tmp_path / "heal_game")
+    ce_path_heal = game_heal / "www" / "data" / "CommonEvents.json"
+    ce_heal = [
+        None,
+        {
+            "id": 1,
+            "name": "DoorChoice",
+            "list": [
+                {"code": 102, "indent": 0, "parameters": [["Open Door", "Leave"], 1, 0, 2, 0]},
+                {"code": 402, "indent": 0, "parameters": [0, "Old Door Label"]},
+                {"code": 0, "indent": 1, "parameters": []},
+                {"code": 402, "indent": 0, "parameters": [1, "Leave"]},
+                {"code": 0, "indent": 1, "parameters": []},
+                {"code": 404, "indent": 0, "parameters": []},
+                {"code": 0, "indent": 0, "parameters": []},
+            ],
+        },
+    ]
+    write_mv_json(ce_path_heal, ce_heal)
+    parsed_heal = extract_project(inspect_project(game_heal))
+    translations_heal = {
+        u.unit_id: (
+            "Buka Pintu"
+            if u.source_text == "Open Door"
+            else ("Pergi" if u.source_text == "Leave" else f"ID: {u.source_text}")
+        )
+        for u in parsed_heal.units
+        if not u.protected_logic and not u.unsupported
+    }
+    zip_heal = tmp_path / "heal.zip"
+    with caplog.at_level("WARNING"):
+        build_patch_zip(
+            parsed_heal,
+            translations_heal,
+            zip_heal,
+            force_fallback_font=True,
+        )
+    assert "choice_402_label_desync" in caplog.text
+    with zipfile.ZipFile(zip_heal, "r") as zf:
+        patched_ce = json.loads(zf.read("www/data/CommonEvents.json").decode("utf-8"))
+    assert patched_ce[1]["list"][0]["parameters"][0] == ["Buka Pintu", "Pergi"]
+    assert patched_ce[1]["list"][1]["parameters"][1] == "Buka Pintu"
+
+    # Case 2: CommonEvents[1] translated + CommonEvents[2] untouched orig desync -> ZIP/XLSX ok.
+    game_untouched = _create_multi_event_game(tmp_path / "untouched_game")
+    ce_path_untouched = game_untouched / "www" / "data" / "CommonEvents.json"
+    ce_untouched = [
+        None,
+        {
+            "id": 1,
+            "name": "Camp",
+            "list": [
+                {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2]},
+                {"code": 401, "indent": 0, "parameters": ["Resting at the camp."]},
+                {"code": 0, "indent": 0, "parameters": []},
+            ],
+        },
+        {
+            "id": 2,
+            "name": "LegacyChoice",
+            "list": [
+                {"code": 102, "indent": 0, "parameters": [["Open Door", "Leave"], 1, 0, 2, 0]},
+                {"code": 402, "indent": 0, "parameters": [0, "Old Door Label"]},
+                {"code": 0, "indent": 1, "parameters": []},
+                {"code": 402, "indent": 0, "parameters": [1, "Leave"]},
+                {"code": 0, "indent": 1, "parameters": []},
+                {"code": 404, "indent": 0, "parameters": []},
+                {"code": 0, "indent": 0, "parameters": []},
+            ],
+        },
+    ]
+    write_mv_json(ce_path_untouched, ce_untouched)
+    parsed_untouched = extract_project(inspect_project(game_untouched))
+    translations_untouched = {
+        u.unit_id: f"Terjemahan: {u.source_text}"
+        for u in parsed_untouched.units
+        if not u.protected_logic and not u.unsupported and "ce2" not in u.unit_id
+    }
+    zip_untouched = tmp_path / "untouched.zip"
+    xlsx_untouched = tmp_path / "review.xlsx"
+    build_patch_zip(
+        parsed_untouched,
+        translations_untouched,
+        zip_untouched,
+        force_fallback_font=True,
+    )
+    export_review_xlsx(parsed_untouched, translations_untouched, xlsx_untouched)
+    assert zip_untouched.is_file()
+    assert xlsx_untouched.is_file()
+
+    # Case 3: pagination shifts command indices before untouched orig desynced 102/402.
+    game_shift = _create_multi_event_game(tmp_path / "shift_game")
+    ce_path_shift = game_shift / "www" / "data" / "CommonEvents.json"
+    ce_shift = [
+        None,
+        {
+            "id": 1,
+            "name": "PaginatedThenUntouchedChoice",
+            "list": [
+                {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2]},
+                {
+                    "code": 401,
+                    "indent": 0,
+                    "parameters": [
+                        (
+                            "This long sentence wraps across more than four lines inside the RPG "
+                            "Maker message box so pagination adds a second page header and shifts "
+                            "all command indices below it cleanly during build."
+                        )
+                    ],
+                },
+                {"code": 102, "indent": 0, "parameters": [["Open Door", "Leave"], 1, 0, 2, 0]},
+                {"code": 402, "indent": 0, "parameters": [0, "Old Door Label"]},
+                {"code": 0, "indent": 1, "parameters": []},
+                {"code": 402, "indent": 0, "parameters": [1, "Leave"]},
+                {"code": 0, "indent": 1, "parameters": []},
+                {"code": 404, "indent": 0, "parameters": []},
+                {"code": 0, "indent": 0, "parameters": []},
+            ],
+        },
+    ]
+    write_mv_json(ce_path_shift, ce_shift)
+    parsed_shift = extract_project(inspect_project(game_shift))
+    translations_shift = {
+        u.unit_id: (
+            "Kalimat panjang ini sengaja dibuat lebih dari empat baris agar sistem paginasi "
+            "membuat halaman dialog kedua dan menggeser seluruh indeks perintah di bawahnya "
+            "secara otomatis saat proses build patch berjalan. Tambahan baris kelima agar "
+            "pasti terpecah menjadi dua kotak dialog RPG Maker MV."
+        )
+        for u in parsed_shift.units
+        if not u.protected_logic
+        and not u.unsupported
+        and u.file_name == "CommonEvents.json"
+        and u.bucket == "DIALOGUE"
+    }
+    zip_shift = tmp_path / "shift.zip"
+    build_patch_zip(
+        parsed_shift,
+        translations_shift,
+        zip_shift,
+        force_fallback_font=True,
+    )
+    assert zip_shift.is_file()
+    with zipfile.ZipFile(zip_shift, "r") as zf:
+        shifted_ce = json.loads(zf.read("www/data/CommonEvents.json").decode("utf-8"))
+    cmd_codes = [c["code"] for c in shifted_ce[1]["list"]]
+    assert cmd_codes.count(101) >= 2
+    assert cmd_codes.index(102) > 2
+
+    # Case 4: other untouched [orig] anomalies in CommonEvents.json do not fail build_patch_zip.
+    game_other = _create_multi_event_game(tmp_path / "other_anom_game")
+    ce_path_other = game_other / "www" / "data" / "CommonEvents.json"
+    ce_other = [
+        None,
+        {
+            "id": 1,
+            "name": "CleanTranslated",
+            "list": [
+                {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2]},
+                {"code": 401, "indent": 0, "parameters": ["Hello village."]},
+                {"code": 0, "indent": 0, "parameters": []},
+            ],
+        },
+        {
+            "id": 2,
+            "name": "UntouchedAnomalies",
+            "list": [
+                {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2]},
+                {"code": 401, "indent": 1, "parameters": ["Drifted indent line."]},
+                {"code": 102, "indent": 0, "parameters": [["Yes"], 0]},
+                {"code": 402, "indent": 0, "parameters": [0]},
+                {"code": 404, "indent": 0, "parameters": []},
+                {"code": 105, "indent": 0, "parameters": [2, False]},
+                {"code": 405, "indent": 0, "parameters": [999]},
+                {"code": 0, "indent": 0, "parameters": []},
+            ],
+        },
+    ]
+    write_mv_json(ce_path_other, ce_other)
+    parsed_other = extract_project(inspect_project(game_other))
+    translations_other = {
+        u.unit_id: f"Terjemahan: {u.source_text}"
+        for u in parsed_other.units
+        if not u.protected_logic and not u.unsupported and "ce2" not in u.unit_id
+    }
+    zip_other = tmp_path / "other.zip"
+    build_patch_zip(
+        parsed_other,
+        translations_other,
+        zip_other,
+        force_fallback_font=True,
+    )
+    assert zip_other.is_file()
+
+    # Case 5: orig desynced, then patched changes 102 without updating 402 -> must fail.
+    real_inject = builder_mod.inject_project
+
+    def broken_choice_inject(*args: object, **kwargs: object) -> object:
+        res = real_inject(*args, **kwargs)  # type: ignore[arg-type]
+        captured = kwargs.get("capture_injected")
+        if isinstance(captured, dict) and "CommonEvents.json" in captured:
+            ce_patched = captured["CommonEvents.json"].patched_data
+            ce_patched[1]["list"][1]["parameters"][1] = "Old Door Label"
+        return res
+
+    monkeypatch.setattr(builder_mod, "inject_project", broken_choice_inject)
+    with pytest.raises(OutputBuildError, match="choice_402_label_desync"):
+        build_patch_zip(
+            parsed_heal,
+            translations_heal,
+            tmp_path / "must_fail.zip",
+            force_fallback_font=True,
+        )
+
+
+def test_verify_event_invariants_aggregates_non_fatal_warnings_per_file(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    game_root = _create_multi_event_game(tmp_path / "many_anom_game")
+    ce_path = game_root / "www" / "data" / "CommonEvents.json"
+    ce_data = [
+        None,
+        {
+            "id": 1,
+            "name": "TranslatedEvent",
+            "list": [
+                {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2]},
+                {"code": 401, "indent": 0, "parameters": ["Welcome to the guild."]},
+                {"code": 0, "indent": 0, "parameters": []},
+            ],
+        },
+    ]
+    for ev_id in (2, 3, 4):
+        ce_data.append(
+            {
+                "id": ev_id,
+                "name": f"LegacyChoice{ev_id}",
+                "list": [
+                    {"code": 102, "indent": 0, "parameters": [["Open", "Close"], 1, 0, 2, 0]},
+                    {"code": 402, "indent": 0, "parameters": [0, f"OldLabel{ev_id}"]},
+                    {"code": 0, "indent": 1, "parameters": []},
+                    {"code": 402, "indent": 0, "parameters": [1, "Close"]},
+                    {"code": 0, "indent": 1, "parameters": []},
+                    {"code": 404, "indent": 0, "parameters": []},
+                    {"code": 0, "indent": 0, "parameters": []},
+                ],
+            }
+        )
+    write_mv_json(ce_path, ce_data)
+
+    parsed = extract_project(inspect_project(game_root))
+    translations = {
+        u.unit_id: f"Terjemahan: {u.source_text}"
+        for u in parsed.units
+        if not u.protected_logic
+        and not u.unsupported
+        and u.file_name == "CommonEvents.json"
+        and "ce1" in u.unit_id
+    }
+
+    zip_out = tmp_path / "many_anom.zip"
+    with caplog.at_level(logging.DEBUG, logger="lokarpg.core.builder"):
+        build_patch_zip(
+            parsed,
+            translations,
+            zip_out,
+            force_fallback_font=True,
+        )
+    assert zip_out.is_file()
+
+    builder_warnings = [
+        r
+        for r in caplog.records
+        if r.name == "lokarpg.core.builder" and r.levelno == logging.WARNING
+    ]
+    builder_debugs = [
+        r
+        for r in caplog.records
+        if r.name == "lokarpg.core.builder"
+        and r.levelno == logging.DEBUG
+        and "choice_402_label_desync" in r.getMessage()
+    ]
+    assert len(builder_warnings) == 1
+    summary_msg = builder_warnings[0].getMessage()
+    assert "CommonEvents.json" in summary_msg
+    assert "3" in summary_msg
+    assert "commonEvents[2]" in summary_msg
+    assert "choice_402_label_desync" in summary_msg
+    assert len(builder_debugs) == 3
+    debug_text = "\n".join(r.getMessage() for r in builder_debugs)
+    for idx in (2, 3, 4):
+        assert f"commonEvents[{idx}]" in debug_text
+
+    # Direct file-based check must behave identically.
+    patched_path = tmp_path / "patched_ce.json"
+    patched_ce = json.loads(json.dumps(ce_data))
+    patched_ce[1]["list"][1]["parameters"][0] = "Selamat datang di guild."
+    write_mv_json(patched_path, patched_ce)
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger="lokarpg.core.builder"):
+        _verify_event_file_invariants(ce_path, patched_path, "CommonEvents.json")
+
+    file_warnings = [
+        r
+        for r in caplog.records
+        if r.name == "lokarpg.core.builder" and r.levelno == logging.WARNING
+    ]
+    file_debugs = [
+        r
+        for r in caplog.records
+        if r.name == "lokarpg.core.builder"
+        and r.levelno == logging.DEBUG
+        and "choice_402_label_desync" in r.getMessage()
+    ]
+    assert len(file_warnings) == 1
+    assert "3" in file_warnings[0].getMessage()
+    assert len(file_debugs) == 3
+
+
 def _make_synthetic_parsed(units: tuple[TextUnit, ...]) -> ParsedProject:
     profile = ProjectProfile(
         project_root=Path("."),
@@ -2696,6 +3024,8 @@ def test_qa_script_leak_uts39_and_source_exemptions() -> None:
         ("I was shocked today.", "Aku 쌌 sekali hari ini."),
         ("Hello my friend.", "Halo привет temanku."),
         ("He dragged it away.", "Dia menyer\u0441\u0438etnya pergi."),
+        ("He saw a shadow.", "Dia melihat \u0a95\u0acd\u0ab7 bayangan."),
+        ("Hello my friend.", "Halo te\u0a95\u0acd\u0ab7man."),
     )
     for src, dst in leaks:
         issues = check_unit_qa(_make_unit("sl_bad", src), dst, force_no_lingua=True)
@@ -4104,3 +4434,351 @@ def test_cli_translate_multi_provider_fallback_flag(
         resolved, quar = resolve_cached_translations(prs, cache, job_id=job.job_id)
         assert not quar
         assert resolved
+
+
+def test_qa_en_id_sync_forbidden_decades_contextual_sekali_cek_kata_and_clitics() -> None:
+    """Verify EN->ID sync: haram mutlak, decade guard, adj+sekali, CEK-KATA, and escape clitics."""
+    # 1. Haram mutlak additions (SFW): kedunguan, senantiasa, KBBI tech calques, stiff phrases.
+    for bad_word in (
+        "Itu hanya kedunguan belaka.",
+        "Dia senantiasa berjaga di gerbang.",
+        "Buka peramban sekarang juga.",
+        "Ambil tangkapan layar layar ini.",
+        "Tambahkan tagar di pesan itu.",
+        "Ayo main gim baru ini.",
+        "Cek jejaring sosial milikmu.",
+        "Cari lewat mesin pencari itu.",
+        "Perbarui basis data guild.",
+        "Pasang perangkat lunak terbaru.",
+        "Periksa perangkat keras komputer.",
+        "Berlatih agar supaya menang.",
+        "Dia sangat amat kelelahan.",
+        "Apa kamu okay sekarang?",
+        "Aku nggak bakal sudi datang.",
+        "Aku enggak bakal sudi mundur.",
+        "Aku gak bakal sudi ikut.",
+        "Ya tuhanku, kenapa begini!",
+        "Oh tuhanku, bahaya sekali!",
+    ):
+        u_bad = _make_unit("sync_fw", "Check this RPG dialogue line carefully.")
+        flags = {i.code for i in check_unit_qa(u_bad, bad_word, force_no_lingua=True)}
+        assert "qa_forbidden_word" in flags, bad_word
+
+    # 2. Hyphenated loanword format bans including download/upload/screenshot.
+    for bad_hyphen in (
+        "File sudah di-download tadi.",
+        "Aku lagi nge-download pembaruan.",
+        "Foto itu sudah di-upload kemarin.",
+        "Dia sedang nge-upload video.",
+        "Layar itu sudah di-screenshot barusan.",
+    ):
+        u_h = _make_unit("sync_hy", "Check this RPG dialogue line carefully.")
+        flags = {i.code for i in check_unit_qa(u_h, bad_hyphen, force_no_lingua=True)}
+        assert "qa_forbidden_format" in flags, bad_hyphen
+
+    # 3. Decades: explicit hyphenated decades fail; age/price/level/count pass; standalone warns.
+    for bad_decade in (
+        "Lagu tahun 1980-an sangat populer.",
+        "Musik era 1990-an memang keren.",
+        "Game tahun 2000-an masih seru.",
+        "Tren 1980-an kembali lagi.",
+        "Budaya 1990-an mulai bangkit.",
+        "Kenangan 2000-an tak terlupakan.",
+        "Film tahun 80-an itu klasik.",
+        "Lagu tahun 90-an paling seru.",
+        "Gaya era 80-an terasa retro.",
+        "Musik era 90-an masih asyik.",
+    ):
+        u_dec = _make_unit("sync_dec_bad", "That song from the nineties is great.")
+        flags = {i.code for i in check_unit_qa(u_dec, bad_decade, force_no_lingua=True)}
+        assert "qa_forbidden_format" in flags, bad_decade
+
+    for src_range, ok_range in (
+        ("He is in his 20s now.", "Dia masih umur 20-an tahun."),
+        ("She is in her 20s now.", "Dia berumur 20-an tahun."),
+        ("He looks in his 30s now.", "Usianya sekitar 30-an sekarang."),
+        ("It costs around 50k gold.", "Harganya cuma 50-an ribu."),
+        ("This item costs 50k gold.", "Item ini harga 50-an ribu di toko."),
+        ("Level 80 enemies are tough.", "Musuh di level 80-an sangat kuat."),
+        ("Just pay 50 coins now.", "Bayar Rp 50-an saja cukup."),
+        ("About 80 people gathered.", "Ada 80-an orang di alun-alun."),
+        ("We waited 20 long years.", "Sudah 20-an tahun kami menunggu."),
+    ):
+        u_ok_dec = _make_unit("sync_dec_ok", src_range)
+        issues = check_unit_qa(u_ok_dec, ok_range, force_no_lingua=True)
+        assert issues == [], (ok_range, issues)
+
+    standalone_issues = check_unit_qa(
+        _make_unit("sync_dec_standalone", "That eighties style looks cool."),
+        "Gaya 80-an dan 90-an terlihat keren.",
+        force_no_lingua=True,
+    )
+    assert all(i.code != "qa_forbidden_format" for i in standalone_issues)
+    assert any(
+        i.code == "qa_cek_kata_warning" and i.severity == "warning" for i in standalone_issues
+    )
+
+    # 4. [adj] + sekali moved from qa_forbidden_word to contextual qa_adj_sekali_warning.
+    for adj_sekali_line in (
+        "Rencana itu bodoh sekali tau.",
+        "Ruangan ini kecil sekali ya.",
+        "Waktu tunggunya lama sekali deh.",
+        "Dia berlari cepat sekali tadi.",
+    ):
+        u_casual = _make_unit("sync_adj_dlg", "That plan sounds really foolish today.")
+        issues = check_unit_qa(u_casual, adj_sekali_line, register="santai", force_no_lingua=True)
+        assert all(i.code != "qa_forbidden_word" for i in issues), adj_sekali_line
+        assert any(i.code == "qa_adj_sekali_warning" and i.severity == "warning" for i in issues), (
+            adj_sekali_line
+        )
+
+        for ok_bucket, ok_speaker, ok_reg in (
+            ("SCROLL", "NARRATOR", None),
+            ("UI_MENU", "NARRATOR", None),
+            ("DIALOGUE", "King", None),
+            ("DIALOGUE", "NARRATOR", None),
+            ("DIALOGUE", "Hero", "formal"),
+        ):
+            u_ok = _make_unit(
+                "sync_adj_ctx_ok",
+                "This artifact is really tiny in the lore.",
+                bucket=ok_bucket,  # type: ignore[arg-type]
+                speaker=ok_speaker,
+            )
+            assert check_unit_qa(u_ok, adj_sekali_line, register=ok_reg, force_no_lingua=True) == []
+
+    # Must NOT false-trigger on 'sekali lagi' or 'sekali pakai' meanings.
+    for one_time_ok in (
+        "Coba sekali lagi dengan penuh semangat!",
+        "Ini ramuan murah sekali pakai untuk petualang.",
+        "Serangan cepat sekali lagi tidak akan mempan!",
+        "Ramuan ini hanya sekali pakai saja.",
+    ):
+        u_one = _make_unit("sync_one_time", "Try this single-use potion one more time!")
+        issues = check_unit_qa(u_one, one_time_ok, register="santai", force_no_lingua=True)
+        assert all(i.code != "qa_adj_sekali_warning" for i in issues), (one_time_ok, issues)
+
+    # Contextual romantic terms must NOT trigger qa_forbidden_word.
+    for romantic_ok in (
+        "Selamat malam, sayangku.",
+        "Kau selalu di hatiku, kekasihku.",
+        "Wahai pujaan hati dalam syair lama.",
+        "Dialah belahan jiwa dalam kisah kuno itu.",
+    ):
+        u_rom = _make_unit("sync_rom", "Good evening, my dear spouse.")
+        issues = check_unit_qa(u_rom, romantic_ok, force_no_lingua=True)
+        assert all(i.code != "qa_forbidden_word" for i in issues), (romantic_ok, issues)
+
+    # 5. Contextual CEK-KATA & stat anti-false-positives (bujur timur, Daring Strike, HP).
+    assert (
+        check_unit_qa(
+            _make_unit("sync_bujur_east", "Move toward East Longitude."),
+            "Menuju arah bujur timur sekarang.",
+            force_no_lingua=True,
+        )
+        == []
+    )
+    assert (
+        check_unit_qa(
+            _make_unit("sync_daring_en", "Use Daring Strike on the boss!"),
+            "Pakai Daring Strike ke arah bos!",
+            force_no_lingua=True,
+        )
+        == []
+    )
+    assert (
+        check_unit_qa(
+            _make_unit("sync_hp_ok", "Restores 50 HP immediately."),
+            "Memulihkan 50 HP seketika.",
+            force_no_lingua=True,
+        )
+        == []
+    )
+
+    # 6. RPG Maker text-printing code clitics (glued & hyphenated, including \str[...]).
+    for bad_clitic in (
+        r"Itu milik \N[1]ku sekarang.",
+        r"Itu milik \N[1]-ku sekarang.",
+        r"Ini tas \N[1]mu yang tertinggal.",
+        r"Ini tas \N[1]-mu yang tertinggal.",
+        r"Pedang \N[1]nya sangat tajam.",
+        r"Pedang \N[1]-nya sangat tajam.",
+        r"Milik \P[1]-ku yang hilang.",
+        r"Skor \V[1]-nya tinggi.",
+        r"Barang \str[1]ku sudah siap.",
+        r"Barang \str[1]-nya sudah siap.",
+        r"Milik \C[2]\str[1]\C[0]mu ini.",
+        r"Milik \C[2]\str[1]\fi\C[0]ku ini.",
+    ):
+        u_cl = _make_unit("sync_cl_bad", r"That item belongs to \N[1] right now.")
+        flags = {i.code for i in check_unit_qa(u_cl, bad_clitic, force_no_lingua=True)}
+        assert "qa_forbidden_format" in flags, bad_clitic
+
+    for src_cl_ok, ok_clitic in (
+        (r"That belongs to \N[1] right now.", r"Itu milik \N[1] ku sekarang."),
+        (r"That item belongs to \N[1] now.", r"Barang itu milik \N[1] sekarang."),
+        (r"Item \str[1] is ready right now.", r"Barang \str[1] ku sudah siap."),
+        (r"Use \C[2]Potion\C[0] for \N[1] now!", r"Pakai \C[2]Ramuan\C[0]mu sekarang!"),
+    ):
+        u_cl_ok = _make_unit("sync_cl_ok", src_cl_ok)
+        assert check_unit_qa(u_cl_ok, ok_clitic, force_no_lingua=True) == [], ok_clitic
+
+
+def test_qa_end_punctuation_recognizes_cutoff_dashes_consistently() -> None:
+    """Cutoff dashes (-, --, em-dash) pass when preserved and flag mismatch vs ellipsis."""
+    from lokarpg.core.qa import _extract_end_punctuation
+
+    assert _extract_end_punctuation("I thought you said-") == "-"
+    assert _extract_end_punctuation(r"Wait--\.") == "--"
+    assert _extract_end_punctuation("Wait—") == "—"
+
+    for src, dst in (
+        ("I thought you said-", "Kukira kamu bilang-"),
+        (r"Wait--\.", r"Tunggu--\."),
+        ("Wait—", "Tunggu—"),
+        ("Wait...", "Tunggu..."),
+    ):
+        assert check_unit_qa(_make_unit("dash_ok", src), dst, force_no_lingua=True) == [], (
+            src,
+            dst,
+        )
+
+    for src, dst in (
+        ("I thought you said-", "Kukira kamu bilang..."),
+        ("I thought you said-", "Kukira kamu bilang"),
+        ("Wait—", "Tunggu..."),
+        ("Wait—", "Tunggu"),
+        ("Wait--", "Tunggu..."),
+        ("Wait...", "Tunggu-"),
+    ):
+        flags = {
+            i.code for i in check_unit_qa(_make_unit("dash_bad", src), dst, force_no_lingua=True)
+        }
+        assert "qa_end_punctuation_mismatch" in flags, (src, dst)
+
+
+def test_hapax_consonant_whitelist_accepts_indonesian_clusters_keeps_typos() -> None:
+    """Standard Indonesian/loanword consonant clusters pass while real typos stay flagged."""
+    from lokarpg.core.qa import audit_hapax_legomena
+
+    valid_words = (
+        "mengklik",
+        "mengklaim",
+        "transportasi",
+        "inspirasi",
+        "mengkhawatirkannya",
+        "eksklusif",
+        "mainstream",
+        "anggrek",
+        "mensyukuri",
+        "abstrak",
+        "sinkron",
+    )
+    typo_words = ("browsertku", "xtprw", "zqwpk", "ghty")
+
+    units = [
+        _make_unit(f"ok_{idx}", f"Inspect item {idx} carefully.") for idx in range(len(valid_words))
+    ] + [_make_unit(f"bad_{idx}", f"Check line {idx} right now.") for idx in range(len(typo_words))]
+    translations = {
+        **{f"ok_{idx}": f"Periksa kata {word} ini." for idx, word in enumerate(valid_words)},
+        **{f"bad_{idx}": f"Cek kata {word} sekarang." for idx, word in enumerate(typo_words)},
+    }
+
+    issues = audit_hapax_legomena(units, translations)
+    flagged_ids = {iss.unit_id for iss in issues}
+    for idx, word in enumerate(valid_words):
+        assert f"ok_{idx}" not in flagged_ids, word
+    for idx, word in enumerate(typo_words):
+        assert f"bad_{idx}" in flagged_ids, word
+    assert all(iss.code == "qa_hapax_consonant_anomaly" for iss in issues)
+
+
+def test_wave_b_hapax_ngm_allowed_while_browsertku_flagged_and_still_english_proper_nouns() -> None:
+    """Allow pandangmu (ngm), keep browsertku flagged, and avoid Oakridge still-English FP."""
+    hapax_units = [
+        _make_unit("h_ok", "From your point of view, right?"),
+        _make_unit("h_bad", "Open your browser for a second."),
+    ]
+    hapax_dst = {
+        "h_ok": "Dari sudut pandangmu, ya?",
+        "h_bad": "Buka browsertku dulu sebentar.",
+    }
+    hapax_issues = audit_hapax_legomena(hapax_units, hapax_dst)
+    hapax_ids = {iss.unit_id for iss in hapax_issues}
+    assert "h_ok" not in hapax_ids
+    assert "h_bad" in hapax_ids
+
+    u_oak_short = _make_unit("oak_short", "Oakridge's office.")
+    assert (
+        check_unit_qa(
+            u_oak_short,
+            "Kantor Oakridge.",
+            only_codes={"qa_still_english"},
+        )
+        == []
+    )
+
+    u_oak_long = _make_unit("oak_long", "Please check Oakridge's office right now.")
+    long_issues = check_unit_qa(
+        u_oak_long,
+        "Oakridge's office is closed right now.",
+        only_codes={"qa_still_english"},
+    )
+    assert any(iss.code == "qa_still_english" for iss in long_issues)
+
+
+def test_wave_c_end_punctuation_strips_trailing_closing_quotes() -> None:
+    """Allow EN inside-quote vs ID outside-quote punctuation while flagging real mismatch."""
+    for src, dst in (
+        (
+            'The hint for the computer\'s password is "TWO."',
+            'Petunjuk kata sandi komputer adalah "DUA".',
+        ),
+        (
+            'Have you heard the term "any publicity is good publicity?"',
+            'Pernahkah kamu mendengar istilah "publisitas apa pun adalah publisitas yang baik"?',
+        ),
+        ("He whispered, 'Wait...'", "Dia berbisik, 'Tunggu...'"),
+    ):
+        assert (
+            check_unit_qa(
+                _make_unit("q_ok", src),
+                dst,
+                force_no_lingua=True,
+                only_codes={"qa_end_punctuation_mismatch"},
+            )
+            == []
+        ), (src, dst)
+
+    bad_flags = {
+        i.code
+        for i in check_unit_qa(
+            _make_unit("q_bad", 'The hint is "TWO."'),
+            'Petunjuknya "DUA"?',
+            force_no_lingua=True,
+            only_codes={"qa_end_punctuation_mismatch"},
+        )
+    }
+    assert "qa_end_punctuation_mismatch" in bad_flags
+
+
+def test_qa_ignores_bom_in_source_text_without_mutating_unit() -> None:
+    """Ignore BOM (\\ufeff) in source_text during QA checks and keep unit.source_text intact."""
+    from lokarpg.core.qa import _extract_end_punctuation
+
+    assert _extract_end_punctuation("[ ELENA ] \\c[5]- Tekan X - \ufeff") == "-"
+    assert _extract_end_punctuation("Hello.\ufeff") == "."
+
+    cases = (
+        ("[ ELENA ] \\c[5]- Tekan X - \ufeff", "[ ELENA ] \\c[5]- Tekan X -"),
+        ("\ufeff[ ELENA ] Wait-\ufeff", "[ ELENA ] Tunggu-"),
+        ("Hello.\ufeff", "Halo."),
+        ("\ufeffElena: Hello!", "Elena: Halo!"),
+    )
+    for src, dst in cases:
+        unit = _make_unit("bom_src", src)
+        issues = check_unit_qa(unit, dst, force_no_lingua=True)
+        codes = {i.code for i in issues}
+        assert "qa_end_punctuation_mismatch" not in codes, (src, dst, issues)
+        assert "qa_midword_truncation" not in codes, (src, dst, issues)
+        assert unit.source_text == src

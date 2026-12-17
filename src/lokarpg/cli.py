@@ -250,7 +250,7 @@ def _sync_cli_partial_progress(
         item_key = key_for_item.get(it.unit_id)
         if item_key is None:
             continue
-        if normalize_for_translation(it.source_text).skip_translation:
+        if normalize_for_translation(it.source_text, bucket=it.bucket).skip_translation:
             updates.append(
                 UnitProgressRecord(
                     job_id=job_id,
@@ -707,7 +707,9 @@ async def _run_translate_async(
                                         results_by_unit[r.unit_id] = r
                             else:
                                 ai_needed = any(
-                                    not normalize_for_translation(it.source_text).skip_translation
+                                    not normalize_for_translation(
+                                        it.source_text, bucket=it.bucket
+                                    ).skip_translation
                                     and classify_hybrid_route(it) == "ai"
                                     for it in active_items
                                 )
@@ -795,7 +797,7 @@ async def _run_translate_async(
                                     ai_sub: list[Any] = []
                                     for it in active_items:
                                         if normalize_for_translation(
-                                            it.source_text
+                                            it.source_text, bucket=it.bucket
                                         ).skip_translation:
                                             key_for_item[it.unit_id] = free_tr._build_key(
                                                 it, "free_html"
@@ -906,7 +908,9 @@ async def _run_translate_async(
                 progress_updates: list[UnitProgressRecord] = []
                 for it in active_items:
                     res = results_by_unit[it.unit_id]
-                    is_noise = normalize_for_translation(it.source_text).skip_translation
+                    is_noise = normalize_for_translation(
+                        it.source_text, bucket=it.bucket
+                    ).skip_translation
                     if res.quarantined:
                         status: JobUnitStatus = "quarantined"
                         detail = ",".join(res.qa_flags) if res.qa_flags else "quarantined"

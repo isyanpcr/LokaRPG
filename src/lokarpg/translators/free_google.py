@@ -31,6 +31,7 @@ from lokarpg.core.models import (
     UnitBucket,
     ValidationIssue,
 )
+from lokarpg.core.qa import _EN_STOPWORDS, _ID_STOPWORDS, _LOANWORDS
 from lokarpg.core.shield import (
     STAT_ACRONYMS,
     is_common_english_term,
@@ -45,7 +46,11 @@ from lokarpg.core.shield import (
     unshield_text,
 )
 from lokarpg.core.validator import validate_translation
-from lokarpg.l10n.en_id.postedit import PostEditor
+from lokarpg.l10n.en_id.postedit import (
+    PostEditor,
+    strip_unexpected_non_latin_chars,
+    strip_unexpected_zero_width_chars,
+)
 from lokarpg.translators.base import (
     AsyncRateLimiter,
     BackendTelemetry,
@@ -64,7 +69,9 @@ _BISECT_STATUSES = frozenset({400, 414})
 _WORD_RE = re.compile(r"[A-Za-z]")
 _ALNUM_RE = re.compile(r"[A-Za-z0-9]")
 _ALPHA_WORD_RE = re.compile(r"[A-Za-z]+")
+_NON_ALNUM_CLAUSE_RE = re.compile(r"[^a-z0-9]+")
 _WHITESPACE_RE = re.compile(r"\s+")
+_PAUSE_CODE_KEYS: frozenset[str] = frozenset({r"\.", r"\|", r"\!"})
 _SENTENCE_SPLIT_CROSS_RE = re.compile(
     r"(?<=[.!?…])"
     r"(?<!\bMr\.)(?<!\bMs\.)(?<!\bDr\.)(?<!\bJr\.)"
@@ -348,6 +355,136 @@ def _strip_protected_terms_from_sentence(
     return out
 
 
+def _split_pause_and_sentence_clauses(text: str) -> list[str]:
+    """Split text at RPG Maker pause tokens (\\., \\|, \\!) and sentence boundaries."""
+    chunks: list[str] = []
+    buf: list[str] = []
+    for tok in tokenize_mv_escapes(text):
+        if tok.kind == "TEXT":
+            buf.append(tok.raw)
+        elif tok.kind == "ESCAPE_YANFLY" and tok.raw in _PAUSE_CODE_KEYS and buf:
+            chunks.append("".join(buf))
+            buf.clear()
+    if buf:
+        chunks.append("".join(buf))
+
+    clauses: list[str] = []
+    for chunk in chunks:
+        norm_chunk = _WHITESPACE_RE.sub(" ", chunk).strip()
+        if not norm_chunk:
+            continue
+        for sent in _SENTENCE_SPLIT_CROSS_RE.split(norm_chunk):
+            cleaned = sent.strip()
+            if cleaned:
+                clauses.append(cleaned)
+    return clauses
+
+
+def _has_pause_escape(text: str) -> bool:
+    return any(
+        tok.kind == "ESCAPE_YANFLY" and tok.raw in _PAUSE_CODE_KEYS
+        for tok in tokenize_mv_escapes(text)
+    )
+
+
+def _split_text_items_by_sentence(
+    items: Sequence[tuple[bool, EscapeToken | str]],
+) -> list[tuple[bool, EscapeToken | str]]:
+    """Split multi-sentence TEXT tokens into per-sentence spans preserving separators."""
+    out: list[tuple[bool, EscapeToken | str]] = []
+    for is_term, payload in items:
+        if is_term or not isinstance(payload, EscapeToken) or payload.kind != "TEXT":
+            out.append((is_term, payload))
+            continue
+        raw = payload.raw
+        matches = list(_SENTENCE_SPLIT_CROSS_RE.finditer(raw))
+        if not matches:
+            out.append((False, payload))
+            continue
+        pos = 0
+        for m in matches:
+            if m.start() > pos:
+                out.append((False, EscapeToken(kind="TEXT", raw=raw[pos : m.start()])))
+            out.append((False, EscapeToken(kind="TEXT", raw=m.group(0))))
+            pos = m.end()
+        if pos < len(raw):
+            out.append((False, EscapeToken(kind="TEXT", raw=raw[pos:])))
+    return out
+
+
+def _has_partial_english_pause_clause(
+    state: NormalizationState,
+    candidate_body: str,
+    protected_terms: Sequence[str],
+) -> bool:
+    """Detect untranslated English clauses or sentences in multi-clause/multi-sentence output."""
+    if (
+        state.skip_translation
+        or len(state.normalized_body) < 25
+        or _is_nonverbal_onomatopoeia(state.normalized_body)
+        or _is_expressive_vocalization(state.normalized_body)
+    ):
+        return False
+    has_pause = _has_pause_escape(state.normalized_body)
+    src_clauses = _split_pause_and_sentence_clauses(state.normalized_body)
+    dst_clauses = _split_pause_and_sentence_clauses(candidate_body)
+    if len(src_clauses) < 2 or len(dst_clauses) < 2:
+        return False
+
+    src_norms: set[str] = set()
+    src_word_sets: list[set[str]] = []
+    for clause in src_clauses:
+        stripped = _strip_protected_terms_from_sentence(
+            clause,
+            protected_terms,
+            ignore_case=state.was_all_caps,
+        )
+        words = [
+            w.lower()
+            for w in _ALPHA_WORD_RE.findall(stripped)
+            if w.lower() not in _LOANWORDS and w.upper() not in STAT_ACRONYMS
+        ]
+        if words:
+            src_word_sets.append(set(words))
+        norm = _NON_ALNUM_CLAUSE_RE.sub(" ", stripped.lower()).strip()
+        if norm:
+            src_norms.add(norm)
+
+    any_english_clause = False
+    any_translated_clause = False
+    for clause in dst_clauses:
+        stripped = _strip_protected_terms_from_sentence(
+            clause,
+            protected_terms,
+            ignore_case=state.was_all_caps,
+        )
+        words = [
+            w.lower()
+            for w in _ALPHA_WORD_RE.findall(stripped)
+            if w.lower() not in _LOANWORDS and w.upper() not in STAT_ACRONYMS
+        ]
+        if len(words) < 4:
+            continue
+        en_stops = sum(1 for w in words if w in _EN_STOPWORDS)
+        id_stops = sum(1 for w in words if w in _ID_STOPWORDS)
+        dst_norm = _NON_ALNUM_CLAUSE_RE.sub(" ", stripped.lower()).strip()
+        is_en_exact = bool(dst_norm and dst_norm in src_norms and en_stops >= 1 and id_stops == 0)
+        dst_set = set(words)
+        max_overlap = max(
+            ((len(dst_set & src_set) / len(dst_set)) for src_set in src_word_sets if src_set),
+            default=0.0,
+        )
+        is_en_overlap = en_stops >= 2 and en_stops > id_stops and max_overlap >= 0.7
+        if is_en_exact or is_en_overlap:
+            if has_pause:
+                return True
+            any_english_clause = True
+        elif id_stops > en_stops or max_overlap < 0.5:
+            any_translated_clause = True
+
+    return any_english_clause and any_translated_clause
+
+
 def _has_partial_english_first_sentence(
     state: NormalizationState,
     candidate_body: str,
@@ -451,6 +588,65 @@ def _recover_free_mt_terminal_punctuation(
         return f"{dst_core}{src_punct}{dst_wrapper}"
 
     return translated_text
+
+
+_OPENING_DOUBLE_QUOTES = ('"', "\u201c")
+_CLOSING_DOUBLE_QUOTES = ('"', "\u201d")
+
+
+def _first_non_ws_text_idx(tokens: Sequence[EscapeToken]) -> int | None:
+    for idx, tok in enumerate(tokens):
+        if tok.kind == "TEXT" and tok.raw.strip():
+            return idx
+    return None
+
+
+def _last_non_ws_text_idx(tokens: Sequence[EscapeToken]) -> int | None:
+    for idx in range(len(tokens) - 1, -1, -1):
+        tok = tokens[idx]
+        if tok.kind == "TEXT" and tok.raw.strip():
+            return idx
+    return None
+
+
+def _strip_spurious_subline_quotes(src_line: str, dst_line: str) -> str:
+    """Strip spurious leading/trailing double quotes added on a split multiline subline."""
+    if not src_line or not dst_line:
+        return dst_line
+
+    src_tokens = list(tokenize_mv_escapes(src_line))
+    dst_tokens = list(tokenize_mv_escapes(dst_line))
+
+    src_first = _first_non_ws_text_idx(src_tokens)
+    dst_first = _first_non_ws_text_idx(dst_tokens)
+    if dst_first is not None:
+        src_has_open = src_first is not None and src_tokens[src_first].raw.lstrip().startswith(
+            _OPENING_DOUBLE_QUOTES
+        )
+        dst_raw = dst_tokens[dst_first].raw
+        dst_lstrip = dst_raw.lstrip()
+        if not src_has_open and dst_lstrip.startswith(_OPENING_DOUBLE_QUOTES):
+            lead_ws = dst_raw[: len(dst_raw) - len(dst_lstrip)]
+            dst_tokens[dst_first] = EscapeToken(kind="TEXT", raw=f"{lead_ws}{dst_lstrip[1:]}")
+
+    src_last = _last_non_ws_text_idx(src_tokens)
+    dst_last = _last_non_ws_text_idx(dst_tokens)
+    if dst_last is not None:
+        after_caret = dst_last > 0 and dst_tokens[dst_last - 1].kind == "ESCAPE_CARET"
+        if not after_caret:
+            src_has_close = src_last is not None and src_tokens[src_last].raw.rstrip().endswith(
+                _CLOSING_DOUBLE_QUOTES
+            )
+            dst_raw = dst_tokens[dst_last].raw
+            dst_rstrip = dst_raw.rstrip()
+            if not src_has_close and dst_rstrip.endswith(_CLOSING_DOUBLE_QUOTES):
+                trail_ws = dst_raw[len(dst_rstrip) :]
+                dst_tokens[dst_last] = EscapeToken(
+                    kind="TEXT",
+                    raw=f"{dst_rstrip[:-1]}{trail_ws}",
+                )
+
+    return "".join(tok.raw for tok in dst_tokens)
 
 
 class _NeedsBisectionError(Exception):
@@ -911,6 +1107,8 @@ class FreeGoogleTranslator:
             source_text=item.source_text,
             style_profile=self.style_profile,
         )
+        edited = strip_unexpected_zero_width_chars(edited, item.source_text)
+        edited = strip_unexpected_non_latin_chars(edited, item.source_text)
         eff_state = (
             state
             if state is not None
@@ -987,7 +1185,12 @@ class FreeGoogleTranslator:
             sorted_terms,
             ignore_case=state.was_all_caps,
         )
-        expanded = protect_inline_entities(expanded, case_insensitive=state.was_all_caps)
+        expanded = protect_inline_entities(
+            expanded,
+            case_insensitive=state.was_all_caps,
+            bucket=item.bucket,
+        )
+        expanded = _split_text_items_by_sentence(expanded)
         text_indices = [
             idx
             for idx, (is_term, payload) in enumerate(expanded)
@@ -1070,6 +1273,179 @@ class FreeGoogleTranslator:
             (),
         )
 
+    async def _translate_multiline_groups(
+        self,
+        multiline_groups: dict[tuple[str, str, str, tuple[str, ...]], list[TranslationItem]],
+        *,
+        states_by_unit: dict[str, NormalizationState],
+        results_by_unit: dict[str, TranslatedItemResult],
+        stats: dict[str, int],
+        emit_prog: Callable[[int, str], None],
+    ) -> None:
+        """Translate multiline units line-by-line so internal newlines are never collapsed."""
+        group_keys = list(multiline_groups.keys())
+        # Per-group list of (raw_line, sub_state | None, payload | None)
+        plan: list[list[tuple[str, NormalizationState | None, ShieldedPayload | None]]] = []
+        tier1_slots: list[tuple[int, int, ShieldedPayload]] = []
+
+        for g_idx, g_key in enumerate(group_keys):
+            rep = multiline_groups[g_key][0]
+            rep_state = states_by_unit[rep.unit_id]
+            eff_terms = self._effective_protected_terms(rep)
+            sub_entries: list[tuple[str, NormalizationState | None, ShieldedPayload | None]] = []
+            for l_idx, raw_line in enumerate(rep_state.normalized_body.split("\n")):
+                if not raw_line.strip():
+                    sub_entries.append((raw_line, None, None))
+                    continue
+                sub_state = normalize_for_translation(raw_line, bucket=rep.bucket)
+                if sub_state.skip_translation:
+                    sub_entries.append((raw_line, None, None))
+                    continue
+                sub_payload = shield_text(
+                    sub_state.normalized_body,
+                    mode="free_html",
+                    protected_terms=eff_terms,
+                    normalize=False,
+                    ignore_case=sub_state.was_all_caps,
+                    bucket=rep.bucket,
+                )
+                sub_entries.append((raw_line, sub_state, sub_payload))
+                tier1_slots.append((g_idx, l_idx, sub_payload))
+            plan.append(sub_entries)
+
+        tier1_raw = await self._translate_texts(
+            [p.masked_text for _, _, p in tier1_slots],
+            fmt="html",
+            stats=stats,
+        )
+        rebuilt_lines: dict[tuple[int, int], str] = {}
+        tier2_slots: list[
+            tuple[int, int, TranslationItem, str, NormalizationState, ShieldedPayload]
+        ] = []
+
+        for (g_idx, l_idx, payload), raw_mt in zip(tier1_slots, tier1_raw):
+            rep = multiline_groups[group_keys[g_idx]][0]
+            raw_line, sub_state, _ = plan[g_idx][l_idx]
+            assert sub_state is not None
+            if raw_mt is not None and _all_dummy_names_preserved(raw_mt, payload.name_map):
+                unshielded = unshield_text(raw_mt, payload, restore_norm=False)
+                if _has_alnum_translation_body(raw_mt, unshielded, sub_state):
+                    sub_cand = restore_normalization(unshielded, sub_state)
+                    if validate_translation(raw_line, sub_cand, bucket=rep.bucket).valid:
+                        rebuilt_lines[(g_idx, l_idx)] = sub_cand
+                        continue
+            if self.circuit_breaker.state != "open":
+                plain_payload = shield_text(
+                    sub_state.normalized_body,
+                    mode="free_plain",
+                    protected_terms=self._effective_protected_terms(rep),
+                    normalize=False,
+                    ignore_case=sub_state.was_all_caps,
+                    bucket=rep.bucket,
+                )
+                tier2_slots.append((g_idx, l_idx, rep, raw_line, sub_state, plain_payload))
+
+        tier3_slots: list[tuple[int, int, TranslationItem, str, NormalizationState]] = []
+        if tier2_slots:
+            tier2_raw = await self._translate_texts(
+                [p.masked_text for _, _, _, _, _, p in tier2_slots],
+                fmt="text",
+                stats=stats,
+            )
+            for (g_idx, l_idx, rep, raw_line, sub_state, plain_payload), raw_mt in zip(
+                tier2_slots, tier2_raw
+            ):
+                if raw_mt is not None and _all_dummy_names_preserved(
+                    raw_mt, plain_payload.name_map
+                ):
+                    unshielded = unshield_text(raw_mt, plain_payload, restore_norm=False)
+                    if _has_alnum_translation_body(raw_mt, unshielded, sub_state):
+                        sub_cand = restore_normalization(unshielded, sub_state)
+                        if validate_translation(raw_line, sub_cand, bucket=rep.bucket).valid:
+                            stats["fallback_tier2"] += 1
+                            rebuilt_lines[(g_idx, l_idx)] = sub_cand
+                            continue
+                if self.circuit_breaker.state != "open":
+                    tier3_slots.append((g_idx, l_idx, rep, raw_line, sub_state))
+
+        for g_idx, l_idx, rep, raw_line, sub_state in tier3_slots:
+            if self.circuit_breaker.state == "open":
+                break
+            sub_item = TranslationItem(
+                unit_id=f"{rep.unit_id}#L{l_idx}",
+                file_name=rep.file_name,
+                bucket=rep.bucket,
+                source_text=raw_line,
+                speaker=rep.speaker,
+                speaker_style=rep.speaker_style,
+                protected_terms=rep.protected_terms,
+            )
+            tier3_res, _ = await self._try_tier3_per_segment(sub_item, sub_state, stats)
+            if tier3_res is not None:
+                rebuilt_lines[(g_idx, l_idx)] = tier3_res.translated_text
+
+        for g_idx, g_key in enumerate(group_keys):
+            sub_entries = plan[g_idx]
+            all_ok = True
+            joined_parts: list[str] = []
+            for l_idx, (raw_line, sub_state, _) in enumerate(sub_entries):
+                if sub_state is None:
+                    joined_parts.append(raw_line)
+                elif (g_idx, l_idx) in rebuilt_lines:
+                    cleaned_line = _strip_spurious_subline_quotes(
+                        raw_line,
+                        rebuilt_lines[(g_idx, l_idx)],
+                    )
+                    joined_parts.append(cleaned_line)
+                else:
+                    all_ok = False
+                    break
+
+            for member in multiline_groups[g_key]:
+                member_state = states_by_unit[member.unit_id]
+                if all_ok:
+                    joined_body = "\n".join(joined_parts)
+                    candidate = restore_normalization(
+                        joined_body,
+                        member_state,
+                        postedit_fn=lambda body, cur=member, st=member_state: (
+                            self._finalize_candidate(cur, body, state=st)
+                        ),
+                    )
+                    validation = validate_translation(
+                        member.source_text,
+                        candidate,
+                        bucket=member.bucket,
+                    )
+                    if validation.valid:
+                        results_by_unit[member.unit_id] = TranslatedItemResult(
+                            unit_id=member.unit_id,
+                            source_text=member.source_text,
+                            translated_text=candidate,
+                            origin="draft_mt",
+                        )
+                        emit_prog(1, member.file_name)
+                        continue
+                    issues = validation.issues
+                else:
+                    issues = (
+                        ValidationIssue(
+                            layer=1,
+                            code="empty_translation_body",
+                            message="Multiline sub-line translation failed",
+                        ),
+                    )
+                results_by_unit[member.unit_id] = TranslatedItemResult(
+                    unit_id=member.unit_id,
+                    source_text=member.source_text,
+                    translated_text=member.source_text,
+                    origin="draft_mt",
+                    qa_flags=("quarantined_fallback_en",),
+                    quarantined=True,
+                    issues=issues,
+                )
+                emit_prog(1, member.file_name)
+
     async def translate_batch(
         self,
         items: Sequence[TranslationItem],
@@ -1095,6 +1471,7 @@ class FreeGoogleTranslator:
         short_phrase_items: list[TranslationItem] = []
         nonverbal_items: list[TranslationItem] = []
         dedup_groups: dict[tuple[str, str, str, tuple[str, ...]], list[TranslationItem]] = {}
+        multiline_groups: dict[tuple[str, str, str, tuple[str, ...]], list[TranslationItem]] = {}
         states_by_unit: dict[str, NormalizationState] = {}
 
         non_noise: list[tuple[TranslationItem, NormalizationState, str]] = []
@@ -1227,9 +1604,21 @@ class FreeGoogleTranslator:
                 speaker_style=item.speaker_style,
             )
             terms_key = tuple(sorted(self._effective_protected_terms(item)))
-            dedup_groups.setdefault((*base_key, terms_key), []).append(item)
+            if "\n" in state.normalized_body:
+                multiline_groups.setdefault((*base_key, terms_key), []).append(item)
+            else:
+                dedup_groups.setdefault((*base_key, terms_key), []).append(item)
 
         _emit_prog(instant_count, last_instant_file)
+
+        if multiline_groups:
+            await self._translate_multiline_groups(
+                multiline_groups,
+                states_by_unit=states_by_unit,
+                results_by_unit=results_by_unit,
+                stats=stats,
+                emit_prog=_emit_prog,
+            )
 
         unique_reps = [group[0] for group in dedup_groups.values()]
         tier1_payloads: list[ShieldedPayload] = [
@@ -1239,6 +1628,7 @@ class FreeGoogleTranslator:
                 protected_terms=self._effective_protected_terms(rep),
                 normalize=False,
                 ignore_case=states_by_unit[rep.unit_id].was_all_caps,
+                bucket=rep.bucket,
             )
             for rep in unique_reps
         ]
@@ -1271,6 +1661,10 @@ class FreeGoogleTranslator:
                             ),
                         )
                     elif _has_partial_english_first_sentence(
+                        member_state,
+                        unshielded_body,
+                        self._effective_protected_terms(member),
+                    ) or _has_partial_english_pause_clause(
                         member_state,
                         unshielded_body,
                         self._effective_protected_terms(member),
@@ -1314,6 +1708,7 @@ class FreeGoogleTranslator:
                         protected_terms=self._effective_protected_terms(member),
                         normalize=False,
                         ignore_case=member_state.was_all_caps,
+                        bucket=member.bucket,
                     )
                     tier2_pending.append((member, plain_payload, last_issues))
                 else:
@@ -1350,6 +1745,10 @@ class FreeGoogleTranslator:
                             ),
                         )
                     elif _has_partial_english_first_sentence(
+                        member_state,
+                        unshielded_body,
+                        self._effective_protected_terms(member),
+                    ) or _has_partial_english_pause_clause(
                         member_state,
                         unshielded_body,
                         self._effective_protected_terms(member),
@@ -1429,7 +1828,7 @@ class FreeGoogleTranslator:
                         qa_flags=sp_res.qa_flags,
                     )
                 )
-        for group in dedup_groups.values():
+        for group in (*dedup_groups.values(), *multiline_groups.values()):
             for member in group:
                 member_res = results_by_unit[member.unit_id]
                 if member_res.quarantined:

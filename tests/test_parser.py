@@ -1353,3 +1353,193 @@ def test_extract_and_inject_skills_and_states_battle_log_roundtrip(tmp_path: Pat
     assert states_after[1]["message2"] == " masih keracunan!"
     assert states_after[1]["message3"] == ""
     assert states_after[1]["message4"] == " sembuh dari racun!"
+
+
+def test_resolve_speaker_extracts_bracket_speaker_before_face_fallback(tmp_path: Path) -> None:
+    """Resolve [ NAME ] speaker before face: fallback while skipping [ ??? ] and [ SYSTEM ]."""
+    root = _make_minimal_project(tmp_path)
+    data_dir = root / "www" / "data"
+    _write_json(
+        data_dir / "Map001.json",
+        {
+            "displayName": "Hall",
+            "events": [
+                None,
+                {
+                    "id": 1,
+                    "name": "BracketSpeakerEvent",
+                    "pages": [
+                        {
+                            "list": [
+                                {"code": 101, "indent": 0, "parameters": ["Actor2", 4, 0, 2]},
+                                {
+                                    "code": 401,
+                                    "indent": 0,
+                                    "parameters": ["[ MARCUS ] Hello there."],
+                                },
+                                {"code": 101, "indent": 0, "parameters": ["Actor2", 4, 0, 2]},
+                                {"code": 401, "indent": 0, "parameters": ["[ ??? ] Who is there?"]},
+                                {"code": 101, "indent": 0, "parameters": ["Actor2", 4, 0, 2]},
+                                {"code": 401, "indent": 0, "parameters": ["[ SYSTEM ] Saving..."]},
+                                {"code": 0, "indent": 0, "parameters": []},
+                            ]
+                        }
+                    ],
+                },
+            ],
+        },
+    )
+
+    parsed = extract_project(inspect_project(root))
+    dialogue_units = [u for u in parsed.units if u.bucket == "DIALOGUE"]
+    assert [(u.speaker, u.source_text) for u in dialogue_units] == [
+        ("MARCUS", "[ MARCUS ] Hello there."),
+        ("face:Actor2_4", "[ ??? ] Who is there?"),
+        ("face:Actor2_4", "[ SYSTEM ] Saving..."),
+    ]
+
+
+def test_dialogue_preserves_standalone_namebox_whitespace_spacer_and_structured_lines(
+    tmp_path: Path,
+) -> None:
+    root = _make_minimal_project(tmp_path)
+    data_dir = root / "www" / "data"
+    _write_json(
+        data_dir / "Map001.json",
+        {
+            "displayName": "Test",
+            "events": [
+                None,
+                {
+                    "id": 1,
+                    "name": "LayoutEdgeCases",
+                    "pages": [
+                        {
+                            "list": [
+                                {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2]},
+                                {"code": 401, "indent": 0, "parameters": ["\\n<[ ??? ]> "]},
+                                {
+                                    "code": 401,
+                                    "indent": 0,
+                                    "parameters": ["What's the room number?"],
+                                },
+                                {"code": 401, "indent": 0, "parameters": ["   "]},
+                                {"code": 401, "indent": 0, "parameters": ["Wait here."]},
+                                {"code": 101, "indent": 0, "parameters": ["", 1, 0, 2]},
+                                {"code": 401, "indent": 0, "parameters": ["\\n<[ SYSTEM ]> "]},
+                                {
+                                    "code": 401,
+                                    "indent": 0,
+                                    "parameters": ["\\C[6]- Use arrow keys -"],
+                                },
+                                {
+                                    "code": 401,
+                                    "indent": 0,
+                                    "parameters": ["- [Z] for actions -"],
+                                },
+                                {"code": 101, "indent": 0, "parameters": ["", 0, 2, 2]},
+                                {"code": 401, "indent": 0, "parameters": ["<CENTER>Book 8:32"]},
+                                {
+                                    "code": 401,
+                                    "indent": 0,
+                                    "parameters": ["The truth sets you free."],
+                                },
+                                {"code": 101, "indent": 0, "parameters": ["", 0, 2, 2]},
+                                {
+                                    "code": 401,
+                                    "indent": 0,
+                                    "parameters": ["28 SEPTEMBER, 15:00"],
+                                },
+                                {"code": 401, "indent": 0, "parameters": ["APARTMENT"]},
+                                {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2]},
+                                {"code": 401, "indent": 0, "parameters": ["- Wait a second,"]},
+                                {
+                                    "code": 401,
+                                    "indent": 0,
+                                    "parameters": ["I need to tell you something."],
+                                },
+                                {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2]},
+                                {"code": 401, "indent": 0, "parameters": ["WAIT!"]},
+                                {"code": 401, "indent": 0, "parameters": ["Come back here!"]},
+                                {"code": 0, "indent": 0, "parameters": []},
+                            ]
+                        }
+                    ],
+                },
+            ],
+        },
+    )
+
+    parsed = extract_project(inspect_project(root))
+    blocks = parsed.dialogue_blocks
+    assert len(blocks) == 6
+
+    b0 = blocks[0]
+    assert b0.segments[0].is_spacer is True
+    assert b0.segments[0].original_lines == ("\\n<[ ??? ]> ",)
+    assert b0.segments[1].is_spacer is False
+    assert b0.segments[1].text == "What's the room number?"
+    assert b0.segments[2].is_spacer is True
+    assert b0.segments[2].original_lines == ("   ",)
+    assert b0.segments[3].text == "Wait here."
+    u_map = {u.unit_id: u for u in parsed.units}
+    assert u_map[b0.segments[1].unit_id].speaker == "[ ??? ]"
+
+    assert [s.text for s in blocks[1].segments if not s.is_spacer] == [
+        "\\C[6]- Use arrow keys -",
+        "- [Z] for actions -",
+    ]
+    assert [s.text for s in blocks[2].segments if not s.is_spacer] == [
+        "<CENTER>Book 8:32",
+        "The truth sets you free.",
+    ]
+    assert [s.text for s in blocks[3].segments if not s.is_spacer] == [
+        "28 SEPTEMBER, 15:00",
+        "APARTMENT",
+    ]
+    assert [s.text for s in blocks[4].segments if not s.is_spacer] == [
+        "- Wait a second, I need to tell you something."
+    ]
+    assert [s.text for s in blocks[5].segments if not s.is_spacer] == ["WAIT! Come back here!"]
+
+
+def test_inject_preserves_standalone_namebox_and_spacer_verbatim(tmp_path: Path) -> None:
+    root = _make_minimal_project(tmp_path)
+    data_dir = root / "www" / "data"
+    _write_json(
+        data_dir / "Map001.json",
+        {
+            "displayName": "Test",
+            "events": [
+                None,
+                {
+                    "id": 1,
+                    "name": "VerbatimNamebox",
+                    "pages": [
+                        {
+                            "list": [
+                                {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2]},
+                                {"code": 401, "indent": 0, "parameters": ["\\n<[ ??? ]> "]},
+                                {
+                                    "code": 401,
+                                    "indent": 0,
+                                    "parameters": ["What's the room number?"],
+                                },
+                                {"code": 401, "indent": 0, "parameters": ["   "]},
+                                {"code": 0, "indent": 0, "parameters": []},
+                            ]
+                        }
+                    ],
+                },
+            ],
+        },
+    )
+
+    parsed = extract_project(inspect_project(root))
+    uid = next(u.unit_id for u in parsed.units if u.bucket == "DIALOGUE")
+    out_dir = tmp_path / "out"
+    inject_project(parsed, {uid: "Berapa nomor kamarnya?"}, output_data_dir=out_dir)
+
+    cmds = read_mv_json(out_dir / "Map001.json")["events"][1]["pages"][0]["list"]
+    lines_401 = [c["parameters"][0] for c in cmds if c["code"] == 401]
+    assert lines_401 == ["\\n<[ ??? ]> ", "Berapa nomor kamarnya?", "   "]

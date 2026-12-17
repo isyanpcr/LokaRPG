@@ -26,8 +26,10 @@ from lokarpg.core.models import (
 )
 from lokarpg.core.shield import (
     SHIELD_TERM_TABLES,
-    STAT_ACRONYMS,
+    expand_conjunction_shield_terms,
+    has_standalone_conjunction,
     is_common_english_term,
+    is_common_function_word,
     normalize_for_translation,
 )
 from lokarpg.translators.ai_client import (
@@ -210,7 +212,7 @@ def build_profiler_sample(parsed: ParsedProject, max_samples: int = 36) -> list[
         if u.bucket == "DIALOGUE"
         and not u.protected_logic
         and not u.unsupported
-        and not normalize_for_translation(u.source_text).skip_translation
+        and not normalize_for_translation(u.source_text, bucket=u.bucket).skip_translation
     ]
     if len(eligible) <= max_samples:
         return eligible
@@ -447,29 +449,49 @@ def _parse_profiler_response(raw_text: str, parsed: ParsedProject) -> GameStyleP
                 category=str(entry.get("category") or ""),
             )
 
-    # Filter accidental common dictionary words returned with keep when not actor names.
+    # Drop generic English words and descriptive phrases returned by auto-profiler unless
+    # they match an actual Actors table entry in the game database.
+    db_actors_cf = {
+        a.strip().casefold()
+        for a in parsed.profile.database.terms_by_table.get("Actors", ())
+        if a.strip()
+    }
     for term in list(glossary):
         entry = glossary[term]
-        if entry.mode == "keep" and entry.category != "Actors" and is_common_english_term(term):
+        if is_common_function_word(term):
             glossary.pop(term, None)
+            continue
+        is_custom = entry.category.strip().casefold() == "custom"
+        is_verified_actor = entry.category == "Actors" and term.casefold() in db_actors_cf
+        if not is_verified_actor and not is_custom and is_common_english_term(term):
+            glossary.pop(term, None)
+            continue
+        if not is_custom and entry.mode == "keep" and has_standalone_conjunction(term):
+            glossary.pop(term, None)
+            for sub in expand_conjunction_shield_terms(
+                term, allow_common=(entry.category == "Actors")
+            ):
+                if sub not in glossary:
+                    glossary[sub] = GlossaryTerm(
+                        target=sub,
+                        mode="keep",
+                        confidence=entry.confidence,
+                        category=entry.category,
+                    )
 
     # Default unique database entities to keep, skipping generic single English nouns.
     existing_lower = {k.lower() for k in glossary}
     for table in _PROFILER_TERM_TABLES:
         for raw_term in parsed.profile.database.terms_by_table.get(table, ()):
-            term = raw_term.strip()
-            if not term or term.upper() in STAT_ACRONYMS:
-                continue
-            if table != "Actors" and is_common_english_term(term):
-                continue
-            if term.lower() not in existing_lower:
-                glossary[term] = GlossaryTerm(
-                    target=term,
-                    mode="keep",
-                    confidence="high",
-                    category=table,
-                )
-                existing_lower.add(term.lower())
+            for term in expand_conjunction_shield_terms(raw_term, allow_common=(table == "Actors")):
+                if term.lower() not in existing_lower:
+                    glossary[term] = GlossaryTerm(
+                        target=term,
+                        mode="keep",
+                        confidence="high",
+                        category=table,
+                    )
+                    existing_lower.add(term.lower())
 
     return GameStyleProfile(
         version=1,

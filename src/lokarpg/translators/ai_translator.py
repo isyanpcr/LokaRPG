@@ -54,7 +54,10 @@ from lokarpg.core.shield import (
     collect_actor_shield_terms,
     collect_safe_speaker_names,
     collect_shield_terms,
+    expand_conjunction_shield_terms,
+    has_standalone_conjunction,
     is_common_english_term,
+    is_common_function_word,
     is_neutral_cross_speaker_dialogue,
     make_dedup_key,
     normalize_for_translation,
@@ -80,7 +83,12 @@ from lokarpg.l10n.en_id.postedit import (
     cleanup_narrator_slang_in_text,
     fix_medal_medan_in_text,
     has_deity_context_in_text,
+    restore_trailing_cutoff_dash,
+    strip_comma_before_ellipsis,
+    strip_dash_before_ellipsis,
+    strip_leaked_face_tags,
     strip_trailing_ellipsis_punct_garbage,
+    strip_unexpected_zero_width_chars,
 )
 from lokarpg.translators.ai_client import (
     AIChatResult,
@@ -178,6 +186,7 @@ _CRITICAL_REPAIR_QA_CODES: frozenset[str] = frozenset(
         "qa_forbidden_format",
         "qa_glued_entity",
         "qa_untranslated_exact",
+        "qa_end_punctuation_mismatch",
     }
 )
 _PAUSE_PLACEHOLDER_RULE = (
@@ -244,6 +253,7 @@ def _format_retry_feedback(
                 msg = re.sub(r"'\\\\[^']+'", "'<raw backslash escape>'", msg)
                 if not reminded_tags and iss.code in (
                     "layer2_style_mismatch",
+                    "dangling_color_tag",
                     "pause_shifted_to_start",
                     "pause_mid_word",
                     "midword_closing_tag",
@@ -319,44 +329,46 @@ def _recover_malformed_json_escapes(text: str) -> str:
 
 
 _INDONESIAN_PRAGMATIC_RULES = (
-    "Casualness tiers: tier_1_sopan_santai (polite/warm aku-kamu or saya-Anda; keep -kan/-i "
-    "verbs like lupakan/memberikan; forbid -in suffixes like pertahanin and casual contractions "
-    "like gitu/mikir), tier_2_santai_natural (everyday aku-kamu with soft particles "
-    "kok/sih/nih/deh and natural -in verbs), tier_3_sangat_gaul (very casual gue/lu buddies "
-    "when genre allows). Use neutral standard Indonesian for NARRATOR lines. "
-    "Dialogue unity & EN->ID pragmatics: read adjacent lines and merge or split choppy clauses "
-    "mid-sentence so Indonesian flows naturally while keeping 100% ending punctuation parity; "
-    "distinguish kami (exclusive) vs kita (inclusive); reorder English tail phrases "
-    "(', you know', ', though', ', I swear', ', honestly') to natural openers "
-    "(Sumpah, Jujur, Kamu tahu kan) or soft particles (kan/sih/dong/ya); drop filler "
-    "'Well,'/'So,' and non-corrective 'actually' (sebenarnya -> kok/sih); render emotional "
-    "'tired/sick of' as muak/pusing/enek (not capek banget); 'Are you okay?' -> "
-    "'Kamu gak apa-apa?' (never 'Kamu okay?'); negative-question 'No.' -> 'Nggak kok.'; "
-    "lowercase mid-sentence emphasis; write 'kayak' (not 'kaya'), 'lho' (not 'loh'); format "
-    "times with dot (08.00), decimals with comma (1,5x), and keep currency symbols "
-    "(£, $, €, ¥, ₩) and numeric formats verbatim (never spell into poundsterling/dolar); "
-    "localize time-skips (4 menit kemudian); use D-M head-first order for items/skills "
-    "(Pedang Besi, Ramuan Penyembuh); infer 1-3 word lines from neighboring context; allow max "
-    "2 archaic words/line only for nobles/elders/lore without mixing modern slang. "
-    "Register consistency & naturalization: in casual dialogue using particles (nggak, deh, "
-    "sih, dong), render 'I think'/'I guess' as 'Kayaknya', use 'nggak' consistently (never mix "
-    "with 'gak'), keep '-nya' lowercase for non-deities, never mix 'saya' with 'kamu' in the "
-    "same sentence or speaker, avoid literal letter cliches like 'Semoga surat ini menjumpaimu "
-    "dalam keadaan baik' (use natural 'Semoga kabarmu baik-baik saja' or 'Semoga kamu selalu "
-    "sehat'), translate endearments (sweetheart/kiddo/buddy/pal) contextually by age and "
-    "relationship rather than stiff literal glosses, and in tier_2/tier_3 avoid '[adj] sekali' "
-    "(use 'banget', keeping 'sekali lagi'/'sama sekali' and tier_1 intact). "
-    "Bans: avoid stiff connectors in casual chat (tetapi/mengapa/memiliki/sehingga/dapat -> "
-    "tapi/kenapa/punya/jadi/bisa), KBBI tech calques (swafoto/gawai/surel/pos-el/daring/"
-    "luring/laman/pranala/tetikus/papan ketik -> selfie/HP/email/online/offline/situs/link/"
-    "mouse/keyboard), machine artifacts (kelekatan, baal, selerang, tetemu, ya/oh tuhanku), "
-    "digit-2 reduplication (bener2), hyphenated decades (90-an -> tahun 90an), and hyphenated "
-    "loanword clitics (ngechat, dighosting, vibesnya, HPmu, makeup, nonstop; keep -nya directly "
-    "on base words, never hyphenated after escape tags); keep ending punctuation/emojis verbatim. "
-    "Glossary & fidelity: apply <glossary> only for proper names/unique entities (translate "
-    "common nouns naturally and never leave common English nouns untranslated in ordinary "
-    "dialogue); keep culinary loanwords (cheesecake, ramen, pizza, pancake, cupcake, croissant, "
-    "sushi, latte); never narrow generic nouns ('bear' stays 'beruang', not 'boneka beruang') "
+    "Tiers: tier_1_sopan_santai (polite aku-kamu/saya-Anda; -kan/-i like lupakan/memberikan; "
+    "forbid -in like pertahanin & gitu/mikir), tier_2_santai_natural (aku-kamu, kok/sih/nih/deh, "
+    "-in verbs), tier_3_sangat_gaul (gue/lu buddies). Use neutral standard Indonesian for NARRATOR "
+    "lines. Pragmatics: merge or split choppy clauses for flow with 100% ending punctuation "
+    "parity; kami vs kita; singular they/their (person/stranger/someone)->dia/-nya (not mereka); "
+    "move EN tails (', you know', ', though', ', I swear', ', honestly') "
+    "to openers (Sumpah, Jujur, Kamu tahu kan) or particles (kan/sih/dong/ya); drop 'Well,'/'So,' "
+    "& non-corrective 'actually' (kok/sih); 'tired/sick of' -> muak/pusing/enek; 'Are you okay?' "
+    "-> 'Kamu gak apa-apa?' (never 'Kamu okay?'); 'No.' -> 'Nggak kok.'; lowercase mid-sentence "
+    "emphasis; 'kayak' (not 'kaya'), 'lho' (not 'loh'); time 08.00, decimal 1,5x; keep currency "
+    "(£, $, €, ¥, ₩) & numbers verbatim (never poundsterling/dolar); 4 menit kemudian; D-M items "
+    "(Pedang Besi); keep <C#> before whole D-M phrase ('<C1>Lina's Diary!'->'<C1>Buku Harian "
+    "Lina!'); use context on 1-3 word lines only for tone/pronouns/ellipsis "
+    "(never add unstated clauses or facts); max 2 archaic words/line for "
+    "nobles/lore without slang. Style: in casual chat "
+    "(nggak/deh/sih/dong), 'I think/guess' -> 'Kayaknya'; keep per-character negation "
+    "(1 dominant anchor + max 1 shift across nggak/gak/enggak); avoid 'bakal' as "
+    "default future marker (prefer 'akan' or omit); lowercase '-nya' for non-deities; never mix "
+    "'saya' & 'kamu' in the same sentence or speaker; avoid 'Semoga surat ini menjumpaimu' "
+    "(use 'Semoga kabarmu baik-baik saja'); endearments (sweetheart/kiddo) ('sayangku'/"
+    "'kekasihku' only spouses; 'pujaan hati'/'belahan jiwa' only poems/letters/lore); in "
+    "tier_2/tier_3 avoid '[adj] sekali' like bodoh/kecil/lama/cepat sekali (use 'banget'; ok in "
+    "formal/lore/items; keep 'sekali lagi'/'sama sekali'/'sekali pakai'). Bans: stiff "
+    "connectors (tetapi/mengapa/memiliki/sehingga/dapat -> tapi/kenapa/punya/jadi/bisa), KBBI "
+    "calques "
+    "(swafoto/gawai/telepon genggam/seluler/surel/pos-el/daring/luring/laman/pranala/tetikus/"
+    "papan ketik/peramban/tangkapan layar/tagar/gim/jejaring sosial/mesin pencari/basis data/"
+    "perangkat lunak/keras -> selfie/HP/email/online/offline/situs/link/mouse/keyboard/browser/"
+    "screenshot/hashtag/game/media sosial/search engine/database/software/hardware), "
+    "stiff/archaic (senantiasa->selalu, "
+    "dungu, kedunguan, ihwal, mafhum, paripurna, baal, kelekatan, selerang, tetemu, agar supaya, "
+    "sangat amat, nggak/enggak/gak bakal sudi, ya/oh tuhanku), bener2, explicit hyphen decades "
+    "(1980-an/1990-an/2000-an/tahun 80-an/era 90-an -> tahun 80an/90an/2000an; keep umur 20-an/"
+    "harga 50-an ribu), hyphen loanwords (ngechat, dighosting, didownload, diupload, discreenshot, "
+    "vibesnya, HPmu, makeup, nonstop; never attach clitics to printing codes \\N[1]/\\P[1]/\\V[1]/"
+    "\\str[1]—write '\\N[1] ku'/'milik \\N[1]', never '\\N[1]ku'/'\\N[1]-ku'; \\C[2]Ramuan\\C[0]mu "
+    "is valid; never hyphenated after escape tags); keep emojis verbatim. "
+    "Glossary: apply <glossary> only for proper names/unique entities (never leave common English "
+    "nouns untranslated in ordinary dialogue); keep culinary loanwords (cheesecake, ramen, pizza, "
+    "pancake, cupcake, croissant, sushi, latte); never narrow generic nouns ('bear'->'beruang') "
     "or embellish titles."
 )
 
@@ -493,12 +505,39 @@ class _GlossaryIndex:
                 )
             else:
                 lower_buckets[low_key] = ()
+            is_custom = entry.category.strip().casefold() == "custom"
             if (
                 entry.mode == "keep"
                 and cleaned.upper() not in STAT_ACRONYMS
-                and (entry.category == "Actors" or not is_common_english_term(cleaned))
+                and not is_common_function_word(cleaned)
             ):
-                protectable_keep_terms[term] = cleaned
+                if not is_custom and has_standalone_conjunction(cleaned):
+                    for sub in expand_conjunction_shield_terms(
+                        cleaned, allow_common=(entry.category == "Actors")
+                    ):
+                        protectable_keep_terms.setdefault(sub, sub)
+                        if sub not in glossary_entries:
+                            glossary_entries[sub] = GlossaryTerm(
+                                target=sub,
+                                mode="keep",
+                                confidence=entry.confidence,
+                                category=entry.category,
+                                buckets=entry.buckets,
+                            )
+                            sub_pat = _compile_boundary_pattern(sub, ignore_case=True)
+                            sub_tokens = tuple(
+                                dict.fromkeys(_WORD_TOKEN_RE.findall(_fold_token_text(sub)))
+                            )
+                            if sub_tokens and "\u0345" not in sub:
+                                indexed_candidates.append((sub, sub_pat, sub_tokens))
+                                token_freq.update(sub_tokens)
+                                term_order.setdefault(sub, len(term_order))
+                            else:
+                                fallback_patterns.append((sub, sub_pat))
+                                fallback_cleaned.append(sub)
+                                term_order.setdefault(sub, len(term_order))
+                elif is_custom or entry.category == "Actors" or not is_common_english_term(cleaned):
+                    protectable_keep_terms[term] = cleaned
 
             term_order[term] = idx
             pat = _compile_boundary_pattern(cleaned, ignore_case=True)
@@ -872,6 +911,13 @@ def _can_absorb_tail(
 
 def _scene_key(item: TranslationItem) -> tuple[str, str | None]:
     return (item.file_name, item.event_id)
+
+
+def _format_context_line(speaker: str, source_text: str) -> str:
+    cleaned = speaker.strip()
+    if not cleaned or cleaned.lower().startswith("face:"):
+        return source_text
+    return f"[{cleaned}] {source_text}"
 
 
 _OPENROUTER_JSONL_AUTO_HINTS: tuple[str, ...] = (
@@ -1459,9 +1505,9 @@ class AITranslator:
                                 and cand_prev.unit_id not in group_unit_ids
                                 and cand_prev.source_text.strip()
                             ):
-                                prev_by_uid[first_item.unit_id] = (
-                                    f"[{cand_prev.speaker}] {cand_prev.source_text}"[:120]
-                                )
+                                prev_by_uid[first_item.unit_id] = _format_context_line(
+                                    cand_prev.speaker, cand_prev.source_text
+                                )[:120]
                         if c_last + 1 < len(ctx_seq):
                             cand_next = ctx_seq[c_last + 1]
                             if (
@@ -1469,9 +1515,9 @@ class AITranslator:
                                 and cand_next.unit_id not in group_unit_ids
                                 and cand_next.source_text.strip()
                             ):
-                                next_by_uid[last_item.unit_id] = (
-                                    f"[{cand_next.speaker}] {cand_next.source_text}"[:120]
-                                )
+                                next_by_uid[last_item.unit_id] = _format_context_line(
+                                    cand_next.speaker, cand_next.source_text
+                                )[:120]
                     if prev_by_uid or next_by_uid:
                         row_contexts = {
                             uid: (prev_by_uid.get(uid), next_by_uid.get(uid))
@@ -1510,7 +1556,7 @@ class AITranslator:
                 if _scene_key(cand) != batch_scene:
                     break
                 if cand.source_text.strip():
-                    prev_lines.append(f"[{cand.speaker}] {cand.source_text}")
+                    prev_lines.append(_format_context_line(cand.speaker, cand.source_text))
                 scan -= 1
             prev_lines.reverse()
 
@@ -1521,7 +1567,7 @@ class AITranslator:
                 if _scene_key(cand) != batch_scene:
                     break
                 if cand.source_text.strip():
-                    next_lines.append(f"[{cand.speaker}] {cand.source_text}")
+                    next_lines.append(_format_context_line(cand.speaker, cand.source_text))
                 scan += 1
 
             batches.append(
@@ -1875,6 +1921,34 @@ class AITranslator:
         if cancel_event is not None and cancel_event.is_set():
             raise asyncio.CancelledError()
 
+    async def _finalize_repair_fallbacks(
+        self,
+        candidates: Sequence[_RepairCandidate],
+        *,
+        writer: AsyncCacheWriter | None,
+        results_by_unit: dict[str, TranslatedItemResult],
+        refused_by_unit: dict[str, RefusedSegment],
+        stats: dict[str, int],
+    ) -> None:
+        commits: list[tuple[TranslationItem, TranslatedItemResult]] = []
+        for cand in candidates:
+            if cand.qa_fallback is not None:
+                results_by_unit[cand.prep.item.unit_id] = cand.qa_fallback
+                if not cand.qa_fallback.quarantined:
+                    commits.append((cand.prep.item, cand.qa_fallback))
+            else:
+                self._quarantine_items(
+                    [cand.prep],
+                    results_by_unit=results_by_unit,
+                    refused_by_unit=refused_by_unit,
+                    stats=stats,
+                    is_refusal=False,
+                    reason=cand.fail_reason or "",
+                    issues=cand.fail_issues,
+                )
+        if commits:
+            await self._commit_valid_results(writer, commits)
+
     async def _resolve_fallbacks_or_quarantine(
         self,
         preps: Sequence[_PreparedItem],
@@ -1886,17 +1960,18 @@ class AITranslator:
         stats: dict[str, int],
         reason: str = "",
     ) -> None:
-        fb_commits: list[tuple[TranslationItem, TranslatedItemResult]] = []
+        fb_accepted: list[tuple[TranslationItem, TranslatedItemResult]] = []
         non_fb_preps: list[_PreparedItem] = []
         for prep in preps:
             fb = fallback_map.get(prep.item.unit_id)
             if fb is not None:
                 results_by_unit[prep.item.unit_id] = fb
-                fb_commits.append((prep.item, fb))
+                if not fb.quarantined:
+                    fb_accepted.append((prep.item, fb))
             else:
                 non_fb_preps.append(prep)
-        if fb_commits:
-            await self._commit_valid_results(writer, fb_commits)
+        if fb_accepted:
+            await self._commit_valid_results(writer, fb_accepted)
         if non_fb_preps:
             self._quarantine_items(
                 non_fb_preps,
@@ -1960,6 +2035,7 @@ class AITranslator:
                 ),
                 normalize=False,
                 ignore_case=prep.state.was_all_caps,
+                bucket=prep.item.bucket,
             )
             for prep in sub_prepared
         ]
@@ -2260,6 +2336,8 @@ class AITranslator:
             decoded = _fix_double_nya(decoded)
             decoded = _fix_duplicate_negations(decoded)
             unshielded = unshield_text(decoded, payload, restore_norm=False)
+            unshielded = strip_unexpected_zero_width_chars(unshielded, prep.item.source_text)
+            unshielded = strip_leaked_face_tags(unshielded, prep.item.source_text)
             missing_t_tags = _find_missing_protected_t_tags(decoded, unshielded, payload.inline_map)
             if missing_t_tags:
                 failed_entries.append(
@@ -2327,7 +2405,26 @@ class AITranslator:
                 cleaned_body,
                 prep.state.normalized_body,
             )
+            dash_source = (
+                prep.item.source_text
+                if prep.state.trailing_ornaments.lstrip().startswith((".", "…"))
+                else prep.state.normalized_body
+            )
+            cleaned_body = restore_trailing_cutoff_dash(
+                cleaned_body,
+                dash_source,
+            )
             candidate = restore_normalization(cleaned_body, prep.state)
+            candidate = strip_comma_before_ellipsis(
+                candidate,
+                prep.item.source_text,
+                protected_terms=prep.item.protected_terms,
+            )
+            candidate = strip_dash_before_ellipsis(
+                candidate,
+                prep.item.source_text,
+                protected_terms=prep.item.protected_terms,
+            )
             validation = validate_translation(
                 prep.item.source_text,
                 candidate,
@@ -2372,8 +2469,13 @@ class AITranslator:
                     extra_forbidden_words=self._extra_qa_forbidden_words,
                 )
                 if any(qi.code in gate_codes for qi in repair_qa):
-                    results_by_unit[prep.item.unit_id] = fb_for_unit
-                    accepted_for_cache.append((prep.item, fb_for_unit))
+                    merged_flags = tuple(
+                        dict.fromkeys((*fb_for_unit.qa_flags, *(qi.code for qi in repair_qa)))
+                    )
+                    fb_flagged = fb_for_unit.model_copy(update={"qa_flags": merged_flags})
+                    results_by_unit[prep.item.unit_id] = fb_flagged
+                    if not fb_flagged.quarantined:
+                        accepted_for_cache.append((prep.item, fb_flagged))
                     continue
                 results_by_unit[prep.item.unit_id] = ok_res
                 accepted_for_cache.append((prep.item, ok_res))
@@ -2386,7 +2488,7 @@ class AITranslator:
                 role_key = self._plain_speaker_role_key(prep.state.normalized_body)
                 if role_key:
                     self.speaker_role_cache.setdefault(role_key, cleaned_body)
-            if not collective_repair_mode and not fallback_map and singleton_attempt == 0:
+            if not collective_repair_mode and not fallback_map:
                 qa_unit = TextUnit(
                     unit_id=prep.item.unit_id,
                     file_name=prep.item.file_name or "Map001.json",
@@ -2408,6 +2510,10 @@ class AITranslator:
                 actionable_qa = tuple(qi for qi in qa_issues if qi.code in gate_codes)
                 if actionable_qa:
                     qa_feedback = tuple(f"[{qi.code}] {qi.detail}" for qi in actionable_qa)
+                    merged_flags = tuple(
+                        dict.fromkeys((*ok_res.qa_flags, *(qi.code for qi in actionable_qa)))
+                    )
+                    flagged_res = ok_res.model_copy(update={"qa_flags": merged_flags})
                     if repair_queue is not None:
                         outer_prev, outer_next = (
                             row_contexts.get(prep.item.unit_id, (None, None))
@@ -2440,13 +2546,16 @@ class AITranslator:
                                 fail_reason=None,
                                 fail_issues=(),
                                 feedback=qa_feedback,
-                                qa_fallback=ok_res,
+                                qa_fallback=flagged_res,
                                 row_prev=row_prev,
                                 row_next=row_next,
                             )
                         )
+                    elif singleton_attempt == 0:
+                        qa_retry_candidates.append((prep, flagged_res, actionable_qa))
                     else:
-                        qa_retry_candidates.append((prep, ok_res, actionable_qa))
+                        results_by_unit[prep.item.unit_id] = flagged_res
+                        accepted_for_cache.append((prep.item, flagged_res))
                     continue
             accepted_for_cache.append((prep.item, ok_res))
             final_subbatch_items.append(prep.item)
@@ -2466,9 +2575,12 @@ class AITranslator:
             if inspect.isawaitable(maybe_aw):
                 await maybe_aw
 
+        qa_fallback_commits: list[tuple[TranslationItem, TranslatedItemResult]] = []
         for prep, fallback_res, actionable_qa in qa_retry_candidates:
             if self._client.circuit_breaker.state == "open":
-                await self._commit_valid_results(writer, [(prep.item, fallback_res)])
+                results_by_unit[prep.item.unit_id] = fallback_res
+                if not fallback_res.quarantined:
+                    qa_fallback_commits.append((prep.item, fallback_res))
                 continue
             stats["retries"] = stats.get("retries", 0) + 1
             qa_feedback = tuple(f"[{qi.code}] {qi.detail}" for qi in actionable_qa)
@@ -2489,25 +2601,28 @@ class AITranslator:
                 cancel_event=active_cancel_event,
                 on_cooldown_wait=active_cooldown_cb,
             )
+        if qa_fallback_commits:
+            await self._commit_valid_results(writer, qa_fallback_commits)
 
         if not failed_entries:
             return
 
         if fallback_map:
+            fb_failed_commits: list[tuple[TranslationItem, TranslatedItemResult]] = []
             remaining_failed: list[
                 tuple[_PreparedItem, bool, str | None, str, tuple[ValidationIssue, ...]]
             ] = []
-            fb_commits = []
             for entry in failed_entries:
                 f_prep = entry[0]
                 fb = fallback_map.get(f_prep.item.unit_id)
                 if fb is not None:
                     results_by_unit[f_prep.item.unit_id] = fb
-                    fb_commits.append((f_prep.item, fb))
+                    if not fb.quarantined:
+                        fb_failed_commits.append((f_prep.item, fb))
                 else:
                     remaining_failed.append(entry)
-            if fb_commits:
-                await self._commit_valid_results(writer, fb_commits)
+            if fb_failed_commits:
+                await self._commit_valid_results(writer, fb_failed_commits)
             failed_entries = remaining_failed
             if not failed_entries:
                 return
@@ -2618,6 +2733,7 @@ class AITranslator:
                     stats=stats,
                     singleton_attempt=0,
                     retry_feedback=feedback,
+                    repair_queue=repair_queue,
                     cancel_event=active_cancel_event,
                     on_cooldown_wait=active_cooldown_cb,
                 )
@@ -2680,6 +2796,7 @@ class AITranslator:
                 stats=stats,
                 singleton_attempt=singleton_attempt + 1,
                 retry_feedback=feedback,
+                repair_queue=repair_queue,
                 cancel_event=active_cancel_event,
                 on_cooldown_wait=active_cooldown_cb,
             )
@@ -2949,23 +3066,13 @@ class AITranslator:
                 ):
                     if self.raise_on_breaker_exhausted and not all_repair_have_fallback:
                         raise CircuitBreakerOpenError(self._client.remaining_cooldown_seconds())
-                    fb_open_commits: list[tuple[TranslationItem, TranslatedItemResult]] = []
-                    for cand in repair_queue:
-                        if cand.qa_fallback is not None:
-                            results_by_unit[cand.prep.item.unit_id] = cand.qa_fallback
-                            fb_open_commits.append((cand.prep.item, cand.qa_fallback))
-                        else:
-                            self._quarantine_items(
-                                [cand.prep],
-                                results_by_unit=results_by_unit,
-                                refused_by_unit=refused_by_unit,
-                                stats=stats,
-                                is_refusal=False,
-                                reason=cand.fail_reason or "",
-                                issues=cand.fail_issues,
-                            )
-                    if fb_open_commits:
-                        await self._commit_valid_results(writer, fb_open_commits)
+                    await self._finalize_repair_fallbacks(
+                        repair_queue,
+                        writer=writer,
+                        results_by_unit=results_by_unit,
+                        refused_by_unit=refused_by_unit,
+                        stats=stats,
+                    )
                 else:
                     by_fmt: dict[
                         Literal["json_schema", "jsonl", "plain_text"],
@@ -3003,29 +3110,19 @@ class AITranslator:
                                     raise CircuitBreakerOpenError(
                                         self._client.remaining_cooldown_seconds()
                                     )
-                                fb_chunk_commits: list[
-                                    tuple[TranslationItem, TranslatedItemResult]
-                                ] = []
-                                for cand in chunk:
-                                    if cand.qa_fallback is not None:
-                                        results_by_unit[cand.prep.item.unit_id] = cand.qa_fallback
-                                        fb_chunk_commits.append((cand.prep.item, cand.qa_fallback))
-                                    else:
-                                        self._quarantine_items(
-                                            [cand.prep],
-                                            results_by_unit=results_by_unit,
-                                            refused_by_unit=refused_by_unit,
-                                            stats=stats,
-                                            is_refusal=False,
-                                            reason=cand.fail_reason or "",
-                                            issues=cand.fail_issues,
-                                        )
-                                if fb_chunk_commits:
-                                    await self._commit_valid_results(writer, fb_chunk_commits)
+                                await self._finalize_repair_fallbacks(
+                                    chunk,
+                                    writer=writer,
+                                    results_by_unit=results_by_unit,
+                                    refused_by_unit=refused_by_unit,
+                                    stats=stats,
+                                )
                                 continue
                             stats["retries"] = stats.get("retries", 0) + 1
                             combined_feedback = tuple(
-                                dict.fromkeys(msg for cand in chunk for msg in cand.feedback)
+                                f"Item id={local_id}: {msg}"
+                                for local_id, cand in enumerate(chunk)
+                                for msg in cand.feedback
                             )
                             chunk_fallbacks = {
                                 cand.prep.item.unit_id: cand.qa_fallback

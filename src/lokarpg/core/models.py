@@ -7,6 +7,7 @@ import json
 import threading
 import weakref
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Self, TypeVar
 
@@ -60,6 +61,7 @@ class PluginFlags(BaseModel):
     galv_message_busts_mz: bool = False
     fossil_active: bool = False
     dktools_localization: bool = False
+    hendrix_localization: bool = False
     cgmz_menu_command_window: bool = False
     mog_plugins: tuple[str, ...] = ()
     active_plugins: tuple[str, ...] = ()
@@ -89,6 +91,20 @@ class DatabaseTerms(BaseModel):
     loaded_tables: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class ExternalLocalizationInfo:
+    """Metadata for an active external localization plugin and its source file."""
+
+    plugin_name: str
+    adapter_kind: str
+    file_rel_path: str
+    available_languages: tuple[str, ...]
+    default_language: str
+    selected_source_language: str
+    delimiter: str = ","
+    font_size: int | None = None
+
+
 class ProjectProfile(BaseModel):
     """Complete read-only inspection profile for an RPG Maker MV project."""
 
@@ -112,6 +128,7 @@ class ProjectProfile(BaseModel):
     encrypted_asset_count: int = 0
     system_font_size: int | None = None
     ui_area_width: int | None = None
+    external_localization: ExternalLocalizationInfo | None = None
 
 
 LogicSourceKind = Literal[
@@ -362,6 +379,7 @@ class NormalizationState(BaseModel):
     leading_spaces: str = ""
     trailing_spaces: str = ""
     leading_namebox: str = ""
+    leading_namebox_space: str = ""
     leading_speaker_prefix: str = ""
     leading_ornaments: str = ""
     trailing_ornaments: str = ""
@@ -841,7 +859,8 @@ class GameStyleProfile(BaseModel):
             term: entry
             for term, entry in profile.glossary.items()
             if not (
-                entry.mode == "keep" and entry.category != "Actors" and is_common_english_term(term)
+                entry.category.strip().casefold() not in ("actors", "custom")
+                and is_common_english_term(term)
             )
         }
         if len(filtered) != len(profile.glossary):
@@ -966,7 +985,7 @@ class LayoutConfig(BaseModel):
 
     box_width: int = 816
     padding: int = 36
-    safety_margin: float = 0.85
+    safety_margin: float = 0.94
     default_rows: int = 4
     font_size: int = 28
     face_indent: int = 168
@@ -1227,6 +1246,7 @@ class WebScanSummary(BaseModel):
     model_id: str
     estimated_cost: CostEstimate
     style_profile_yaml: str | None = None
+    external_localization_file: str | None = None
 
 
 PhaseStepStatus = Literal["pending", "running", "done", "paused", "failed", "skipped"]
@@ -1315,6 +1335,7 @@ class JobSnapshot(BaseModel):
     phase_steps: list[PhaseStep] = Field(default_factory=list)
     timing_breakdown: TimingBreakdown = Field(default_factory=TimingBreakdown)
     recent_events: list[JobEventEntry] = Field(default_factory=list)
+    external_localization_file: str | None = None
 
 
 class WebQAFlaggedItem(BaseModel):

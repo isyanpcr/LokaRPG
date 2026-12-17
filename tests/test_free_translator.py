@@ -3583,3 +3583,397 @@ def test_free_battle_log_short_phrases_and_medal_medan_guard() -> None:
     assert by_id["m2"].translated_text == "Medali Teka-teki Normal"
     assert by_id["m3"].translated_text == "Medali Teka-teki Sulit"
     assert by_id["m4"].translated_text == "Medali Medan Perang"
+
+
+def test_postedit_en_id_sync_new_calques_loanwords_and_decade_context() -> None:
+    """Verify PostEditor syncs new SFW calques, loanword hyphens, and decade vs age/price."""
+    editor = PostEditor()
+
+    assert editor.postedit(
+        "Dia senantiasa membuka peramban, mengambil tangkapan layar, menulis tagar di "
+        "jejaring sosial, memainkan gim lewat mesin pencari, lalu mengecek basis data, "
+        "perangkat lunak, dan perangkat keras.",
+        bucket="DIALOGUE",
+    ) == (
+        "Dia selalu membuka browser, mengambil screenshot, menulis hashtag di "
+        "media sosial, memainkan game lewat search engine, lalu mengecek database, "
+        "software, dan hardware."
+    )
+
+    assert (
+        editor.postedit(
+            "Aku nggak bakal sudi, dia enggak bakal sudi, mereka gak bakal sudi!",
+            bucket="DIALOGUE",
+        )
+        == "Aku ogah banget, dia ogah banget, mereka ogah banget!"
+    )
+
+    assert editor.postedit(
+        "File sudah di-download, sedang nge-download lagi, lalu di-upload dan nge-upload "
+        "hasil yang sudah di-screenshot.",
+        bucket="DIALOGUE",
+    ) == (
+        "File sudah didownload, sedang ngedownload lagi, lalu diupload dan ngeupload "
+        "hasil yang sudah discreenshot."
+    )
+
+    assert (
+        editor.postedit(
+            "Tahun 80-an hingga 1990-an dan 2000-an dari era 80-an hingga tahun 90-an.",
+            bucket="DIALOGUE",
+        )
+        == "Tahun 80an hingga tahun 1990an dan tahun 2000an dari era 80an hingga tahun 90an."
+    )
+    assert (
+        editor.postedit(
+            "Serangan cepat sekali lagi tidak mempan!",
+            bucket="DIALOGUE",
+            speaker="Hero",
+        )
+        == "Serangan cepat sekali lagi tidak mempan!"
+    )
+
+    # Age, price, level, count ranges must NOT be rewritten to 'tahun XXan'.
+    for safe_range in (
+        "Dia masih umur 20-an tahun.",
+        "Dia berumur 20-an tahun.",
+        "Harganya cuma harga 50-an ribu.",
+        "Musuh level 80-an datang!",
+        "Ada 80-an orang di sini.",
+    ):
+        assert editor.postedit(safe_range, bucket="DIALOGUE") == safe_range
+
+    # Trailing cutoff dash repair restores -/--/em-dash when MT turns it into ellipsis.
+    assert (
+        editor.postedit(
+            "Kukira kamu bilang...",
+            bucket="DIALOGUE",
+            source_text="I thought you said-",
+        )
+        == "Kukira kamu bilang-"
+    )
+    assert (
+        editor.postedit(
+            "Tunggu...",
+            bucket="DIALOGUE",
+            source_text="Wait...",
+        )
+        == "Tunggu..."
+    )
+
+
+def test_free_rejects_partial_english_after_pause_token_and_falls_back_to_tier3() -> None:
+    """Tier 1 & Tier 2 reject untranslated English clauses after \\. / \\| / \\! pause tags."""
+    seen_calls: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        fmt = request.url.params.get("format", "text")
+        queries = parse_qs(request.content.decode("utf-8"))["q"]
+        outs: list[str] = []
+        for q in queries:
+            seen_calls.append((fmt, q))
+            if fmt == "html":
+                if '<x id="0"/>' in q and "what else can we talk about" in q:
+                    outs.append('Mari kita lihat,<x id="0"/> what else can we talk about...')
+                elif "Planet Popstar" in q or "Maya" in q or "Alex" in q:
+                    outs.append('Lihat,<x id="0"/> Alex dan Maya sedang menunggu di luar!')
+                elif "HP, MP, item" in q:
+                    outs.append('Mari kita lihat,<x id="0"/> cek HP, MP, item, dan skill kamu!')
+                else:
+                    outs.append(q)
+            elif "ZXC" in q and "what else can we talk about" in q:
+                outs.append("Mari kita lihat, ZXC00 what else can we talk about...")
+            elif q == "Let's see,":
+                outs.append("Mari kita lihat,")
+            elif q.rstrip(".") == "what else can we talk about":
+                outs.append("apa lagi yang bisa kita bicarakan")
+            else:
+                outs.append(q)
+        return httpx.Response(200, json=outs)
+
+    items = [
+        TranslationItem(
+            unit_id="pause_leak",
+            source_text=r"Let's see,\. what else can we talk about...",
+            bucket="DIALOGUE",
+        ),
+        TranslationItem(
+            unit_id="pause_loan_ok",
+            source_text=r"Let's see,\. check your HP, MP, item, and skill!",
+            bucket="DIALOGUE",
+        ),
+        TranslationItem(
+            unit_id="pause_prot_ok",
+            source_text=r"Look,\. Planet Popstar and Crystal Cave are waiting outside!",
+            bucket="DIALOGUE",
+            protected_terms=("Planet Popstar", "Crystal Cave"),
+        ),
+    ]
+
+    async def run() -> BatchTranslationResult:
+        _, clock, sleep_fn = _instant_clock_and_sleep()
+        async with FreeGoogleTranslator(
+            transport=httpx.MockTransport(handler),
+            sleep_fn=sleep_fn,
+            clock=clock,
+        ) as translator:
+            return await translator.translate_batch(items)
+
+    res = asyncio.run(run())
+    by_id = {r.unit_id: r for r in res.results}
+
+    assert by_id["pause_leak"].quarantined is False
+    assert by_id["pause_leak"].qa_flags == ("fallback_per_segment",)
+    assert (
+        by_id["pause_leak"].translated_text
+        == r"Mari kita lihat,\. apa lagi yang bisa kita bicarakan..."
+    )
+    assert by_id["pause_loan_ok"].qa_flags == ()
+    assert (
+        by_id["pause_loan_ok"].translated_text
+        == r"Mari kita lihat,\. cek HP, MP, item, dan skill kamu!"
+    )
+    assert by_id["pause_prot_ok"].qa_flags == ()
+    assert "Planet Popstar" in by_id["pause_prot_ok"].translated_text
+    assert "Crystal Cave" in by_id["pause_prot_ok"].translated_text
+
+
+def test_postedit_strips_unicode_ellipsis_punct_garbage_and_preserves_safe_dots() -> None:
+    """Strip Unicode stray letters after ..!/...? while preserving domains, decimals, abbrs."""
+    editor = PostEditor()
+
+    for src, raw_dst, expected in (
+        ("Sorry, Luma..!", "M-maaf ya, Luma..!č", "M-maaf ya, Luma..!"),
+        ('"Luma..!"', '"Luma..!č"', '"Luma..!"'),
+        (r"Luma..!\.", r"Luma..!č\.", r"Luma..!\."),
+        ("Wait..?", "Tunggu..?é", "Tunggu..?"),
+    ):
+        assert editor.postedit(raw_dst, bucket="DIALOGUE", source_text=src) == expected
+
+    for src, safe_dst in (
+        ("Visit example.com", "Kunjungi example.com"),
+        ("Open config.json", "Buka config.json"),
+        ("Value is 3.14", "Nilainya 3.14"),
+        ("Release v0.3", "Rilis v0.3"),
+        ("Ask Mr. Tanaka", "Tanya Mr. Tanaka"),
+        ("Luma!", "Luma..!j"),
+    ):
+        assert editor.postedit(safe_dst, bucket="DIALOGUE", source_text=src) == safe_dst
+
+
+def test_free_google_wave_a_shake_zw_and_scroll_credits(tmp_path: Path) -> None:
+    """Verify \\ShakeA, zero-width stripping before cache, and SCROLL credit vs narrative."""
+    sent_queries: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        queries = parse_qs(request.content.decode("utf-8"))["q"]
+        sent_queries.extend(queries)
+        outs: list[str] = []
+        for q in queries:
+            if "skeleton" in q.lower():
+                outs.append(
+                    q.replace(
+                        "A skeleton? What is this doing here?",
+                        "Sebuah kerangka? Apa yang dilakukannya di sini?",
+                    )
+                )
+            elif "investigator" in q.lower():
+                outs.append("Bukankah penyidik \u200b\u200bitu juga bilang begitu?")
+            elif "silent hall" in q.lower():
+                outs.append(
+                    q.replace("walked through the silent hall.", "berjalan melewati aula sunyi.")
+                )
+            else:
+                outs.append(q)
+        return httpx.Response(200, json=outs)
+
+    items = [
+        TranslationItem(
+            unit_id="u_shake",
+            source_text=r"\n<[ ELENA ]> \ShakeA skeleton? What is this doing here?",
+            bucket="DIALOGUE",
+            speaker="ELENA",
+        ),
+        TranslationItem(
+            unit_id="u_zw",
+            source_text=r"\n<[ MARCUS ]> Didn't that investigator say the same?",
+            bucket="DIALOGUE",
+            speaker="MARCUS",
+        ),
+        TranslationItem(
+            unit_id="u_credit_1",
+            source_text="Mr. Vance",
+            bucket="SCROLL",
+        ),
+        TranslationItem(
+            unit_id="u_credit_2",
+            source_text="Elena, Marcus, Himeworks, Waynee95, Mr. Vance,",
+            bucket="SCROLL",
+        ),
+        TranslationItem(
+            unit_id="u_scroll_nar",
+            source_text="Mr. Vance walked through the silent hall.",
+            bucket="SCROLL",
+        ),
+    ]
+
+    db_path = tmp_path / "free_wave_a.db"
+
+    async def run() -> tuple[BatchTranslationResult, str | None]:
+        _, clock, sleep_fn = _instant_clock_and_sleep()
+        with TranslationCache(db_path) as cache:
+            async with FreeGoogleTranslator(
+                cache=cache,
+                transport=httpx.MockTransport(handler),
+                sleep_fn=sleep_fn,
+                clock=clock,
+            ) as tr:
+                res = await tr.translate_batch(items)
+                zw_entry = cache.get_translation(tr._build_key(items[1], "free_html"))
+                return res, (zw_entry.translated_text if zw_entry else None)
+
+    res, cached_zw = asyncio.run(run())
+    by_id = {r.unit_id: r for r in res.results}
+
+    assert by_id["u_shake"].quarantined is False
+    assert by_id["u_shake"].translated_text == (
+        r"\n<[ ELENA ]> \ShakeSebuah kerangka? Apa yang dilakukannya di sini?"
+    )
+
+    assert (
+        by_id["u_zw"].translated_text == r"\n<[ MARCUS ]> Bukankah penyidik itu juga bilang begitu?"
+    )
+    assert "\u200b" not in (cached_zw or "")
+    assert cached_zw == r"\n<[ MARCUS ]> Bukankah penyidik itu juga bilang begitu?"
+
+    assert by_id["u_credit_1"].translated_text == "Mr. Vance"
+    assert by_id["u_credit_2"].translated_text == "Elena, Marcus, Himeworks, Waynee95, Mr. Vance,"
+    assert "berjalan melewati aula sunyi." in by_id["u_scroll_nar"].translated_text
+    assert any("silent hall" in q for q in sent_queries)
+
+
+def test_wave_d_free_partial_english_paragraph_and_battle_log_mz() -> None:
+    """Detect partial-EN multi-sentence output without pause escapes and handle MZ BATTLE_LOG."""
+    from urllib.parse import parse_qsl
+
+    http_calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        q_vals = [v for k, v in parse_qsl(request.content.decode("utf-8")) if k == "q"]
+        http_calls.extend(q_vals)
+        outs: list[str] = []
+        for q in q_vals:
+            if "We reached the old harbor at dawn." in q and "The silver gate" in q:
+                outs.append(
+                    "Kami tiba di pelabuhan tua saat fajar. "
+                    "The silver gate was already open for us."
+                )
+            elif q == "We reached the old harbor at dawn.":
+                outs.append("Kami tiba di pelabuhan tua saat fajar.")
+            elif q == "The silver gate was already open for us.":
+                outs.append("Gerbang perak itu sudah terbuka untuk kita.")
+            elif "lunges forward!" in q:
+                # Dummy name + verb -> verb translation
+                outs.append(q.replace("lunges forward!", "menerjang maju!"))
+            else:
+                outs.append(q)
+        return httpx.Response(200, json=outs)
+
+    items = [
+        TranslationItem(
+            unit_id="u_para",
+            source_text=(
+                "We reached the old harbor at dawn. The silver gate was already open for us."
+            ),
+            bucket="DIALOGUE",
+            speaker="NARRATOR",
+        ),
+        TranslationItem(unit_id="b_atk", source_text="%1 attacks!", bucket="BATTLE_LOG"),
+        TranslationItem(unit_id="b_grd", source_text="%1 guards.", bucket="BATTLE_LOG"),
+        TranslationItem(unit_id="b_lunge", source_text="%1 lunges forward!", bucket="BATTLE_LOG"),
+    ]
+
+    async def run() -> BatchTranslationResult:
+        _, clock, sleep_fn = _instant_clock_and_sleep()
+        async with FreeGoogleTranslator(
+            transport=httpx.MockTransport(handler),
+            sleep_fn=sleep_fn,
+            clock=clock,
+        ) as tr:
+            return await tr.translate_batch(items)
+
+    res = asyncio.run(run())
+    by_id = {r.unit_id: r for r in res.results}
+
+    assert by_id["u_para"].quarantined is False
+    assert (
+        by_id["u_para"].translated_text
+        == "Kami tiba di pelabuhan tua saat fajar. Gerbang perak itu sudah terbuka untuk kita."
+    )
+    assert by_id["b_atk"].translated_text == "%1 menyerang!"
+    assert by_id["b_grd"].translated_text == "%1 bertahan."
+    assert by_id["b_lunge"].translated_text == "%1 menerjang maju!"
+    assert "%1 attacks!" not in http_calls
+    assert "%1 guards." not in http_calls
+
+
+def test_ui_menu_rpg_classic_and_location_short_phrases_scoped_no_dialogue_bleed(
+    tmp_path: Path,
+) -> None:
+    from lokarpg.engines.rm_json.parser import (
+        read_mv_json,
+        translate_system_json,
+        write_mv_json,
+    )
+    from lokarpg.translators.free_google import DEFAULT_SHORT_PHRASES_PATH, ShortPhraseDict
+
+    phrases = ShortPhraseDict()
+    expected_ui_menu = {
+        "Options": "Pengaturan",
+        "Clear": "Kosongkan",
+        "Load Game": "Muat Permainan",
+        "Key Item": "Barang Penting",
+        "Inn": "Penginapan",
+        "Tavern": "Kedai",
+        "Blacksmith": "Pandai Besi",
+        "Alchemist": "Alkemis",
+        "Magic Shop": "Toko Sihir",
+        "General Store": "Toko Umum",
+        "Adventurers Guild": "Guild Petualang",
+        "Throne Room": "Ruang Takhta",
+    }
+    for src, target in expected_ui_menu.items():
+        assert phrases.lookup(src, "UI_MENU") == target
+
+    for no_bleed in (
+        "Options",
+        "Clear",
+        "Inn",
+        "Tavern",
+        "Blacksmith",
+        "Magic Shop",
+        "Stables",
+    ):
+        assert phrases.lookup(no_bleed, "DIALOGUE") is None
+
+    raw_data = json.loads(DEFAULT_SHORT_PHRASES_PATH.read_text(encoding="utf-8"))
+    ui_menu_lower = {k.lower() for k in raw_data["by_bucket"]["UI_MENU"]}
+    shared_lower = {k.lower() for k in raw_data["shared"]}
+    for homograph in ("Keep", "Mine", "Spring", "Bar", "Forge", "Stable", "Party"):
+        assert homograph.lower() not in ui_menu_lower
+        assert homograph.lower() not in shared_lower
+
+    sys_path = tmp_path / "System.json"
+    write_mv_json(
+        sys_path,
+        {
+            "terms": {
+                "commands": ["Options"],
+                "messages": {},
+            }
+        },
+    )
+    report = translate_system_json(sys_path)
+    after = read_mv_json(sys_path)
+    assert report.commands_translated == 1
+    assert after["terms"]["commands"] == ["Pengaturan"]

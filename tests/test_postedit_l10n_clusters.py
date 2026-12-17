@@ -1439,3 +1439,220 @@ def test_strip_trailing_ellipsis_punct_garbage_and_posteditor_integration() -> N
     assert editor.postedit("Luma..!j", bucket="DIALOGUE", source_text="Luma!") == "Luma..!j"
     assert editor.postedit("Luma..?j", bucket="DIALOGUE", source_text="Luma..!") == "Luma..?j"
     assert editor.postedit("Luma..!j", bucket="DIALOGUE", source_text=None) == "Luma..!j"
+
+
+def test_strip_comma_before_ellipsis_and_escape_safety() -> None:
+    """Clean stray comma before ellipsis only when source lacks it, sparing MV escapes."""
+    from lokarpg.l10n.en_id.postedit import strip_comma_before_ellipsis
+
+    editor = PostEditor(default_register="santai")
+
+    assert (
+        strip_comma_before_ellipsis("Wah,... apa itu?", "Well... what is that?")
+        == "Wah... apa itu?"
+    )
+    assert (
+        strip_comma_before_ellipsis("Namun, ... dia pergi.", "However... he left.")
+        == "Namun... dia pergi."
+    )
+    assert strip_comma_before_ellipsis('"Wah,..."', '"Well..."') == '"Wah..."'
+
+    assert (
+        editor.postedit("Wah,... apa itu?", bucket="DIALOGUE", source_text="Well... what is that?")
+        == "Wah... apa itu?"
+    )
+    assert (
+        editor.postedit(
+            "Namun, ... dia pergi.",
+            bucket="DIALOGUE",
+            source_text="However... he left.",
+        )
+        == "Tapi... dia pergi."
+    )
+    assert (
+        editor.postedit(
+            "Namun, ... dia pergi.",
+            bucket="SCROLL",
+            source_text="However... he left.",
+        )
+        == "Namun... dia pergi."
+    )
+    assert editor.postedit('"Wah,..."', bucket="DIALOGUE", source_text='"Well..."') == '"Wah..."'
+
+    # Source guard: preserve when source already has comma before ellipsis or source_text is None.
+    assert strip_comma_before_ellipsis("Wah,...", "Well,...") == "Wah,..."
+    assert editor.postedit("Wah,...", bucket="DIALOGUE", source_text="Well,...") == "Wah,..."
+    assert editor.postedit("Wah,...", bucket="DIALOGUE", source_text="Well, ...") == "Wah,..."
+    assert strip_comma_before_ellipsis("Wah,...", None) == "Wah,..."
+    assert editor.postedit("Wah,...", bucket="DIALOGUE", source_text=None) == "Wah,..."
+
+    # Escape tokens and quotes before ellipsis must remain 100% intact.
+    assert (
+        strip_comma_before_ellipsis(r"Wah,\C[1]...\C[0]", r"Well,\C[1]...\C[0]")
+        == r"Wah,\C[1]...\C[0]"
+    )
+    assert (
+        editor.postedit(
+            r"Wah,\C[1]...\C[0]",
+            bucket="DIALOGUE",
+            source_text=r"Well,\C[1]...\C[0]",
+        )
+        == r"Wah, \C[1]...\C[0]"
+    )
+    for safe_txt, src_txt in (
+        (r"Mari kita lihat,\.", "Let's see."),
+        (r"Mari kita lihat,\...", r"Let's see,\..."),
+        (r"Mari kita lihat,\|", "Let's see."),
+        (r"Mari kita lihat,\!", "Let's see."),
+        (r"Wah, \C[1]...\C[0]", r"Well, \C[1]...\C[0]"),
+        ('Wah, "..."', 'Well, "..."'),
+    ):
+        assert strip_comma_before_ellipsis(safe_txt, src_txt) == safe_txt
+        assert editor.postedit(safe_txt, bucket="DIALOGUE", source_text=src_txt) == safe_txt
+
+
+def test_strip_leaked_face_tags_and_unexpected_zero_width_chars() -> None:
+    """Strip leaked [face:...] and unexpected zero-width chars only when absent from source."""
+    from lokarpg.l10n.en_id.postedit import (
+        strip_leaked_face_tags,
+        strip_unexpected_zero_width_chars,
+    )
+
+    assert (
+        strip_leaked_face_tags(
+            "[face:Actor2_4] [ MARCUS ] Oh, masuk akal juga!",
+            "[ MARCUS ] Oh, that makes sense!",
+        )
+        == "[ MARCUS ] Oh, masuk akal juga!"
+    )
+    assert (
+        strip_leaked_face_tags(
+            r"\n<[ ELENA ]> [face:Actor1_0] Halo dunia!",
+            r"\n<[ ELENA ]> Hello world!",
+        )
+        == r"\n<[ ELENA ]> Halo dunia!"
+    )
+    assert (
+        strip_leaked_face_tags(
+            "Halo dunia! [face:Actor2_4]",
+            "Hello world!",
+        )
+        == "Halo dunia!"
+    )
+    assert (
+        strip_leaked_face_tags(
+            "[face:Actor2_4] Halo dunia!",
+            "[face:Actor2_4] Hello world!",
+        )
+        == "[face:Actor2_4] Halo dunia!"
+    )
+
+    assert (
+        strip_unexpected_zero_width_chars(
+            "Bukankah penyidik \u200b\u200bitu juga bilang\u200c\u200d begitu?\ufeff",
+            "Didn't that investigator say the same?",
+        )
+        == "Bukankah penyidik itu juga bilang begitu?"
+    )
+    # Preserve zero-width joiner when source already uses it (e.g. ZWJ emoji).
+    zwj_src = "Family \U0001f469\u200d\U0001f467"
+    zwj_dst = "Keluarga \U0001f469\u200d\U0001f467\u200b"
+    assert (
+        strip_unexpected_zero_width_chars(zwj_dst, zwj_src) == "Keluarga \U0001f469\u200d\U0001f467"
+    )
+
+
+def test_wave_c_dash_before_ellipsis_and_unconditional_bom_strip() -> None:
+    """Normalize em/en-dash before ellipsis safely and strip BOM even when in source."""
+    from lokarpg.l10n.en_id.postedit import (
+        strip_dash_before_ellipsis,
+        strip_unexpected_zero_width_chars,
+    )
+
+    editor = PostEditor(default_register="santai")
+
+    assert (
+        strip_dash_before_ellipsis("Aku tahu kamu\u2014...", "I know you...") == "Aku tahu kamu..."
+    )
+    assert (
+        strip_dash_before_ellipsis("Aku tahu kamu\u2013\u2026", "I know you\u2026")
+        == "Aku tahu kamu\u2026"
+    )
+    assert (
+        editor.postedit("Aku tahu kamu\u2014...", bucket="DIALOGUE", source_text="I know you...")
+        == "Aku tahu kamu..."
+    )
+    # Never strip ASCII hyphen (preserve midword truncation detection) or cutoff dash sources.
+    assert strip_dash_before_ellipsis("…manusia se-...", "He is a human...") == "…manusia se-..."
+    assert strip_dash_before_ellipsis("Tunggu\u2014...", "Wait\u2014") == "Tunggu\u2014..."
+    assert strip_dash_before_ellipsis("Tunggu\u2014...", "Wait\u2014...") == "Tunggu\u2014..."
+    assert (
+        editor.postedit("Tunggu...", bucket="DIALOGUE", source_text="Wait\u2014") == "Tunggu\u2014"
+    )
+
+    # BOM (\ufeff) must always be stripped even if source_text contains it.
+    assert (
+        strip_unexpected_zero_width_chars("Halo\ufeff dunia", "Hello\ufeff world") == "Halo dunia"
+    )
+    zwj_bom_src = "Family \U0001f469\u200d\U0001f467\ufeff"
+    zwj_bom_dst = "Keluarga \U0001f469\u200d\U0001f467\ufeff"
+    assert (
+        strip_unexpected_zero_width_chars(zwj_bom_dst, zwj_bom_src)
+        == "Keluarga \U0001f469\u200d\U0001f467"
+    )
+
+
+def test_strip_unexpected_non_latin_chars_and_postedit_preserve_safe_unicode() -> None:
+    """Strip stray non-Latin scripts/marks absent from source while sparing safe Unicode."""
+    from lokarpg.l10n.en_id.postedit import strip_unexpected_non_latin_chars
+
+    editor = PostEditor(default_register="santai")
+
+    assert (
+        strip_unexpected_non_latin_chars(
+            "Dia melihat \u0a95\u0acd\u0ab7 bayangan.", "He saw a shadow."
+        )
+        == "Dia melihat bayangan."
+    )
+    assert (
+        strip_unexpected_non_latin_chars("Halok\u0a95\u0acd\u0ab7dunia", "Hello world")
+        == "Halokdunia"
+    )
+    assert (
+        strip_unexpected_non_latin_chars("Dia पहुँचा ke kota.", "He arrived at the town.")
+        == "Dia ke kota."
+    )
+    assert (
+        strip_unexpected_non_latin_chars("Halo สวัสดี dunia\u0e31.", "Hello world.") == "Halo dunia."
+    )
+    assert (
+        editor.postedit(
+            "Dia melihat \u0a95\u0acd\u0ab7 bayangan.",
+            bucket="DIALOGUE",
+            source_text="He saw a shadow.",
+        )
+        == "Dia melihat bayangan."
+    )
+
+    safe_diacritics = "Café di Münster dengan Élodie, naïve, façade, garçon, über, dan cafe\u0301."
+    assert strip_unexpected_non_latin_chars(safe_diacritics, "At the cafe.") == safe_diacritics
+
+    safe_symbols = "Sensor ███ → €100 ♪ ★ ♥ … —"
+    assert strip_unexpected_non_latin_chars(safe_symbols, "Sensor -> 100") == safe_symbols
+
+    safe_emoji = "Hati \u2764\ufe0f dan keluarga \U0001f469\u200d\U0001f467"
+    assert strip_unexpected_non_latin_chars(safe_emoji, "Heart and family") == safe_emoji
+
+    safe_kaomoji = "Tunggu (´・ω・｀)! (ಥ_ಥ)"
+    assert strip_unexpected_non_latin_chars(safe_kaomoji, "Wait!") == safe_kaomoji
+
+    assert (
+        strip_unexpected_non_latin_chars(
+            "\\C[2]Halo\\C[0] \u0a95\u0acd\u0ab7 \\V[1]",
+            r"\C[2]Hello\C[0] \V[1]",
+        )
+        == r"\C[2]Halo\C[0] \V[1]"
+    )
+
+    assert strip_unexpected_non_latin_chars("Kredit: かずち", "Credit: かずち") == "Kredit: かずち"
+    assert strip_unexpected_non_latin_chars("Kredit: が", "Credit: か\u3099") == "Kredit: が"

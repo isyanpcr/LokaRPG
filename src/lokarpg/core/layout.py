@@ -28,7 +28,8 @@ from lokarpg.engines.rm_json.inspector import (
     _reject_non_standard_json_constant,
 )
 
-_DEFAULT_SAFETY_MARGIN = 0.85
+_DEFAULT_SAFETY_MARGIN = 0.94
+_CUSTOM_FONT_SAFETY_MARGIN = 0.93
 _CONSERVATIVE_SAFETY_MARGIN = 0.82
 _DEFAULT_ROWS = 4
 _DEFAULT_CHOICE_MARGIN = 72
@@ -48,13 +49,23 @@ _TYPO_TRANS = str.maketrans(
         "\u2013": "-",
         "\u00a0": " ",
         "\u200b": "",
+        "\ufeff": "",
     }
 )
 
-_TYPO_DETECT_RE = re.compile(r"[\u201c\u201d\u2018\u2019\u2014\u2013\u00a0\u200b\u2026]")
+_TYPO_DETECT_RE = re.compile(r"[\u201c\u201d\u2018\u2019\u2014\u2013\u00a0\u200b\u2026\ufeff]")
 _ORPHAN_PUNCT_RE = re.compile(r"^[.,!?;:…)\]”’\"']+$")
 _WS_CHUNK_RE = re.compile(r"(\s+)")
 _EXPR_TOKEN_RE = re.compile(r"\s*([+-]|[A-Za-z_][A-Za-z0-9_.]*|\d+(?:\.\d+)?)\s*")
+_STANDALONE_NAMEBOX_RE = re.compile(
+    r"^\s*\\n(?:c|r|b|bl|br|[1-5])?<([^<>]+)>\s*$",
+    re.IGNORECASE,
+)
+_POP_CODE_RE = re.compile(r"(?<!\\)\\pop\[", re.IGNORECASE)
+_MV_ALIGN_CODE_RE = re.compile(
+    r"(?<!\\)(?:\\TA\[(\d+)\]|\\ALIGN\[([^\]]+)\])",
+    re.IGNORECASE,
+)
 
 
 def _apply_ascii_typography(span: str) -> str:
@@ -257,7 +268,16 @@ def resolve_layout_config(
     spec = get_engine_spec(profile.engine)
 
     box_width = profile.ui_area_width or spec.default_box_width
-    font_size = profile.system_font_size or spec.default_font_size
+    ext_font_size = (
+        profile.external_localization.font_size
+        if profile.external_localization is not None
+        else None
+    )
+    font_size = (
+        ext_font_size
+        if ext_font_size is not None and ext_font_size > 0
+        else (profile.system_font_size or spec.default_font_size)
+    )
     default_rows = _DEFAULT_ROWS
     face_indent = spec.default_face_indent
     yep_word_wrap = False
@@ -427,11 +447,12 @@ def resolve_layout_config(
         or (profile.font.font_path.name if profile.font.font_path is not None else "")
     ).lower()
     is_custom_non_mplus = bool(font_label) and "mplus" not in font_label
-    safety_margin = (
-        _CONSERVATIVE_SAFETY_MARGIN
-        if (used_fallback_font or is_custom_non_mplus)
-        else _DEFAULT_SAFETY_MARGIN
-    )
+    if used_fallback_font:
+        safety_margin = _CONSERVATIVE_SAFETY_MARGIN
+    elif is_custom_non_mplus:
+        safety_margin = _CUSTOM_FONT_SAFETY_MARGIN
+    else:
+        safety_margin = _DEFAULT_SAFETY_MARGIN
 
     return LayoutConfig(
         box_width=box_width,
@@ -459,12 +480,14 @@ def has_dynamic_face_code(text: str) -> bool:
 
 
 def has_pixel_positioning(text: str) -> bool:
-    """Return True if text contains absolute pixel positioning `\\px[n]` or `\\py[n]`."""
+    """Return True if text contains `\\px[n]`, `\\py[n]`, or GALV `\\pop[n]` positioning."""
     if "\\" not in text:
         return False
+    if _POP_CODE_RE.search(text):
+        return True
     return any(
         tok.kind in ("ESCAPE_YANFLY", "ESCAPE_NESTED")
-        and tok.code_key.startswith(("\\px[", "\\py["))
+        and tok.code_key.startswith(("\\px[", "\\py[", "\\pop["))
         for tok in tokenize_mv_escapes(text)
     )
 
@@ -1125,7 +1148,7 @@ def _build_wordwrap_raw_pages(
 
     for has_ww, rows in para_streams:
         if rows == [""]:
-            if cur_page and cur_vis < max_rows:
+            if (cur_page or not pages) and cur_vis < max_rows:
                 cur_page.append("")
                 cur_vis += 1
             elif cur_vis >= max_rows:
@@ -1167,33 +1190,58 @@ def paginate_dialogue_lines(
     if not allow_pagination:
         return (tuple(lines),)
 
-    leading_namebox = _extract_leading_namebox(lines)
+    standalone_namebox = (
+        lines[0] if lines and _STANDALONE_NAMEBOX_RE.match(lines[0]) is not None else ""
+    )
+    leading_namebox = "" if standalone_namebox else _extract_leading_namebox(lines)
     stripped_lines, had_caret = _strip_caret_tokens(lines)
 
     if word_wrap_mode and measurer is not None and max_width is not None:
-        raw_pages = _build_wordwrap_raw_pages(
-            stripped_lines,
-            max_rows=max_rows,
-            max_width=max_width,
-            measurer=measurer,
-        )
+        if standalone_namebox:
+            content_lines = stripped_lines[1:]
+            if not content_lines:
+                raw_pages = [list(stripped_lines)]
+            else:
+                raw_pages = _build_wordwrap_raw_pages(
+                    content_lines,
+                    max_rows=max(1, max_rows - 1),
+                    max_width=max_width,
+                    measurer=measurer,
+                )
+                if raw_pages:
+                    raw_pages[0] = [standalone_namebox, *raw_pages[0]]
+        else:
+            raw_pages = _build_wordwrap_raw_pages(
+                stripped_lines,
+                max_rows=max_rows,
+                max_width=max_width,
+                measurer=measurer,
+            )
     else:
         if len(lines) <= max_rows:
             return (tuple(lines),)
         raw_pages = []
         cur_page: list[str] = []
-        for line in stripped_lines:
-            if line == "" and not cur_page:
+        content_lines = stripped_lines[1:] if standalone_namebox else stripped_lines
+        if standalone_namebox:
+            cur_page.append(standalone_namebox)
+        for line in content_lines:
+            if line == "" and not cur_page and raw_pages:
                 continue
             cur_page.append(line)
-            if len(cur_page) >= max_rows:
-                while cur_page and cur_page[-1] == "":
+            page_limit = max(1, max_rows - 1) if (standalone_namebox and raw_pages) else max_rows
+            if len(cur_page) >= page_limit:
+                while len(cur_page) > 1 and cur_page[-1] == "":
                     cur_page.pop()
+                if cur_page == [""] and raw_pages:
+                    cur_page.clear()
                 if cur_page:
                     raw_pages.append(cur_page)
                 cur_page = []
-        while cur_page and cur_page[-1] == "":
+        while len(cur_page) > 1 and cur_page[-1] == "":
             cur_page.pop()
+        if cur_page == [""] and raw_pages:
+            cur_page.clear()
         if cur_page:
             raw_pages.append(cur_page)
 
@@ -1207,18 +1255,29 @@ def paginate_dialogue_lines(
     active_color: str | None = None
     size_steps = 0
     explicit_fs: str | None = None
+    active_align: str | None = None
     final_pages: list[tuple[str, ...]] = []
 
     for page_idx, page_lines in enumerate(raw_pages):
         work_lines = list(page_lines)
+        content_idx = 0
         if page_idx > 0:
+            if standalone_namebox:
+                work_lines.insert(0, standalone_namebox)
+                content_idx = 1 if len(work_lines) > 1 else 0
             style_carry = _format_style_carry(active_color, size_steps, explicit_fs)
             if leading_namebox or style_carry:
-                work_lines[0] = _prepend_carry_to_line(
-                    work_lines[0],
+                work_lines[content_idx] = _prepend_carry_to_line(
+                    work_lines[content_idx],
                     leading_namebox,
                     style_carry,
                 )
+            if (
+                active_align is not None
+                and not has_visumz_alignment_tag(work_lines[content_idx])
+                and not _MV_ALIGN_CODE_RE.search(work_lines[content_idx])
+            ):
+                work_lines[content_idx] = f"{active_align}{work_lines[content_idx]}"
 
         is_last_page = page_idx == len(raw_pages) - 1
         if not is_last_page:
@@ -1247,6 +1306,16 @@ def paginate_dialogue_lines(
                     elif tok.code_key.startswith("\\fs[") and tok.code_key.endswith("]"):
                         explicit_fs = tok.raw
                         size_steps = 0
+                    elif tok.code_key in ("<left>", "<center>", "<right>"):
+                        active_align = tok.raw
+                    elif tok.code_key in ("</left>", "</center>", "</right>"):
+                        active_align = None
+            for align_m in _MV_ALIGN_CODE_RE.finditer(raw_line):
+                ta_arg, align_arg = align_m.group(1), align_m.group(2)
+                if ta_arg is not None:
+                    active_align = None if ta_arg == "0" else align_m.group(0)
+                elif align_arg is not None:
+                    active_align = None if align_arg.strip().lower() == "left" else align_m.group(0)
 
         final_pages.append(tuple(work_lines))
 
@@ -1391,7 +1460,7 @@ def apply_layout(
         block_has_translated_seg = False
         for seg in block.segments:
             if seg.is_spacer:
-                combined_lines.append("")
+                combined_lines.extend(seg.original_lines or ("",))
                 continue
             unit_obj = units_by_id.get(seg.unit_id) if seg.unit_id else None
             if (
@@ -1408,7 +1477,9 @@ def apply_layout(
                 max_width=max_w,
                 measurer=measurer,
                 word_wrap_mode=word_wrap_active,
-                disable_hard_wrap=(has_alignment or has_layout_ctrl),
+                disable_hard_wrap=(
+                    has_layout_ctrl or (parsed.profile.engine == "mz" and has_alignment)
+                ),
                 initial_font_size=active_font,
             )
             normalized[seg.unit_id] = "\n".join(wrapped)
@@ -1504,7 +1575,8 @@ def apply_layout(
                 measurer=measurer,
                 word_wrap_mode=False,
                 disable_hard_wrap=(
-                    has_visumz_alignment_tag(seg_text) or has_visumz_layout_control(seg_text)
+                    has_visumz_layout_control(seg_text)
+                    or (parsed.profile.engine == "mz" and has_visumz_alignment_tag(seg_text))
                 ),
                 initial_font_size=active_font,
             )

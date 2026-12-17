@@ -156,7 +156,7 @@ def humanize_qa_flag(raw_flag: str, *, is_quarantine: bool = False) -> str:
             return "Baris dikarantina: kode/tag game dilindungi"
         if "_" not in raw:
             return f"Karantina: {raw}"
-        cleaned = re.sub(r"^quarantine_?", "", raw, flags=re.IGNORECASE).replace("_", " ").strip()
+        cleaned = re.sub(r"^quarantined?_?", "", raw, flags=re.IGNORECASE).replace("_", " ").strip()
         return f"Karantina: {cleaned}" if cleaned else "Baris dikarantina"
     if "placeholder" in lower or "escape" in lower:
         return "Kode atau penanda teks berubah/terlewat"

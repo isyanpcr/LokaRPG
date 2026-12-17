@@ -1083,3 +1083,164 @@ async def test_hybrid_multi_provider_fallback_preserves_free_progress(
     assert final.completed_units == final.total_units
     assert final.quarantined_units == 0
     assert final.fallback_chain_remaining == 0
+
+
+@pytest.mark.anyio
+async def test_wave_c_scroll_credits_skipped_in_cost_profiler_and_hybrid_export(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import openpyxl
+
+    from lokarpg.core.builder import resolve_cached_translations
+    from lokarpg.core.models import TextUnit, TranslationItem
+    from lokarpg.engines.rm_json.inspector import inspect_project
+    from lokarpg.engines.rm_json.parser import extract_project
+    from lokarpg.translators.ai_client import estimate_translation_cost
+
+    monkeypatch.setitem(DEFAULT_RATE_LIMITS_BY_PROVIDER, "gemini", (60000, None))
+    game_root = _build_synthetic_mv_game(
+        tmp_path / "scroll_credit_game",
+        num_events=1,
+        choices_per_event=0,
+        dialogues_per_event=1,
+    )
+    map_path = game_root / "www" / "data" / "Map001.json"
+    map_data = json.loads(map_path.read_text(encoding="utf-8"))
+    map_data["events"].append(
+        {
+            "id": 2,
+            "name": "EV002",
+            "pages": [
+                {
+                    "list": [
+                        {"code": 105, "indent": 0, "parameters": [2, False]},
+                        {
+                            "code": 405,
+                            "indent": 0,
+                            "parameters": ["Galv, Yanfly, Himeworks, Waynee95, Mjshi, Mr. Trivel,"],
+                        },
+                        {"code": 405, "indent": 0, "parameters": [""]},
+                        {
+                            "code": 405,
+                            "indent": 0,
+                            "parameters": [r"\C[0]Limezu, VectorPixelStar"],
+                        },
+                        {"code": 405, "indent": 0, "parameters": [""]},
+                        {"code": 405, "indent": 0, "parameters": ["Limezu, VectorPixelStar"]},
+                        {"code": 0, "indent": 0, "parameters": []},
+                    ]
+                }
+            ],
+        }
+    )
+    map_path.write_text(json.dumps(map_data), encoding="utf-8")
+
+    # Cost estimator & profiler must pass bucket=item.bucket so SCROLL credits are skipped.
+    scroll_items = [
+        TranslationItem(
+            unit_id="sc1",
+            source_text="Galv, Yanfly, Himeworks,",
+            bucket="SCROLL",
+        ),
+        TranslationItem(
+            unit_id="sc2",
+            source_text=r"\C[0]Limezu, VectorPixelStar",
+            bucket="SCROLL",
+        ),
+        TranslationItem(
+            unit_id="dlg1",
+            source_text="Hello there, friend.",
+            bucket="DIALOGUE",
+        ),
+    ]
+    for est_mode in ("hybrid", "free", "ai"):
+        est = estimate_translation_cost(
+            scroll_items,
+            provider="gemini",
+            model_id="gemini-3.5-flash-lite",
+            mode=est_mode,
+        )
+        assert est.skipped_units == 2, est_mode
+        assert est.free_units + est.ai_units == 1, est_mode
+
+    from lokarpg.translators.profiler import build_profiler_sample
+
+    prof = inspect_project(game_root)
+    prs = extract_project(prof)
+    scroll_only_parsed = prs.model_copy(
+        update={
+            "units": tuple(
+                TextUnit(
+                    unit_id=u.unit_id,
+                    file_name=u.file_name,
+                    bucket="SCROLL",
+                    source_text="Galv, Yanfly, Himeworks,",
+                    speaker="NARRATOR",
+                    location=u.location,
+                )
+                for u in prs.units
+                if u.bucket == "DIALOGUE"
+            )
+        }
+    )
+    assert build_profiler_sample(scroll_only_parsed) == []
+
+    store = _make_gemini_cred_store()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host in {"clients5.google.com", "translate.googleapis.com"}:
+            queries = parse_qs(request.content.decode("utf-8"))["q"]
+            return httpx.Response(200, json=[f"Gratis: {q}" for q in queries])
+        body = json.loads(request.content.decode("utf-8"))
+        return _gemini_translation_response(body)
+
+    jm = JobManager(
+        credential_store=store,
+        transport=httpx.MockTransport(handler),
+        keepalive_interval=0.05,
+    )
+    scan = await jm.register_scan(project_path=game_root, provider="gemini")
+    snap = await jm.start_job(
+        scan_id=scan.scan_id,
+        mode="hybrid",
+        provider="gemini",
+        profile_yaml=GameStyleProfile(genre_and_tone="Fantasi").to_yaml(),
+    )
+    job = jm._get_job(snap.job_id)
+    assert job.task is not None
+    await asyncio.wait_for(job.task, timeout=10.0)
+
+    done = jm.get_snapshot(snap.job_id)
+    assert done.status == "completed"
+    assert done.skipped_units == 3
+
+    with TranslationCache(job.workspace.db_path) as cache:
+        prog_map = cache.get_unit_progress_map(snap.job_id)
+        scroll_prog = [rec for uid, rec in prog_map.items() if ":105:" in uid or ":405:" in uid]
+        assert scroll_prog
+        assert all(rec.status == "skipped" for rec in scroll_prog)
+        resolved, quarantined = resolve_cached_translations(
+            job.workspace.parsed, cache, job_id=snap.job_id
+        )
+        assert not quarantined
+        for rec in scroll_prog:
+            assert rec.unit_id in resolved
+
+    xlsx_path = job.artifact_paths["xlsx"]
+    wb = openpyxl.load_workbook(xlsx_path, read_only=True)
+    try:
+        ws = wb["Review"]
+        headers = [cell.value for cell in next(ws.iter_rows(min_row=1, max_row=1))]
+        status_idx = headers.index("status")
+        dst_idx = headers.index("translation_id")
+        bucket_idx = headers.index("bucket")
+        scroll_rows = [
+            row for row in ws.iter_rows(min_row=2, values_only=True) if row[bucket_idx] == "SCROLL"
+        ]
+        assert scroll_rows
+        for row in scroll_rows:
+            assert row[status_idx] in ("translated", "flagged")
+            assert row[dst_idx]
+    finally:
+        wb.close()

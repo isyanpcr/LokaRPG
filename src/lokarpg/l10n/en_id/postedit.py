@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,7 +24,19 @@ from lokarpg.core.shield import (
 
 DEFAULT_POSTEDIT_RULES_PATH = EN_ID_DATA_DIR / "postedit_rules_id.yaml"
 DEFAULT_FORBIDDEN_WORDS_PATH = EN_ID_DATA_DIR / "forbidden_words_id.yaml"
-_DECADE_FIX_RE = re.compile(r"(?:tahun[ \t]+)?\b(\d{2})-an\b", re.IGNORECASE)
+_DECADE_PREFIX_EXEMPT_RE = re.compile(
+    r"\b(?:(?:ber)?umur(?:nya)?|(?:ber)?usia(?:nya)?|harga(?:nya)?|level|lv\.?|rp\.?)"
+    r"(?:[ \t]+(?:sekitar|cuma))?[ \t]+$",
+    re.IGNORECASE,
+)
+_DECADE_SUFFIX_EXEMPT_RE = re.compile(
+    r"^[ \t]+(?:ribu|rb|juta|jt|orang|tahun|thn)\b",
+    re.IGNORECASE,
+)
+_DECADE_FIX_RE = re.compile(
+    r"(?:(tahun|era)[ \t]+)?\b((?:19|20)?\d0)-an\b",
+    re.IGNORECASE,
+)
 _MV_BATTLE_LEADING_LOWER_RE = re.compile(r"^[ \t]+[a-z]")
 _MV_BATTLE_LEADING_WORD_RE = re.compile(r"^([ \t]*)([A-Za-zÀ-ÖØ-öø-ÿ][A-Za-zÀ-ÖØ-öø-ÿ'-]*)")
 
@@ -31,9 +44,36 @@ RegisterKind = Literal["santai", "netral", "formal"]
 _LEADING_NAMEBOX_PREFIX_RE = re.compile(r"^\\(?:nd[cr]?|nt[cr]?|n[cr]?)<[^>]+>", re.IGNORECASE)
 _LEADING_NAMEBOX_RE = re.compile(r"^\\(?:nd[cr]?|nt[cr]?|n[cr]?)<[^>]+>$", re.IGNORECASE)
 _SPACE_BEFORE_PUNCT_RE = re.compile(r"[ \t]+([?!,;]|:(?![)D(\[/PpOo*]|3(?![0-9])))")
-_SPACE_BEFORE_ELLIPSIS_RE = re.compile(r"[ \t]+(\.{3}|…)")
+_SPACE_BEFORE_ELLIPSIS_RE = re.compile(r"[ \t\u00a0]+(\.{3}|…)")
+_COMMA_BEFORE_ELLIPSIS_RE = re.compile(r",[ \t]*(\.{3,}|…)")
+_DASH_BEFORE_ELLIPSIS_RE = re.compile(r"[\u2014\u2013][ \t]*(\.{3,}|…)")
+_FACE_TAG_RE = re.compile(r"\[face:[^\]\r\n]+\]", re.IGNORECASE)
+_ZERO_WIDTH_CHARS: tuple[str, ...] = ("\u200b", "\u200c", "\u200d", "\ufeff")
+_ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\ufeff]")
+KAOMOJI_BRACKET_RE = re.compile(
+    r"(?:(?<=^)|(?<=[\s\"'«“]))"
+    r"[(\（]"
+    r"(?:"
+    r"[^\s()\（\）]{1,16}[▽ω∀・；´｀≧≦ಥ□￣＾][^\s()\（\）]{0,16}"
+    r"|(?:[><^;*~•°TQoOxX\-][_.oO0wv▽ω~]+[><^;*~•°TQoOxX\-]|[><^][_.][><^])[;']?"
+    r"|(?:QwQ|UwU|OwO|TwT|TvT|ToT|Orz)"
+    r")"
+    r"[)\）][;']?"
+    r"(?=$|[\s.,!?;:\"'»”])"
+)
+KAOMOJI_BARE_RE = re.compile(
+    r"(?<![A-Za-z0-9_])"
+    r"(?:"
+    r"[oOxXqQtT]_[oOxXqQtT]"
+    r"|[><^;][._-][><^;]"
+    r"|-_-"
+    r"|(?:QwQ|UwU|OwO|TwT|TvT|ToT)"
+    r")"
+    r"(?![A-Za-z0-9_])"
+)
 _ELLIPSIS_BEFORE_WORD_RE = re.compile(r"(\.{3}|…)(?=[A-Za-z0-9])")
 _SPACE_BEFORE_PERIOD_RE = re.compile(r"[ \t]+(\.)(?!\.)")
+_SPLIT_PERIOD_ELLIPSIS_RE = re.compile(r"\.[ \t\u00a0]+(\.{3,})")
 _TRAILING_MULTI_DOT_RE = re.compile(r"(?<=[^\s.])\.{4,}(?=[!?\"'”’»)\]]*(?:$|\s))")
 _MULTI_SPACE_RE = re.compile(r" {2,}")
 _SENTENCE_END_RE = re.compile(r"(?:[.!?…][\"')\]”’»]*|:(?![)D(\[/PpOo*]|3(?![0-9]))[\"'\]”’»]*)$")
@@ -297,7 +337,9 @@ _TRAILING_CONTROL_TOKEN_KINDS: frozenset[str] = frozenset(
 )
 _TRAILING_CLOSER_CHARS = " \t\r\n\"'”’»)]"
 _SRC_ELLIPSIS_PUNCT_END_RE = re.compile(r"(?:\.{2,}|…)([!?]+)$")
-_DST_ELLIPSIS_PUNCT_GARBAGE_RE = re.compile(r"((?:\.{2,}|…)([!?]+))[a-z]{1,8}$")
+_DST_ELLIPSIS_PUNCT_GARBAGE_RE = re.compile(r"((?:\.{2,}|…)([!?]+))([^\W\d_]{1,8})$")
+_TRAILING_CUTOFF_DASH_RE = re.compile(r"(?<!-)(--?|\u2014)$")
+_TRAILING_ELLIPSIS_END_RE = re.compile(r"(?:\.{3,}|…)$")
 _ICON_ESCAPE_PREFIX_RE = re.compile(r"^\\(?:i|ii|iw|ia|is|it)\[", re.IGNORECASE)
 _PROSE_OPENERS_STRIP = " \t\"'([{“‘—–-~♪«." + "…"
 _URL_START_RE = re.compile(r"^(?:https?://|www\.)", re.IGNORECASE)
@@ -752,7 +794,7 @@ def _split_trailing_control_and_closers(text: str) -> tuple[str | None, str]:
 
 
 def strip_trailing_ellipsis_punct_garbage(text: str, source_text: str | None) -> str:
-    """Strip stray lowercase ASCII suffix after ..!/...!/..?/...? when source ends identically."""
+    """Strip stray lowercase letter suffix after ..!/...!/..?/...? when source matches."""
     if not text or not source_text:
         return text
     src_core, _ = _split_trailing_control_and_closers(source_text)
@@ -767,10 +809,291 @@ def strip_trailing_ellipsis_punct_garbage(text: str, source_text: str | None) ->
     if not dst_core:
         return text
     dst_match = _DST_ELLIPSIS_PUNCT_GARBAGE_RE.search(dst_core)
-    if dst_match is None or dst_match.group(2) != src_punct:
+    if dst_match is None or dst_match.group(2) != src_punct or not dst_match.group(3).islower():
         return text
     cleaned_core = dst_core[: dst_match.start()] + dst_match.group(1)
     return f"{cleaned_core}{dst_trailing}"
+
+
+def restore_trailing_cutoff_dash(text: str, source_text: str | None) -> str:
+    """Restore trailing cutoff dash (-/--/em-dash) when ellipsis replaced it."""
+    if not text or not source_text:
+        return text
+    if ("-" not in source_text and "\u2014" not in source_text) or (
+        "..." not in text and "…" not in text
+    ):
+        return text
+    src_core, _ = _split_trailing_control_and_closers(source_text)
+    if not src_core:
+        return text
+    src_match = _TRAILING_CUTOFF_DASH_RE.search(src_core)
+    if src_match is None or src_match.start() == 0:
+        return text
+
+    dst_core, dst_trailing = _split_trailing_control_and_closers(text)
+    if not dst_core:
+        return text
+    dst_match = _TRAILING_ELLIPSIS_END_RE.search(dst_core)
+    if dst_match is None or dst_match.start() == 0:
+        return text
+    return f"{dst_core[: dst_match.start()]}{src_match.group(1)}{dst_trailing}"
+
+
+def strip_leaked_face_tags(text: str, source_text: str | None = None) -> str:
+    """Strip leaked [face:...] metadata tags and redundant spaces when absent from source."""
+    if not text or "[face:" not in text.lower():
+        return text
+    src_tags = (
+        {m.group(0).lower() for m in _FACE_TAG_RE.finditer(source_text)}
+        if source_text is not None
+        else set()
+    )
+
+    def _clean_span(span: str, *, has_prev_token: bool) -> str:
+        out: list[str] = []
+        last = 0
+        for match in _FACE_TAG_RE.finditer(span):
+            if match.group(0).lower() in src_tags:
+                continue
+            before = span[last : match.start()]
+            after_pos = match.end()
+            while after_pos < len(span) and span[after_pos] in (" ", "\t"):
+                after_pos += 1
+            if before.endswith((" ", "\t")):
+                stripped_before = before.rstrip(" \t")
+                if after_pos < len(span) and (
+                    (stripped_before and not stripped_before.endswith("\n"))
+                    or (not stripped_before and has_prev_token and last == 0)
+                ):
+                    before = f"{stripped_before} "
+                else:
+                    before = stripped_before
+            out.append(before)
+            last = after_pos
+        if last == 0:
+            return span
+        out.append(span[last:])
+        return "".join(out)
+
+    parts: list[str] = []
+    for idx, tok in enumerate(tokenize_mv_escapes(text)):
+        parts.append(
+            _clean_span(tok.raw, has_prev_token=(idx > 0)) if tok.kind == "TEXT" else tok.raw
+        )
+    return "".join(parts)
+
+
+def strip_unexpected_zero_width_chars(text: str, source_text: str | None = None) -> str:
+    """Strip BOM unconditionally and zero-width characters absent from source_text."""
+    if not text or _ZERO_WIDTH_RE.search(text) is None:
+        return text
+    if not source_text:
+        return _ZERO_WIDTH_RE.sub("", text)
+    disallowed = [
+        ch for ch in _ZERO_WIDTH_CHARS if ch in text and (ch == "\ufeff" or ch not in source_text)
+    ]
+    if not disallowed:
+        return text
+    return re.sub("[" + "".join(disallowed) + "]", "", text)
+
+
+def _is_variation_selector(cp: int) -> bool:
+    return (0xFE00 <= cp <= 0xFE0F) or (0xE0100 <= cp <= 0xE01EF)
+
+
+def _is_common_combining_diacritic(cp: int) -> bool:
+    return (
+        (0x0300 <= cp <= 0x036F)
+        or (0x1AB0 <= cp <= 0x1AFF)
+        or (0x1DC0 <= cp <= 0x1DFF)
+        or (0x20D0 <= cp <= 0x20FF)
+        or (0xFE20 <= cp <= 0xFE2F)
+    )
+
+
+def is_non_latin_script_char(ch: str) -> bool:
+    """Return True if ch is a non-Latin script letter or script-specific combining mark."""
+    cp = ord(ch)
+    if cp < 0x0370:
+        return False
+    cat = unicodedata.category(ch)
+    if cat[0] not in ("L", "M"):
+        return False
+    if _is_variation_selector(cp) or _is_common_combining_diacritic(cp):
+        return False
+    return not (cat[0] == "L" and unicodedata.name(ch, "").startswith("LATIN "))
+
+
+def _collect_allowed_non_ascii_chars(source_text: str | None) -> set[str]:
+    if not source_text or source_text.isascii():
+        return set()
+    allowed: set[str] = set()
+    for form in (
+        source_text,
+        unicodedata.normalize("NFC", source_text),
+        unicodedata.normalize("NFD", source_text),
+    ):
+        for ch in form:
+            if not ch.isascii():
+                allowed.add(ch)
+    return allowed
+
+
+def _kaomoji_spans(span: str) -> list[tuple[int, int]]:
+    raw_spans = [
+        (m.start(), m.end())
+        for pat in (KAOMOJI_BRACKET_RE, KAOMOJI_BARE_RE)
+        for m in pat.finditer(span)
+    ]
+    if not raw_spans:
+        return []
+    raw_spans.sort()
+    merged: list[tuple[int, int]] = [raw_spans[0]]
+    for start, end in raw_spans[1:]:
+        prev_start, prev_end = merged[-1]
+        if start <= prev_end:
+            merged[-1] = (prev_start, max(prev_end, end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _filter_non_latin_segment(segment: str, allowed_chars: set[str]) -> tuple[str, bool]:
+    if segment.isascii():
+        return segment, False
+    out: list[str] = []
+    changed = False
+    prev_stripped = False
+    for ch in segment:
+        cp = ord(ch)
+        if cp < 0x0080:
+            out.append(ch)
+            prev_stripped = False
+            continue
+        if ch in allowed_chars:
+            out.append(ch)
+            prev_stripped = False
+            continue
+        if is_non_latin_script_char(ch):
+            changed = True
+            prev_stripped = True
+            continue
+        cat = unicodedata.category(ch)
+        if prev_stripped and cat[0] == "M" and not _is_variation_selector(cp):
+            changed = True
+            continue
+        out.append(ch)
+        prev_stripped = False
+    return ("".join(out) if changed else segment), changed
+
+
+def strip_unexpected_non_latin_chars(text: str, source_text: str | None = None) -> str:
+    """Strip stray non-Latin letters/marks absent from source while sparing kaomoji and symbols."""
+    if not text or text.isascii():
+        return text
+    allowed_chars = _collect_allowed_non_ascii_chars(source_text)
+
+    def _clean_text_span(span: str, *, preserve_leading_indent: bool) -> str:
+        if not span or span.isascii():
+            return span
+        protected = _kaomoji_spans(span)
+        if not protected:
+            cleaned, changed = _filter_non_latin_segment(span, allowed_chars)
+        else:
+            pieces: list[str] = []
+            changed = False
+            cursor = 0
+            for start, end in protected:
+                if start > cursor:
+                    part, part_changed = _filter_non_latin_segment(
+                        span[cursor:start], allowed_chars
+                    )
+                    pieces.append(part)
+                    changed = changed or part_changed
+                pieces.append(span[start:end])
+                cursor = end
+            if cursor < len(span):
+                part, part_changed = _filter_non_latin_segment(span[cursor:], allowed_chars)
+                pieces.append(part)
+                changed = changed or part_changed
+            cleaned = "".join(pieces) if changed else span
+        if not changed:
+            return span
+        if not preserve_leading_indent:
+            return _MULTI_SPACE_RE.sub(" ", cleaned)
+        lead_len = len(cleaned) - len(cleaned.lstrip(" \t"))
+        return cleaned[:lead_len] + _MULTI_SPACE_RE.sub(" ", cleaned[lead_len:])
+
+    parts: list[str] = []
+    for idx, tok in enumerate(tokenize_mv_escapes(text)):
+        parts.append(
+            _clean_text_span(tok.raw, preserve_leading_indent=(idx == 0))
+            if tok.kind == "TEXT"
+            else tok.raw
+        )
+    return "".join(parts)
+
+
+def _sub_text_spans(
+    text: str,
+    pattern: re.Pattern[str],
+    repl: str,
+    protected_terms: Sequence[str] = (),
+) -> str:
+    items = split_text_with_terms(
+        tokenize_mv_escapes(text),
+        _sorted_non_stat_terms(protected_terms),
+    )
+    out: list[str] = []
+    for is_term, payload in items:
+        if is_term:
+            assert isinstance(payload, str)
+            out.append(payload)
+        else:
+            assert isinstance(payload, EscapeToken)
+            out.append(pattern.sub(repl, payload.raw) if payload.kind == "TEXT" else payload.raw)
+    return "".join(out)
+
+
+def strip_comma_before_ellipsis(
+    text: str,
+    source_text: str | None,
+    *,
+    protected_terms: Sequence[str] = (),
+) -> str:
+    """Remove stray comma before ellipsis on TEXT spans unless source already has it."""
+    if not text or source_text is None:
+        return text
+    if "," not in text or ("..." not in text and "…" not in text):
+        return text
+    for tok in tokenize_mv_escapes(source_text):
+        if tok.kind == "TEXT" and _COMMA_BEFORE_ELLIPSIS_RE.search(tok.raw) is not None:
+            return text
+    return _sub_text_spans(text, _COMMA_BEFORE_ELLIPSIS_RE, r"\1", protected_terms)
+
+
+def strip_dash_before_ellipsis(
+    text: str,
+    source_text: str | None,
+    *,
+    protected_terms: Sequence[str] = (),
+) -> str:
+    """Normalize em/en-dash before ellipsis on TEXT spans when source ends with ellipsis."""
+    if not text or source_text is None:
+        return text
+    if ("\u2014" not in text and "\u2013" not in text) or ("..." not in text and "…" not in text):
+        return text
+    src_core, _ = _split_trailing_control_and_closers(source_text)
+    if (
+        not src_core
+        or _TRAILING_CUTOFF_DASH_RE.search(src_core) is not None
+        or _TRAILING_ELLIPSIS_END_RE.search(src_core) is None
+    ):
+        return text
+    for tok in tokenize_mv_escapes(source_text):
+        if tok.kind == "TEXT" and _DASH_BEFORE_ELLIPSIS_RE.search(tok.raw) is not None:
+            return text
+    return _sub_text_spans(text, _DASH_BEFORE_ELLIPSIS_RE, r"\1", protected_terms)
 
 
 def _cleanup_punctuation(
@@ -784,6 +1107,7 @@ def _cleanup_punctuation(
     out = _SPACE_BEFORE_ELLIPSIS_RE.sub(r"\1", out)
     out = _ELLIPSIS_BEFORE_WORD_RE.sub(r"\1 ", out)
     out = _SPACE_BEFORE_PERIOD_RE.sub(r"\1", out)
+    out = _SPLIT_PERIOD_ELLIPSIS_RE.sub(r".\1", out)
     if collapse_trailing_ellipsis:
         out = _TRAILING_MULTI_DOT_RE.sub("...", out)
     if not preserve_leading_indent:
@@ -1201,7 +1525,8 @@ class PostEditor:
 
         sorted_terms = _sorted_non_stat_terms(protected_terms)
         out: list[str] = []
-        work_text = text
+        work_text = strip_unexpected_zero_width_chars(text, source_text)
+        work_text = strip_unexpected_non_latin_chars(work_text, source_text)
         nb_match = _LEADING_NAMEBOX_PREFIX_RE.match(work_text)
         if nb_match is not None:
             out.append(nb_match.group(0))
@@ -1362,7 +1687,21 @@ class PostEditor:
             span = _fix_clitic_hyphens(span)
             span = _fix_double_nya(span)
             if self._decade_fix_enabled:
-                span = _DECADE_FIX_RE.sub(lambda m: f"tahun {m.group(1)}an", span)
+
+                def _replace_decade(match: re.Match[str], src: str = span) -> str:
+                    prefix_word = match.group(1)
+                    digits = match.group(2)
+                    if prefix_word is None:
+                        before = src[max(0, match.start() - 32) : match.start()]
+                        after = src[match.end() : match.end() + 16]
+                        if _DECADE_PREFIX_EXEMPT_RE.search(
+                            before
+                        ) or _DECADE_SUFFIX_EXEMPT_RE.match(after):
+                            return match.group(0)
+                        return f"tahun {digits}an"
+                    return f"{prefix_word} {digits}an"
+
+                span = _DECADE_FIX_RE.sub(_replace_decade, span)
             span = _cleanup_punctuation(
                 span,
                 preserve_leading_indent=(not out),
@@ -1424,7 +1763,10 @@ class PostEditor:
                 span = span.lstrip(" ")
             out.append(span)
 
-        return strip_trailing_ellipsis_punct_garbage("".join(out), source_text)
+        edited = strip_trailing_ellipsis_punct_garbage("".join(out), source_text)
+        edited = restore_trailing_cutoff_dash(edited, source_text)
+        edited = strip_comma_before_ellipsis(edited, source_text, protected_terms=protected_terms)
+        return strip_dash_before_ellipsis(edited, source_text, protected_terms=protected_terms)
 
 
 def derive_free_register(

@@ -47,11 +47,44 @@ replacements:
   - pattern: "tetikus"
     replacement: "mouse"
     preserve_initial_case: true
+  - pattern: "peramban"
+    replacement: "browser"
+    preserve_initial_case: true
+  - pattern: "tangkapan layar"
+    replacement: "screenshot"
+    preserve_initial_case: true
+  - pattern: "tagar"
+    replacement: "hashtag"
+    preserve_initial_case: true
+  - pattern: "gim"
+    replacement: "game"
+    preserve_initial_case: true
+  - pattern: "jejaring sosial"
+    replacement: "media sosial"
+    preserve_initial_case: true
+  - pattern: "mesin pencari"
+    replacement: "search engine"
+    preserve_initial_case: true
+  - pattern: "basis data"
+    replacement: "database"
+    preserve_initial_case: true
+  - pattern: "perangkat lunak"
+    replacement: "software"
+    preserve_initial_case: true
+  - pattern: "perangkat keras"
+    replacement: "hardware"
+    preserve_initial_case: true
+  - pattern: "senantiasa"
+    replacement: "selalu"
+    preserve_initial_case: true
   - pattern: "ya tuhanku"
     replacement: "ya Tuhan"
     preserve_initial_case: true
   - pattern: "oh tuhanku"
     replacement: "ya Tuhan"
+    preserve_initial_case: true
+  - pattern: "aduh buyung"
+    replacement: "ya ampun"
     preserve_initial_case: true
   - pattern: "browsertku"
     replacement: "browserku"
@@ -72,23 +105,33 @@ replacements:
   - pattern: "nggak bakal sudi"
     replacement: "ogah banget"
     preserve_initial_case: true
-  - pattern: "kecil sekali"
+  - pattern: "enggak bakal sudi"
+    replacement: "ogah banget"
+    preserve_initial_case: true
+  - pattern: "gak bakal sudi"
+    replacement: "ogah banget"
+    preserve_initial_case: true
+  - pattern: '\bkecil\s+sekali\b(?!\s+(?:lagi|pakai)\b)'
     replacement: "kecil banget"
+    regex: true
     preserve_initial_case: true
     buckets: ["DIALOGUE", "CHOICE"]
     registers: ["santai"]
-  - pattern: "lama sekali"
+  - pattern: '\blama\s+sekali\b(?!\s+(?:lagi|pakai)\b)'
     replacement: "lama banget"
+    regex: true
     preserve_initial_case: true
     buckets: ["DIALOGUE", "CHOICE"]
     registers: ["santai"]
-  - pattern: "cepat sekali"
+  - pattern: '\bcepat\s+sekali\b(?!\s+(?:lagi|pakai)\b)'
     replacement: "cepat banget"
+    regex: true
     preserve_initial_case: true
     buckets: ["DIALOGUE", "CHOICE"]
     registers: ["santai"]
-  - pattern: "bodoh sekali"
+  - pattern: '\bbodoh\s+sekali\b(?!\s+(?:lagi|pakai)\b)'
     replacement: "bodoh banget"
+    regex: true
     preserve_initial_case: true
     buckets: ["DIALOGUE", "CHOICE"]
     registers: ["santai"]
@@ -155,6 +198,21 @@ replacements:
   - pattern: "di-prank"
     replacement: "diprank"
     preserve_initial_case: true
+  - pattern: "di-download"
+    replacement: "didownload"
+    preserve_initial_case: true
+  - pattern: "nge-download"
+    replacement: "ngedownload"
+    preserve_initial_case: true
+  - pattern: "di-upload"
+    replacement: "diupload"
+    preserve_initial_case: true
+  - pattern: "nge-upload"
+    replacement: "ngeupload"
+    preserve_initial_case: true
+  - pattern: "di-screenshot"
+    replacement: "discreenshot"
+    preserve_initial_case: true
 
 mt_leetspeak_stems:
   - pattern: "v4gina"
@@ -170,8 +228,8 @@ qa_forbidden_words:
   - '\bselarang\b'
   - '\btetemu\b'
   - '\bbrowsertku\b'
-  - '\b(?:seksi|kecil|lama|cepat|bodoh)\s+sekali\b'
   - '\bdungu\b'
+  - '\bkedunguan\b'
   - '\bnggak\s+bakal\s+sudi\b'
   - '\bbakal\s+sudi\b'
   - '\b(?:ya|oh)\s+tuhanku\b'
@@ -189,6 +247,15 @@ qa_forbidden_words:
   - '\bpranala\b'
   - '\btetikus\b'
   - '\bpapan\s+(?:ketik|tombol)\b'
+  - '\bperamban\b'
+  - '\btangkapan\s+layar\b'
+  - '\btagar\b'
+  - '\bgim\b'
+  - '\bjejaring\s+sosial\b'
+  - '\bmesin\s+pencari\b'
+  - '\bbasis\s+data\b'
+  - '\bperangkat\s+lunak\b'
+  - '\bperangkat\s+keras\b'
   - '\bihwal\b'
   - '\bmafhum\b'
   - '\bparipurna\b'
@@ -208,19 +275,26 @@ qa_contextual_warnings:
     exclude_if_any:
       - '\bgaris\s+bujur\b'
       - '\bbujur\s+sangkar\b'
+      - '\bbujur\s+(?:timur|barat)\b'
       - '\b(?:derajat|lintang)\b'
   - name: daring
     pattern: '\bdaring\b'
+    skip_if_in_source: true
   - name: tuhanku
     pattern: '(?<!\bya\s)(?<!\boh\s)\btuhanku\b'
     require_no_deity_context: true
+  - name: hyphen_decade_standalone
+    pattern: '(?<!\btahun\s)(?<!\bera\s)\b\d{2}-an\b'
+    exclude_if_any:
+      - '\b(?:(?:ber)?umur(?:nya)?|(?:ber)?usia(?:nya)?|harga(?:nya)?|level|lv\.?|rp\.?)\b'
+      - '\b\d{2}-an\s*(?:ribu|rb|juta|jt|orang|tahun|thn)\b'
 
 qa_forbidden_formats:
   plain:
     - name: digit_2_reduplication
       regex: '\b[A-Za-z]{2,}2\b'
     - name: hyphen_decade
-      regex: '\b\d{2}-an\b'
+      regex: '\b(?:(?:tahun|era)\s+(?:19|20)?\d0|(?:19|20)\d0)-an\b'
     - name: hyphen_prefixed_loanword
       regex: '\b(?:di|nge|ku|me|ke)-[A-Za-z]{2,}\b'
     - name: hyphen_suffixed_loanword
@@ -233,4 +307,4 @@ qa_forbidden_formats:
       regex: '\bnon-stop\b'
   raw:
     - name: glued_escape_clitic
-      regex: '\\(?:[npvi]|i[iwast])\[[^\]\r\n]*(?:\[[^\]\r\n]*\][^\]\r\n]*)?\](?:ku|mu|nya)\b'
+      regex: '\\(?:[npvi]|i[iwast]|str)\[[^\]\r\n]*(?:\[[^\]\r\n]*\][^\]\r\n]*)?\](?:\\c\[0\]|\\c|\\fr|\\fi|\\fb)?-?(?:ku|mu|nya)\b'

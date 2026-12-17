@@ -24,13 +24,14 @@ from lokarpg.core.cache import (
     build_cache_key,
     hash_source_text,
 )
-from lokarpg.core.layout import apply_layout
+from lokarpg.core.layout import apply_layout, resolve_layout_config
 from lokarpg.core.models import (
     CacheEntry,
     CoverageQuarantinedItem,
     CoverageReport,
     DeltaPatchEntry,
     DeltaPatchFile,
+    ExternalLocalizationInfo,
     LayoutPlan,
     LayoutReport,
     ParsedProject,
@@ -43,7 +44,12 @@ from lokarpg.core.models import (
     ValidationIssue,
 )
 from lokarpg.core.shield import tokenize_mv_escapes
-from lokarpg.core.validator import _normalize_command_skeleton, validate_batch, validate_translation
+from lokarpg.core.validator import (
+    collect_command_skeleton,
+    evaluate_structure_invariants,
+    validate_batch,
+    validate_translation,
+)
 from lokarpg.engines.base import EngineType, get_engine_spec
 from lokarpg.engines.rm_json.inspector import inspect_project, read_mv_json
 from lokarpg.engines.rm_json.parser import (
@@ -130,26 +136,42 @@ def _verify_event_data_invariants(orig: Any, patched: Any, file_name: str) -> No
                     ):
                         cmd_checks.append((f"{prefix}[{idx}].pages[{p_idx}]", key, p_pg["list"]))
 
+    non_fatal_warnings: list[tuple[str, ValidationIssue]] = []
     for label, key, p_list in cmd_checks:
-        orig_skeleton, orig_issues = snapshot.command_skeletons[key]
-        issues = list(orig_issues)
-        patched_skeleton = _normalize_command_skeleton(p_list, issues, "patched")
-        if orig_skeleton != patched_skeleton:
-            issues.append(
-                ValidationIssue(
-                    layer="structure",
-                    code="command_skeleton_mismatch",
-                    message=(
-                        f"Command skeleton changed: orig len={len(orig_skeleton)}, "
-                        f"patched len={len(patched_skeleton)}"
-                    ),
-                )
+        orig_skeleton, orig_anomalies = snapshot.command_skeletons[key]
+        patched_skeleton, patched_anomalies = collect_command_skeleton(p_list, "patched")
+        fatal, warnings = evaluate_structure_invariants(
+            orig_skeleton,
+            orig_anomalies,
+            patched_skeleton,
+            patched_anomalies,
+        )
+        for warn in warnings:
+            logger.debug(
+                "Non-fatal structure anomaly in %s (%s): %s - %s",
+                file_name,
+                label,
+                warn.code,
+                warn.message,
             )
-        if issues:
-            first = issues[0]
+            non_fatal_warnings.append((label, warn))
+        if fatal:
+            first = fatal[0]
             raise OutputBuildError(
                 f"Structure check failed in {file_name} ({label}): {first.code} - {first.message}"
             )
+
+    if non_fatal_warnings:
+        first_label, first_warn = non_fatal_warnings[0]
+        logger.warning(
+            "Non-fatal structure anomalies in %s: %d pre-existing issue(s) tolerated "
+            "(first in %s: %s - %s)",
+            file_name,
+            len(non_fatal_warnings),
+            first_label,
+            first_warn.code,
+            first_warn.message,
+        )
 
 
 def _verify_event_file_invariants(orig_path: Path, patched_path: Path, file_name: str) -> None:
@@ -325,34 +347,40 @@ def _verify_system_json_invariants(orig_path: Path, patched_path: Path) -> None:
                     raise OutputBuildError(f"System.json 'terms.messages.{msg_key}' changed")
 
 
+def _format_external_plugin_label(ext_info: ExternalLocalizationInfo) -> str:
+    """Return a human-readable plugin label for external localization guides."""
+    return ext_info.plugin_name.replace("_", " ").strip() or "External Localization"
+
+
 def _cara_pasang_text(
     game_title: str,
     rel_prefix: str,
     *,
     engine: EngineType = "mv",
+    external_localization: ExternalLocalizationInfo | None = None,
 ) -> str:
+    """Build concise, engine- and patch-type-specific installation instructions."""
     spec = get_engine_spec(engine)
     title = game_title or spec.display_name
-    folder_hint = (
-        "folder utama game (folder yang langsung berisi 'data/' dan file .exe game)"
-        if engine == "mz"
-        else (
-            f"folder utama game (folder yang sejajar dengan '{rel_prefix.split('/')[0]}/' "
-            "atau file .exe game)"
+    data_rel_path = f"{rel_prefix.rstrip('/')}/"
+
+    if external_localization is not None and external_localization.selected_source_language:
+        plugin_label = _format_external_plugin_label(external_localization)
+        ext_rel_path = external_localization.file_rel_path
+        return (
+            f"CARA PASANG - {title} ({spec.display_name} - {plugin_label})\n\n"
+            f"1. Cadangkan file {ext_rel_path} asli.\n"
+            f"2. Ekstrak ZIP ini ke folder utama game (sejajar .exe).\n"
+            f"3. Pilih Replace / Timpa saat diminta (folder {data_rel_path} tidak berubah).\n\n"
+            f"Uninstall: kembalikan file {ext_rel_path} cadangan Anda.\n"
         )
-    )
+
     return (
-        f"CARA PASANG PATCH BAHASA INDONESIA - {title} ({spec.display_name})\n"
-        f"{'=' * 56}\n\n"
-        f"1. PENTING: Lakukan BACKUP (cadangkan) folder '{rel_prefix}/' asli\n"
-        f"   di folder instalasi game Anda sebelum mengekstrak patch ini.\n"
-        f"2. Ekstrak seluruh isi file ZIP ini ke {folder_hint}.\n"
-        f"3. Saat diminta konfirmasi menimpa (overwrite) file di '{rel_prefix}/',\n"
-        f"   pilih 'Yes to All' / 'Replace'.\n"
-        f"4. Jika ingin mengembalikan bahasa asli, hapus '{rel_prefix}/' yang sudah\n"
-        f"   ditimpa lalu kembalikan folder backup Anda.\n\n"
-        f"Catatan: Patch ini hanya memuat file JSON data yang berubah dan tidak\n"
-        f"menyertakan database terjemahan lokal ataupun kredensial API.\n"
+        f"CARA PASANG - {title} ({spec.display_name})\n\n"
+        f"1. Cadangkan folder {data_rel_path} asli.\n"
+        f"2. Ekstrak ZIP ini ke folder utama game (sejajar .exe).\n"
+        f"3. Pilih Replace / Timpa saat diminta.\n\n"
+        f"Uninstall: kembalikan folder {data_rel_path} cadangan Anda.\n"
     )
 
 
@@ -386,79 +414,110 @@ def build_patch_zip(
 
     with tempfile.TemporaryDirectory() as tmp_dir_str:
         staging_dir = Path(tmp_dir_str)
-        captured_events: dict[str, InjectedEventFile] = {}
-        sys_report = inject_project(
-            parsed,
-            plan.translations,
-            output_data_dir=staging_dir,
-            translate_system=translate_system,
-            system_dict_path=system_dict_path,
-            paginated_blocks=plan.paginated_blocks,
-            capture_injected=captured_events,
-            write_event_files=False,
-        )
-
-        staged_files = {
-            staged_file.name: staged_file
-            for staged_file in staging_dir.glob("*.json")
-            if staged_file.is_file()
-        }
-        candidate_names = sorted(set(captured_events) | set(staged_files))
-
         file_records: list[dict[str, Any]] = []
         staged_payloads: list[tuple[str, bytes]] = []
-        for file_name in candidate_names:
-            if file_name == "MapInfos.json":
-                continue
-            orig_file = src_data_dir / file_name
-            if not orig_file.is_file():
-                continue
-            orig_bytes = orig_file.read_bytes()
-            captured = captured_events.pop(file_name, None)
-            patched_bytes = (
-                captured.patched_bytes
-                if captured is not None
-                else staged_files[file_name].read_bytes()
+        ext_info = parsed.profile.external_localization
+        if ext_info is not None and ext_info.selected_source_language:
+            from lokarpg.engines.rm_json.external_l10n import inject_hendrix_csv
+
+            sys_report = None
+            ext_src_path = parsed.profile.project_root / ext_info.file_rel_path
+            ext_staged_path = staging_dir / Path(ext_info.file_rel_path).name
+            ext_layout_cfg = resolve_layout_config(
+                parsed.profile,
+                used_fallback_font=force_fallback_font,
             )
-            orig_sha = _sha256_bytes(orig_bytes)
-            patched_sha = _sha256_bytes(patched_bytes)
-            if orig_sha == patched_sha:
-                continue
-
-            if file_name == "System.json":
-                _verify_system_json_invariants(orig_file, staged_files[file_name])
-            elif file_name in _DATABASE_MESSAGE_ALLOWED_FIELDS:
-                patched_db_data = (
-                    captured.patched_data
-                    if captured is not None
-                    else read_mv_json(staged_files[file_name])
-                )
-                _verify_database_messages_invariants(
-                    orig_file,
-                    patched_db_data,
-                    file_name,
-                    _DATABASE_MESSAGE_ALLOWED_FIELDS[file_name],
-                )
-            elif captured is not None:
-                _verify_event_data_invariants(
-                    captured.orig_snapshot,
-                    captured.patched_data,
-                    file_name,
-                )
-            else:
-                _verify_event_file_invariants(orig_file, staged_files[file_name], file_name)
-
-            archive_path = f"{rel_prefix}/{file_name}"
-            staged_payloads.append((archive_path, patched_bytes))
+            inject_hendrix_csv(
+                parsed.profile,
+                plan.translations,
+                ext_staged_path,
+                layout_config=ext_layout_cfg,
+            )
+            orig_bytes = ext_src_path.read_bytes()
+            patched_bytes = ext_staged_path.read_bytes()
+            file_name = Path(ext_info.file_rel_path).name
+            staged_payloads.append((ext_info.file_rel_path, patched_bytes))
             file_records.append(
                 {
-                    "archive_path": archive_path,
+                    "archive_path": ext_info.file_rel_path,
                     "file_name": file_name,
-                    "orig_sha256": orig_sha,
-                    "patched_sha256": patched_sha,
+                    "orig_sha256": _sha256_bytes(orig_bytes),
+                    "patched_sha256": _sha256_bytes(patched_bytes),
                     "bytes_size": len(patched_bytes),
                 }
             )
+        else:
+            captured_events: dict[str, InjectedEventFile] = {}
+            sys_report = inject_project(
+                parsed,
+                plan.translations,
+                output_data_dir=staging_dir,
+                translate_system=translate_system,
+                system_dict_path=system_dict_path,
+                paginated_blocks=plan.paginated_blocks,
+                capture_injected=captured_events,
+                write_event_files=False,
+            )
+
+            staged_files = {
+                staged_file.name: staged_file
+                for staged_file in staging_dir.glob("*.json")
+                if staged_file.is_file()
+            }
+            candidate_names = sorted(set(captured_events) | set(staged_files))
+
+            for file_name in candidate_names:
+                if file_name == "MapInfos.json":
+                    continue
+                orig_file = src_data_dir / file_name
+                if not orig_file.is_file():
+                    continue
+                orig_bytes = orig_file.read_bytes()
+                captured = captured_events.pop(file_name, None)
+                patched_bytes = (
+                    captured.patched_bytes
+                    if captured is not None
+                    else staged_files[file_name].read_bytes()
+                )
+                orig_sha = _sha256_bytes(orig_bytes)
+                patched_sha = _sha256_bytes(patched_bytes)
+                if orig_sha == patched_sha:
+                    continue
+
+                if file_name == "System.json":
+                    _verify_system_json_invariants(orig_file, staged_files[file_name])
+                elif file_name in _DATABASE_MESSAGE_ALLOWED_FIELDS:
+                    patched_db_data = (
+                        captured.patched_data
+                        if captured is not None
+                        else read_mv_json(staged_files[file_name])
+                    )
+                    _verify_database_messages_invariants(
+                        orig_file,
+                        patched_db_data,
+                        file_name,
+                        _DATABASE_MESSAGE_ALLOWED_FIELDS[file_name],
+                    )
+                elif captured is not None:
+                    _verify_event_data_invariants(
+                        captured.orig_snapshot,
+                        captured.patched_data,
+                        file_name,
+                    )
+                else:
+                    _verify_event_file_invariants(orig_file, staged_files[file_name], file_name)
+
+                archive_path = f"{rel_prefix}/{file_name}"
+                staged_payloads.append((archive_path, patched_bytes))
+                file_records.append(
+                    {
+                        "archive_path": archive_path,
+                        "file_name": file_name,
+                        "orig_sha256": orig_sha,
+                        "patched_sha256": patched_sha,
+                        "bytes_size": len(patched_bytes),
+                    }
+                )
 
     manifest: dict[str, Any] = {
         "schema_version": 1,
@@ -480,6 +539,7 @@ def build_patch_zip(
         parsed.profile.game_title,
         rel_prefix,
         engine=parsed.profile.engine,
+        external_localization=parsed.profile.external_localization,
     ).encode("utf-8")
 
     with tempfile.NamedTemporaryFile(

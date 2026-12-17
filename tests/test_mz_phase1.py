@@ -475,3 +475,53 @@ async def test_web_api_scan_mz_and_cli_scan_json(
     cli_out = json.loads(capsys.readouterr().out)
     assert cli_out["engine"] == "mz"
     assert cli_out["engine_display_name"] == "RPG Maker MZ"
+
+
+def test_wave_d_mz_slug_speaker_identity_and_skip_export(tmp_path: Path) -> None:
+    """MZ [slug] speakerName preserves speaker identity and skipped status avoids pending/nan."""
+    from lokarpg.core.builder import resolve_cached_translations
+    from lokarpg.core.cache import TranslationCache
+    from lokarpg.core.models import UnitProgressRecord
+    from lokarpg.core.shield import normalize_for_translation
+
+    mz_root = _copy_mz_fixture(tmp_path / "mz_slug_speaker")
+    ce_path = mz_root / "data" / "CommonEvents.json"
+    ce_data = read_mv_json(ce_path)
+    ce_data[1]["list"][0]["parameters"] = ["", 0, 0, 2, "[hero]"]
+    write_mv_json(ce_path, ce_data)
+
+    parsed = extract_project(inspect_project(mz_root))
+    hero_block = next(b for b in parsed.dialogue_blocks if b.speaker_name_source == "[hero]")
+    assert hero_block.speaker == "[hero]"
+    assert hero_block.speaker_name_unit_id is None
+    assert normalize_for_translation("[hero]", bucket="UI_MENU").skip_translation is True
+
+    # Also verify a skipped :speaker unit (e.g. if present in a job) resolves without pending/nan.
+    sp_unit = next(u for u in parsed.units if u.unit_id.endswith(":speaker"))
+    db_path = tmp_path / "slug_skip.db"
+    with TranslationCache(db_path) as cache:
+        cache.create_job(
+            "job-slug-1",
+            str(mz_root),
+            mode="hybrid",
+            provider="gemini",
+            model_id="gemini-2.5-flash",
+            config={},
+            total_units=len(parsed.units),
+        )
+        cache.register_job_units(
+            "job-slug-1",
+            [
+                UnitProgressRecord(
+                    job_id="job-slug-1",
+                    unit_id=u.unit_id,
+                    file_name=u.file_name,
+                    cache_key=f"k:{u.unit_id}",
+                    status="skipped" if u.unit_id == sp_unit.unit_id else "pending",
+                    error_detail="skip_translation" if u.unit_id == sp_unit.unit_id else None,
+                )
+                for u in parsed.units
+            ],
+        )
+        resolved, _ = resolve_cached_translations(parsed, cache, job_id="job-slug-1")
+        assert resolved[sp_unit.unit_id] == sp_unit.source_text

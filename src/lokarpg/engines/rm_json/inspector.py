@@ -18,7 +18,7 @@ from lokarpg.core.models import (
     PluginFlags,
     ProjectProfile,
 )
-from lokarpg.core.shield import is_common_english_term
+from lokarpg.core.shield import expand_conjunction_shield_terms
 from lokarpg.engines.base import EngineType, get_engine_spec
 
 ENIGMA_EXE_THRESHOLD_BYTES = 50 * 1024 * 1024
@@ -61,6 +61,7 @@ _KNOWN_PLUGIN_FLAGS: dict[str, str] = {
     "FOSSIL": "fossil_active",
     "FOSSIL_Post": "fossil_active",
     "DKTools_Localization": "dktools_localization",
+    "Hendrix_Localization": "hendrix_localization",
     "CGMZ_MenuCommandWindow": "cgmz_menu_command_window",
 }
 
@@ -660,8 +661,10 @@ def load_database_terms(data_dir: Path) -> DatabaseTerms:
             name = raw_name.strip() if isinstance(raw_name, str) else ""
             if name:
                 table_names.append(name)
-                if table == "Actors" or not is_common_english_term(name):
-                    all_terms.add(name)
+                for expanded in expand_conjunction_shield_terms(
+                    name, allow_common=(table == "Actors")
+                ):
+                    all_terms.add(expanded)
 
             if table == "Actors":
                 _record_actor_entry(entry, name, actor_names_by_id, face_candidates)
@@ -833,6 +836,11 @@ def inspect_project(project_root: Path) -> ProjectProfile:
     else:
         font_info = parse_gamefont_css(app_root)
 
+    plugins = parse_plugins_js(app_root)
+    from lokarpg.engines.rm_json.external_l10n import detect_hendrix_localization
+
+    ext_l10n = detect_hendrix_localization(effective_root, app_root, plugins)
+
     return ProjectProfile(
         project_root=effective_root,
         app_root=app_root,
@@ -842,7 +850,7 @@ def inspect_project(project_root: Path) -> ProjectProfile:
         currency_unit=(
             raw_currency if isinstance(raw_currency, str) and raw_currency != "" else None
         ),
-        plugins=parse_plugins_js(app_root),
+        plugins=plugins,
         font=font_info,
         database=load_database_terms(data_dir),
         data_files=tuple(sorted(p.name for p in data_dir.glob("*.json") if p.is_file())),
@@ -854,4 +862,5 @@ def inspect_project(project_root: Path) -> ProjectProfile:
         encrypted_asset_count=encrypted_asset_count,
         system_font_size=system_font_size,
         ui_area_width=ui_area_width,
+        external_localization=ext_l10n,
     )

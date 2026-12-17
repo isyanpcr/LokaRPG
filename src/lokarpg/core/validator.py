@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from lokarpg.core.models import (
@@ -39,6 +41,7 @@ _INTERNAL_TAG_RE = re.compile(
     re.IGNORECASE,
 )
 _UNEXPECTED_ANGLE_TAG_RE = re.compile(r"</?[A-Za-z][^<>\r\n]{0,60}>")
+_FACE_TAG_RE = re.compile(r"\[face:[^\]\r\n]+\]", re.IGNORECASE)
 _SPACED_MATH_RHS_RE = re.compile(r"\s+(?:\d+(?:[.,]\d+)?|[A-Za-z]\b)")
 _DELIMITED_CLOSING_KEYS: frozenset[str] = frozenset({"\\c[0]", "\\}"})
 _UNDELIMITED_CLOSING_KEYS: frozenset[str] = frozenset(
@@ -51,6 +54,15 @@ _MIDWORD_RAW_UNDELIMITED_RE = re.compile(
 )
 _PAUSE_CODE_KEYS: frozenset[str] = frozenset({r"\.", r"\|", r"\!"})
 _WORD_CHAR_RE = re.compile(r"\w")
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class StructureAnomaly:
+    """Structural issue bound to its skeleton index and local command state."""
+
+    key: tuple[Any, ...]
+    issue: ValidationIssue
 
 
 def _is_spaced_math_comparison(text: str, start: int, end: int) -> bool:
@@ -70,24 +82,31 @@ def _is_spaced_math_comparison(text: str, start: int, end: int) -> bool:
     return _SPACED_MATH_RHS_RE.match(text, end) is not None
 
 
-def _extract_plain_tags(tokens: Sequence[EscapeToken]) -> tuple[Counter[str], Counter[str]]:
+def _extract_plain_tags(
+    tokens: Sequence[EscapeToken],
+) -> tuple[Counter[str], Counter[str], Counter[str]]:
     internal_tags: Counter[str] = Counter()
     angle_tags: Counter[str] = Counter()
+    face_tags: Counter[str] = Counter()
     for tok in tokens:
-        if tok.kind != "TEXT" or not tok.raw or "<" not in tok.raw:
+        if tok.kind != "TEXT" or not tok.raw:
             continue
         text = tok.raw
-        # Mask matched internal tags before scanning generic angle tags to avoid duplicate errors.
-        masked_chars = list(text)
-        for match in _INTERNAL_TAG_RE.finditer(text):
-            if _is_spaced_math_comparison(text, match.start(), match.end()):
-                continue
-            internal_tags[match.group(0)] += 1
-            for idx in range(match.start(), match.end()):
-                masked_chars[idx] = " "
-        for match in _UNEXPECTED_ANGLE_TAG_RE.finditer("".join(masked_chars)):
-            angle_tags[match.group(0)] += 1
-    return internal_tags, angle_tags
+        if "<" in text:
+            # Mask matched internal tags before scanning generic angle tags to avoid duplicates.
+            masked_chars = list(text)
+            for match in _INTERNAL_TAG_RE.finditer(text):
+                if _is_spaced_math_comparison(text, match.start(), match.end()):
+                    continue
+                internal_tags[match.group(0)] += 1
+                for idx in range(match.start(), match.end()):
+                    masked_chars[idx] = " "
+            for match in _UNEXPECTED_ANGLE_TAG_RE.finditer("".join(masked_chars)):
+                angle_tags[match.group(0)] += 1
+        if "[" in text:
+            for match in _FACE_TAG_RE.finditer(text):
+                face_tags[match.group(0).lower()] += 1
+    return internal_tags, angle_tags, face_tags
 
 
 def find_tag_leak_issues(
@@ -97,19 +116,22 @@ def find_tag_leak_issues(
     src_tokens: Sequence[EscapeToken] | None = None,
     dst_tokens: Sequence[EscapeToken] | None = None,
 ) -> list[ValidationIssue]:
-    """Detect leaked internal shield tags or newly invented angle tags in plain TEXT tokens."""
-    if "<" not in translated_text:
+    """Detect leaked internal shield tags, face tags, or invented angle tags in TEXT tokens."""
+    if "<" not in translated_text and "[face:" not in translated_text.lower():
         return []
     resolved_dst = dst_tokens if dst_tokens is not None else tokenize_mv_escapes(translated_text)
-    if not any(tok.kind == "TEXT" and "<" in tok.raw for tok in resolved_dst):
+    if not any(
+        tok.kind == "TEXT" and ("<" in tok.raw or "[face:" in tok.raw.lower())
+        for tok in resolved_dst
+    ):
         return []
 
-    dst_internal, dst_angle = _extract_plain_tags(resolved_dst)
-    if not dst_internal and not dst_angle:
+    dst_internal, dst_angle, dst_face = _extract_plain_tags(resolved_dst)
+    if not dst_internal and not dst_angle and not dst_face:
         return []
 
     resolved_src = src_tokens if src_tokens is not None else tokenize_mv_escapes(source_text)
-    src_internal, src_angle = _extract_plain_tags(resolved_src)
+    src_internal, src_angle, src_face = _extract_plain_tags(resolved_src)
 
     issues: list[ValidationIssue] = []
     excess_internal = dst_internal - src_internal
@@ -120,6 +142,17 @@ def find_tag_leak_issues(
                 layer=1,
                 code="internal_tag_leak",
                 message=f"Leaked or mutated internal placeholder tag(s): {leaked}",
+            )
+        )
+
+    excess_face = dst_face - src_face
+    if excess_face:
+        leaked_face = ", ".join(repr(tag) for tag in excess_face)
+        issues.append(
+            ValidationIssue(
+                layer=1,
+                code="internal_tag_leak",
+                message=f"Leaked speaker face metadata tag(s): {leaked_face}",
             )
         )
 
@@ -145,7 +178,7 @@ def _extract_unwrapped_body_plain(
     work = text.strip()
     namebox_match = _LEADING_NAMEBOX_RE.match(work)
     if namebox_match is not None:
-        work = work[len(namebox_match.group(0)) :]
+        work = work[len(namebox_match.group(0)) :].lstrip(" \t")
     if bucket == "DIALOGUE":
         _, work = strip_inline_speaker_for_check(work, expected_prefix=expected_speaker_prefix)
     tokens = tokenize_mv_escapes(work)
@@ -226,6 +259,47 @@ def _count_midword_closing_tags(
             continue
         counts[tok.code_key] += 1
     return counts
+
+
+def _is_visible_token_for_color(tok: EscapeToken) -> bool:
+    if tok.kind == "TEXT":
+        return bool(tok.raw.strip())
+    return tok.kind in (
+        "ESCAPE_CORE",
+        "ESCAPE_PRINTF",
+        "ESCAPE_NESTED",
+        "ESCAPE_LITERAL",
+    )
+
+
+def _find_dangling_opening_color_tags(tokens: Sequence[EscapeToken]) -> list[str]:
+    dangling: list[str] = []
+    open_color: str | None = None
+    has_visible = False
+    for tok in tokens:
+        if tok.kind == "ESCAPE_COLOR" or tok.code_key == "\\resetcolor":
+            if open_color is not None and not has_visible:
+                dangling.append(open_color)
+            if tok.kind == "ESCAPE_COLOR" and tok.code_key not in (
+                "\\c[0]",
+                "\\c",
+                "\\resetcolor",
+            ):
+                open_color = tok.raw
+                has_visible = False
+            else:
+                open_color = None
+                has_visible = False
+        elif open_color is not None and _is_visible_token_for_color(tok):
+            has_visible = True
+    if open_color is not None and not has_visible:
+        dangling.append(open_color)
+    return dangling
+
+
+def _count_dangling_opening_color_tags(tokens: Sequence[EscapeToken]) -> int:
+    """Count non-reset ESCAPE_COLOR tags lacking visible tokens before next color or EOL."""
+    return len(_find_dangling_opening_color_tags(tokens))
 
 
 def _is_wait_pair_balanced(tokens: Sequence[EscapeToken]) -> bool:
@@ -367,6 +441,31 @@ def validate_translation(
             )
         )
 
+    src_dangling_colors = _find_dangling_opening_color_tags(src_tokens)
+    dst_dangling_colors = _find_dangling_opening_color_tags(dst_tokens)
+    if len(dst_dangling_colors) > len(src_dangling_colors):
+        excess_colors = list(
+            (
+                Counter(t.lower() for t in dst_dangling_colors)
+                - Counter(t.lower() for t in src_dangling_colors)
+            ).elements()
+        )
+        bad_display = [
+            next((raw for raw in dst_dangling_colors if raw.lower() == low), low)
+            for low in dict.fromkeys(excess_colors)
+        ] or list(dict.fromkeys(dst_dangling_colors))
+        bad_tags = ", ".join(repr(tag) for tag in bad_display)
+        issues.append(
+            ValidationIssue(
+                layer=2,
+                code="dangling_color_tag",
+                message=(
+                    f"Opening color tag(s) {bad_tags} have no visible text after them; "
+                    "place them before the colored phrase"
+                ),
+            )
+        )
+
     # Layer 3: trailing \^ position, raw newline prohibition, and \>...\< pairing.
     src_carets = sum(1 for t in src_tokens if t.kind == "ESCAPE_CARET")
     dst_caret_indices = [i for i, t in enumerate(dst_tokens) if t.kind == "ESCAPE_CARET"]
@@ -386,6 +485,19 @@ def validate_translation(
             and dst_tokens[-1].kind == "TEXT"
             and dst_tokens[-1].raw.strip() == ""
         )
+        if (
+            not at_end
+            and dst_carets == 1
+            and src_carets == 1
+            and last_idx == len(dst_tokens) - 2
+            and dst_tokens[-1].kind == "TEXT"
+            and src_tokens[-1].kind == "TEXT"
+            and dst_tokens[-1].raw.strip() == src_tokens[-1].raw.strip()
+        ):
+            src_caret_idx = next(
+                idx for idx, tok in enumerate(src_tokens) if tok.kind == "ESCAPE_CARET"
+            )
+            at_end = src_caret_idx == len(src_tokens) - 2
         if dst_carets > 1 or not at_end:
             issues.append(
                 ValidationIssue(
@@ -396,8 +508,7 @@ def validate_translation(
             )
 
     if ("\n" in translated_text or "\r" in translated_text) and (
-        bucket in ("DIALOGUE", "CHOICE", "SCROLL", "UI_MENU")
-        or (bucket == "BATTLE_LOG" and "\n" not in source_text and "\r" not in source_text)
+        "\n" not in source_text and "\r" not in source_text
     ):
         issues.append(
             ValidationIssue(
@@ -493,46 +604,53 @@ def _validate_continuation_line(
     expected_code: int,
     expected_indent: Any,
     idx: int,
-    issues: list[ValidationIssue],
+    issues: list[tuple[tuple[Any, ...], ValidationIssue]],
     side_label: str,
+    rel_offset: int,
 ) -> bool:
     if not isinstance(cmd, dict) or cmd.get("code") != expected_code:
         return False
+    frozen_line_state = (
+        _freeze_value(cmd.get("indent")),
+        _freeze_value(cmd.get("parameters")),
+    )
     if cmd.get("indent") != expected_indent:
-        issues.append(
-            ValidationIssue(
-                layer="structure",
-                code="continuation_indent_mismatch",
-                message=(
-                    f"[{side_label}] code {expected_code} at cmd {idx} indent drifted "
-                    f"from {expected_indent!r}"
-                ),
-            )
+        issue = ValidationIssue(
+            layer="structure",
+            code="continuation_indent_mismatch",
+            message=(
+                f"[{side_label}] code {expected_code} at cmd {idx} indent drifted "
+                f"from {expected_indent!r}"
+            ),
         )
+        issues.append(((issue.code, rel_offset, frozen_line_state), issue))
     params = cmd.get("parameters")
     if not isinstance(params, list) or not params or not isinstance(params[0], str):
-        issues.append(
-            ValidationIssue(
-                layer="structure",
-                code="malformed_continuation_line",
-                message=f"[{side_label}] malformed parameters on code {expected_code} at cmd {idx}",
-            )
+        issue = ValidationIssue(
+            layer="structure",
+            code="malformed_continuation_line",
+            message=f"[{side_label}] malformed parameters on code {expected_code} at cmd {idx}",
         )
+        issues.append(((issue.code, rel_offset, frozen_line_state), issue))
     return True
 
 
-def _normalize_command_skeleton(
+def collect_command_skeleton(
     cmd_list: Sequence[Any],
-    issues: list[ValidationIssue],
     side_label: str,
-) -> list[tuple[Any, ...]]:
+) -> tuple[list[tuple[Any, ...]], tuple[StructureAnomaly, ...]]:
+    """Normalize event commands into a structural skeleton and keyed anomalies."""
     skeleton: list[tuple[Any, ...]] = []
+    anomalies: list[StructureAnomaly] = []
+    cmd_to_skel: dict[int, int] = {}
+    pending_102: list[tuple[str, int, int, Any, Any, ValidationIssue]] = []
     idx = 0
     length = len(cmd_list)
 
     while idx < length:
         cmd = cmd_list[idx]
         if not isinstance(cmd, dict):
+            cmd_to_skel[idx] = len(skeleton)
             skeleton.append(("RAW", _freeze_value(cmd)))
             idx += 1
             continue
@@ -544,8 +662,9 @@ def _normalize_command_skeleton(
 
         if code == 101:
             scan = idx + 1
+            block_issues: list[tuple[tuple[Any, ...], ValidationIssue]] = []
             while scan < length and _validate_continuation_line(
-                cmd_list[scan], 401, indent, scan, issues, side_label
+                cmd_list[scan], 401, indent, scan, block_issues, side_label, scan - idx
             ):
                 scan += 1
 
@@ -561,37 +680,102 @@ def _normalize_command_skeleton(
                 frozen_params,
             )
             # Collapse adjacent auto-paginated (101, 401+) boxes sharing identical indent & params.
-            if not (has_401 and skeleton and skeleton[-1] == token):
+            collapsed = has_401 and bool(skeleton) and skeleton[-1] == token
+            block_skel_idx = len(skeleton) - 1 if collapsed else len(skeleton)
+            for (issue_code, rel_offset, frozen_line_state), issue in block_issues:
+                anomalies.append(
+                    StructureAnomaly(
+                        key=(issue_code, block_skel_idx, rel_offset, frozen_line_state),
+                        issue=issue,
+                    )
+                )
+            if not collapsed:
                 skeleton.append(token)
             idx = scan
             continue
 
         if code == 105:
             scan = idx + 1
+            block_issues = []
             while scan < length and _validate_continuation_line(
-                cmd_list[scan], 405, indent, scan, issues, side_label
+                cmd_list[scan], 405, indent, scan, block_issues, side_label, scan - idx
             ):
                 scan += 1
+            block_skel_idx = len(skeleton)
+            for (issue_code, rel_offset, frozen_line_state), issue in block_issues:
+                anomalies.append(
+                    StructureAnomaly(
+                        key=(issue_code, block_skel_idx, rel_offset, frozen_line_state),
+                        issue=issue,
+                    )
+                )
             skeleton.append(("SCROLL_BLOCK", indent, _freeze_value(params_list)))
             idx = scan
             continue
 
         if code == 102:
+            cmd102_skel_idx = len(skeleton)
             choices = params_list[0] if params_list and isinstance(params_list[0], list) else []
-            _verify_102_402_sync(cmd_list, idx, indent, choices, issues, side_label)
+            frozen_choices = _freeze_value(params_list[0] if params_list else [])
+            _verify_102_402_sync(
+                cmd_list,
+                idx,
+                indent,
+                choices,
+                pending_102,
+                side_label,
+                cmd102_skel_idx,
+                frozen_choices,
+            )
+            cmd_to_skel[idx] = cmd102_skel_idx
             skeleton.append(("CMD_102", indent, len(choices), _freeze_value(params_list[1:])))
             idx += 1
             continue
 
         if code == 402:
+            cmd_to_skel[idx] = len(skeleton)
             choice_idx = params_list[0] if params_list else None
             skeleton.append(("CMD_402", indent, _freeze_value(choice_idx)))
             idx += 1
             continue
 
+        cmd_to_skel[idx] = len(skeleton)
         skeleton.append(("CMD", code, indent, _freeze_value(params_list)))
         idx += 1
 
+    # Resolve 402 skeleton indices once the full command list has been mapped.
+    for (
+        issue_code,
+        cmd102_skel_idx,
+        scan_cmd_idx,
+        frozen_choices,
+        frozen_402_params,
+        issue,
+    ) in pending_102:
+        cmd402_skel_idx = cmd_to_skel[scan_cmd_idx]
+        anomalies.append(
+            StructureAnomaly(
+                key=(
+                    issue_code,
+                    cmd102_skel_idx,
+                    cmd402_skel_idx,
+                    frozen_choices,
+                    frozen_402_params,
+                ),
+                issue=issue,
+            )
+        )
+
+    return skeleton, tuple(anomalies)
+
+
+def _normalize_command_skeleton(
+    cmd_list: Sequence[Any],
+    issues: list[ValidationIssue],
+    side_label: str,
+) -> list[tuple[Any, ...]]:
+    skeleton, anomalies = collect_command_skeleton(cmd_list, side_label)
+    issues.extend(anom.issue for anom in anomalies)
     return skeleton
 
 
@@ -600,8 +784,10 @@ def _verify_102_402_sync(
     start_idx: int,
     indent: Any,
     choices: Sequence[Any],
-    issues: list[ValidationIssue],
+    pending_anomalies: list[tuple[str, int, int, Any, Any, ValidationIssue]],
     side_label: str,
+    cmd102_skel_idx: int,
+    frozen_choices: Any,
 ) -> None:
     scan = start_idx + 1
     while scan < len(cmd_list):
@@ -612,45 +798,61 @@ def _verify_102_402_sync(
                 break
             if cand_code == 402:
                 c_params = cand.get("parameters")
+                frozen_402_params = _freeze_value(c_params)
                 if not (
                     isinstance(c_params, list)
                     and len(c_params) >= 2
                     and type(c_params[0]) is int
                     and isinstance(c_params[1], str)
                 ):
-                    issues.append(
-                        ValidationIssue(
-                            layer="structure",
-                            code="malformed_402_parameters",
-                            message=f"[{side_label}] malformed 402 branch at cmd {scan}",
+                    issue = ValidationIssue(
+                        layer="structure",
+                        code="malformed_402_parameters",
+                        message=f"[{side_label}] malformed 402 branch at cmd {scan}",
+                    )
+                    pending_anomalies.append(
+                        (
+                            issue.code,
+                            cmd102_skel_idx,
+                            scan,
+                            frozen_choices,
+                            frozen_402_params,
+                            issue,
                         )
                     )
                 else:
                     c_idx = c_params[0]
                     if not (0 <= c_idx < len(choices)) or c_params[1] != choices[c_idx]:
-                        issues.append(
-                            ValidationIssue(
-                                layer="structure",
-                                code="choice_402_label_desync",
-                                message=(
-                                    f"[{side_label}] 402 branch at cmd {scan} desynced from 102"
-                                ),
+                        issue = ValidationIssue(
+                            layer="structure",
+                            code="choice_402_label_desync",
+                            message=f"[{side_label}] 402 branch at cmd {scan} desynced from 102",
+                        )
+                        pending_anomalies.append(
+                            (
+                                issue.code,
+                                cmd102_skel_idx,
+                                scan,
+                                frozen_choices,
+                                frozen_402_params,
+                                issue,
                             )
                         )
         scan += 1
 
 
-def verify_structure_invariant(
-    orig_cmd_list: Sequence[Any],
-    patched_cmd_list: Sequence[Any],
-) -> ValidationResult:
-    """Verify patched event commands preserve non-dialog structure and 102/402 sync."""
-    issues: list[ValidationIssue] = []
-    orig_skeleton = _normalize_command_skeleton(orig_cmd_list, issues, "orig")
-    patched_skeleton = _normalize_command_skeleton(patched_cmd_list, issues, "patched")
+def evaluate_structure_invariants(
+    orig_skeleton: Sequence[tuple[Any, ...]],
+    orig_anomalies: Sequence[StructureAnomaly],
+    patched_skeleton: Sequence[tuple[Any, ...]],
+    patched_anomalies: Sequence[StructureAnomaly],
+) -> tuple[tuple[ValidationIssue, ...], tuple[ValidationIssue, ...]]:
+    """Classify skeleton-aligned anomalies into fatal issues and non-fatal orig warnings."""
+    fatal: list[ValidationIssue] = []
+    warnings: list[ValidationIssue] = [anom.issue for anom in orig_anomalies]
 
-    if orig_skeleton != patched_skeleton:
-        issues.append(
+    if list(orig_skeleton) != list(patched_skeleton):
+        fatal.append(
             ValidationIssue(
                 layer="structure",
                 code="command_skeleton_mismatch",
@@ -660,8 +862,35 @@ def verify_structure_invariant(
                 ),
             )
         )
+        fatal.extend(anom.issue for anom in patched_anomalies)
+        return tuple(fatal), tuple(warnings)
 
-    return ValidationResult(valid=not issues, issues=tuple(issues))
+    orig_key_counts = Counter(anom.key for anom in orig_anomalies)
+    for anom in patched_anomalies:
+        if orig_key_counts[anom.key] > 0:
+            orig_key_counts[anom.key] -= 1
+            continue
+        fatal.append(anom.issue)
+
+    return tuple(fatal), tuple(warnings)
+
+
+def verify_structure_invariant(
+    orig_cmd_list: Sequence[Any],
+    patched_cmd_list: Sequence[Any],
+) -> ValidationResult:
+    """Verify patched event commands preserve non-dialog structure and 102/402 sync."""
+    orig_skeleton, orig_anomalies = collect_command_skeleton(orig_cmd_list, "orig")
+    patched_skeleton, patched_anomalies = collect_command_skeleton(patched_cmd_list, "patched")
+    fatal, warnings = evaluate_structure_invariants(
+        orig_skeleton,
+        orig_anomalies,
+        patched_skeleton,
+        patched_anomalies,
+    )
+    for warn in warnings:
+        logger.warning("Non-fatal structure anomaly (%s): %s", warn.code, warn.message)
+    return ValidationResult(valid=not fatal, issues=fatal)
 
 
 def validate_batch(

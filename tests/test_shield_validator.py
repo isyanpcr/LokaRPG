@@ -452,6 +452,75 @@ def test_structure_invariant_allows_autopagination_and_catches_structural_drift(
     assert verify_structure_invariant(orig_list, bool_drift).valid is False
 
 
+def test_verify_structure_invariant_tolerates_orig_anomalies_and_blocks_new_desync(
+    caplog: Any,
+) -> None:
+    orig_desync = [
+        {"code": 101, "indent": 0, "parameters": ["Actor1", 0, 0, 2]},
+        {"code": 401, "indent": 0, "parameters": ["Line 1"]},
+        {"code": 401, "indent": 0, "parameters": ["Line 2"]},
+        {"code": 401, "indent": 0, "parameters": ["Line 3"]},
+        {"code": 401, "indent": 0, "parameters": ["Line 4"]},
+        {"code": 401, "indent": 0, "parameters": ["Line 5"]},
+        {"code": 102, "indent": 0, "parameters": [["Open Door", "Leave"], 1, 0, 2, 0]},
+        {"code": 402, "indent": 0, "parameters": [0, "Old Door Label"]},
+        {"code": 0, "indent": 1, "parameters": []},
+        {"code": 402, "indent": 0, "parameters": [1, "Leave"]},
+        {"code": 0, "indent": 1, "parameters": []},
+        {"code": 404, "indent": 0, "parameters": []},
+        {"code": 0, "indent": 0, "parameters": []},
+    ]
+
+    # Case 1: orig desync healed by synced 102/402 translation must pass with warning.
+    healed = copy.deepcopy(orig_desync)
+    healed[6]["parameters"][0] = ["Buka Pintu", "Pergi"]
+    healed[7]["parameters"][1] = "Buka Pintu"
+    healed[9]["parameters"][1] = "Pergi"
+    with caplog.at_level("WARNING"):
+        res_healed = verify_structure_invariant(orig_desync, healed)
+    assert res_healed.valid is True
+    assert "choice_402_label_desync" in caplog.text
+
+    # Case 3: orig desync preserved untouched even after 101/401 pagination shifts command indices.
+    paginated_untouched = [
+        {"code": 101, "indent": 0, "parameters": ["Actor1", 0, 0, 2]},
+        {"code": 401, "indent": 0, "parameters": ["Baris 1"]},
+        {"code": 401, "indent": 0, "parameters": ["Baris 2"]},
+        {"code": 401, "indent": 0, "parameters": ["Baris 3"]},
+        {"code": 401, "indent": 0, "parameters": ["Baris 4"]},
+        {"code": 101, "indent": 0, "parameters": ["Actor1", 0, 0, 2]},
+        {"code": 401, "indent": 0, "parameters": ["Baris 5"]},
+        *copy.deepcopy(orig_desync[6:]),
+    ]
+    assert verify_structure_invariant(orig_desync, paginated_untouched).valid is True
+
+    # Case 5: orig desync + modified 102 without updating 402 must still fail.
+    broken_patch = copy.deepcopy(orig_desync)
+    broken_patch[6]["parameters"][0] = ["Buka Pintu", "Pergi"]
+    broken_patch[9]["parameters"][1] = "Pergi"
+    res_broken = verify_structure_invariant(orig_desync, broken_patch)
+    assert res_broken.valid is False
+    assert any(iss.code == "choice_402_label_desync" for iss in res_broken.issues)
+
+    # Case 4: untouched malformed_402, continuation_indent_mismatch, malformed_405 pass.
+    orig_quirky = [
+        {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2]},
+        {"code": 401, "indent": 1, "parameters": ["Drifted indent"]},
+        {"code": 102, "indent": 0, "parameters": [["Yes"], 0]},
+        {"code": 402, "indent": 0, "parameters": [0]},
+        {"code": 404, "indent": 0, "parameters": []},
+        {"code": 105, "indent": 0, "parameters": [2, False]},
+        {"code": 405, "indent": 0, "parameters": [123]},
+        {"code": 0, "indent": 0, "parameters": []},
+    ]
+    assert verify_structure_invariant(orig_quirky, copy.deepcopy(orig_quirky)).valid is True
+
+    # Modified indent drift on an existing 401 anomaly must still fail.
+    patched_new_drift = copy.deepcopy(orig_quirky)
+    patched_new_drift[1]["indent"] = 2
+    assert verify_structure_invariant(orig_quirky, patched_new_drift).valid is False
+
+
 def test_free_plain_adjacent_tokens_and_indonesian_noun_safety() -> None:
     adjacent_cases = [
         (r"\V[1]\G", ()),
@@ -1554,3 +1623,428 @@ def test_ai_color_tag_stray_trailing_space_guard() -> None:
     # Color at start of line with no trailing space in source.
     p_lead = shield_text(r"\C[17]Milky Way\C", mode="ai")
     assert unshield_text("<C1> Bima Sakti<C2>", p_lead) == r"\C[17]Bima Sakti\C"
+
+
+def test_common_picturebook_and_celestial_body_not_auto_locked() -> None:
+    """Common Picturebook and celestial body are skipped while proper nouns stay protected."""
+    from lokarpg.core.models import DatabaseTerms
+    from lokarpg.core.shield import is_common_english_term
+
+    for phrase in ("Picturebook", "celestial body", "Celestial Body"):
+        assert is_common_english_term(phrase) is True, phrase
+
+    for proper in ("Planet Popstar", "Velo", "Heru-Isim"):
+        assert is_common_english_term(proper) is False, proper
+
+    db = DatabaseTerms(
+        terms_by_table={
+            "Items": ("Picturebook", "Easy Puzzle Medal"),
+            "MapInfos": ("Planet Popstar",),
+            "Actors": ("Velo", "Heru-Isim"),
+        },
+        protected_terms=frozenset({"Planet Popstar", "Velo", "Heru-Isim"}),
+    )
+    shielded = set(collect_shield_terms(db))
+    assert "Planet Popstar" in shielded
+    assert "Picturebook" not in shielded
+    assert "Easy Puzzle Medal" not in shielded
+
+
+def test_validator_detects_dangling_opening_color_tag_with_valid_exceptions() -> None:
+    """Flag non-zero \\C[k] without visible text after it while keeping valid resets/sources."""
+    from lokarpg.core.shield import tokenize_mv_escapes
+    from lokarpg.core.validator import _count_dangling_opening_color_tags, validate_translation
+
+    assert _count_dangling_opening_color_tags(tokenize_mv_escapes(r"Velo! \C[17]")) == 1
+    assert _count_dangling_opening_color_tags(tokenize_mv_escapes(r"Velo!\C[17]\C[0]")) == 1
+    assert _count_dangling_opening_color_tags(tokenize_mv_escapes(r"Velo! \C[0]")) == 0
+    assert _count_dangling_opening_color_tags(tokenize_mv_escapes(r"Halo \C[17]\N[1]")) == 0
+
+    bad_end = validate_translation(
+        r"Got \C[17]Velo's Diary!",
+        r"Mendapatkan Buku Harian Velo! \C[17]",
+        bucket="DIALOGUE",
+    )
+    assert not bad_end.valid
+    assert any(iss.layer == 2 and iss.code == "dangling_color_tag" for iss in bad_end.issues)
+    assert any(r"\C[17]" in iss.message for iss in bad_end.issues)
+
+    bad_empty_pair = validate_translation(
+        r"Got \C[17]Velo's Diary\C[0]!",
+        r"Mendapatkan Buku Harian Velo!\C[17]\C[0]",
+        bucket="DIALOGUE",
+    )
+    assert not bad_empty_pair.valid
+    assert any(iss.code == "dangling_color_tag" for iss in bad_empty_pair.issues)
+
+    # Valid exceptions: \C[0]/\C reset at end, \C[17]\N[1], and dangling \C[17] already in source.
+    assert validate_translation(
+        r"Got \C[17]Velo's Diary\C[0]!",
+        r"Mendapatkan Buku Harian \C[17]Velo!\C[0]",
+        bucket="DIALOGUE",
+    ).valid
+    assert validate_translation(
+        r"Look at \C[17]\N[1]",
+        r"Lihat \C[17]\N[1]",
+        bucket="DIALOGUE",
+    ).valid
+    assert validate_translation(
+        r"Next box: \C[17]",
+        r"Kotak berikut: \C[17]",
+        bucket="DIALOGUE",
+    ).valid
+
+
+def test_leading_namebox_space_preserved_without_doubling() -> None:
+    """Preserve single space after \\n<[ NAME ]> without doubling or adding missing space."""
+    from lokarpg.core.shield import normalize_for_translation, restore_normalization
+
+    spaced_state = normalize_for_translation(r"\n<[ ELENA ]> Wilkershire's office.")
+    assert spaced_state.leading_namebox == r"\n<[ ELENA ]>"
+    assert spaced_state.leading_namebox_space == " "
+    assert spaced_state.normalized_body == "Wilkershire's office."
+    assert restore_normalization("Kantor Wilkershire.", spaced_state) == (
+        r"\n<[ ELENA ]> Kantor Wilkershire."
+    )
+    assert restore_normalization(" Kantor Wilkershire.", spaced_state) == (
+        r"\n<[ ELENA ]> Kantor Wilkershire."
+    )
+
+    payload_spaced = shield_text(r"\n<[ ELENA ]> Hello there!", mode="free_html")
+    assert unshield_text("Halo di sana!", payload_spaced) == r"\n<[ ELENA ]> Halo di sana!"
+
+    tight_state = normalize_for_translation(r"\n<[ELENA]>Hello")
+    assert tight_state.leading_namebox == r"\n<[ELENA]>"
+    assert tight_state.leading_namebox_space == ""
+    assert tight_state.normalized_body == "Hello"
+    assert restore_normalization("Halo", tight_state) == r"\n<[ELENA]>Halo"
+    assert restore_normalization(" Halo", tight_state) == r"\n<[ELENA]>Halo"
+
+
+def test_bracket_speaker_prefix_protection_and_blocklist_guards() -> None:
+    """Protect [ NAME ] and [ ??? ] speaker prefixes in DIALOGUE without catching UI tags."""
+    from lokarpg.core.shield import normalize_for_translation, restore_normalization
+
+    elena_state = normalize_for_translation("[ ELENA ] The first book.", bucket="DIALOGUE")
+    assert elena_state.leading_speaker_prefix == "[ ELENA ] "
+    assert elena_state.normalized_body == "The first book."
+    assert restore_normalization("Buku pertama.", elena_state) == "[ ELENA ] Buku pertama."
+
+    mystery_state = normalize_for_translation("[ ??? ] That is not for you.", bucket="DIALOGUE")
+    assert mystery_state.leading_speaker_prefix == "[ ??? ] "
+    assert mystery_state.normalized_body == "That is not for you."
+    assert restore_normalization("Itu bukan urusan kamu.", mystery_state) == (
+        "[ ??? ] Itu bukan urusan kamu."
+    )
+
+    multi_state = normalize_for_translation("[ MARCUS VANCE ] Hold on.", bucket="DIALOGUE")
+    assert multi_state.leading_speaker_prefix == "[ MARCUS VANCE ] "
+    assert multi_state.normalized_body == "Hold on."
+
+    honorific_state = normalize_for_translation("[ Mr. Vance ] Hold on.", bucket="DIALOGUE")
+    assert honorific_state.leading_speaker_prefix == "[ Mr. Vance ] "
+    assert honorific_state.normalized_body == "Hold on."
+
+    combined_state = normalize_for_translation(
+        r"\n<[ ELENA ]> [ MARCUS ] Watch out!", bucket="DIALOGUE"
+    )
+    assert combined_state.leading_namebox == r"\n<[ ELENA ]>"
+    assert combined_state.leading_namebox_space == " "
+    assert combined_state.leading_speaker_prefix == "[ MARCUS ] "
+    assert restore_normalization("Awas!", combined_state) == r"\n<[ ELENA ]> [ MARCUS ] Awas!"
+
+    # Ignore UI tags, non-dialogue buckets, lowercase notes, stats, and 1-letter prompts.
+    for non_speaker in (
+        "[ WARNING ] Low battery.",
+        "[ SYSTEM ] Game saved.",
+        "[ NOTE ] Check the drawer.",
+        "[ ITEM ] Found a Potion.",
+        "[ OK ] Continue.",
+        "[whispering] Be quiet.",
+        "[ +10 ATK ] Sword Slash.",
+        "[ 1/4 ] Page one.",
+        "[A] Confirm.",
+        "[ ELENA ] 123",
+    ):
+        st = normalize_for_translation(non_speaker, bucket="DIALOGUE")
+        assert st.leading_speaker_prefix == "", non_speaker
+
+    non_dialogue = normalize_for_translation("[ ELENA ] Open menu", bucket="UI_MENU")
+    assert non_dialogue.leading_speaker_prefix == ""
+
+    from lokarpg.core.shield import is_expressive_vocalization
+
+    assert is_expressive_vocalization(r"\n<[ ELENA ]> [ MARCUS ] Ngh...") is True
+
+
+def test_validator_detects_leaked_face_tags() -> None:
+    """Validator flags [face:...] leaked in translation when absent from source."""
+    bad = validate_translation(
+        "[ MARCUS ] Oh, that makes sense!",
+        "[face:Actor2_4] [ MARCUS ] Oh, masuk akal juga!",
+        bucket="DIALOGUE",
+    )
+    assert not bad.valid
+    assert any(iss.layer == 1 and iss.code == "internal_tag_leak" for iss in bad.issues)
+
+    bad_upper = validate_translation(
+        "Hello there!",
+        "[FACE:Actor1_0] Halo di sana!",
+        bucket="DIALOGUE",
+    )
+    assert not bad_upper.valid
+    assert any(iss.code == "internal_tag_leak" for iss in bad_upper.issues)
+
+    # Allowed if source itself contained the exact [face:...] tag.
+    ok_src = validate_translation(
+        "[face:Actor2_4] Hello there!",
+        "[face:Actor2_4] Halo di sana!",
+        bucket="DIALOGUE",
+    )
+    assert ok_src.valid
+
+
+def test_shake_escape_protection_and_g_word_boundary() -> None:
+    """Protect \\Shake (including glued \\ShakeA) and prevent \\g/\\G from matching prose words."""
+    toks_spaced = tokenize_mv_escapes(r"\Shake O-Oh my God!")
+    assert [(t.kind, t.raw) for t in toks_spaced] == [
+        ("ESCAPE_YANFLY", r"\Shake"),
+        ("TEXT", " O-Oh my God!"),
+    ]
+
+    toks_glued = tokenize_mv_escapes(r"\ShakeA skeleton?")
+    assert [(t.kind, t.raw) for t in toks_glued] == [
+        ("ESCAPE_YANFLY", r"\Shake"),
+        ("TEXT", "A skeleton?"),
+    ]
+
+    toks_word = tokenize_mv_escapes(r"\Shaken to the core.")
+    assert [(t.kind, t.raw) for t in toks_word] == [("TEXT", r"\Shaken to the core.")]
+
+    toks_g = tokenize_mv_escapes(r"\Goyang terus! 100\G")
+    assert [(t.kind, t.raw) for t in toks_g] == [
+        ("TEXT", r"\Goyang terus! 100"),
+        ("ESCAPE_CORE", r"\G"),
+    ]
+
+    # Void guard respects had_after=False for glued \ShakeA while keeping spaced \Shake.
+    glued_payload = shield_text(r"\ShakeA skeleton?", mode="free_html")
+    assert unshield_text('<x id="0"/>A skeleton?', glued_payload) == r"\ShakeA skeleton?"
+    assert unshield_text('<x id="0"/> Sebuah kerangka?', glued_payload) == r"\ShakeSebuah kerangka?"
+
+    spaced_payload = shield_text(r"\Shake O-Oh my God!", mode="free_html")
+    assert unshield_text('<x id="0"/>Oh ya ampun!', spaced_payload) == r"\Shake O-oh ya ampun!"
+
+    assert (
+        validate_translation(
+            r"\n<[ ELENA ]> \ShakeA skeleton? What is this?",
+            r"\n<[ ELENA ]> \ShakeSebuah kerangka? Apa ini?",
+            bucket="DIALOGUE",
+        ).valid
+        is True
+    )
+
+
+def test_scroll_credit_honorific_protection_vs_narrative() -> None:
+    """Short SCROLL credit lines protect honorific+name while narrative SCROLL lines translate."""
+    from lokarpg.core.shield import normalize_for_translation
+
+    for credit_line in (
+        "Mr. Vance",
+        "Ms. Clara",
+        "Dr. Grey",
+        "Mr. Vance,",
+        "Elena, Marcus, Himeworks, Waynee95, Mr. Vance,",
+    ):
+        st = normalize_for_translation(credit_line, bucket="SCROLL")
+        assert st.skip_translation is True, credit_line
+
+    mixed_credit = normalize_for_translation("Created by Mr. Vance", bucket="SCROLL")
+    assert mixed_credit.skip_translation is False
+    mixed_payload = shield_text("Created by Mr. Vance", mode="free_html", bucket="SCROLL")
+    assert "Mr. Vance" in mixed_payload.name_map.values()
+
+    narrative = normalize_for_translation(
+        "Mr. Vance walked through the silent hall.", bucket="SCROLL"
+    )
+    assert narrative.skip_translation is False
+    assert normalize_for_translation("Hello, Elena", bucket="SCROLL").skip_translation is False
+    nar_payload = shield_text(
+        "Mr. Vance walked through the silent hall.", mode="free_html", bucket="SCROLL"
+    )
+    assert "Mr. Vance" not in nar_payload.name_map.values()
+    assert "Vance" in nar_payload.name_map.values()
+
+
+def test_wave_c_bracket_speaker_pure_punct_bypass_and_two_item_scroll_credits() -> None:
+    """Bypass [ NAME ] + pure punctuation and protect 2-item CamelCase SCROLL credits."""
+    from lokarpg.core.shield import extract_inline_speaker_prefix, normalize_for_translation
+
+    for raw_line, expected_prefix, expected_label in (
+        ("[ MARCUS ] .....", "[ MARCUS ] ", "MARCUS"),
+        ("[ ELENA ] ...", "[ ELENA ] ", "ELENA"),
+        ("[ ??? ] ?!", "[ ??? ] ", "???"),
+        (r"[ MARCUS ] \.", "[ MARCUS ] ", "MARCUS"),
+        ("[ ELENA ] —", "[ ELENA ] ", "ELENA"),
+    ):
+        assert extract_inline_speaker_prefix(raw_line) == (
+            expected_prefix,
+            expected_label,
+        ), raw_line
+        st = normalize_for_translation(raw_line, bucket="DIALOGUE")
+        assert st.skip_translation is True, raw_line
+
+    for non_speaker in (
+        "[ ELENA ] 123",
+        "[ WARNING ] .....",
+        "[ SYSTEM ] ...",
+        "[ MARCUS ]   ",
+    ):
+        assert extract_inline_speaker_prefix(non_speaker) == ("", ""), non_speaker
+
+    assert (
+        normalize_for_translation("[ WARNING ] .....", bucket="DIALOGUE").skip_translation is False
+    )
+
+    assert (
+        normalize_for_translation("Limezu, VectorPixelStar", bucket="SCROLL").skip_translation
+        is True
+    )
+    assert (
+        normalize_for_translation(r"\C[0]Limezu, VectorPixelStar", bucket="SCROLL").skip_translation
+        is True
+    )
+    assert normalize_for_translation("Hello, Elena", bucket="SCROLL").skip_translation is False
+    assert normalize_for_translation("MARCUS, ELENA", bucket="SCROLL").skip_translation is False
+    assert normalize_for_translation("HP, MP", bucket="SCROLL").skip_translation is False
+
+
+def test_wave_d_mz_slug_macro_protection_and_regressions() -> None:
+    """Protect lowercase MZ plugin [slug] macros while keeping UI brackets and Game 2 speakers."""
+    from lokarpg.core.models import DatabaseTerms
+    from lokarpg.core.shield import (
+        collect_actor_shield_terms,
+        is_common_english_term,
+    )
+
+    for macro in ("[hero]", "[emperor]", "[thiefblack]", "[neosoulgamer]", "[redmerchant]"):
+        toks = tokenize_mv_escapes(macro)
+        assert len(toks) == 1
+        assert toks[0].kind == "ESCAPE_CORE"
+        assert toks[0].raw == macro
+        assert normalize_for_translation(macro, bucket="UI_MENU").skip_translation is True
+
+    chained = tokenize_mv_escapes(r"[announcement][hero] left the party.\|\|\|\^")
+    assert [t.raw for t in chained if t.kind == "ESCAPE_CORE"] == ["[announcement]", "[hero]"]
+
+    # Validator Layer 1/2 must treat [hero] as visible ESCAPE_CORE, not dangling/pause-shift.
+    assert validate_translation(r"\C[2][hero]\C[0]", r"\C[2][hero]\C[0]").valid is True
+    assert validate_translation(r"[hero]\. Wait", r"[hero]\. Tunggu").valid is True
+    assert validate_translation("[hero] left", "Hero pergi").valid is False
+
+    # Regressions: UI brackets, single-letter brackets, common lowercase UI words, Game 2 speakers.
+    for ui_txt in (
+        "[Save]",
+        "[New Game]",
+        "[Yes]",
+        "[Press Enter]",
+        "[plain note]",
+        "[a]",
+        "[i]",
+        "[x]",
+    ):
+        toks = tokenize_mv_escapes(ui_txt)
+        assert all(t.kind == "TEXT" for t in toks), ui_txt
+
+    for common_low in ("[yes]", "[no]", "[ok]", "[save]", "[load]", "[exit]"):
+        toks = tokenize_mv_escapes(common_low)
+        assert all(t.kind == "TEXT" for t in toks), common_low
+        assert normalize_for_translation(common_low, bucket="UI_MENU").skip_translation is False
+
+    # Chained common lowercase words ARE treated as plugin macros.
+    chained_low = tokenize_mv_escapes("[yes][ok]")
+    assert [t.raw for t in chained_low if t.kind == "ESCAPE_CORE"] == ["[yes]", "[ok]"]
+
+    assert extract_inline_speaker_prefix("[ ELENA ] Hello there") == ("[ ELENA ] ", "ELENA")
+    assert extract_inline_speaker_prefix("[ ??? ] Who?") == ("[ ??? ] ", "???")
+
+    # Quick sanity for common term helpers imported here
+    assert is_common_english_term("All") is True
+    assert collect_actor_shield_terms(DatabaseTerms()) == ()
+
+
+def test_wave_d_common_terms_plurals_and_conjunction_split() -> None:
+    """Reject function/common words even in Actors and split 'NameA and NameB' phrases."""
+    from lokarpg.core.models import DatabaseTerms
+    from lokarpg.core.shield import (
+        collect_actor_shield_terms,
+        collect_shield_terms,
+        is_common_english_term,
+    )
+
+    for word in ("All", "Ceremony", "Thieves", "wolves", "knives", "elves", "and", "the"):
+        assert is_common_english_term(word) is True, word
+
+    db = DatabaseTerms(
+        terms_by_table={
+            "Actors": ("All", "Elena and Marcus", "Kaelen"),
+            "Enemies": ("All", "Ceremony", "Thieves", "Elena and Marcus", "Shadow Drake"),
+        }
+    )
+    actor_terms = collect_actor_shield_terms(db)
+    assert "All" not in actor_terms
+    assert "Elena and Marcus" not in actor_terms
+    assert "Elena" in actor_terms
+    assert "Marcus" in actor_terms
+    assert "Kaelen" in actor_terms
+
+    shield_terms = collect_shield_terms(db)
+    for blocked in ("All", "Ceremony", "Thieves", "Elena and Marcus"):
+        assert blocked not in shield_terms
+    assert "Shadow Drake" in shield_terms
+    assert "Elena" in shield_terms
+    assert "Marcus" in shield_terms
+
+
+def test_wave_d_url_and_bare_domain_protection() -> None:
+    """Mask URLs and bare domains as opaque placeholders without hitting prose/JS dots."""
+    p_html = shield_text("<hl>itch.io<rhl>", mode="free_html")
+    assert "itch.io" in p_html.inline_map.values()
+    assert "itch.io" not in p_html.name_map.values()
+    assert unshield_text(p_html.masked_text, p_html) == "<hl>itch.io<rhl>"
+
+    p_plain = shield_text("Visit https://example.com/guide. Now!", mode="free_plain")
+    assert "https://example.com/guide" in p_plain.inline_map.values()
+    assert "https://example.com/guide." not in p_plain.inline_map.values()
+    assert unshield_text(p_plain.masked_text, p_plain) == "Visit https://example.com/guide. Now!"
+
+    p_ai = shield_text("Check www.discord.gg/abc and itch.io!", mode="ai")
+    assert "www.discord.gg/abc" in p_ai.inline_map.values()
+    assert "itch.io" in p_ai.inline_map.values()
+    assert unshield_text(p_ai.masked_text, p_ai) == "Check www.discord.gg/abc and itch.io!"
+
+    for non_url in (
+        "end.Next",
+        "Mr.Lin",
+        "$gameVariables.value",
+        "AudioManager.playSe(x)",
+        "v[1].name",
+    ):
+        p = shield_text(non_url, mode="free_html")
+        assert non_url not in p.inline_map.values()
+        assert not p.inline_map, non_url
+
+
+def test_wave_d_battle_log_printf1_uses_dummy_name_only_in_battle_log() -> None:
+    """Mask %1 as dummy name only in BATTLE_LOG while keeping %2 and DIALOGUE %1 in inline_map."""
+    p_btl = shield_text("%1 attacks!", mode="free_html", bucket="BATTLE_LOG")
+    assert "%1" in p_btl.name_map.values()
+    assert "%1" not in p_btl.inline_map.values()
+
+    p_btl2 = shield_text("%1 took %2 damage!", mode="free_html", bucket="BATTLE_LOG")
+    assert "%1" in p_btl2.name_map.values()
+    assert "%2" in p_btl2.inline_map.values()
+
+    p_dlg = shield_text(r"%1's \C[2]Fire Sword\C[0]", mode="free_html", bucket="DIALOGUE")
+    assert "%1" in p_dlg.inline_map.values()
+    assert "%1" not in p_dlg.name_map.values()

@@ -1224,12 +1224,15 @@
     }
   }
 
-  function updateInstallGuide(engine) {
+  function updateInstallGuide(engine, externalFile = null) {
     const guide = byId("install-guide-box");
     if (!guide) {
       return;
     }
-    if (engine === "mz") {
+    if (externalFile) {
+      const label = engine === "mz" ? "RPG Maker MZ" : "RPG Maker MV";
+      guide.textContent = `Panduan pasang (${label} - Hendrix Localization): cadangkan file ${externalFile} asli, lalu ekstrak patch-id.zip ke folder utama game (sejajar .exe) untuk menimpanya tanpa mengubah folder data/.`;
+    } else if (engine === "mz") {
       guide.textContent =
         "Panduan pasang (RPG Maker MZ): cadangkan folder data/ asli, lalu ekstrak patch-id.zip ke folder utama game (sejajar .exe) dan timpa folder data/.";
     } else {
@@ -1252,6 +1255,7 @@
     }
     state.scanId = summary.scan_id;
     state.engine = summary.engine || "mv";
+    state.externalLocalizationFile = summary.external_localization_file || null;
     state.gameTitle = summary.game_title || "Proyek RPG Maker MV/MZ";
     state.engineDisplayName =
       summary.engine_display_name || (state.engine === "mz" ? "RPG Maker MZ" : "RPG Maker MV");
@@ -1339,7 +1343,7 @@
       }
     }
 
-    updateInstallGuide(state.engine);
+    updateInstallGuide(state.engine, state.externalLocalizationFile);
 
     byId("profile-yaml").value = summary.style_profile_yaml || "";
     const profDisclosure = byId("profiler-disclosure");
@@ -2051,7 +2055,7 @@
       if (!raw.includes("_")) {
         return `Karantina: ${raw}`;
       }
-      const cleaned = raw.replace(/^quarantine_?/i, "").replace(/_/g, " ").trim();
+      const cleaned = raw.replace(/^quarantined?_?/i, "").replace(/_/g, " ").trim();
       return cleaned ? `Karantina: ${cleaned}` : "Baris dikarantina";
     }
     if (lower.includes("placeholder") || lower.includes("escape")) {
@@ -2213,7 +2217,7 @@
       byId("cov-quarantined").textContent = String(cov.quarantined_count);
       byId("cov-mapinfos").textContent = cov.mapinfos_untouched ? "Ya (Utuh)" : "Dimodifikasi";
       byId("cov-logic").textContent = String(cov.untouched_logic_total);
-      updateInstallGuide(cov.engine || state.engine || "mv");
+      updateInstallGuide(cov.engine || state.engine || "mv", state.externalLocalizationFile);
       const assetNote = byId("cov-asset-note");
       const assetSkipped =
         (cov.system_report && cov.system_report.commands_skipped_asset_bound) || 0;

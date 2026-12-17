@@ -26,7 +26,6 @@ from lokarpg.core.models import (
     SystemTranslationReport,
     TextSegment,
     TextUnit,
-    ValidationIssue,
 )
 from lokarpg.core.shield import (
     _JS_COND_STRONG_RE,
@@ -36,7 +35,11 @@ from lokarpg.core.shield import (
     match_choice_directive_at,
     tokenize_mv_escapes,
 )
-from lokarpg.core.validator import _normalize_command_skeleton, validate_translation
+from lokarpg.core.validator import (
+    StructureAnomaly,
+    collect_command_skeleton,
+    validate_translation,
+)
 from lokarpg.engines.rm_json.inspector import (
     has_image_menu_plugin,
     is_asset_bound_command,
@@ -49,6 +52,22 @@ DEFAULT_SYSTEM_DICT_PATH = EN_ID_DATA_DIR / "system_messages_id.json"
 
 _MAP_FILE_RE = re.compile(r"^Map\d{3}\.json$")
 _SPEAKER_TAG_RE = re.compile(r"\\n[cr]?<([^>]+)>", re.IGNORECASE)
+_STANDALONE_NAMEBOX_RE = re.compile(
+    r"^\s*\\n(?:c|r|b|bl|br|[1-5])?<([^<>]+)>\s*$",
+    re.IGNORECASE,
+)
+_SYMMETRIC_BULLET_RE = re.compile(r"^-\s+.+\s+-$")
+_BULLET_OR_NUM_RE = re.compile(r"^(?:[-•*▪◦]\s+\S|\d+[.)]\s+\S)")
+_EMOTE_DASH_RE = re.compile(r"^-[a-z]+-$")
+_VERSE_REF_RE = re.compile(r"^[A-Z][A-Za-z]*(?:\s+[A-Z][A-Za-z]*){0,2}\s+\d+:\d+(?:-\d+)?$")
+_SHORT_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9\s]{1,24}:$")
+_HEADER_DATE_OR_SECTION_RE = re.compile(
+    r"(?:\d{1,2}[:.]\d{2}"
+    r"|\b(?:JANUARY|FEBRUARY|MARCH|APRIL|MAY|JUNE|JULY|AUGUST|SEPTEMBER|OCTOBER|NOVEMBER|DECEMBER"
+    r"|JAN|FEB|MAR|APR|JUN|JUL|AUG|SEP|SEPT|OCT|NOV|DEC)\b"
+    r"|\bDAY\s+\d+\b"
+    r"|\bCHAPTER\b)"
+)
 _TERMINAL_PUNCT_RE = re.compile(r"[.!?…][\"')\]”’]*$")
 _UNKNOWN_CHOICE_TAG_RE = re.compile(
     r"^<(?:if|cond|hide|disable|show|enable)\b[^>]*>",
@@ -242,6 +261,11 @@ def _resolve_speaker(
         )
         if cleaned:
             return cleaned
+        if any(
+            tok.kind == "ESCAPE_CORE" and tok.raw.startswith("[")
+            for tok in tokenize_mv_escapes(header_params[4])
+        ):
+            return header_params[4].strip()
 
     combined = "\n".join(raw_lines)
     tag_match = _SPEAKER_TAG_RE.search(combined)
@@ -267,7 +291,7 @@ def _resolve_speaker(
     first_non_empty = next((line.strip() for line in raw_lines if line.strip()), "")
     if first_non_empty:
         _, inline_speaker = extract_inline_speaker_prefix(first_non_empty)
-        if inline_speaker:
+        if inline_speaker and not inline_speaker.lstrip().startswith("?"):
             resolved_inline = _canonicalize_mz_speaker_name(
                 inline_speaker,
                 profile.database.actor_names_by_id,
@@ -278,6 +302,53 @@ def _resolve_speaker(
         return f"face:{face_name}_{face_index}"
 
     return "NARRATOR"
+
+
+def _strip_inline_escapes_for_structure(line: str) -> str:
+    return "".join(tok.raw for tok in tokenize_mv_escapes(line) if tok.kind == "TEXT").strip()
+
+
+def _is_bullet_or_numbered(vis: str) -> bool:
+    if vis.startswith("--") or _EMOTE_DASH_RE.match(vis):
+        return False
+    return bool(_BULLET_OR_NUM_RE.match(vis))
+
+
+def _is_short_all_caps_header(vis: str) -> bool:
+    if len(vis) < 4 or _TERMINAL_PUNCT_RE.search(vis):
+        return False
+    if any(ch.islower() for ch in vis):
+        return False
+    return sum(1 for ch in vis if ch.isupper()) >= 2
+
+
+def _is_structured_dialogue_line(line: str, raw_lines: Sequence[str], idx: int) -> bool:
+    vis = _strip_inline_escapes_for_structure(line)
+    if not vis:
+        return False
+    if _SYMMETRIC_BULLET_RE.match(vis):
+        return True
+    if _is_bullet_or_numbered(vis):
+        for n_idx in (idx - 1, idx + 1):
+            if 0 <= n_idx < len(raw_lines):
+                n_vis = _strip_inline_escapes_for_structure(raw_lines[n_idx])
+                if n_vis and _is_bullet_or_numbered(n_vis):
+                    return True
+    if _VERSE_REF_RE.match(vis):
+        return True
+    if _SHORT_LABEL_RE.match(vis) and any(
+        raw_lines[j].strip() for j in range(idx + 1, len(raw_lines))
+    ):
+        return True
+    if _is_short_all_caps_header(vis):
+        if _HEADER_DATE_OR_SECTION_RE.search(vis):
+            return True
+        for n_idx in (idx - 1, idx + 1):
+            if 0 <= n_idx < len(raw_lines):
+                n_vis = _strip_inline_escapes_for_structure(raw_lines[n_idx])
+                if n_vis and _is_short_all_caps_header(n_vis):
+                    return True
+    return False
 
 
 def _group_dialogue_lines(
@@ -292,6 +363,7 @@ def _group_dialogue_lines(
     segments: list[TextSegment] = []
     units: list[TextUnit] = []
     buffer: list[str] = []
+    active_speaker = speaker
 
     def flush_buffer() -> None:
         if not buffer:
@@ -319,7 +391,7 @@ def _group_dialogue_lines(
                 file_name=file_name,
                 bucket="DIALOGUE",
                 source_text=joined,
-                speaker=speaker,
+                speaker=active_speaker,
                 protected_logic=protected,
                 location=location_str,
                 has_choices_after=has_choices_after,
@@ -327,14 +399,29 @@ def _group_dialogue_lines(
         )
         buffer.clear()
 
-    for line in raw_lines:
-        if line == "":
+    for idx, line in enumerate(raw_lines):
+        if not line.strip():
             flush_buffer()
             segments.append(
-                TextSegment(is_spacer=True, text="", original_lines=("",), unit_id=None)
+                TextSegment(is_spacer=True, text="", original_lines=(line,), unit_id=None)
             )
-        else:
+            continue
+        namebox_m = _STANDALONE_NAMEBOX_RE.match(line)
+        if namebox_m is not None:
+            flush_buffer()
+            extracted_speaker = namebox_m.group(1).strip()
+            if extracted_speaker:
+                active_speaker = extracted_speaker
+            segments.append(
+                TextSegment(is_spacer=True, text="", original_lines=(line,), unit_id=None)
+            )
+            continue
+        if _is_structured_dialogue_line(line, raw_lines, idx):
+            flush_buffer()
             buffer.append(line)
+            flush_buffer()
+            continue
+        buffer.append(line)
 
     flush_buffer()
     return segments, units
@@ -722,6 +809,22 @@ def extract_project(
 ) -> ParsedProject:
     """Extract translatable units and structural blocks from MV Maps, CommonEvents, and Troops."""
     scan = logic_scan if logic_scan is not None else scan_project_logic(profile)
+    ext_info = profile.external_localization
+    if ext_info is not None and ext_info.selected_source_language:
+        from lokarpg.engines.rm_json.external_l10n import extract_hendrix_csv
+
+        ext_units, _ = extract_hendrix_csv(profile)
+        return ParsedProject(
+            profile=profile,
+            logic_scan=scan,
+            units=tuple(ext_units),
+            display_names=(),
+            dialogue_blocks=(),
+            choice_groups=(),
+            scroll_blocks=(),
+            database_messages=(),
+        )
+
     protected = scan.protected_literals
     data_dir = profile.data_dir
 
@@ -1031,7 +1134,7 @@ class EventStructureSnapshot:
     page_counts: dict[int, int]
     command_skeletons: dict[
         tuple[int, ...],
-        tuple[list[tuple[Any, ...]], tuple[ValidationIssue, ...]],
+        tuple[list[tuple[Any, ...]], tuple[StructureAnomaly, ...]],
     ]
 
 
@@ -1051,13 +1154,11 @@ def snapshot_event_structure(orig: Any, file_name: str) -> EventStructureSnapsho
             return None
         command_skeletons: dict[
             tuple[int, ...],
-            tuple[list[tuple[Any, ...]], tuple[ValidationIssue, ...]],
+            tuple[list[tuple[Any, ...]], tuple[StructureAnomaly, ...]],
         ] = {}
         for idx, o_ev in enumerate(orig):
             if isinstance(o_ev, dict) and isinstance(o_ev.get("list"), list):
-                issues: list[ValidationIssue] = []
-                skel = _normalize_command_skeleton(o_ev["list"], issues, "orig")
-                command_skeletons[(idx,)] = (skel, tuple(issues))
+                command_skeletons[(idx,)] = collect_command_skeleton(o_ev["list"], "orig")
         return EventStructureSnapshot(
             kind="common_events",
             top_len=len(orig),
@@ -1084,9 +1185,7 @@ def snapshot_event_structure(orig: Any, file_name: str) -> EventStructureSnapsho
             page_counts[idx] = len(pages)
             for p_idx, o_pg in enumerate(pages):
                 if isinstance(o_pg, dict) and isinstance(o_pg.get("list"), list):
-                    issues = []
-                    skel = _normalize_command_skeleton(o_pg["list"], issues, "orig")
-                    command_skeletons[(idx, p_idx)] = (skel, tuple(issues))
+                    command_skeletons[(idx, p_idx)] = collect_command_skeleton(o_pg["list"], "orig")
 
     return EventStructureSnapshot(
         kind=kind,
@@ -1255,9 +1354,10 @@ def inject_project(
         else:
             for seg in block.segments:
                 if seg.is_spacer:
-                    new_commands.append(
-                        {"code": line_code, "indent": block.indent, "parameters": [""]}
-                    )
+                    for raw_sp in seg.original_lines or ("",):
+                        new_commands.append(
+                            {"code": line_code, "indent": block.indent, "parameters": [raw_sp]}
+                        )
                 elif seg.unit_id is not None and seg.unit_id in eligible_ids:
                     for text_line in _resolve_line_replacement(translations[seg.unit_id]):
                         new_commands.append(

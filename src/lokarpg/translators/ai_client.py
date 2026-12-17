@@ -1195,7 +1195,7 @@ def estimate_translation_cost(
 
         sp_dict = short_phrases if short_phrases is not None else _ShortPhraseDict()
         for item in normalized_items:
-            if normalize_for_translation(item.source_text).skip_translation:
+            if normalize_for_translation(item.source_text, bucket=item.bucket).skip_translation:
                 skipped_units += 1
                 continue
             route = classify_hybrid_route(
@@ -1210,13 +1210,13 @@ def estimate_translation_cost(
                 texts.append(item.source_text)
     elif mode == "free":
         for item in normalized_items:
-            if normalize_for_translation(item.source_text).skip_translation:
+            if normalize_for_translation(item.source_text, bucket=item.bucket).skip_translation:
                 skipped_units += 1
             else:
                 free_units += 1
     else:
         for item in normalized_items:
-            if normalize_for_translation(item.source_text).skip_translation:
+            if normalize_for_translation(item.source_text, bucket=item.bucket).skip_translation:
                 skipped_units += 1
             else:
                 ai_units += 1

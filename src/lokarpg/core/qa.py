@@ -40,8 +40,11 @@ from lokarpg.core.validator import find_tag_leak_issues
 from lokarpg.l10n.en_id.postedit import (
     DEFAULT_AMBIGUOUS_DEITY_NYA_STEMS,
     DEFAULT_DEITY_NYA_WHITELIST,
+    KAOMOJI_BARE_RE,
+    KAOMOJI_BRACKET_RE,
     RegisterKind,
     has_deity_context_in_text,
+    is_non_latin_script_char,
 )
 
 DEFAULT_FORBIDDEN_WORDS_PATH = EN_ID_DATA_DIR / "forbidden_words_id.yaml"
@@ -50,6 +53,7 @@ _ALPHA_RE = re.compile(r"[A-Za-z]")
 _ALNUM_RE = re.compile(r"[A-Za-z0-9]")
 _QA_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?…])\s+")
 _WORD_RE = re.compile(r"[A-Za-z]+(?:-[A-Za-z]+)*")
+_POSSESSIVE_S_RE = re.compile(r"['’]s(?![A-Za-z])", re.IGNORECASE)
 _PLAIN_WORD_ALPHA_RE = re.compile(r"[A-Za-z]+")
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 _WHITESPACE_RE = re.compile(r"\s+")
@@ -62,9 +66,11 @@ _NUM_RE = re.compile(r"\d+(?:[.,]\d+)*")
 _MULTI_Q_RE = re.compile(r"\?{2,}")
 _BANG_RE = re.compile(r"!+")
 _ELLIPSIS_RE = re.compile(r"(?:\.\.\.|…)")
-_END_PUNCT_RE = re.compile(r"[.!?]+$")
+_END_PUNCT_RE = re.compile(r"(?:[.!?]+|(?<!-)-{1,2}|\u2014)$")
 _REPEAT_SPAM_RE = re.compile(r"(.{2,30}?)\1{3,}", re.IGNORECASE)
-_LAUGH_REPEAT_UNITS: frozenset[str] = frozenset({"ha", "he", "hi", "ho", "hu", "wk"})
+_LAUGH_REPEAT_UNITS: frozenset[str] = frozenset(
+    {"ha", "he", "hi", "ho", "hu", "wk", "ah", "eh", "oh", "uh"}
+)
 _TRAILING_CONTROL_TOKEN_KINDS: frozenset[str] = frozenset(
     {
         "ESCAPE_COLOR",
@@ -80,27 +86,8 @@ _UNICODE_EMOJI_UNIT = (
 )
 _UNICODE_EMOJI_RE = re.compile(rf"{_UNICODE_EMOJI_UNIT}(?:\u200D{_UNICODE_EMOJI_UNIT})*")
 _ASCII_EMOTICON_RE = re.compile(r"(?:(?<=^)|(?<=\s))(?::\)|:D|:3|xD)(?=$|\s|[.,!?])")
-_KAOMOJI_BRACKET_RE = re.compile(
-    r"(?:(?<=^)|(?<=[\s\"'«“]))"
-    r"[(\（]"
-    r"(?:"
-    r"[^\s()\（\）]{1,16}[▽ω∀・；´｀≧≦ಥ□￣＾][^\s()\（\）]{0,16}"
-    r"|(?:[><^;*~•°TQoOxX\-][_.oO0wv▽ω~]+[><^;*~•°TQoOxX\-]|[><^][_.][><^])[;']?"
-    r"|(?:QwQ|UwU|OwO|TwT|TvT|ToT|Orz)"
-    r")"
-    r"[)\）][;']?"
-    r"(?=$|[\s.,!?;:\"'»”])"
-)
-_KAOMOJI_BARE_RE = re.compile(
-    r"(?<![A-Za-z0-9_])"
-    r"(?:"
-    r"[oOxXqQtT]_[oOxXqQtT]"
-    r"|[><^;][._-][><^;]"
-    r"|-_-"
-    r"|(?:QwQ|UwU|OwO|TwT|TvT|ToT)"
-    r")"
-    r"(?![A-Za-z0-9_])"
-)
+_KAOMOJI_BRACKET_RE = KAOMOJI_BRACKET_RE
+_KAOMOJI_BARE_RE = KAOMOJI_BARE_RE
 _DIGIT_2_EXEMPT_TERMS: frozenset[str] = frozenset(
     {
         "ps2",
@@ -126,7 +113,12 @@ _TEXT_PRINTING_ESCAPE_KINDS: frozenset[str] = frozenset(
 _GLUED_PRINTING_ESCAPE_KINDS: frozenset[str] = frozenset(
     {"ESCAPE_CORE", "ESCAPE_NESTED", "ESCAPE_PRINTF"}
 )
-_GLUED_CLITIC_PREFIX_RE = re.compile(r"^(?:ku|mu|nya)\b", re.IGNORECASE)
+_GLUED_CLITIC_PREFIX_RE = re.compile(r"^-?(?:ku|mu|nya)\b", re.IGNORECASE)
+_STR_GLUED_CLITIC_RE = re.compile(
+    r"(?<!\\)\\str\[[^\]\r\n]*(?:\[[^\]\r\n]*\][^\]\r\n]*)?\]"
+    r"(?:\\(?:c\[[^\]]*\]|c|fr|fi|fb))*-?(?:ku|mu|nya)\b",
+    re.IGNORECASE,
+)
 _CASUAL_ADJ_SEKALI_STEMS: tuple[str, ...] = (
     "besar",
     "luas",
@@ -255,9 +247,14 @@ _CASUAL_ADJ_SEKALI_STEMS: tuple[str, ...] = (
     "lengket",
     "basah",
     "kering",
+    "bodoh",
+    "kecil",
+    "lama",
+    "cepat",
 )
 _ADJ_SEKALI_RE = re.compile(
-    r"\b(?:" + "|".join(_CASUAL_ADJ_SEKALI_STEMS) + r")\s+sekali\b",
+    r"\b(?:" + "|".join(_CASUAL_ADJ_SEKALI_STEMS) + r")\s+sekali\b"
+    r"(?!\s+(?:lagi|pakai|jalan|tebas|pukul|serang|tembak|sentuh|klik|coba)\b)",
     re.IGNORECASE,
 )
 _STIFF_DIALOGUE_FORMAL_WORDS_RE = re.compile(
@@ -346,7 +343,7 @@ def _foreign_script_of_char(ch: str) -> str | None:
         return "Han"
     if 0xAC00 <= cp <= 0xD7AF or 0x1100 <= cp <= 0x11FF or 0x3130 <= cp <= 0x318F:
         return "Hangul" if unicodedata.category(ch).startswith("L") else None
-    return None
+    return "Non-Latin" if is_non_latin_script_char(ch) else None
 
 
 def _is_latin_letter(ch: str) -> bool:
@@ -449,12 +446,80 @@ _HAPAX_CONSONANT_CLUSTER_WHITELIST: frozenset[str] = frozenset(
         "rkh",
         "gkr",
         "ffl",
+        "gkl",
+        "gkh",
+        "ggr",
+        "ggl",
+        "mbl",
+        "nsy",
+        "nsp",
+        "mst",
+        "ksk",
+        "skl",
+        "nsk",
+        "nkr",
+        "nfr",
+        "nfl",
+        "bst",
+        "rsp",
+        "rst",
+        "rpr",
+        "rkl",
+        "rkr",
+        "syr",
+        "syh",
+        "gst",
+        "ngm",
     }
 )
 _CONSONANT_RUN_RE = re.compile(r"[bcdfghjklmnpqrstvwxz]{3,}")
 _REPEATED_CONSONANT_RE = re.compile(r"([bcdfghjklmnpqrstvwxz])\1{2,}")
 _CLOCK_AMPM_RE = re.compile(r"\b(1[0-2]|0?[1-9])(?::([0-5]\d))?\s*(AM|PM)\b", re.IGNORECASE)
 _SINGULAR_ARTICLE_RE = re.compile(r"\b(?:a|an|one|single)\b", re.IGNORECASE)
+_SPELLED_UNITS: dict[str, int] = {
+    "zero": 0,
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+    "ten": 10,
+    "eleven": 11,
+    "twelve": 12,
+    "thirteen": 13,
+    "fourteen": 14,
+    "fifteen": 15,
+    "sixteen": 16,
+    "seventeen": 17,
+    "eighteen": 18,
+    "nineteen": 19,
+}
+_SPELLED_TENS: dict[str, int] = {
+    "twenty": 20,
+    "thirty": 30,
+    "forty": 40,
+    "fifty": 50,
+    "sixty": 60,
+    "seventy": 70,
+    "eighty": 80,
+    "ninety": 90,
+}
+_SPELLED_NUMBER_RE = re.compile(
+    r"\b(?:"
+    r"(twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)"
+    r"(?:-| +)"
+    r"(one|two|three|four|five|six|seven|eight|nine)"
+    r"|(zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
+    r"thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|"
+    r"twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)"
+    r")\b",
+    re.IGNORECASE,
+)
+_NO_ONE_PREFIX_RE = re.compile(r"\bno\s+$", re.IGNORECASE)
 _CLITIC_SUFFIX_RE = re.compile(r"(?:ku|mu|nya|lah|kah|pun)$")
 _VALID_ID_CLITICS: frozenset[str] = frozenset({"ku", "mu", "nya", "lah", "kah", "pun"})
 _TRAILING_ALPHA_RE = re.compile(r"[A-Za-z]+$")
@@ -572,6 +637,7 @@ class _ContextualWarningRule:
     pattern: re.Pattern[str]
     exclude_if_any: tuple[re.Pattern[str], ...] = ()
     require_no_deity_context: bool = False
+    skip_if_in_source: bool = False
 
 
 @lru_cache(maxsize=4)
@@ -629,6 +695,7 @@ def _load_contextual_warnings(path_str: str) -> tuple[_ContextualWarningRule, ..
                 pattern=re.compile(pat, flags),
                 exclude_if_any=excludes,
                 require_no_deity_context=bool(item.get("require_no_deity_context", False)),
+                skip_if_in_source=bool(item.get("skip_if_in_source", False)),
             )
         )
     return tuple(rules)
@@ -717,7 +784,7 @@ def _extract_end_punctuation_from_tokens(tokens_seq: Sequence[Any]) -> str:
     tokens = list(tokens_seq)
     while tokens:
         last = tokens[-1]
-        if last.kind == "TEXT" and not last.raw.strip():
+        if last.kind == "TEXT" and not last.raw.strip(" \t\r\n\"'\u201d\u2019\ufeff"):
             tokens.pop()
             continue
         if last.kind in _TRAILING_CONTROL_TOKEN_KINDS:
@@ -726,7 +793,7 @@ def _extract_end_punctuation_from_tokens(tokens_seq: Sequence[Any]) -> str:
         break
     if not tokens or tokens[-1].kind != "TEXT":
         return "bare"
-    cleaned = tokens[-1].raw.rstrip().replace("\u2026", "...")
+    cleaned = tokens[-1].raw.replace("\ufeff", "").rstrip().replace("\u2026", "...")
     while cleaned:
         unicode_matches = list(_UNICODE_EMOJI_RE.finditer(cleaned))
         if unicode_matches and unicode_matches[-1].end() == len(cleaned):
@@ -744,6 +811,10 @@ def _extract_end_punctuation_from_tokens(tokens_seq: Sequence[Any]) -> str:
         if kaomoji_bare and kaomoji_bare[-1].end() == len(cleaned):
             cleaned = cleaned[: kaomoji_bare[-1].start()].rstrip()
             continue
+        stripped_q = cleaned.rstrip("\"'”’ \t")
+        if len(stripped_q) < len(cleaned):
+            cleaned = stripped_q
+            continue
         break
     match = _END_PUNCT_RE.search(cleaned)
     return match.group(0) if match is not None else "bare"
@@ -753,8 +824,13 @@ def _extract_end_punctuation(text: str) -> str:
     return _extract_end_punctuation_from_tokens(tokenize_mv_escapes(text))
 
 
+_DASH_END_PUNCTS: frozenset[str] = frozenset({"\u2014", "\u2013", "--", "-"})
+
+
 def _is_compatible_end_punctuation(src_punct: str, dst_punct: str) -> bool:
     if src_punct == dst_punct:
+        return True
+    if src_punct in _DASH_END_PUNCTS and dst_punct in _DASH_END_PUNCTS:
         return True
     return (src_punct, dst_punct) in {("..?", "...?"), ("..!", "...!")}
 
@@ -1015,6 +1091,8 @@ def _reconcile_clock_numbers(
     plain_src: str,
     src_nums: Counter[str],
     dst_nums: Counter[str],
+    *,
+    plain_dst: str = "",
 ) -> tuple[Counter[str], Counter[str]]:
     rem_src = Counter(src_nums)
     rem_dst = Counter(dst_nums)
@@ -1028,10 +1106,13 @@ def _reconcile_clock_numbers(
             continue
         suffix = "00" if mm is None else mm
         candidates = [f"{hour}.{suffix}", f"{hour:02d}.{suffix}"]
+        colon_hours = [str(hour), f"{hour:02d}"]
         if ampm == "PM" and 1 <= hour <= 11:
             candidates.append(f"{hour + 12}.{suffix}")
+            colon_hours.append(str(hour + 12))
         elif ampm == "AM" and hour == 12:
             candidates.extend((f"00.{suffix}", f"0.{suffix}"))
+            colon_hours.extend(("00", "0"))
         matched_dst = next((cand for cand in candidates if rem_dst[cand] > 0), None)
         if matched_dst is not None:
             for tok in src_tokens:
@@ -1041,6 +1122,55 @@ def _reconcile_clock_numbers(
             rem_dst[matched_dst] -= 1
             if rem_dst[matched_dst] <= 0:
                 del rem_dst[matched_dst]
+            continue
+
+        matched_colon = next(
+            (
+                h_cand
+                for h_cand in colon_hours
+                if re.search(rf"(?<!\d){re.escape(h_cand)}:{re.escape(suffix)}(?!\d)", plain_dst)
+                and rem_dst[h_cand] > 0
+                and rem_dst[suffix] > 0
+            ),
+            None,
+        )
+        if matched_colon is not None:
+            for tok in src_tokens:
+                rem_src[tok] -= 1
+                if rem_src[tok] <= 0:
+                    del rem_src[tok]
+            for d_tok in (matched_colon, suffix):
+                rem_dst[d_tok] -= 1
+                if rem_dst[d_tok] <= 0:
+                    del rem_dst[d_tok]
+    return rem_src, rem_dst
+
+
+def _reconcile_spelled_numbers(
+    plain_src: str,
+    src_nums: Counter[str],
+    dst_nums: Counter[str],
+) -> tuple[Counter[str], Counter[str]]:
+    """Consume target digits matching standalone English spelled numbers in source."""
+    rem_src = Counter(src_nums)
+    rem_dst = Counter(dst_nums)
+    if not rem_dst:
+        return rem_src, rem_dst
+    for match in _SPELLED_NUMBER_RE.finditer(plain_src):
+        tens_word, unit_word, single_word = match.groups()
+        if tens_word is not None and unit_word is not None:
+            num_val = _SPELLED_TENS[tens_word.lower()] + _SPELLED_UNITS[unit_word.lower()]
+        else:
+            assert single_word is not None
+            low = single_word.lower()
+            if low == "one" and _NO_ONE_PREFIX_RE.search(plain_src[: match.start()]):
+                continue
+            num_val = _SPELLED_TENS[low] if low in _SPELLED_TENS else _SPELLED_UNITS[low]
+        key = str(num_val)
+        if rem_dst.get(key, 0) > 0:
+            rem_dst[key] -= 1
+            if rem_dst[key] <= 0:
+                del rem_dst[key]
     return rem_src, rem_dst
 
 
@@ -1085,13 +1215,19 @@ def _is_whitelisted_deity_nya(matched: str, *, has_deity_context: bool = False) 
     return has_deity_context and stem in ambiguous_stems
 
 
-def _check_choice_condition_leak(unit: TextUnit, translated_text: str) -> str | None:
+def _check_choice_condition_leak(
+    unit: TextUnit,
+    translated_text: str,
+    *,
+    source_text: str | None = None,
+) -> str | None:
     """Detect translated/leaked or missing/altered MPP_ChoiceEX choice conditions."""
     leak_hit = _TRANSLATED_CHOICE_COND_RE.search(translated_text)
     if leak_hit is not None:
         return f"Translated choice condition leaked: {leak_hit.group(0)!r}"
     if unit.bucket == "CHOICE":
-        src_conds = _extract_choice_conditions(unit.source_text)
+        src_text = unit.source_text if source_text is None else source_text
+        src_conds = _extract_choice_conditions(src_text)
         if src_conds:
             dst_conds = _extract_choice_conditions(translated_text)
             if Counter(src_conds) != Counter(dst_conds):
@@ -1723,6 +1859,24 @@ def _mask_protected_phrases(text: str, phrases: Sequence[str]) -> str:
     return _ProtectedPhraseIndex(phrases).mask(text)
 
 
+def _filter_lingua_words(words: Sequence[str], plain_src: str) -> list[str]:
+    non_loan = [w for w in words if w.lower() not in _LOANWORDS]
+    filtered = [
+        w
+        for w in non_loan
+        if not (
+            len(w) >= 2
+            and w[0].isupper()
+            and w.lower() not in _EN_STOPWORDS
+            and w.lower() not in _ID_STOPWORDS
+            and re.search(rf"\b{re.escape(w)}\b", plain_src) is not None
+        )
+    ]
+    if len(non_loan) >= 3 and len(filtered) < 2:
+        return non_loan
+    return filtered
+
+
 def _strip_loanwords(words: Sequence[str]) -> list[str]:
     return [w for w in (tok.lower() for tok in words) if w not in _LOANWORDS]
 
@@ -2026,17 +2180,20 @@ def check_unit_qa(
     def _want(code: str) -> bool:
         return only_codes is None or code in only_codes
 
-    src_tokens = tokenize_mv_escapes(unit.source_text)
+    source_text_eval = (
+        unit.source_text.replace("\ufeff", "") if "\ufeff" in unit.source_text else unit.source_text
+    )
+    src_tokens = tokenize_mv_escapes(source_text_eval)
     dst_tokens = tokenize_mv_escapes(translated_text)
     plain_src = _strip_escapes_from_tokens(src_tokens)
     choice_cond_issue = (
-        _check_choice_condition_leak(unit, translated_text)
+        _check_choice_condition_leak(unit, translated_text, source_text=source_text_eval)
         if _want("qa_choice_condition_leak")
         else None
     )
     tag_leak_issues = (
         find_tag_leak_issues(
-            unit.source_text,
+            source_text_eval,
             translated_text,
             src_tokens=src_tokens,
             dst_tokens=dst_tokens,
@@ -2234,8 +2391,8 @@ def check_unit_qa(
             force_no_lingua=force_no_lingua,
         )
         src_no_sfx, _ = strip_asterisk_sfx(src_check_eval)
-        src_words = _strip_loanwords(_WORD_RE.findall(src_no_sfx))
-        dst_masked_words = _WORD_RE.findall(dst_check_eval_titles)
+        src_words = _strip_loanwords(_WORD_RE.findall(_POSSESSIVE_S_RE.sub("", src_no_sfx)))
+        dst_masked_words = _WORD_RE.findall(_POSSESSIVE_S_RE.sub("", dst_check_eval_titles))
         dst_words = _strip_loanwords(dst_masked_words)
     else:
         dst_check_eval_titles = dst_check_eval
@@ -2257,7 +2414,7 @@ def check_unit_qa(
 
             en_stops = sum(1 for w in dst_words if w in _EN_STOPWORDS)
             id_stops = sum(1 for w in dst_words if w in _ID_STOPWORDS)
-            lingua_words = [w for w in dst_masked_words if w.lower() not in _LOANWORDS]
+            lingua_words = _filter_lingua_words(dst_masked_words, plain_src)
             detector = None if force_no_lingua else _get_lingua_detector()
             still_english_flagged = False
             if detector is not None and len(lingua_words) >= 2:
@@ -2293,9 +2450,10 @@ def check_unit_qa(
                         _NON_ALNUM_RE.sub(" ", s.lower()).strip() for s in src_sents if s.strip()
                     }
                     for dst_sent in dst_sents:
-                        sent_non_loan = [
-                            w for w in _WORD_RE.findall(dst_sent) if w.lower() not in _LOANWORDS
-                        ]
+                        sent_non_loan = _filter_lingua_words(
+                            _WORD_RE.findall(_POSSESSIVE_S_RE.sub("", dst_sent)),
+                            plain_src,
+                        )
                         if len(sent_non_loan) < 4:
                             continue
                         dst_sent_norm = _NON_ALNUM_RE.sub(" ", dst_sent.lower()).strip()
@@ -2344,7 +2502,17 @@ def check_unit_qa(
     if _want("qa_lost_number"):
         src_nums = Counter(_normalize_number_token(n) for n in _extract_prose_numbers(plain_src))
         dst_nums = Counter(_normalize_number_token(n) for n in _extract_prose_numbers(plain_dst))
-        rem_src_nums, rem_dst_nums = _reconcile_clock_numbers(plain_src, src_nums, dst_nums)
+        rem_src_nums, rem_dst_nums = _reconcile_clock_numbers(
+            plain_src,
+            src_nums,
+            dst_nums,
+            plain_dst=plain_dst,
+        )
+        rem_src_nums, rem_dst_nums = _reconcile_spelled_numbers(
+            plain_src,
+            rem_src_nums,
+            rem_dst_nums,
+        )
         if rem_src_nums != rem_dst_nums:
             missing_nums = rem_src_nums - rem_dst_nums
             extra_nums = rem_dst_nums - rem_src_nums
@@ -2508,6 +2676,8 @@ def check_unit_qa(
         for ctx_rule in _load_contextual_warnings(str(DEFAULT_FORBIDDEN_WORDS_PATH)):
             if ctx_rule.require_no_deity_context and has_deity_ctx:
                 continue
+            if ctx_rule.skip_if_in_source and ctx_rule.pattern.search(plain_src) is not None:
+                continue
             if any(ex.search(plain_dst) is not None for ex in ctx_rule.exclude_if_any):
                 continue
             ctx_hit = ctx_rule.pattern.search(dst_masked)
@@ -2575,6 +2745,10 @@ def check_unit_qa(
         for rule_name, pat in raw_formats:
             if rule_name == "glued_escape_clitic":
                 glued_hit = _find_glued_escape_clitic(dst_tokens)
+                if glued_hit is None:
+                    str_match = _STR_GLUED_CLITIC_RE.search(translated_text)
+                    if str_match is not None:
+                        glued_hit = str_match.group(0)
                 if glued_hit is not None:
                     add("qa_forbidden_format", f"Forbidden raw format {rule_name!r}: {glued_hit!r}")
                 continue

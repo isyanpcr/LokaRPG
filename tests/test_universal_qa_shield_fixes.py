@@ -343,6 +343,10 @@ def test_hapax_consonant_anomaly_ignores_stretched_sfx_keeps_typos() -> None:
         ("Meet at 3 PM.", "Temui pukul 03.00."),
         ("Meet at 9:30 AM.", "Temui pukul 09.30."),
         ("Meet at 3:30 PM.", "Temui pukul 15.30."),
+        ("Meet at 01:00PM.", "Temui pukul 13:00."),
+        ("Meet at 2:30 PM.", "Temui pukul 14:30."),
+        ("Meet at 12:00AM.", "Temui pukul 00:00."),
+        ("Meet at 12:30PM.", "Temui pukul 12:30."),
         ("You got a Detective Point!", "Kamu mendapat 1 Poin Detektif!"),
         ("Wait one second.", "Tunggu 1 detik."),
         ("Find a single key.", "Temukan 1 kunci."),
@@ -358,6 +362,11 @@ def test_qa_lost_number_still_flags_wrong_hour_or_dropped_or_extra_numbers() -> 
         i.code for i in check_unit_qa(_make_unit("nh", "Meet at 10 AM."), "Temui pukul 11.00.")
     }
     assert "qa_lost_number" in wrong_hour
+
+    wrong_colon_hour = {
+        i.code for i in check_unit_qa(_make_unit("nhc", "Meet at 01:00PM."), "Temui pukul 15:00.")
+    }
+    assert "qa_lost_number" in wrong_colon_hour
 
     no_article = {
         i.code
@@ -560,3 +569,39 @@ def test_extract_inline_speaker_prefix_denylist_non_speaker() -> None:
     assert extract_inline_speaker_prefix("Left / Right: Move") == ("", "")
     assert extract_inline_speaker_prefix("Points needed to learn: 5") == ("", "")
     assert extract_inline_speaker_prefix("Rollins: Hello there!") == ("Rollins: ", "Rollins")
+
+
+def test_wave_c_qa_lost_number_reconciles_spelled_english_numbers() -> None:
+    for src, dst in (
+        ("He's twenty-five.", "Umurnya kan udah 25 tahun."),
+        ("He's twenty-five.", "Umurnya kan udah dua puluh lima tahun."),
+        ("Wait five minutes.", "Tunggu 5 menit."),
+        ("She found zero clues.", "Dia menemukan 0 petunjuk."),
+    ):
+        flags = {
+            i.code
+            for i in check_unit_qa(
+                _make_unit("sp_ok", src),
+                dst,
+                force_no_lingua=True,
+                only_codes={"qa_lost_number"},
+            )
+        }
+        assert "qa_lost_number" not in flags, (src, dst)
+
+    for src, dst in (
+        ("He's twenty-five.", "Umurnya 25 25 tahun."),
+        ("He's twenty-five.", "Umurnya 30 tahun."),
+        ("No one saw it.", "2 orang melihatnya."),
+        ("Someone arrived.", "10 orang datang."),
+    ):
+        flags = {
+            i.code
+            for i in check_unit_qa(
+                _make_unit("sp_bad", src),
+                dst,
+                force_no_lingua=True,
+                only_codes={"qa_lost_number"},
+            )
+        }
+        assert "qa_lost_number" in flags, (src, dst)

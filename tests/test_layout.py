@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from lokarpg.core.layout import (
+    LayoutConfig,
     TextWidthMeasurer,
     apply_layout,
     has_dynamic_face_code,
@@ -98,9 +99,9 @@ def test_plugin_layout_overrides_yep_core_message_core_and_galv_busts() -> None:
     assert base_cfg.default_rows == 4
     assert base_cfg.font_size == 28
     assert base_cfg.face_indent == 168
-    assert base_cfg.safety_margin == 0.85
-    assert base_cfg.effective_width(has_face=False) == (816 - 36) * 0.85
-    assert base_cfg.effective_width(has_face=True) == (816 - 36 - 168) * 0.85
+    assert base_cfg.safety_margin == 0.94
+    assert base_cfg.effective_width(has_face=False) == (816 - 36) * 0.94
+    assert base_cfg.effective_width(has_face=True) == (816 - 36 - 168) * 0.94
 
     yep_plugins = PluginFlags(
         yep_core_engine=True,
@@ -125,7 +126,7 @@ def test_plugin_layout_overrides_yep_core_message_core_and_galv_busts() -> None:
     assert yep_cfg.face_indent == 350
     assert yep_cfg.yep_word_wrap is True
     assert yep_cfg.mog_active is True
-    assert yep_cfg.effective_width(has_face=True) == (1280 - 36 - 350) * 0.85
+    assert yep_cfg.effective_width(has_face=True) == (1280 - 36 - 350) * 0.94
 
 
 def test_escape_token_pixel_width_accounting_and_font_scaling() -> None:
@@ -596,10 +597,10 @@ def test_font_fallback_line_overflow_guards_and_nested_pixel_pos_disable(tmp_pat
 def test_conservative_safety_margin_for_custom_and_fallback_fonts(tmp_path: Path) -> None:
     from lokarpg.core.models import LayoutConfig
 
-    assert LayoutConfig().safety_margin == 0.85
+    assert LayoutConfig().safety_margin == 0.94
 
     base_profile = inspect_project(FIXTURE_ROOT)
-    assert resolve_layout_config(base_profile).safety_margin == 0.85
+    assert resolve_layout_config(base_profile).safety_margin == 0.94
 
     fallback_cfg = resolve_layout_config(base_profile, used_fallback_font=True)
     assert fallback_cfg.safety_margin == 0.82
@@ -608,7 +609,9 @@ def test_conservative_safety_margin_for_custom_and_fallback_fonts(tmp_path: Path
         update={"font": FontInfo(font_filename="pixel-retro.ttf")}
     )
     custom_cfg = resolve_layout_config(custom_font_profile)
-    assert custom_cfg.safety_margin == 0.82
+    assert custom_cfg.safety_margin == 0.93
+    custom_fallback_cfg = resolve_layout_config(custom_font_profile, used_fallback_font=True)
+    assert custom_fallback_cfg.safety_margin == 0.82
 
     broken_woff = tmp_path / "broken.woff2"
     broken_woff.write_bytes(b"invalid font bytes")
@@ -769,16 +772,16 @@ def test_resolve_layout_config_mv_vs_mz_defaults_and_plugin_override() -> None:
     mv_cfg = resolve_layout_config(mv_profile)
     assert mv_cfg.padding == 36
     assert mv_cfg.face_indent == 168
-    assert mv_cfg.effective_width(has_face=False) == pytest.approx(780 * 0.85)
-    assert mv_cfg.effective_width(has_face=True) == pytest.approx(612 * 0.85)
+    assert mv_cfg.effective_width(has_face=False) == pytest.approx(780 * 0.94)
+    assert mv_cfg.effective_width(has_face=True) == pytest.approx(612 * 0.94)
 
     mz_fixture = Path(__file__).resolve().parent / "fixtures" / "sample_mz_game"
     mz_profile = inspect_project(mz_fixture)
     mz_cfg = resolve_layout_config(mz_profile)
     assert mz_cfg.padding == 40
     assert mz_cfg.face_indent == 160
-    assert mz_cfg.effective_width(has_face=False) == pytest.approx(776 * 0.85)
-    assert mz_cfg.effective_width(has_face=True) == pytest.approx(616 * 0.85)
+    assert mz_cfg.effective_width(has_face=False) == pytest.approx(776 * 0.94)
+    assert mz_cfg.effective_width(has_face=True) == pytest.approx(616 * 0.94)
 
     # Plugin override on MZ (e.g. GALV_MessageBustsMZ) still overrides default_face_indent.
     galv_mz_plugins = mz_profile.plugins.model_copy(
@@ -809,3 +812,180 @@ def test_bare_c_color_reset_does_not_carry_over_to_next_page() -> None:
     assert pages[1][0].startswith(r"\n<Aldric>Baris lima")
     assert r"\C[18]" not in pages[1][0]
     assert r"\C" not in pages[1][0]
+
+
+def test_wave_c_normalize_typography_strips_bom_unconditionally() -> None:
+    raw = "\ufeffHalo\ufeff dunia\u200b!"
+    cleaned = normalize_typography(raw)
+    assert "\ufeff" not in cleaned
+    assert "\u200b" not in cleaned
+    assert cleaned == "Halo dunia!"
+
+
+def test_layout_wraps_centered_text_when_wordwrap_off_and_carries_align_on_pagination(
+    tmp_path: Path,
+) -> None:
+    root = _copy_fixture_game(tmp_path / "mv_center")
+    _write_json_map = root / "www" / "data" / "Map001.json"
+    long_center = (
+        "<CENTER>Penelitian tentang hal supranatural sudah dimulai sejak abad kedelapan belas "
+        "namun hingga kini belum ada bukti pasti bahwa hantu benar-benar ada di dunia ini "
+        "dan semua kesaksian harus diuji secara ketat oleh para peneliti modern."
+    )
+    _write_json_map.write_text(
+        json.dumps(
+            {
+                "displayName": "Intro",
+                "events": [
+                    None,
+                    {
+                        "id": 1,
+                        "name": "IntroCenter",
+                        "pages": [
+                            {
+                                "list": [
+                                    {"code": 101, "indent": 0, "parameters": ["", 0, 2, 2]},
+                                    {"code": 401, "indent": 0, "parameters": [long_center]},
+                                    {"code": 0, "indent": 0, "parameters": []},
+                                ]
+                            }
+                        ],
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    parsed_off = extract_project(inspect_project(root))
+    uid = next(u.unit_id for u in parsed_off.units if u.bucket == "DIALOGUE")
+    plan_off = apply_layout(parsed_off, {uid: long_center}, force_fallback_font=True)
+    wrapped_lines = plan_off.translations[uid].split("\n")
+    assert len(wrapped_lines) >= 2
+    assert wrapped_lines[0].startswith("<CENTER>")
+
+    # Pagination (>4 lines) carries <CENTER> onto page 2 line 0.
+    five_center = f"{long_center} Tambahan kalimat agar lebih dari empat baris penuh."
+    plan_paged = apply_layout(parsed_off, {uid: five_center}, force_fallback_font=True)
+    pages = plan_paged.paginated_blocks[parsed_off.dialogue_blocks[0].block_id]
+    assert len(pages) >= 2
+    assert pages[1][0].startswith("<CENTER>")
+
+    # When auto_word_wrap=True, <CENTER> text is NOT hard-wrapped.
+    plugins_js = root / "www" / "js" / "plugins.js"
+    plugins_js.write_text(
+        "var $plugins = "
+        + json.dumps(
+            [
+                {
+                    "name": "YEP_MessageCore",
+                    "status": True,
+                    "description": "",
+                    "parameters": {"Word Wrapping": "true"},
+                }
+            ]
+        )
+        + ";\n",
+        encoding="utf-8",
+    )
+    parsed_on = extract_project(inspect_project(root))
+    plan_on = apply_layout(parsed_on, {uid: long_center}, force_fallback_font=True)
+    assert "\n" not in plan_on.translations[uid]
+
+
+def test_layout_preserves_standalone_namebox_and_leading_spacer_on_pagination(
+    tmp_path: Path,
+) -> None:
+    root = _copy_fixture_game(tmp_path / "mv_namebox")
+    (root / "www" / "data" / "Map001.json").write_text(
+        json.dumps(
+            {
+                "displayName": "Room",
+                "events": [
+                    None,
+                    {
+                        "id": 1,
+                        "name": "StandaloneNamebox",
+                        "pages": [
+                            {
+                                "list": [
+                                    {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2]},
+                                    {"code": 401, "indent": 0, "parameters": ["\\n<[ ??? ]> "]},
+                                    {"code": 401, "indent": 0, "parameters": ["Line one."]},
+                                    {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2]},
+                                    {
+                                        "code": 401,
+                                        "indent": 0,
+                                        "parameters": ["\\pop[1]Popup line."],
+                                    },
+                                    {"code": 0, "indent": 0, "parameters": []},
+                                ]
+                            }
+                        ],
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    parsed = extract_project(inspect_project(root))
+    uids = [u.unit_id for u in parsed.units if u.bucket == "DIALOGUE"]
+    four_lines = "Baris satu.\nBaris dua.\nBaris tiga.\nBaris empat."
+    five_lines = f"\\pop[1] {four_lines}\nBaris lima."
+    plan = apply_layout(
+        parsed,
+        {uids[0]: four_lines, uids[1]: five_lines},
+        force_fallback_font=True,
+    )
+
+    pages = plan.paginated_blocks[parsed.dialogue_blocks[0].block_id]
+    assert len(pages) == 2
+    assert all(len(p) <= 4 for p in pages)
+    assert pages[0][0] == "\\n<[ ??? ]> "
+    assert pages[1][0] == "\\n<[ ??? ]> "
+
+    # Leading spacer "" on page 0 is preserved during pagination.
+    spacer_pages = paginate_dialogue_lines(
+        ["", "Satu", "Dua", "Tiga", "Empat"],
+        max_rows=4,
+    )
+    assert len(spacer_pages) == 2
+    assert spacer_pages[0][0] == ""
+
+    # \pop[1] disables auto-pagination.
+    assert parsed.dialogue_blocks[1].block_id not in plan.paginated_blocks
+    assert any(w.code == "pagination_disabled" for w in plan.report.warnings)
+
+
+def test_paginate_dialogue_lines_word_wrap_with_standalone_namebox_respects_max_rows() -> None:
+    """word_wrap_mode=True with standalone_namebox must not exceed max_rows on page 2+."""
+    cfg = LayoutConfig(
+        box_width=816,
+        padding=36,
+        safety_margin=0.94,
+        default_rows=4,
+        font_size=28,
+    )
+    profile = inspect_project(FIXTURE_ROOT)
+    measurer = TextWidthMeasurer(profile, config=cfg, force_fallback=True)
+    lines = [
+        "\\n<Elena>",
+        "Baris satu.",
+        "Baris dua.",
+        "Baris tiga.",
+        "Baris empat.",
+        "Baris lima.",
+        "Baris enam.",
+        "Baris tujuh.",
+    ]
+    pages = paginate_dialogue_lines(
+        lines,
+        max_rows=4,
+        measurer=measurer,
+        max_width=cfg.effective_width(has_face=False),
+        word_wrap_mode=True,
+    )
+    assert len(pages) >= 3
+    assert all(page[0] == "\\n<Elena>" for page in pages)
+    assert all(len(page) <= 4 for page in pages)

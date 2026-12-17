@@ -29,17 +29,40 @@ STAT_ACRONYMS: frozenset[str] = frozenset(
     {"HP", "MP", "TP", "SP", "EXP", "ATK", "DEF", "MAT", "MDF", "AGI", "LUK"}
 )
 
-COMMON_ENGLISH_TERMS: frozenset[str] = frozenset(
+_COMMON_FUNCTION_WORDS: frozenset[str] = frozenset(
+    {
+        "all",
+        "and",
+        "or",
+        "of",
+        "the",
+        "in",
+        "on",
+        "at",
+        "to",
+        "for",
+        "with",
+        "from",
+        "by",
+        "yes",
+        "no",
+        "none",
+    }
+)
+
+COMMON_ENGLISH_TERMS: frozenset[str] = _COMMON_FUNCTION_WORDS | frozenset(
     {
         "apple",
         "badge",
         "bag",
+        "body",
         "book",
         "box",
         "bread",
         "cake",
         "candy",
         "card",
+        "ceremony",
         "city",
         "cloud",
         "coat",
@@ -55,6 +78,7 @@ COMMON_ENGLISH_TERMS: frozenset[str] = frozenset(
         "doll",
         "dream",
         "dress",
+        "elf",
         "eye",
         "fire",
         "flower",
@@ -70,6 +94,7 @@ COMMON_ENGLISH_TERMS: frozenset[str] = frozenset(
         "hope",
         "house",
         "key",
+        "knife",
         "letter",
         "life",
         "light",
@@ -85,6 +110,7 @@ COMMON_ENGLISH_TERMS: frozenset[str] = frozenset(
         "note",
         "photo",
         "picture",
+        "picturebook",
         "plate",
         "potion",
         "power",
@@ -183,6 +209,7 @@ COMMON_ENGLISH_TERMS: frozenset[str] = frozenset(
         "upstairs",
         "wait",
         "witch",
+        "wolf",
         "woman",
         "yard",
         "actor",
@@ -445,6 +472,7 @@ _DESCRIPTIVE_PHRASE_MODIFIERS: frozenset[str] = frozenset(
         "boss",
         "broken",
         "bronze",
+        "celestial",
         "clean",
         "closed",
         "cold",
@@ -576,7 +604,58 @@ def _is_common_single_word(word: str) -> bool:
             return lower[:-2] in COMMON_ENGLISH_TERMS
         if len(lower) > 5 and lower.endswith("ies"):
             return f"{lower[:-3]}y" in COMMON_ENGLISH_TERMS
+        if len(lower) > 4 and lower.endswith("ves"):
+            return (
+                f"{lower[:-3]}f" in COMMON_ENGLISH_TERMS
+                or f"{lower[:-3]}fe" in COMMON_ENGLISH_TERMS
+            )
     return False
+
+
+_CONJUNCTION_SPLIT_RE = re.compile(r"\s+(?:and|or|vs\.?|with)\s+|\s*&\s*", re.IGNORECASE)
+
+
+def is_common_function_word(term: str) -> bool:
+    """Return True if `term` is a basic English function word never safe to lock."""
+    return term.strip().casefold() in _COMMON_FUNCTION_WORDS
+
+
+def has_standalone_conjunction(term: str) -> bool:
+    """Return True if `term` joins multiple entities with a standalone conjunction."""
+    return _CONJUNCTION_SPLIT_RE.search(term.strip()) is not None
+
+
+def expand_conjunction_shield_terms(
+    term: str,
+    *,
+    allow_common: bool = False,
+) -> tuple[str, ...]:
+    """Split non-custom 'NameA and NameB' phrases into individually protectable names."""
+    cleaned = term.strip()
+    if (
+        not cleaned
+        or not any(ch.isalpha() for ch in cleaned)
+        or cleaned.upper() in STAT_ACRONYMS
+        or is_common_function_word(cleaned)
+    ):
+        return ()
+    if has_standalone_conjunction(cleaned):
+        parts: list[str] = []
+        for raw_part in _CONJUNCTION_SPLIT_RE.split(cleaned):
+            part = raw_part.strip()
+            if (
+                not part
+                or not any(ch.isalpha() for ch in part)
+                or part.upper() in STAT_ACRONYMS
+                or is_common_function_word(part)
+                or (not allow_common and is_common_english_term(part))
+            ):
+                continue
+            parts.append(part)
+        return tuple(parts)
+    if not allow_common and is_common_english_term(cleaned):
+        return ()
+    return (cleaned,)
 
 
 def _strip_possessive(word: str) -> str:
@@ -732,6 +811,8 @@ _INLINE_SPEAKER_BLOCKLIST: frozenset[str] = frozenset(
         "notes",
         "hints",
         "warnings",
+        "ok",
+        "okay",
     }
 )
 
@@ -749,6 +830,13 @@ _INLINE_SPEAKER_PREFIX_RE = re.compile(
     rf"(?:{_COLOR_OR_STYLE_ESC_PAT})*"
     rf":(?![/0-9)D3PO:(])"
     rf"(?:(?:{_COLOR_OR_STYLE_ESC_PAT})*[ \t]+|[ \t]+(?:{_COLOR_OR_STYLE_ESC_PAT})*)"
+)
+_BRACKET_SPEAKER_WORD_PAT = r"[A-Z][A-Za-z0-9'._-]+\.?"
+_BRACKET_SPEAKER_LABEL_PAT = (
+    rf"(?:\?{{2,4}}|{_BRACKET_SPEAKER_WORD_PAT}(?:[ ]{_BRACKET_SPEAKER_WORD_PAT}){{0,2}})"
+)
+_BRACKET_SPEAKER_PREFIX_RE = re.compile(
+    rf"^\[[ \t]*(?P<label>{_BRACKET_SPEAKER_LABEL_PAT})[ \t]*\][ \t]+"
 )
 
 _MULTI_ROMAN_RE = re.compile(
@@ -1116,6 +1204,8 @@ _VISUMZ_WORD_FLAG_RE = re.compile(
     r"\\(?:ResetFont|ResetColor|NormalBG|DimBG|TransparentBG)(?!\w)",
     re.IGNORECASE,
 )
+_PLUGIN_WORD_FLAG_RE = re.compile(r"\\(?i:shake)(?![a-z])")
+_G_CLITIC_SUFFIX_RE = re.compile(r"(?:ku|mu|nya)(?!\w)", re.IGNORECASE)
 _VISUMZ_CORE_BRACKET_RE = re.compile(
     r"\\(?:Class(?:Name)?|Skill(?:Name)?|Item(?:Name|Quantity)?|Weapon(?:Name|Quantity)?"
     r"|Armor(?:Name|Quantity)?|State(?:Name)?|Enemy(?:Name)?|Troop(?:Name)?)\[[^\]\r\n]+\]",
@@ -1130,6 +1220,7 @@ _VISUMZ_ANGLE_TAG_RE = re.compile(
     r"<(?:"
     r"/?(?:b|i|Help|RNG|left|center|right|Caps|Upper|Lower|Alt|Chaos|ColorLock)"
     r"|line break|Next Page|Show|Hide|Enable|Disable"
+    r"|(?:Show|Hide|Enable|Disable)\s+Switch:\s*[^>\r\n]+"
     r"|(?:Auto|Shuffle)[^>\r\n]*"
     r"|(?:Position|Coordinates|Dimensions|Offset|Choice Width|Choice Indent|BgColor):[^>\r\n]+"
     r"|(?:BgImg|FgImg)[^>\r\n]*:[^>\r\n]+"
@@ -1137,6 +1228,25 @@ _VISUMZ_ANGLE_TAG_RE = re.compile(
     re.IGNORECASE,
 )
 _PRINTF_RE = re.compile(r"%\d+")
+_MZ_SLUG_MACRO_RE = re.compile(r"\[([a-z][a-z0-9_]{1,31})\]")
+_MZ_SLUG_UI_COMMON_WORDS: frozenset[str] = frozenset(
+    {
+        "yes",
+        "no",
+        "ok",
+        "back",
+        "cancel",
+        "save",
+        "load",
+        "exit",
+        "none",
+        "empty",
+        "unknown",
+        "locked",
+        "optional",
+        "default",
+    }
+)
 _LEADING_NAMEBOX_RE = re.compile(r"^(?:\\(?:nd[cr]?|nt[cr]?|n[cr]?)<[^>]+>)", re.IGNORECASE)
 _LEADING_ORNAMENTS_RE = re.compile(r"^((?:\.{3,}|…|[~♪])(?:\s*(?:\.{3,}|…|[~♪]))*\s*)")
 _TRAILING_ORNAMENTS_RE = re.compile(r"(\s*(?:\.{3,}|…|[~♪])(?:\s*(?:\.{3,}|…|[~♪]))*)$")
@@ -2347,7 +2457,12 @@ def _match_escape_at(text: str, pos: int) -> EscapeToken | None:
                 raw = core_hit.group(0)
                 return EscapeToken(kind="ESCAPE_CORE", raw=raw, code_key=raw.lower())
 
-        for yanfly_re in (_VISUMZ_ANGLE_RE, _VISUMZ_STYLE_BRACKET_RE, _VISUMZ_WORD_FLAG_RE):
+        for yanfly_re in (
+            _VISUMZ_ANGLE_RE,
+            _VISUMZ_STYLE_BRACKET_RE,
+            _VISUMZ_WORD_FLAG_RE,
+            _PLUGIN_WORD_FLAG_RE,
+        ):
             yanfly_hit = yanfly_re.match(text, pos)
             if yanfly_hit is not None:
                 raw = yanfly_hit.group(0)
@@ -2380,7 +2495,14 @@ def _match_escape_at(text: str, pos: int) -> EscapeToken | None:
         if pos + 1 < len(text):
             nxt = text[pos + 1]
             raw = text[pos : pos + 2]
-            if nxt in ("g", "G", "$"):
+            if nxt in ("g", "G"):
+                if (
+                    pos + 2 >= len(text)
+                    or not (text[pos + 2].isalnum() or text[pos + 2] == "_")
+                    or _G_CLITIC_SUFFIX_RE.match(text, pos + 2) is not None
+                ):
+                    return EscapeToken(kind="ESCAPE_CORE", raw=raw, code_key=raw.lower())
+            elif nxt == "$":
                 return EscapeToken(kind="ESCAPE_CORE", raw=raw, code_key=raw.lower())
             if nxt in (".", "|", "!"):
                 return EscapeToken(kind="ESCAPE_YANFLY", raw=raw, code_key=raw)
@@ -2405,6 +2527,21 @@ def _match_escape_at(text: str, pos: int) -> EscapeToken | None:
         if printf_match is not None:
             raw = printf_match.group(0)
             return EscapeToken(kind="ESCAPE_PRINTF", raw=raw, code_key=raw)
+        return None
+
+    if ch == "[":
+        slug_match = _MZ_SLUG_MACRO_RE.match(text, pos)
+        if slug_match is not None:
+            slug = slug_match.group(1)
+            if slug in _MZ_SLUG_UI_COMMON_WORDS:
+                end_pos = slug_match.end()
+                is_chained = (pos > 0 and text[pos - 1] == "]") or (
+                    _MZ_SLUG_MACRO_RE.match(text, end_pos) is not None
+                )
+                if not is_chained:
+                    return None
+            raw = slug_match.group(0)
+            return EscapeToken(kind="ESCAPE_CORE", raw=raw, code_key=raw)
         return None
 
     return None
@@ -2468,7 +2605,7 @@ def tokenize_mv_escapes(text: str) -> tuple[EscapeToken, ...]:
     length = len(text)
 
     while pos < length:
-        if text[pos] in ("\\", "<", "%"):
+        if text[pos] in ("\\", "<", "%", "["):
             matched = _match_escape_at(text, pos)
             if matched is not None:
                 if text_buf:
@@ -2676,11 +2813,164 @@ def _restore_stutters(text: str, markers: tuple[StutterMarker, ...]) -> str:
 restore_stutters = _restore_stutters
 
 
-def extract_inline_speaker_prefix(text: str) -> tuple[str, str]:
-    """Extract MV inline speaker prefix (`Name: `, `\\c[1]Name:\\c[0] `, `???: `, `\\n[1]: `)."""
-    match = _INLINE_SPEAKER_PREFIX_RE.match(text)
+_BRACKET_TITLE_PREFIX_WORDS: frozenset[str] = frozenset(
+    {"mr", "mrs", "ms", "dr", "prof", "doctor", "sir", "lady", "lord"}
+)
+_SCROLL_STANDALONE_HONORIFIC_RE = re.compile(
+    r"^(?:(?:Mr|Mrs|Ms|Dr|Prof)\.|Doctor|Sir)[ \t]+"
+    r"[A-Z][A-Za-z0-9'’._-]*(?:[ \t]+[A-Z][A-Za-z0-9'’._-]*)?[ \t]*,?[ \t]*$"
+)
+_SCROLL_CREDIT_HANDLE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9'’._-]{1,24}$")
+_SCROLL_PROSE_BLOCK_WORDS: frozenset[str] = frozenset(
+    {
+        "the",
+        "a",
+        "an",
+        "and",
+        "or",
+        "but",
+        "in",
+        "on",
+        "at",
+        "to",
+        "for",
+        "of",
+        "by",
+        "with",
+        "from",
+        "into",
+        "is",
+        "are",
+        "was",
+        "were",
+        "be",
+        "been",
+        "special",
+        "thanks",
+        "music",
+        "story",
+        "art",
+        "design",
+        "director",
+        "producer",
+        "staff",
+        "credits",
+        "cast",
+        "team",
+        "end",
+        "chapter",
+        "prologue",
+        "epilogue",
+        "act",
+        "hello",
+        "hi",
+        "hey",
+        "sorry",
+        "please",
+        "wait",
+        "yes",
+        "no",
+        "well",
+        "look",
+        "listen",
+        "stop",
+        "run",
+        "help",
+        "bye",
+        "goodbye",
+    }
+)
+
+
+def _is_scroll_credit_line(text: str) -> bool:
+    plain = "".join(t.raw for t in tokenize_mv_escapes(text) if t.kind == "TEXT").strip()
+    if not plain:
+        return False
+    if _SCROLL_STANDALONE_HONORIFIC_RE.fullmatch(plain) is not None:
+        m = _HONORIFIC_PROPER_NOUN_RE.search(plain)
+        if m is None:
+            return False
+        return not _is_honorific_prose_stopword(m.group(1))
+
+    if "," not in plain or plain.rstrip().endswith((".", "!", "?", "…")):
+        return False
+    segments = [seg.strip() for seg in plain.split(",") if seg.strip()]
+    if len(segments) < 2:
+        return False
+    has_credit_marker = plain.rstrip().endswith(",") or len(segments) >= 3
+    for seg in segments:
+        if _SCROLL_STANDALONE_HONORIFIC_RE.fullmatch(seg) is not None:
+            m = _HONORIFIC_PROPER_NOUN_RE.search(seg)
+            if m is None or _is_honorific_prose_stopword(m.group(1)):
+                return False
+            has_credit_marker = True
+            continue
+        if _SCROLL_CREDIT_HANDLE_RE.fullmatch(seg) is None:
+            return False
+        if seg.islower() or seg.lower() in _SCROLL_PROSE_BLOCK_WORDS or is_common_english_term(seg):
+            return False
+        if any(ch.isdigit() or ch == "_" for ch in seg) or re.search(r"[a-z][A-Z]", seg):
+            has_credit_marker = True
+    return has_credit_marker
+
+
+def _is_scroll_credit_honorific_items(
+    items: Sequence[tuple[bool, EscapeToken | str]],
+) -> bool:
+    plain = "".join(
+        payload.raw
+        for is_term, payload in items
+        if not is_term and isinstance(payload, EscapeToken) and payload.kind == "TEXT"
+    ).strip()
+    if not plain or _HONORIFIC_PROPER_NOUN_RE.search(plain) is None:
+        return False
+    rem = _HONORIFIC_PROPER_NOUN_RE.sub(" ", plain).strip()
+    if not rem:
+        return True
+    if rem.endswith((".", "!", "?", "…")):
+        return False
+    rem_words = _ALPHA_APOS_WORD_RE.findall(rem)
+    return len(rem_words) <= 2
+
+
+def _extract_bracket_speaker_prefix(text: str) -> tuple[str, str]:
+    match = _BRACKET_SPEAKER_PREFIX_RE.match(text)
     if match is None:
         return "", ""
+    rest = text[match.end() :]
+    rest_plain = "".join(t.raw for t in tokenize_mv_escapes(rest) if t.kind == "TEXT")
+    if not rest.strip() or (
+        not re.search(r"[A-Za-z]", rest_plain) and re.search(r"\d", rest_plain)
+    ):
+        return "", ""
+
+    label = " ".join(match.group("label").split())
+    if label.startswith("?"):
+        return match.group(0), label
+
+    raw_words = [w.rstrip(".") for w in label.split()]
+    words = [w.lower() for w in raw_words if w]
+    if not words:
+        return "", ""
+    if any(w in _INLINE_SPEAKER_BLOCKLIST for w in words):
+        return "", ""
+    if len(words) == 1:
+        if words[0] in _COMMON_NON_NAME_WORDS:
+            return "", ""
+    else:
+        non_title_words = [
+            w for idx, w in enumerate(words) if not (idx == 0 and w in _BRACKET_TITLE_PREFIX_WORDS)
+        ]
+        if not non_title_words or any(w in _COMMON_NON_NAME_WORDS for w in non_title_words):
+            return "", ""
+    return match.group(0), label
+
+
+def extract_inline_speaker_prefix(text: str) -> tuple[str, str]:
+    """Extract MV inline speaker prefix (`Name: `, `[ NAME ] `, `???: `, `\\n[1]: `)."""
+    match = _INLINE_SPEAKER_PREFIX_RE.match(text)
+    if match is None:
+        return _extract_bracket_speaker_prefix(text)
     rest = text[match.end() :]
     if not rest.strip():
         return "", ""
@@ -2753,11 +3043,23 @@ def normalize_for_translation(
     trailing_spaces = stripped[len(stripped) - trail_len :] if trail_len else ""
     work = stripped[: len(stripped) - trail_len] if trail_len else stripped
 
+    if bucket == "SCROLL" and _is_scroll_credit_line(work):
+        return NormalizationState(
+            original_text=text,
+            normalized_body="",
+            skip_translation=True,
+        )
+
     leading_namebox = ""
+    leading_namebox_space = ""
     namebox_match = _LEADING_NAMEBOX_RE.match(work)
     if namebox_match is not None:
         leading_namebox = namebox_match.group(0)
         work = work[len(leading_namebox) :]
+        ws_len = len(work) - len(work.lstrip(" \t"))
+        if ws_len > 0:
+            leading_namebox_space = work[:ws_len]
+            work = work[ws_len:]
 
     leading_speaker_prefix = ""
     if bucket == "DIALOGUE":
@@ -2805,6 +3107,7 @@ def normalize_for_translation(
         leading_spaces=leading_spaces,
         trailing_spaces=trailing_spaces,
         leading_namebox=leading_namebox,
+        leading_namebox_space=leading_namebox_space,
         leading_speaker_prefix=leading_speaker_prefix,
         leading_ornaments=leading_ornaments,
         trailing_ornaments=trailing_ornaments,
@@ -2864,27 +3167,40 @@ def restore_normalization(
     # Deduplicate overlapping ellipsis ornaments added by MT or post-editing.
     if state.leading_ornaments and state.leading_ornaments.rstrip().endswith(("...", "…")):
         body = _LEADING_DOT_ORNAMENT_RE.sub("", body)
-    if state.trailing_ornaments and state.trailing_ornaments.lstrip().startswith(("..", "…")):
+    trailing_ornaments = state.trailing_ornaments
+    if trailing_ornaments and trailing_ornaments.lstrip().startswith((".", "…")):
+        trailing_ornaments = trailing_ornaments.lstrip(" \t")
         norm_core, _ = _split_trailing_closers_for_ornament(state.normalized_body)
         body_core, body_closers = _split_trailing_closers_for_ornament(body)
         if not norm_core.endswith(("..", "…")) or (
             bool(body_closers) and body_core.rstrip().endswith(("..", "…"))
         ):
             body_core = _TRAILING_DOT_ORNAMENT_RE.sub("", body_core)
-        if state.trailing_ornaments.startswith((".", "…")) and not norm_core.endswith("."):
+        if trailing_ornaments.startswith((".", "…")) and not norm_core.endswith("."):
             body_core = _TRAILING_SINGLE_DOT_RE.sub("", body_core)
         body = f"{body_core}{body_closers}"
 
-    return (
-        f"{state.leading_spaces}"
-        f"{state.leading_namebox}"
+    if (
+        state.leading_namebox
+        and not state.leading_namebox_space
+        and not state.leading_speaker_prefix
+        and not state.leading_ornaments
+    ):
+        body = body.lstrip(" \t")
+    rest = (
         f"{state.leading_speaker_prefix}"
         f"{state.leading_ornaments}"
         f"{body}"
-        f"{state.trailing_ornaments}"
+        f"{trailing_ornaments}"
         f"{state.trailing_caret}"
         f"{state.trailing_spaces}"
     )
+    namebox_gap = (
+        ""
+        if state.leading_namebox_space and rest.startswith((" ", "\t"))
+        else state.leading_namebox_space
+    )
+    return f"{state.leading_spaces}{state.leading_namebox}{namebox_gap}{rest}"
 
 
 def collect_shield_terms(database: DatabaseTerms) -> tuple[str, ...]:
@@ -2892,13 +3208,8 @@ def collect_shield_terms(database: DatabaseTerms) -> tuple[str, ...]:
     terms: set[str] = set()
     for table in SHIELD_TERM_TABLES:
         for term in database.terms_by_table.get(table, ()):
-            cleaned = term.strip()
-            if (
-                cleaned
-                and cleaned.upper() not in STAT_ACRONYMS
-                and not is_common_english_term(cleaned)
-            ):
-                terms.add(cleaned)
+            for expanded in expand_conjunction_shield_terms(term, allow_common=False):
+                terms.add(expanded)
     return tuple(sorted(terms, key=lambda t: (-len(t), t)))
 
 
@@ -2906,9 +3217,8 @@ def collect_actor_shield_terms(database: DatabaseTerms) -> tuple[str, ...]:
     """Collect non-generic Actor names from database sorted longest-first."""
     terms: set[str] = set()
     for term in database.terms_by_table.get("Actors", ()):
-        cleaned = term.strip()
-        if cleaned and cleaned.upper() not in STAT_ACRONYMS and not is_common_english_term(cleaned):
-            terms.add(cleaned)
+        for expanded in expand_conjunction_shield_terms(term, allow_common=False):
+            terms.add(expanded)
     return tuple(sorted(terms, key=lambda t: (-len(t), t)))
 
 
@@ -2957,7 +3267,7 @@ def is_expressive_vocalization(text: str) -> bool:
     work = text.lstrip()
     nb_match = _LEADING_NAMEBOX_RE.match(work)
     if nb_match is not None:
-        work = work[len(nb_match.group(0)) :]
+        work = work[len(nb_match.group(0)) :].lstrip(" \t")
     sp_prefix, _ = extract_inline_speaker_prefix(work)
     if sp_prefix:
         work = work[len(sp_prefix) :]
@@ -2991,6 +3301,7 @@ def _protect_honorific_proper_nouns(
     items: Sequence[tuple[bool, EscapeToken | str]],
     *,
     case_insensitive: bool = False,
+    protect_full_honorific: bool = False,
 ) -> list[tuple[bool, EscapeToken | str]]:
     pattern = _HONORIFIC_PROPER_NOUN_CI_RE if case_insensitive else _HONORIFIC_PROPER_NOUN_RE
     out: list[tuple[bool, EscapeToken | str]] = []
@@ -3015,10 +3326,11 @@ def _protect_honorific_proper_nouns(
                     or is_common_english_term(captured)
                 ):
                     continue
-            tail_start, tail_end = match.span(1)
+            span_idx = 0 if protect_full_honorific else 1
+            tail_start, tail_end = match.span(span_idx)
             if tail_start > last:
                 out.append((False, EscapeToken(kind="TEXT", raw=payload.raw[last:tail_start])))
-            out.append((True, captured))
+            out.append((True, match.group(span_idx)))
             last = tail_end
         if last < len(payload.raw):
             out.append((False, EscapeToken(kind="TEXT", raw=payload.raw[last:])))
@@ -3029,9 +3341,15 @@ def protect_inline_entities(
     items: Sequence[tuple[bool, EscapeToken | str]],
     *,
     case_insensitive: bool = False,
+    bucket: UnitBucket = "DIALOGUE",
 ) -> list[tuple[bool, EscapeToken | str]]:
     """Apply honorific proper-noun and Roman-numeral protection to tokenized items."""
-    protected = _protect_honorific_proper_nouns(items, case_insensitive=case_insensitive)
+    protect_full = bucket == "SCROLL" and _is_scroll_credit_honorific_items(items)
+    protected = _protect_honorific_proper_nouns(
+        items,
+        case_insensitive=case_insensitive,
+        protect_full_honorific=protect_full,
+    )
     if not case_insensitive:
         protected = _protect_roman_numerals(protected)
     return protected
@@ -3354,6 +3672,8 @@ class _DummyNameAllocator:
 def _mask_free_html(
     items: Sequence[tuple[bool, EscapeToken | str]],
     source_text: str,
+    *,
+    bucket: UnitBucket = "DIALOGUE",
 ) -> tuple[
     str,
     dict[str, str],
@@ -3413,7 +3733,9 @@ def _mask_free_html(
             out.append(text_val)
             continue
 
-        if payload.code_key.startswith(("\\n[", "\\p[")):
+        if payload.code_key.startswith(("\\n[", "\\p[")) or (
+            bucket == "BATTLE_LOG" and payload.raw == "%1"
+        ):
             dummy = allocator.alloc(
                 payload.raw,
                 prefer_s_ending=payload.raw in possessive_targets,
@@ -3523,6 +3845,8 @@ def _text_token_starts_alnum(item: tuple[bool, EscapeToken | str]) -> bool:
 def _mask_free_plain(
     items: Sequence[tuple[bool, EscapeToken | str]],
     source_text: str,
+    *,
+    bucket: UnitBucket = "DIALOGUE",
 ) -> tuple[str, dict[str, str], dict[str, str], dict[str, tuple[bool, bool]]]:
     inline_map: dict[str, str] = {}
     void_spacing: dict[str, tuple[bool, bool]] = {}
@@ -3580,7 +3904,7 @@ def _mask_free_plain(
             continue
 
         lower = payload.code_key
-        if lower.startswith(("\\n[", "\\p[")):
+        if lower.startswith(("\\n[", "\\p[")) or (bucket == "BATTLE_LOG" and payload.raw == "%1"):
             dummy = allocator.alloc(
                 payload.raw,
                 prefer_s_ending=payload.raw in possessive_targets,
@@ -3673,6 +3997,58 @@ def _mask_ai(
     return "".join(out), inline_map
 
 
+_EXPLICIT_URL_RE = re.compile(r"\b(?:https?://|www\.)[^\s<>\]\"']+", re.IGNORECASE)
+_BARE_DOMAIN_RE = re.compile(
+    r"(?<![A-Za-z0-9_@./-])"
+    r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
+    r"(?:com|net|org|io|gg|co|dev|app|me|tv|jp|id|uk|us|de|fr|info|biz|xyz|moe|cc|ly|sh)"
+    r"(?:/[^\s<>\]\"']*)?(?![A-Za-z0-9_(\[])"
+)
+
+
+def _protect_urls_and_domains(
+    items: Sequence[tuple[bool, EscapeToken | str]],
+) -> list[tuple[bool, EscapeToken | str]]:
+    """Mask explicit URLs and bare lowercase domains as opaque non-translatable tokens."""
+    out: list[tuple[bool, EscapeToken | str]] = []
+    for is_term, payload in items:
+        if is_term:
+            out.append((is_term, payload))
+            continue
+        assert isinstance(payload, EscapeToken)
+        if payload.kind != "TEXT":
+            out.append((is_term, payload))
+            continue
+        raw = payload.raw
+        spans: list[tuple[int, int]] = []
+        for pat in (_EXPLICIT_URL_RE, _BARE_DOMAIN_RE):
+            for match in pat.finditer(raw):
+                start, end = match.span()
+                while end > start and raw[end - 1] in ".,!?;:)":
+                    end -= 1
+                if end > start:
+                    spans.append((start, end))
+        if not spans:
+            out.append((False, payload))
+            continue
+        spans.sort(key=lambda s: (s[0], -(s[1] - s[0])))
+        merged: list[tuple[int, int]] = []
+        for start, end in spans:
+            if merged and start < merged[-1][1]:
+                continue
+            merged.append((start, end))
+        last = 0
+        for start, end in merged:
+            if start > last:
+                out.append((False, EscapeToken(kind="TEXT", raw=raw[last:start])))
+            url_raw = raw[start:end]
+            out.append((False, EscapeToken(kind="ESCAPE_YANFLY", raw=url_raw, code_key=url_raw)))
+            last = end
+        if last < len(raw):
+            out.append((False, EscapeToken(kind="TEXT", raw=raw[last:])))
+    return out
+
+
 def shield_text(
     text: str,
     *,
@@ -3708,8 +4084,9 @@ def shield_text(
     tokens = tokenize_mv_escapes(state.normalized_body)
     case_insensitive = state.was_all_caps if ignore_case is None else ignore_case
     items = split_text_with_terms(tokens, sorted_terms, ignore_case=case_insensitive)
+    items = _protect_urls_and_domains(items)
     if mode in ("free_html", "free_plain"):
-        items = protect_inline_entities(items, case_insensitive=case_insensitive)
+        items = protect_inline_entities(items, case_insensitive=case_insensitive, bucket=bucket)
 
     name_map: dict[str, str] = {}
     pair_map: dict[str, tuple[str, str, bool, bool]] = {}
@@ -3717,12 +4094,13 @@ def shield_text(
     pair_outer_spacing: dict[str, tuple[bool, bool]] = {}
     if mode == "free_html":
         masked, inline_map, name_map, pair_map, void_spacing, pair_outer_spacing = _mask_free_html(
-            items, state.normalized_body
+            items, state.normalized_body, bucket=bucket
         )
     elif mode == "free_plain":
         masked, inline_map, name_map, void_spacing = _mask_free_plain(
             items,
             state.normalized_body,
+            bucket=bucket,
         )
     elif mode == "ai":
         masked, inline_map = _mask_ai(
@@ -3926,6 +4304,7 @@ _TIGHT_PREFIX_CODES: tuple[str, ...] = (
     "\\fi",
     "\\fb",
     "\\fs[",
+    "\\shake",
     "\\{",
     "\\}",
     "<b>",
@@ -3948,8 +4327,15 @@ def _needs_void_word_guard_before(prev_txt: str, orig: str) -> bool:
     return orig[0].isalnum() or orig.lower().startswith(("\\n[", "\\p["))
 
 
-def _needs_void_word_guard_after(next_part: str, orig: str) -> bool:
+def _needs_void_word_guard_after(
+    next_part: str,
+    orig: str,
+    *,
+    had_after: bool = True,
+) -> bool:
     if not next_part or not orig or _is_tight_prefix_escape(orig):
+        return False
+    if not had_after and orig.startswith("\\"):
         return False
     if not next_part[0].isalnum():
         return False
@@ -4000,7 +4386,7 @@ def _restore_void_tags_with_spacing(
             parts[idx + 1] = _SPURIOUS_TAG_TRAIL_SPACE_RE.sub("", parts[idx + 1])
         next_part = parts[idx + 1] if idx + 1 < len(parts) else ""
         if _needs_trailing_space(next_part, had_after) or _needs_void_word_guard_after(
-            next_part, orig
+            next_part, orig, had_after=had_after
         ):
             rebuilt.append(" ")
         elif not had_after and _is_tight_prefix_escape(orig):
