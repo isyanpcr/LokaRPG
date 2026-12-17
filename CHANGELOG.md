@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.5](https://github.com/isyanpcr/LokaRPG/compare/v0.3.4...v0.3.5) (2026-12-17)
+
+
+### Bug Fixes
+
+* harden EN-ID localization, layout, multiline MT, and Hendrix CSV adapter ([2c2c0a6](https://github.com/isyanpcr/LokaRPG/commit/2c2c0a648db0429c190857351fff957cc4bcb3cc))
+
 ## [0.3.4](https://github.com/isyanpcr/LokaRPG/compare/v0.3.3...v0.3.4) (2026-12-16)
 
 
