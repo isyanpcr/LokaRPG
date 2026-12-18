@@ -12,6 +12,7 @@
     <link rel="stylesheet" href="/static/styles.css" />
     <script nonce="__CSP_NONCE__">window.__LOCAL_TOKEN__ = __LOCAL_TOKEN_JSON__;</script>
     <script defer src="/static/app.js"></script>
+    <script defer src="/static/editor.js"></script>
   </head>
   <body>
     <header class="shell topbar">
@@ -686,10 +687,11 @@
         </section>
 
         <section id="step-4" class="stage hidden">
-          <div class="stage-head">
-            <h2>Patch Siap Diunduh</h2>
-            <p class="stage-desc">Periksa hasil cakupan dan kualitas terjemahan sebelum memasang patch ke folder game.</p>
-          </div>
+          <div id="result-summary-view" class="result-summary-view">
+            <div class="stage-head">
+              <h2>Patch Siap Diunduh</h2>
+              <p class="stage-desc">Periksa hasil cakupan dan kualitas terjemahan sebelum memasang patch ke folder game.</p>
+            </div>
 
           <div class="summary-strip">
             <div class="stat-cell">
@@ -766,6 +768,9 @@
               </svg>
               Unduh patch-id.zip
             </button>
+            <button id="btn-open-editor" type="button" class="btn btn-soft btn-lg">
+              Edit Terjemahan
+            </button>
           </div>
           <p id="install-guide-box" class="quiet-note">Panduan pasang: cadangkan folder data asli, lalu ekstrak patch-id.zip ke folder utama game.</p>
 
@@ -821,6 +826,158 @@
                 </thead>
                 <tbody id="tbody-preview"></tbody>
               </table>
+            </div>
+          </div>
+          </div>
+
+          <div id="result-editor-view" class="editor-shell hidden">
+            <div class="editor-topbar">
+              <div class="editor-topbar-left">
+                <button id="btn-editor-back" type="button" class="btn btn-soft btn-compact">&larr; Kembali</button>
+                <h2 class="editor-title">Edit Terjemahan</h2>
+                <span id="editor-dirty-badge" class="status-tag">Tersimpan</span>
+              </div>
+              <div class="editor-topbar-right">
+                <button id="btn-editor-rebuild-download" type="button" class="btn btn-primary btn-compact">
+                  Simpan &amp; Unduh Patch
+                </button>
+              </div>
+            </div>
+
+            <div class="editor-workspace">
+              <aside class="editor-sidebar" aria-label="Daftar file terjemahan">
+                <input
+                  id="editor-file-search"
+                  type="text"
+                  placeholder="Cari file..."
+                  aria-label="Cari file"
+                  autocomplete="off"
+                />
+                <div
+                  id="editor-file-list"
+                  class="editor-file-list"
+                  role="listbox"
+                  aria-label="Filter berdasarkan file"
+                ></div>
+              </aside>
+
+              <div class="editor-main">
+                <div class="editor-toolbar">
+                  <div class="pill-group compact editor-status-pills" role="group" aria-label="Filter status terjemahan">
+                    <button type="button" class="choice-pill editor-status-pill" data-status="all" aria-pressed="true">Semua</button>
+                    <button type="button" class="choice-pill editor-status-pill" data-status="edited" aria-pressed="false">Diedit</button>
+                    <button type="button" class="choice-pill editor-status-pill" data-status="flagged" aria-pressed="false">Perlu Cek</button>
+                    <button type="button" class="choice-pill editor-status-pill" data-status="translated" aria-pressed="false">Hasil Mesin</button>
+                  </div>
+                  <select id="editor-flag-filter" aria-label="Filter catatan kualitas">
+                    <option value="">Semua baris</option>
+                  </select>
+                  <input
+                    id="editor-text-search"
+                    type="text"
+                    placeholder="Cari teks..."
+                    aria-label="Cari teks"
+                    autocomplete="off"
+                  />
+                  <button
+                    id="btn-editor-replace-toggle"
+                    type="button"
+                    class="btn btn-soft btn-compact"
+                    aria-expanded="false"
+                  >
+                    Ganti Massal
+                  </button>
+                  <button id="btn-editor-undo" type="button" class="btn btn-soft btn-compact" disabled>
+                    Undo
+                  </button>
+                  <button id="btn-editor-reset-scope" type="button" class="btn btn-text-danger btn-compact">
+                    Reset File
+                  </button>
+                </div>
+
+                <div
+                  id="editor-reset-confirm"
+                  class="editor-inline-confirm hidden"
+                  role="alertdialog"
+                  aria-labelledby="editor-reset-confirm-msg"
+                >
+                  <span id="editor-reset-confirm-msg">Hapus semua edit manual pada cakupan ini?</span>
+                  <div class="editor-inline-confirm-actions">
+                    <button id="btn-editor-reset-confirm-yes" type="button" class="btn btn-text-danger btn-compact">
+                      Ya, Reset
+                    </button>
+                    <button id="btn-editor-reset-confirm-no" type="button" class="btn btn-soft btn-compact">
+                      Batal
+                    </button>
+                  </div>
+                </div>
+
+                <div id="editor-replace-panel" class="editor-replace-panel hidden">
+                  <div class="editor-replace-grid">
+                    <div class="form-field">
+                      <label class="field-label" for="editor-replace-find">Cari</label>
+                      <input id="editor-replace-find" type="text" placeholder="Teks yang dicari" autocomplete="off" />
+                    </div>
+                    <div class="form-field">
+                      <label class="field-label" for="editor-replace-with">Ganti dengan</label>
+                      <input id="editor-replace-with" type="text" placeholder="Teks pengganti" autocomplete="off" />
+                    </div>
+                    <div class="form-field">
+                      <label class="field-label" for="editor-replace-scope">Cakupan</label>
+                      <select id="editor-replace-scope">
+                        <option value="all">Semua file</option>
+                        <option value="file">File ini</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="editor-replace-options">
+                    <label class="checkbox-inline" for="editor-replace-case">
+                      <input id="editor-replace-case" type="checkbox" />
+                      <span>Peka huruf besar</span>
+                    </label>
+                    <label class="checkbox-inline" for="editor-replace-word">
+                      <input id="editor-replace-word" type="checkbox" />
+                      <span>Kata utuh</span>
+                    </label>
+                    <div class="editor-replace-actions">
+                      <button id="btn-editor-replace-preview" type="button" class="btn btn-soft btn-compact">
+                        Pratinjau
+                      </button>
+                      <button id="btn-editor-replace-apply" type="button" class="btn btn-primary btn-compact" disabled>
+                        Terapkan
+                      </button>
+                      <button id="btn-editor-replace-close" type="button" class="btn btn-soft btn-compact">
+                        Tutup
+                      </button>
+                    </div>
+                  </div>
+                  <div id="editor-replace-preview-box" class="editor-replace-preview hidden">
+                    <p id="editor-replace-preview-summary" class="editor-replace-summary"></p>
+                    <ul id="editor-replace-samples" class="editor-replace-samples"></ul>
+                  </div>
+                </div>
+
+                <div
+                  id="editor-feedback"
+                  class="editor-feedback hidden"
+                  role="status"
+                  aria-live="polite"
+                ></div>
+
+                <div id="editor-loading" class="editor-loading" role="status" aria-live="polite" hidden><span class="editor-spinner" aria-hidden="true"></span><span>Memuat baris...</span></div>
+
+                <div id="editor-unit-list" class="editor-unit-list"></div>
+
+                <div class="editor-pagination">
+                  <button id="btn-editor-prev" type="button" class="btn btn-soft btn-compact" disabled>
+                    Sebelumnya
+                  </button>
+                  <span id="editor-page-info" class="editor-page-info tabular">Halaman 1 / 1 &middot; 0 baris</span>
+                  <button id="btn-editor-next" type="button" class="btn btn-soft btn-compact" disabled>
+                    Berikutnya
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
         </section>

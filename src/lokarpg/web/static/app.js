@@ -598,6 +598,14 @@
     if (backSettingsBtn) {
       backSettingsBtn.classList.add("hidden");
     }
+    const edView = byId("result-editor-view");
+    if (edView) {
+      edView.classList.add("hidden");
+    }
+    const sumView = byId("result-summary-view");
+    if (sumView) {
+      sumView.classList.remove("hidden");
+    }
     applyUiLockState();
   }
 
@@ -801,12 +809,16 @@
 
     const importBtn = byId("btn-import-xlsx");
     const importInput = byId("input-import-xlsx");
+    const openEditorBtn = byId("btn-open-editor");
     const lockImport = phase !== "idle" || state.jobStatus !== "completed";
     if (importBtn) {
       importBtn.disabled = lockImport;
     }
     if (importInput) {
       importInput.disabled = lockImport;
+    }
+    if (openEditorBtn) {
+      openEditorBtn.disabled = lockImport;
     }
     if (phase !== "idle") {
       closeOpenCustomSelect(false);
@@ -1098,6 +1110,8 @@
       "resume-mode",
       "resume-provider",
       "resume-model-preset",
+      "editor-flag-filter",
+      "editor-replace-scope",
     ].forEach((id) => enhanceCustomSelect(byId(id)));
 
     if (!customSelectGlobalsBound) {
@@ -1150,10 +1164,14 @@
     }
     if (!resp.ok) {
       let detail = `HTTP ${resp.status}`;
+      let errors = null;
       try {
         const body = await resp.json();
         if (body && typeof body.detail === "string") {
           detail = body.detail;
+        }
+        if (body && Array.isArray(body.errors)) {
+          errors = body.errors;
         }
       } catch (_err) {
         // Keep status message if response is non-JSON.
@@ -1163,6 +1181,9 @@
       }
       const err = new Error(detail);
       err.status = resp.status;
+      if (errors) {
+        err.errors = errors;
+      }
       throw err;
     }
     return resp;
@@ -1234,6 +1255,12 @@
       const num = Number(btn.dataset.step);
       btn.setAttribute("aria-pressed", num === stepNum ? "true" : "false");
     });
+    if (stepNum !== 4) {
+      const edView = byId("result-editor-view");
+      if (edView) edView.classList.add("hidden");
+      const sumView = byId("result-summary-view");
+      if (sumView) sumView.classList.remove("hidden");
+    }
     applyUiLockState();
     updateActiveConfigBar(stepNum, state.lastJobSnap);
     if (stepNum === 2 && (state.mode === "ai" || state.mode === "hybrid")) {
@@ -2495,99 +2522,102 @@
     return Array.from(groups.values());
   }
 
+  function renderJobSummary(data) {
+    const cov = data.coverage;
+    byId("cov-percent").textContent = `${cov.translated_percent}%`;
+    byId("cov-units").textContent = `${cov.translated_units} / ${cov.total_units}`;
+    byId("cov-qa-flags").textContent = String(cov.qa_flagged_count);
+    byId("cov-quarantined").textContent = String(cov.quarantined_count);
+    byId("cov-mapinfos").textContent = cov.mapinfos_untouched ? "Ya (Utuh)" : "Dimodifikasi";
+    byId("cov-logic").textContent = String(cov.untouched_logic_total);
+    updateInstallGuide(cov.engine || state.engine || "mv", state.externalLocalizationFile);
+    const assetNote = byId("cov-asset-note");
+    const assetSkipped =
+      (cov.system_report && cov.system_report.commands_skipped_asset_bound) || 0;
+    if (assetSkipped > 0) {
+      assetNote.textContent = `${assetSkipped} perintah menu otomatis dikunci karena terikat aset gambar UI.`;
+      assetNote.classList.remove("hidden");
+    } else {
+      assetNote.textContent = "";
+      assetNote.classList.add("hidden");
+    }
+
+    const qaBody = byId("tbody-qa-flagged");
+    qaBody.replaceChildren();
+    const groupedRows = groupQaFlaggedRows(cov.quarantined_items, data.qa_flagged_items);
+    if (groupedRows.length === 0) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 4;
+      td.textContent = "Tidak ada baris karantina atau peringatan QA.";
+      tr.appendChild(td);
+      qaBody.appendChild(tr);
+    } else {
+      groupedRows.forEach((group) => {
+        const tr = document.createElement("tr");
+
+        // 1. File column
+        const tdFile = document.createElement("td");
+        const uniqueFiles = Array.from(new Set(group.files.filter(Boolean)));
+        if (uniqueFiles.length <= 1) {
+          tdFile.textContent = uniqueFiles[0] || "-";
+        } else {
+          tdFile.textContent = `${uniqueFiles[0]} (+${uniqueFiles.length - 1} file)`;
+          tdFile.title = uniqueFiles.join(", ");
+        }
+
+        // 2. Lokasi column (compressed prefix + count badge + full list tooltip)
+        const tdLoc = document.createElement("td");
+        tdLoc.title = group.locations.join("\n");
+        tdLoc.appendChild(buildQaLocationCell(group.locations, group.count));
+
+        // 3. Catatan column (gamer-friendly Indonesian + raw flag tooltip)
+        const tdReason = document.createElement("td");
+        const friendlyReasons = Array.from(
+          new Set(group.flags.map((fl) => humanizeQaFlag(fl, group.isQuarantine)))
+        );
+        tdReason.textContent = friendlyReasons.join(" · ") || "-";
+        tdReason.title = group.flags.join(", ");
+
+        // 4. Terjemahan (ID) preview column (cleaned for style warnings, raw for code errors)
+        const tdText = document.createElement("td");
+        const structural = isStructuralQaFlags(group.flags, group.isQuarantine);
+        tdText.textContent = formatQaTranslationPreview(group.rawText, structural);
+        tdText.title = group.rawText;
+
+        tr.append(tdFile, tdLoc, tdReason, tdText);
+        qaBody.appendChild(tr);
+      });
+    }
+
+    const prevBody = byId("tbody-preview");
+    prevBody.replaceChildren();
+    const seenPreviewKeys = new Set();
+    (data.preview_samples || []).forEach((item) => {
+      const srcText = String(item.source_en || "");
+      const dstText = String(item.translation_id || "");
+      const dedupKey = `${srcText.trim()}||${dstText.trim()}`;
+      if (seenPreviewKeys.has(dedupKey)) {
+        return;
+      }
+      seenPreviewKeys.add(dedupKey);
+      const tr = document.createElement("tr");
+      const c1 = document.createElement("td");
+      c1.textContent = `${item.speaker} (${item.bucket})`;
+      const c2 = document.createElement("td");
+      c2.textContent = srcText;
+      const c3 = document.createElement("td");
+      c3.textContent = dstText;
+      tr.append(c1, c2, c3);
+      prevBody.appendChild(tr);
+    });
+  }
+
   async function loadJobSummary(jobId) {
     try {
       const resp = await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}/summary`);
       const data = await resp.json();
-      const cov = data.coverage;
-      byId("cov-percent").textContent = `${cov.translated_percent}%`;
-      byId("cov-units").textContent = `${cov.translated_units} / ${cov.total_units}`;
-      byId("cov-qa-flags").textContent = String(cov.qa_flagged_count);
-      byId("cov-quarantined").textContent = String(cov.quarantined_count);
-      byId("cov-mapinfos").textContent = cov.mapinfos_untouched ? "Ya (Utuh)" : "Dimodifikasi";
-      byId("cov-logic").textContent = String(cov.untouched_logic_total);
-      updateInstallGuide(cov.engine || state.engine || "mv", state.externalLocalizationFile);
-      const assetNote = byId("cov-asset-note");
-      const assetSkipped =
-        (cov.system_report && cov.system_report.commands_skipped_asset_bound) || 0;
-      if (assetSkipped > 0) {
-        assetNote.textContent = `${assetSkipped} perintah menu otomatis dikunci karena terikat aset gambar UI.`;
-        assetNote.classList.remove("hidden");
-      } else {
-        assetNote.textContent = "";
-        assetNote.classList.add("hidden");
-      }
-
-      const qaBody = byId("tbody-qa-flagged");
-      qaBody.replaceChildren();
-      const groupedRows = groupQaFlaggedRows(cov.quarantined_items, data.qa_flagged_items);
-      if (groupedRows.length === 0) {
-        const tr = document.createElement("tr");
-        const td = document.createElement("td");
-        td.colSpan = 4;
-        td.textContent = "Tidak ada baris karantina atau peringatan QA.";
-        tr.appendChild(td);
-        qaBody.appendChild(tr);
-      } else {
-        groupedRows.forEach((group) => {
-          const tr = document.createElement("tr");
-
-          // 1. File column
-          const tdFile = document.createElement("td");
-          const uniqueFiles = Array.from(new Set(group.files.filter(Boolean)));
-          if (uniqueFiles.length <= 1) {
-            tdFile.textContent = uniqueFiles[0] || "-";
-          } else {
-            tdFile.textContent = `${uniqueFiles[0]} (+${uniqueFiles.length - 1} file)`;
-            tdFile.title = uniqueFiles.join(", ");
-          }
-
-          // 2. Lokasi column (compressed prefix + count badge + full list tooltip)
-          const tdLoc = document.createElement("td");
-          tdLoc.title = group.locations.join("\n");
-          tdLoc.appendChild(buildQaLocationCell(group.locations, group.count));
-
-          // 3. Catatan column (gamer-friendly Indonesian + raw flag tooltip)
-          const tdReason = document.createElement("td");
-          const friendlyReasons = Array.from(
-            new Set(group.flags.map((fl) => humanizeQaFlag(fl, group.isQuarantine)))
-          );
-          tdReason.textContent = friendlyReasons.join(" · ") || "-";
-          tdReason.title = group.flags.join(", ");
-
-          // 4. Terjemahan (ID) preview column (cleaned for style warnings, raw for code errors)
-          const tdText = document.createElement("td");
-          const structural = isStructuralQaFlags(group.flags, group.isQuarantine);
-          tdText.textContent = formatQaTranslationPreview(group.rawText, structural);
-          tdText.title = group.rawText;
-
-          tr.append(tdFile, tdLoc, tdReason, tdText);
-          qaBody.appendChild(tr);
-        });
-      }
-
-      const prevBody = byId("tbody-preview");
-      prevBody.replaceChildren();
-      const seenPreviewKeys = new Set();
-      (data.preview_samples || []).forEach((item) => {
-        const srcText = String(item.source_en || "");
-        const dstText = String(item.translation_id || "");
-        const dedupKey = `${srcText.trim()}||${dstText.trim()}`;
-        if (seenPreviewKeys.has(dedupKey)) {
-          return;
-        }
-        seenPreviewKeys.add(dedupKey);
-        const tr = document.createElement("tr");
-        const c1 = document.createElement("td");
-        c1.textContent = `${item.speaker} (${item.bucket})`;
-        const c2 = document.createElement("td");
-        c2.textContent = srcText;
-        const c3 = document.createElement("td");
-        c3.textContent = dstText;
-        tr.append(c1, c2, c3);
-        prevBody.appendChild(tr);
-      });
-
+      renderJobSummary(data);
       goToStep(4);
     } catch (err) {
       showAlert(err.message);
@@ -4849,6 +4879,25 @@
       window.addEventListener("pagehide", () => {
         destroyChromeTranslator();
       });
+    }
+
+    if (typeof window !== "undefined") {
+      window.__LOKARPG_EDITOR_BRIDGE__ = {
+        getJobId: () => state.jobId,
+        apiFetch,
+        onClose: (updatedSummary) => {
+          const edView = byId("result-editor-view");
+          if (edView) edView.classList.add("hidden");
+          const sumView = byId("result-summary-view");
+          if (sumView) sumView.classList.remove("hidden");
+          if (updatedSummary) {
+            renderJobSummary(updatedSummary);
+          }
+        },
+        triggerPatchDownload: () => downloadArtifact("zip"),
+        showAlert,
+        syncCustomSelect,
+      };
     }
 
     initChromeTranslatorSupport();

@@ -1383,3 +1383,136 @@ class WebJobSummary(BaseModel):
     coverage: CoverageReport
     qa_flagged_items: tuple[WebQAFlaggedItem, ...] = ()
     preview_samples: tuple[WebPreviewSample, ...] = ()
+
+
+EditorUnitStatus = Literal["translated", "edited", "flagged", "quarantined", "unchanged"]
+EditorScope = Literal["all", "file"]
+
+
+class EditorUnitItem(BaseModel):
+    """Single editable translation unit returned by the Web UI editor API."""
+
+    model_config = ConfigDict(frozen=True)
+
+    unit_id: str
+    index: int
+    file_name: str
+    location: str
+    bucket: UnitBucket
+    speaker: str = "NARRATOR"
+    source_text: str
+    translated_text: str
+    machine_text: str
+    origin: str
+    status: EditorUnitStatus
+    qa_flags: tuple[str, ...] = ()
+    tags: tuple[str, ...] = ()
+    line_count: int = 0
+    max_lines: int = 4
+    line_overflow: bool = False
+
+
+class EditorFileSummary(BaseModel):
+    """Per-file unit and edit status counts for the editor sidebar."""
+
+    model_config = ConfigDict(frozen=True)
+
+    file_name: str
+    display_name: str = ""
+    total: int = 0
+    translated: int = 0
+    edited: int = 0
+    flagged: int = 0
+    quarantined: int = 0
+
+
+class EditorGlobalSummary(BaseModel):
+    """Job-wide editor counts and artifact/undo status."""
+
+    model_config = ConfigDict(frozen=True)
+
+    total: int = 0
+    translated: int = 0
+    edited: int = 0
+    flagged: int = 0
+    quarantined: int = 0
+    artifacts_dirty: bool = False
+    can_undo_batch: bool = False
+
+
+class EditorUnitsResponse(BaseModel):
+    """Paginated editor units payload with file sidebar and QA flag summaries."""
+
+    model_config = ConfigDict(frozen=True)
+
+    job_id: str
+    units: tuple[EditorUnitItem, ...] = ()
+    total_filtered: int = 0
+    limit: int = 100
+    offset: int = 0
+    files: tuple[EditorFileSummary, ...] = ()
+    summary: EditorGlobalSummary
+    qa_flag_counts: dict[str, int] = Field(default_factory=dict)
+
+
+class EditorUnitMutationResponse(BaseModel):
+    """Result of saving or resetting a single editor unit."""
+
+    model_config = ConfigDict(frozen=True)
+
+    unit: EditorUnitItem
+    artifacts_dirty: bool = True
+    can_undo_batch: bool = False
+    warnings: tuple[str, ...] = ()
+
+
+class EditorReplaceSample(BaseModel):
+    """Single before/after sample from tag-safe Find & Replace preview."""
+
+    model_config = ConfigDict(frozen=True)
+
+    unit_id: str
+    file_name: str
+    before: str
+    after: str
+
+
+class EditorReplacePreviewResponse(BaseModel):
+    """Preview summary for tag-safe Find & Replace."""
+
+    model_config = ConfigDict(frozen=True)
+
+    match_count: int = 0
+    unit_count: int = 0
+    samples: tuple[EditorReplaceSample, ...] = ()
+
+
+class EditorReplaceApplyResponse(BaseModel):
+    """Result of applying tag-safe Find & Replace."""
+
+    model_config = ConfigDict(frozen=True)
+
+    updated_count: int = 0
+    skipped_invalid: int = 0
+    artifacts_dirty: bool = True
+    can_undo_batch: bool = False
+
+
+class EditorBatchMutationResponse(BaseModel):
+    """Result of batch undo or batch reset operations."""
+
+    model_config = ConfigDict(frozen=True)
+
+    affected_count: int = 0
+    artifacts_dirty: bool = True
+    can_undo_batch: bool = False
+
+
+class EditorRebuildResponse(BaseModel):
+    """Result of rebuilding patch ZIP and export artifacts after manual edits."""
+
+    model_config = ConfigDict(frozen=True)
+
+    job_id: str
+    artifacts_dirty: bool = False
+    summary: WebJobSummary

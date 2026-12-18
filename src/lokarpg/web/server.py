@@ -39,6 +39,13 @@ from lokarpg.core.models import (
     BillingTier,
     CostEstimate,
     CredentialStatus,
+    EditorBatchMutationResponse,
+    EditorRebuildResponse,
+    EditorReplaceApplyResponse,
+    EditorReplacePreviewResponse,
+    EditorScope,
+    EditorUnitMutationResponse,
+    EditorUnitsResponse,
     FallbackProviderEntry,
     FreeEngineKind,
     JobSnapshot,
@@ -62,10 +69,12 @@ from lokarpg.translators.base import TranslationBackendError
 from lokarpg.translators.profiler import AIProfilerError
 from lokarpg.web.job_manager import (
     ArtifactKind,
+    EditorValidationError,
     JobConflictError,
     JobManager,
     JobNotFoundError,
     ScanNotFoundError,
+    UnitNotFoundError,
 )
 from lokarpg.web.security import (
     DEFAULT_WEB_PORT,
@@ -119,6 +128,10 @@ _NOT_FOUND_MESSAGES: tuple[tuple[type[BaseException], str], ...] = (
     (
         JobNotFoundError,
         "Data tugas terjemahan tidak ditemukan. Muat ulang halaman atau mulai tugas baru.",
+    ),
+    (
+        UnitNotFoundError,
+        "Baris teks (unit_id) yang dimaksud tidak ditemukan pada proyek ini.",
     ),
 )
 
@@ -287,6 +300,24 @@ class _ClientBatchSubmitBody(BaseModel):
     error: str | None = None
 
 
+class _EditorUnitPatchBody(BaseModel):
+    translated_text: str
+
+
+class _EditorReplaceBody(BaseModel):
+    find: str = Field(min_length=1)
+    replace: str = ""
+    scope: EditorScope = "all"
+    file_name: str | None = None
+    case_sensitive: bool = False
+    whole_word: bool = False
+
+
+class _EditorResetAllBody(BaseModel):
+    scope: EditorScope = "all"
+    file_name: str | None = None
+
+
 def _enable_windows_dpi_awareness() -> None:
     """Enable per-monitor HiDPI awareness before opening Windows Tk dialogs."""
     if sys.platform != "win32":
@@ -419,6 +450,7 @@ def create_app(
 
     @app.exception_handler(ScanNotFoundError)
     @app.exception_handler(JobNotFoundError)
+    @app.exception_handler(UnitNotFoundError)
     async def _handle_not_found(_req: Request, exc: LookupError) -> JSONResponse:
         logger.warning(
             "Resource tidak ditemukan (%s): %s",
@@ -447,6 +479,19 @@ def create_app(
                 )
             },
             status_code=409,
+        )
+
+    @app.exception_handler(EditorValidationError)
+    async def _handle_editor_validation(
+        _req: Request,
+        exc: EditorValidationError,
+    ) -> JSONResponse:
+        return JSONResponse(
+            {
+                "detail": "Perubahan ditolak karena merusak tag atau struktur kode game.",
+                "errors": list(exc.errors),
+            },
+            status_code=422,
         )
 
     @app.exception_handler(UnsafeArchiveError)
@@ -961,6 +1006,109 @@ def create_app(
             )
         imported = await manager.import_xlsx_for_job(job_id, raw_bytes)
         return {"imported_rows": imported}
+
+    @app.get("/api/jobs/{job_id}/units", response_model=EditorUnitsResponse)
+    async def list_job_editor_units(
+        job_id: str,
+        file: str | None = None,
+        status: str = "all",
+        flag: str | None = None,
+        q: str | None = None,
+        limit: Annotated[int, Query(ge=1, le=500)] = 100,
+        offset: Annotated[int, Query(ge=0)] = 0,
+    ) -> EditorUnitsResponse:
+        return await manager.list_editor_units(
+            job_id,
+            file=file,
+            status=status,
+            flag=flag,
+            q=q,
+            limit=limit,
+            offset=offset,
+        )
+
+    @app.post(
+        "/api/jobs/{job_id}/units/replace-preview",
+        response_model=EditorReplacePreviewResponse,
+    )
+    async def preview_job_editor_replace(
+        job_id: str,
+        body: _EditorReplaceBody,
+    ) -> EditorReplacePreviewResponse:
+        return await manager.preview_replace_units(
+            job_id,
+            find=body.find,
+            replace=body.replace,
+            scope=body.scope,
+            file_name=body.file_name,
+            case_sensitive=body.case_sensitive,
+            whole_word=body.whole_word,
+        )
+
+    @app.post(
+        "/api/jobs/{job_id}/units/replace-apply",
+        response_model=EditorReplaceApplyResponse,
+    )
+    async def apply_job_editor_replace(
+        job_id: str,
+        body: _EditorReplaceBody,
+    ) -> EditorReplaceApplyResponse:
+        return await manager.apply_replace_units(
+            job_id,
+            find=body.find,
+            replace=body.replace,
+            scope=body.scope,
+            file_name=body.file_name,
+            case_sensitive=body.case_sensitive,
+            whole_word=body.whole_word,
+        )
+
+    @app.post(
+        "/api/jobs/{job_id}/units/undo-batch",
+        response_model=EditorBatchMutationResponse,
+    )
+    async def undo_job_editor_batch(job_id: str) -> EditorBatchMutationResponse:
+        return await manager.undo_editor_batch(job_id)
+
+    @app.post(
+        "/api/jobs/{job_id}/units/reset-all",
+        response_model=EditorBatchMutationResponse,
+    )
+    async def reset_job_editor_units(
+        job_id: str,
+        body: _EditorResetAllBody | None = None,
+    ) -> EditorBatchMutationResponse:
+        payload = body or _EditorResetAllBody()
+        return await manager.reset_editor_units(
+            job_id,
+            scope=payload.scope,
+            file_name=payload.file_name,
+        )
+
+    @app.patch(
+        "/api/jobs/{job_id}/units/{unit_id}",
+        response_model=EditorUnitMutationResponse,
+    )
+    async def patch_job_editor_unit(
+        job_id: str,
+        unit_id: str,
+        body: _EditorUnitPatchBody,
+    ) -> EditorUnitMutationResponse:
+        return await manager.update_editor_unit(job_id, unit_id, body.translated_text)
+
+    @app.post(
+        "/api/jobs/{job_id}/units/{unit_id}/reset",
+        response_model=EditorUnitMutationResponse,
+    )
+    async def reset_job_editor_unit(
+        job_id: str,
+        unit_id: str,
+    ) -> EditorUnitMutationResponse:
+        return await manager.reset_editor_unit(job_id, unit_id)
+
+    @app.post("/api/jobs/{job_id}/rebuild", response_model=EditorRebuildResponse)
+    async def rebuild_job_editor_artifacts(job_id: str) -> EditorRebuildResponse:
+        return await manager.rebuild_job_artifacts(job_id)
 
     # Wrap security middlewares LIFO: TrustedHost outermost, LocalSecurity inner.
     app.add_middleware(

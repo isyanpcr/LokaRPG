@@ -618,6 +618,40 @@ class TranslationCache:
             )
         )
 
+    def delete_translation(self, cache_key: str) -> bool:
+        """Delete a single cached translation row by exact cache_key."""
+        if not cache_key:
+            return False
+
+        def _delete(conn: sqlite3.Connection) -> bool:
+            cursor = conn.execute(
+                "DELETE FROM translations WHERE cache_key = ?;",
+                (cache_key,),
+            )
+            return cursor.rowcount > 0
+
+        return bool(self._run_write_tx(_delete))
+
+    def delete_translations(self, cache_keys: Sequence[str]) -> int:
+        """Delete cached translation rows by cache_key in parameter-limit-safe chunks."""
+        unique_keys = [k for k in dict.fromkeys(cache_keys) if k]
+        if not unique_keys:
+            return 0
+
+        def _delete_batch(conn: sqlite3.Connection) -> int:
+            deleted = 0
+            for start in range(0, len(unique_keys), _SQLITE_MAX_PARAMS):
+                chunk = unique_keys[start : start + _SQLITE_MAX_PARAMS]
+                placeholders = ",".join("?" for _ in chunk)
+                cursor = conn.execute(
+                    f"DELETE FROM translations WHERE cache_key IN ({placeholders});",
+                    chunk,
+                )
+                deleted += max(cursor.rowcount, 0)
+            return deleted
+
+        return int(self._run_write_tx(_delete_batch))
+
     def get_translation(self, cache_key: str) -> CacheEntry | None:
         """Fetch one cached translation by composite cache_key."""
         with self._lock:

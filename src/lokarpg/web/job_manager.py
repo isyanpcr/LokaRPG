@@ -23,6 +23,7 @@ from typing import Any, Literal
 import httpx
 
 from lokarpg.core.builder import (
+    _build_unit_manual_xlsx_key,
     build_coverage_report,
     build_patch_zip,
     export_delta_patch,
@@ -31,7 +32,7 @@ from lokarpg.core.builder import (
     import_review_xlsx,
     resolve_cached_translations,
 )
-from lokarpg.core.cache import TranslationCache
+from lokarpg.core.cache import TranslationCache, hash_source_text
 from lokarpg.core.custom_rules import (
     CustomQARules,
     compute_free_rules_hash,
@@ -41,11 +42,29 @@ from lokarpg.core.custom_rules import (
     parse_custom_glossary_text,
     parse_custom_qa_rules_text,
 )
-from lokarpg.core.layout import apply_layout
+from lokarpg.core.layout import (
+    TextWidthMeasurer,
+    apply_layout,
+    resolve_layout_config,
+    wrap_text_to_lines,
+)
 from lokarpg.core.models import (
     AIProviderKind,
     BillingTier,
+    CacheEntry,
     CostEstimate,
+    EditorBatchMutationResponse,
+    EditorFileSummary,
+    EditorGlobalSummary,
+    EditorRebuildResponse,
+    EditorReplaceApplyResponse,
+    EditorReplacePreviewResponse,
+    EditorReplaceSample,
+    EditorScope,
+    EditorUnitItem,
+    EditorUnitMutationResponse,
+    EditorUnitsResponse,
+    EditorUnitStatus,
     FallbackProviderEntry,
     FreeEngineKind,
     GameStyleProfile,
@@ -59,6 +78,7 @@ from lokarpg.core.models import (
     PhaseStepStatus,
     ProjectProfile,
     SystemTranslationReport,
+    TextUnit,
     TimingBreakdown,
     TranslatedItemResult,
     TranslationItem,
@@ -71,8 +91,13 @@ from lokarpg.core.models import (
     WebQAFlaggedItem,
     WebScanSummary,
 )
-from lokarpg.core.qa import run_qa
-from lokarpg.core.shield import is_common_english_term, normalize_for_translation
+from lokarpg.core.qa import check_unit_qa, run_qa
+from lokarpg.core.shield import (
+    is_common_english_term,
+    normalize_for_translation,
+    tokenize_mv_escapes,
+)
+from lokarpg.core.validator import validate_translation
 from lokarpg.engines.rm_json.inspector import inspect_project
 from lokarpg.engines.rm_json.parser import extract_project
 from lokarpg.l10n.en_id.postedit import (
@@ -147,6 +172,18 @@ class JobNotFoundError(LookupError):
 
 class JobConflictError(RuntimeError):
     """Raised when an operation conflicts with the job's current lifecycle state."""
+
+
+class UnitNotFoundError(LookupError):
+    """Raised when a referenced `unit_id` does not exist in the job's project."""
+
+
+class EditorValidationError(ValueError):
+    """Raised when an edited translation fails hard escape/structure validation."""
+
+    def __init__(self, errors: Sequence[str]) -> None:
+        self.errors = tuple(errors)
+        super().__init__("; ".join(self.errors) or "Invalid translation edit")
 
 
 class _JobCancelledError(Exception):
@@ -408,6 +445,12 @@ class _ManagedJob:
     chrome_bridge: ChromeBridgeTranslator | None = None
     bridge_ready_event: asyncio.Event = field(default_factory=asyncio.Event)
     telemetry: _JobTelemetry = field(default_factory=_JobTelemetry)
+    editor_undo_stack: deque[list[tuple[str, CacheEntry | None]]] = field(
+        default_factory=lambda: deque(maxlen=10)
+    )
+    editor_state_cache: (
+        tuple[list[dict[str, Any]], dict[str, int], TextWidthMeasurer, float] | None
+    ) = None
 
 
 @dataclass
@@ -433,6 +476,196 @@ class _HybridBatchSync:
     stop_event: asyncio.Event
     pause_exc: tuple[BaseException, PauseReason] | None = None
     pause_from_free_bridge: bool = False
+
+
+def _load_map_display_names(project_root: Path) -> dict[str, str]:
+    """Read-only lookup of `{MapNNN.json: display_name}` from `MapInfos.json`."""
+    candidates = (
+        project_root / "www" / "data" / "MapInfos.json",
+        project_root / "data" / "MapInfos.json",
+    )
+    map_infos_path = next((p for p in candidates if p.is_file()), None)
+    if map_infos_path is None:
+        return {}
+    try:
+        raw = json.loads(map_infos_path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+    if not isinstance(raw, list):
+        return {}
+    out: dict[str, str] = {}
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        map_id = entry.get("id")
+        name = entry.get("name")
+        if (
+            isinstance(map_id, int)
+            and not isinstance(map_id, bool)
+            and map_id >= 0
+            and isinstance(name, str)
+            and name.strip()
+        ):
+            out[f"Map{map_id:03d}.json"] = name.strip()
+    return out
+
+
+def _compile_replace_pattern(
+    find: str,
+    *,
+    case_sensitive: bool,
+    whole_word: bool,
+) -> re.Pattern[str]:
+    if not find:
+        raise ValueError("Teks pencarian tidak boleh kosong.")
+    escaped = re.escape(find)
+    if whole_word:
+        escaped = rf"(?<!\w){escaped}(?!\w)"
+    flags = 0 if case_sensitive else re.IGNORECASE
+    return re.compile(escaped, flags)
+
+
+def _replace_text_tokens_safe(
+    text: str,
+    pattern: re.Pattern[str],
+    replacement: str,
+    *,
+    custom_tags: Iterable[str] = (),
+) -> tuple[str, int]:
+    """Replace matches strictly inside `TEXT` tokens while keeping escape codes intact."""
+    parts: list[str] = []
+    total_matches = 0
+    for tok in tokenize_mv_escapes(text, custom_tags=custom_tags):
+        if tok.kind != "TEXT":
+            parts.append(tok.raw)
+            continue
+        replaced, count = pattern.subn(lambda _m: replacement, tok.raw)
+        parts.append(replaced)
+        total_matches += count
+    return "".join(parts), total_matches
+
+
+_EDITOR_NOTE_DETAILS: dict[str, str] = {
+    "editor_line_overflow": "Melebihi batas 4 baris dialog",
+    "editor_double_space": "Mengandung spasi ganda atau spasi berlebih di tepi baris",
+    "editor_unbalanced_brackets": "Tanda kurung atau tanda kutip tidak seimbang",
+}
+
+
+def _is_balanced_pairs(text: str, opener: str, closer: str) -> bool:
+    depth = 0
+    for ch in text:
+        if ch == opener:
+            depth += 1
+        elif ch == closer:
+            if depth == 0:
+                return False
+            depth -= 1
+    return depth == 0
+
+
+def _detect_editor_soft_notes(
+    translated_text: str,
+    *,
+    custom_tags: tuple[str, ...],
+    line_overflow: bool,
+) -> tuple[str, ...]:
+    """Compute lightweight editor-only quality notes for one translated unit."""
+    if not translated_text:
+        return ()
+
+    notes: list[str] = []
+    if line_overflow:
+        notes.append("editor_line_overflow")
+
+    tokens = tokenize_mv_escapes(translated_text, custom_tags=custom_tags)
+    sentinel_text = "".join(tok.raw if tok.kind == "TEXT" else "\x00" for tok in tokens)
+    for line in sentinel_text.split("\n"):
+        if "  " in line or line.startswith((" ", "\t")) or line.endswith((" ", "\t")):
+            notes.append("editor_double_space")
+            break
+
+    plain_text = "".join(tok.raw for tok in tokens if tok.kind == "TEXT")
+    if (
+        not _is_balanced_pairs(plain_text, "(", ")")
+        or not _is_balanced_pairs(plain_text, "[", "]")
+        or plain_text.count('"') % 2 != 0
+    ):
+        notes.append("editor_unbalanced_brackets")
+
+    return tuple(notes)
+
+
+def _compute_unit_line_info(
+    text: str,
+    *,
+    measurer: TextWidthMeasurer,
+    max_width: float,
+    max_lines: int = 4,
+) -> tuple[int, bool]:
+    if not text:
+        return 0, False
+    wrapped, _ = wrap_text_to_lines(text, max_width=max_width, measurer=measurer)
+    line_count = sum(len(line.split("\n")) for line in wrapped)
+    return line_count, line_count > max_lines
+
+
+def _resolve_editor_row_status(
+    unit: TextUnit,
+    *,
+    translated_text: str,
+    origin: str,
+    is_edited: bool,
+    is_quarantined: bool,
+    qa_flags: Sequence[str],
+) -> EditorUnitStatus:
+    if is_quarantined:
+        return "quarantined"
+    if is_edited:
+        return "edited"
+    if qa_flags:
+        return "flagged"
+    if (
+        origin in ("skipped", "untranslated")
+        or not translated_text
+        or translated_text == unit.source_text
+    ):
+        return "unchanged"
+    return "translated"
+
+
+def _update_qa_flag_counts(
+    qa_flag_counts: dict[str, int],
+    old_flags: Sequence[str],
+    new_flags: Sequence[str],
+) -> None:
+    for code in old_flags:
+        next_val = qa_flag_counts.get(code, 0) - 1
+        if next_val > 0:
+            qa_flag_counts[code] = next_val
+        else:
+            qa_flag_counts.pop(code, None)
+    for code in new_flags:
+        qa_flag_counts[code] = qa_flag_counts.get(code, 0) + 1
+
+
+def _build_editor_cache_entry(
+    unit: TextUnit,
+    manual_key: str,
+    translated_text: str,
+) -> CacheEntry:
+    return CacheEntry(
+        cache_key=manual_key,
+        source_hash=hash_source_text(unit.source_text),
+        context_bucket=unit.bucket,
+        speaker_id=unit.speaker,
+        mode="human",
+        provider="manual",
+        model_id="editor",
+        source_text=unit.source_text,
+        translated_text=translated_text,
+        origin="human_edit",
+    )
 
 
 def _count_route_units(
@@ -3543,11 +3776,7 @@ class JobManager:
 
     async def get_job_summary(self, job_id: str) -> WebJobSummary:
         """Return structured coverage report, QA flags, and EN->ID sample preview rows."""
-        job = self._get_job(job_id)
-        if job.snapshot.status in _ACTIVE_STATUSES or job.snapshot.status == "failed":
-            raise JobConflictError(
-                f"Summary unavailable while job is in status {job.snapshot.status!r}"
-            )
+        job = self._require_editable_job(job_id)
         async with job.artifact_lock:
             if (
                 job.summary is None
@@ -3558,6 +3787,780 @@ class JobManager:
                 self._broadcast(job, "snapshot", job.snapshot)
             assert job.summary is not None
             return job.summary
+
+    def _require_editable_job(
+        self,
+        job_id: str,
+        *,
+        check_db_conflict: bool = False,
+    ) -> _ManagedJob:
+        job = self._get_job(job_id)
+        if job.snapshot.status in _ACTIVE_STATUSES or job.snapshot.status == "failed":
+            raise JobConflictError(
+                f"Editor unavailable while job is in status {job.snapshot.status!r}"
+            )
+        if check_db_conflict and self.has_active_job_for_db(
+            job.workspace.db_path, exclude_job_id=job_id
+        ):
+            raise JobConflictError(
+                "Tidak dapat mengubah terjemahan karena ada proses aktif untuk game ini."
+            )
+        return job
+
+    def _mark_artifacts_dirty(self, job: _ManagedJob) -> None:
+        ws = job.workspace
+        for target in self._jobs.values():
+            if target is job or (
+                target.workspace.db_path == ws.db_path and target.snapshot.artifacts_ready
+            ):
+                target.artifact_paths.pop("xlsx_collapsed", None)
+                self._update_snapshot(target, artifacts_dirty=True)
+
+    @staticmethod
+    def _eligible_units(job: _ManagedJob) -> list[TextUnit]:
+        return [
+            u for u in job.workspace.parsed.units if not u.protected_logic and not u.unsupported
+        ]
+
+    @staticmethod
+    def _manual_key_for_unit(unit: TextUnit) -> str:
+        return _build_unit_manual_xlsx_key(
+            unit.unit_id,
+            unit.speaker,
+            unit.bucket,
+            unit.source_text,
+        )
+
+    @staticmethod
+    def _resolve_unit_states_sync(
+        job: _ManagedJob,
+        cache: TranslationCache,
+        *,
+        run_full_qa: bool = True,
+    ) -> tuple[
+        list[dict[str, Any]],
+        dict[str, int],
+        TextWidthMeasurer,
+        float,
+    ]:
+        ws = job.workspace
+        job_id = job.snapshot.job_id
+        eligible = JobManager._eligible_units(job)
+        prog_map = cache.get_unit_progress_map(job_id)
+        job_entries = cache.get_translations_batch(
+            [rec.cache_key for rec in prog_map.values() if rec.cache_key]
+        )
+        manual_keys = {u.unit_id: JobManager._manual_key_for_unit(u) for u in eligible}
+        manual_entries = cache.get_translations_batch(list(manual_keys.values()))
+
+        rows: list[dict[str, Any]] = []
+        effective_translations: dict[str, str] = {}
+        for idx, unit in enumerate(eligible):
+            prog = prog_map.get(unit.unit_id)
+            job_entry = job_entries.get(prog.cache_key) if prog else None
+            manual_key = manual_keys[unit.unit_id]
+            manual_entry = manual_entries.get(manual_key)
+
+            if prog is not None and prog.status == "skipped":
+                machine_text = unit.source_text
+            elif job_entry is not None:
+                machine_text = job_entry.translated_text
+            else:
+                machine_text = ""
+
+            is_quarantined = False
+            is_edited = False
+            if manual_entry is not None:
+                translated_text = manual_entry.translated_text
+                origin = "human_edit"
+                is_edited = True
+            elif prog is not None and prog.status == "skipped":
+                translated_text = unit.source_text
+                origin = "skipped"
+            elif prog is not None and prog.status == "quarantined":
+                translated_text = ""
+                origin = "quarantined"
+                is_quarantined = True
+            elif job_entry is not None:
+                translated_text = job_entry.translated_text
+                origin = job_entry.origin
+                is_edited = job_entry.origin == "human_edit"
+            else:
+                translated_text = ""
+                origin = "untranslated"
+
+            if not is_quarantined and translated_text:
+                effective_translations[unit.unit_id] = translated_text
+
+            rows.append(
+                {
+                    "unit": unit,
+                    "index": idx,
+                    "manual_key": manual_key,
+                    "manual_entry": manual_entry,
+                    "prog": prog,
+                    "machine_text": machine_text,
+                    "translated_text": translated_text,
+                    "origin": origin,
+                    "is_edited": is_edited,
+                    "is_quarantined": is_quarantined,
+                }
+            )
+
+        qa_flag_map: dict[str, tuple[str, ...]] = {}
+        qa_flag_counts: dict[str, int] = {}
+        if run_full_qa and effective_translations:
+            extra_forbidden = job.custom_qa_rules.qa_forbidden_words if job.custom_qa_rules else ()
+            qa_report = run_qa(
+                ws.parsed,
+                effective_translations,
+                style_profile=job.style_profile,
+                extra_forbidden_words=extra_forbidden,
+            )
+            qa_flag_map = {uid: tuple(flags) for uid, flags in qa_report.unit_flags.items()}
+            qa_flag_counts = dict(qa_report.flag_counts)
+
+        layout_cfg = resolve_layout_config(ws.profile)
+        measurer = TextWidthMeasurer(ws.profile, config=layout_cfg)
+        max_width = layout_cfg.effective_width(has_face=True)
+        custom_tags = ws.profile.plugins.custom_text_macros
+
+        for row in rows:
+            flags_list = list(qa_flag_map.get(row["unit"].unit_id, ()))
+            if not row["is_quarantined"] and row["translated_text"]:
+                line_count, line_overflow = _compute_unit_line_info(
+                    row["translated_text"],
+                    measurer=measurer,
+                    max_width=max_width,
+                )
+                editor_notes = _detect_editor_soft_notes(
+                    row["translated_text"],
+                    custom_tags=custom_tags,
+                    line_overflow=line_overflow,
+                )
+                for code in editor_notes:
+                    if code not in flags_list:
+                        flags_list.append(code)
+                        if run_full_qa:
+                            qa_flag_counts[code] = qa_flag_counts.get(code, 0) + 1
+            else:
+                line_count, line_overflow = 0, False
+
+            flags = tuple(flags_list)
+            row["line_count"] = line_count
+            row["line_overflow"] = line_overflow
+            row["qa_flags"] = flags
+            row["status"] = _resolve_editor_row_status(
+                row["unit"],
+                translated_text=row["translated_text"],
+                origin=row["origin"],
+                is_edited=row["is_edited"],
+                is_quarantined=row["is_quarantined"],
+                qa_flags=flags,
+            )
+
+        return rows, qa_flag_counts, measurer, max_width
+
+    @staticmethod
+    def _to_editor_unit_item(
+        row: Mapping[str, Any],
+        *,
+        custom_tags: tuple[str, ...],
+        measurer: TextWidthMeasurer,
+        max_width: float,
+    ) -> EditorUnitItem:
+        unit: TextUnit = row["unit"]
+        tags = tuple(
+            tok.raw
+            for tok in tokenize_mv_escapes(unit.source_text, custom_tags=custom_tags)
+            if tok.kind != "TEXT"
+        )
+        if "line_count" in row and "line_overflow" in row:
+            line_count = int(row["line_count"])
+            line_overflow = bool(row["line_overflow"])
+        else:
+            line_count, line_overflow = _compute_unit_line_info(
+                row["translated_text"],
+                measurer=measurer,
+                max_width=max_width,
+            )
+        return EditorUnitItem(
+            unit_id=unit.unit_id,
+            index=row["index"],
+            file_name=unit.file_name,
+            location=unit.location,
+            bucket=unit.bucket,
+            speaker=unit.speaker,
+            source_text=unit.source_text,
+            translated_text=row["translated_text"],
+            machine_text=row["machine_text"],
+            origin=row["origin"],
+            status=row["status"],
+            qa_flags=tuple(row["qa_flags"]),
+            tags=tags,
+            line_count=line_count,
+            max_lines=4,
+            line_overflow=line_overflow,
+        )
+
+    async def list_editor_units(
+        self,
+        job_id: str,
+        *,
+        file: str | None = None,
+        status: str = "all",
+        flag: str | None = None,
+        q: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> EditorUnitsResponse:
+        """Return paginated editable units with MapInfos labels and QA/edit counts."""
+        job = self._require_editable_job(job_id)
+        ws = job.workspace
+        custom_tags = ws.profile.plugins.custom_text_macros
+
+        def _list_sync() -> EditorUnitsResponse:
+            map_names = _load_map_display_names(ws.project_root)
+            if job.editor_state_cache is None:
+                with TranslationCache(ws.db_path) as cache:
+                    job.editor_state_cache = self._resolve_unit_states_sync(
+                        job, cache, run_full_qa=True
+                    )
+            rows, qa_flag_counts, measurer, max_width = job.editor_state_cache
+
+            file_stats: dict[str, dict[str, Any]] = {}
+            g_total = 0
+            g_translated = 0
+            g_edited = 0
+            g_flagged = 0
+            g_quarantined = 0
+
+            for row in rows:
+                u: TextUnit = row["unit"]
+                f_entry = file_stats.setdefault(
+                    u.file_name,
+                    {
+                        "file_name": u.file_name,
+                        "display_name": map_names.get(u.file_name, ""),
+                        "total": 0,
+                        "translated": 0,
+                        "edited": 0,
+                        "flagged": 0,
+                        "quarantined": 0,
+                    },
+                )
+                f_entry["total"] += 1
+                g_total += 1
+                is_q = row["is_quarantined"]
+                is_ed = row["is_edited"]
+                has_flags = bool(row["qa_flags"])
+                has_tr = not is_q and bool(row["translated_text"])
+                if has_tr:
+                    f_entry["translated"] += 1
+                    g_translated += 1
+                if is_ed:
+                    f_entry["edited"] += 1
+                    g_edited += 1
+                if has_flags:
+                    f_entry["flagged"] += 1
+                    g_flagged += 1
+                if is_q:
+                    f_entry["quarantined"] += 1
+                    g_quarantined += 1
+
+            q_norm = q.strip().casefold() if q and q.strip() else ""
+            filtered: list[dict[str, Any]] = []
+            for row in rows:
+                u = row["unit"]
+                if file and u.file_name != file:
+                    continue
+                if flag == "__any__":
+                    if not row["qa_flags"]:
+                        continue
+                elif flag == "__none__":
+                    if row["qa_flags"]:
+                        continue
+                elif flag and flag not in row["qa_flags"]:
+                    continue
+                if status != "all":
+                    if status == "edited" and not row["is_edited"]:
+                        continue
+                    if status == "flagged" and not row["qa_flags"]:
+                        continue
+                    if status == "quarantined" and not row["is_quarantined"]:
+                        continue
+                    if status == "translated" and (
+                        row["is_quarantined"] or not row["translated_text"]
+                    ):
+                        continue
+                    if status == "unchanged" and row["status"] != "unchanged":
+                        continue
+                if q_norm:
+                    hay = (
+                        f"{u.source_text}\n{row['translated_text']}\n{u.speaker}\n{u.location}"
+                    ).casefold()
+                    if q_norm not in hay:
+                        continue
+                filtered.append(row)
+
+            page_rows = filtered[offset : offset + limit]
+            unit_items = tuple(
+                self._to_editor_unit_item(
+                    row,
+                    custom_tags=custom_tags,
+                    measurer=measurer,
+                    max_width=max_width,
+                )
+                for row in page_rows
+            )
+            file_summaries = tuple(EditorFileSummary(**st) for st in file_stats.values())
+            summary = EditorGlobalSummary(
+                total=g_total,
+                translated=g_translated,
+                edited=g_edited,
+                flagged=g_flagged,
+                quarantined=g_quarantined,
+                artifacts_dirty=job.snapshot.artifacts_dirty,
+                can_undo_batch=bool(job.editor_undo_stack),
+            )
+            return EditorUnitsResponse(
+                job_id=job_id,
+                units=unit_items,
+                total_filtered=len(filtered),
+                limit=limit,
+                offset=offset,
+                files=file_summaries,
+                summary=summary,
+                qa_flag_counts=qa_flag_counts,
+            )
+
+        async with job.artifact_lock:
+            return await _run_in_daemon_thread(_list_sync)
+
+    async def update_editor_unit(
+        self,
+        job_id: str,
+        unit_id: str,
+        translated_text: str,
+    ) -> EditorUnitMutationResponse:
+        """Validate one edited translation, write only to `unit_manual_key`, and mark dirty."""
+        job = self._require_editable_job(job_id, check_db_conflict=True)
+        ws = job.workspace
+        eligible = self._eligible_units(job)
+        unit = next((u for u in eligible if u.unit_id == unit_id), None)
+        if unit is None:
+            raise UnitNotFoundError(f"Unknown unit_id: {unit_id}")
+
+        validation = validate_translation(unit.source_text, translated_text, bucket=unit.bucket)
+        if not validation.valid:
+            raise EditorValidationError([iss.message for iss in validation.issues])
+
+        custom_tags = ws.profile.plugins.custom_text_macros
+        extra_forbidden = job.custom_qa_rules.qa_forbidden_words if job.custom_qa_rules else ()
+
+        def _save_sync() -> EditorUnitMutationResponse:
+            manual_key = self._manual_key_for_unit(unit)
+            entry = _build_editor_cache_entry(unit, manual_key, translated_text)
+            qa_issues = check_unit_qa(
+                unit,
+                translated_text,
+                style_profile=job.style_profile,
+                extra_forbidden_words=extra_forbidden,
+            )
+            with TranslationCache(ws.db_path) as cache:
+                cache.upsert_translations([entry], allow_overwrite_human=True)
+                if job.editor_state_cache is not None:
+                    rows, qa_flag_counts, measurer, max_width = job.editor_state_cache
+                    row = next(r for r in rows if r["unit"].unit_id == unit_id)
+                    old_flags = tuple(row.get("qa_flags", ()))
+                    line_count, line_overflow = _compute_unit_line_info(
+                        translated_text,
+                        measurer=measurer,
+                        max_width=max_width,
+                    )
+                    editor_notes = _detect_editor_soft_notes(
+                        translated_text,
+                        custom_tags=custom_tags,
+                        line_overflow=line_overflow,
+                    )
+                    new_flags = tuple(
+                        dict.fromkeys([*(iss.code for iss in qa_issues), *editor_notes])
+                    )
+                    row["manual_entry"] = entry
+                    row["translated_text"] = translated_text
+                    row["origin"] = "human_edit"
+                    row["is_edited"] = True
+                    row["is_quarantined"] = False
+                    row["line_count"] = line_count
+                    row["line_overflow"] = line_overflow
+                    row["qa_flags"] = new_flags
+                    row["status"] = "edited"
+                    _update_qa_flag_counts(qa_flag_counts, old_flags, new_flags)
+                else:
+                    rows, _, measurer, max_width = self._resolve_unit_states_sync(
+                        job, cache, run_full_qa=False
+                    )
+                    row = next(r for r in rows if r["unit"].unit_id == unit_id)
+                    editor_notes = _detect_editor_soft_notes(
+                        translated_text,
+                        custom_tags=custom_tags,
+                        line_overflow=bool(row.get("line_overflow")),
+                    )
+                    row["qa_flags"] = tuple(
+                        dict.fromkeys([*(iss.code for iss in qa_issues), *editor_notes])
+                    )
+            item = self._to_editor_unit_item(
+                row, custom_tags=custom_tags, measurer=measurer, max_width=max_width
+            )
+            warnings = (
+                *(f"{iss.code}: {iss.detail}" for iss in qa_issues),
+                *(f"{code}: {_EDITOR_NOTE_DETAILS[code]}" for code in editor_notes),
+            )
+            return EditorUnitMutationResponse(
+                unit=item,
+                artifacts_dirty=True,
+                can_undo_batch=bool(job.editor_undo_stack),
+                warnings=warnings,
+            )
+
+        async with job.artifact_lock:
+            result = await _run_in_daemon_thread(_save_sync)
+            self._mark_artifacts_dirty(job)
+            return result
+
+    async def reset_editor_unit(self, job_id: str, unit_id: str) -> EditorUnitMutationResponse:
+        """Delete `unit_manual_key` for one unit so it falls back to machine translation."""
+        job = self._require_editable_job(job_id, check_db_conflict=True)
+        ws = job.workspace
+        eligible = self._eligible_units(job)
+        unit = next((u for u in eligible if u.unit_id == unit_id), None)
+        if unit is None:
+            raise UnitNotFoundError(f"Unknown unit_id: {unit_id}")
+
+        custom_tags = ws.profile.plugins.custom_text_macros
+        extra_forbidden = job.custom_qa_rules.qa_forbidden_words if job.custom_qa_rules else ()
+
+        def _reset_sync() -> tuple[EditorUnitMutationResponse, bool]:
+            manual_key = self._manual_key_for_unit(unit)
+            with TranslationCache(ws.db_path) as cache:
+                deleted = cache.delete_translation(manual_key)
+                if job.editor_state_cache is not None:
+                    rows, qa_flag_counts, measurer, max_width = job.editor_state_cache
+                    row = next(r for r in rows if r["unit"].unit_id == unit_id)
+                    old_flags = tuple(row.get("qa_flags", ()))
+                    prog = row["prog"]
+                    job_entry = (
+                        cache.get_translation(prog.cache_key) if prog and prog.cache_key else None
+                    )
+                    is_quarantined = False
+                    is_edited = False
+                    if prog is not None and prog.status == "skipped":
+                        translated_text = unit.source_text
+                        origin = "skipped"
+                    elif prog is not None and prog.status == "quarantined":
+                        translated_text = ""
+                        origin = "quarantined"
+                        is_quarantined = True
+                    elif job_entry is not None:
+                        translated_text = job_entry.translated_text
+                        origin = job_entry.origin
+                        is_edited = job_entry.origin == "human_edit"
+                    else:
+                        translated_text = ""
+                        origin = "untranslated"
+                    row["manual_entry"] = None
+                    row["translated_text"] = translated_text
+                    row["origin"] = origin
+                    row["is_edited"] = is_edited
+                    row["is_quarantined"] = is_quarantined
+                    if translated_text and not is_quarantined:
+                        line_count, line_overflow = _compute_unit_line_info(
+                            translated_text,
+                            measurer=measurer,
+                            max_width=max_width,
+                        )
+                        qa_issues = check_unit_qa(
+                            unit,
+                            translated_text,
+                            style_profile=job.style_profile,
+                            extra_forbidden_words=extra_forbidden,
+                        )
+                        editor_notes = _detect_editor_soft_notes(
+                            translated_text,
+                            custom_tags=custom_tags,
+                            line_overflow=line_overflow,
+                        )
+                        new_flags: tuple[str, ...] = tuple(
+                            dict.fromkeys([*(iss.code for iss in qa_issues), *editor_notes])
+                        )
+                    else:
+                        line_count, line_overflow = 0, False
+                        new_flags = ()
+                    row["line_count"] = line_count
+                    row["line_overflow"] = line_overflow
+                    row["qa_flags"] = new_flags
+                    row["status"] = _resolve_editor_row_status(
+                        unit,
+                        translated_text=translated_text,
+                        origin=origin,
+                        is_edited=is_edited,
+                        is_quarantined=is_quarantined,
+                        qa_flags=new_flags,
+                    )
+                    _update_qa_flag_counts(qa_flag_counts, old_flags, new_flags)
+                else:
+                    rows, _, measurer, max_width = self._resolve_unit_states_sync(
+                        job, cache, run_full_qa=False
+                    )
+                    row = next(r for r in rows if r["unit"].unit_id == unit_id)
+                    if row["translated_text"] and not row["is_quarantined"]:
+                        qa_issues = check_unit_qa(
+                            unit,
+                            row["translated_text"],
+                            style_profile=job.style_profile,
+                            extra_forbidden_words=extra_forbidden,
+                        )
+                        editor_notes = _detect_editor_soft_notes(
+                            row["translated_text"],
+                            custom_tags=custom_tags,
+                            line_overflow=bool(row.get("line_overflow")),
+                        )
+                        row["qa_flags"] = tuple(
+                            dict.fromkeys([*(iss.code for iss in qa_issues), *editor_notes])
+                        )
+                        if row["qa_flags"] and row["status"] == "translated":
+                            row["status"] = "flagged"
+            item = self._to_editor_unit_item(
+                row, custom_tags=custom_tags, measurer=measurer, max_width=max_width
+            )
+            dirty = bool(deleted or job.snapshot.artifacts_dirty)
+            return (
+                EditorUnitMutationResponse(
+                    unit=item,
+                    artifacts_dirty=dirty,
+                    can_undo_batch=bool(job.editor_undo_stack),
+                ),
+                deleted,
+            )
+
+        async with job.artifact_lock:
+            result, deleted = await _run_in_daemon_thread(_reset_sync)
+            if deleted:
+                self._mark_artifacts_dirty(job)
+            return result
+
+    async def preview_replace_units(
+        self,
+        job_id: str,
+        *,
+        find: str,
+        replace: str,
+        scope: EditorScope = "all",
+        file_name: str | None = None,
+        case_sensitive: bool = False,
+        whole_word: bool = False,
+    ) -> EditorReplacePreviewResponse:
+        """Preview tag-safe Find & Replace strictly on `TEXT` tokens."""
+        job = self._require_editable_job(job_id)
+        pattern = _compile_replace_pattern(
+            find, case_sensitive=case_sensitive, whole_word=whole_word
+        )
+        if scope == "file" and not file_name:
+            raise ValueError("file_name wajib diisi saat scope='file'.")
+        ws = job.workspace
+        custom_tags = ws.profile.plugins.custom_text_macros
+
+        def _preview_sync() -> EditorReplacePreviewResponse:
+            with TranslationCache(ws.db_path) as cache:
+                rows, _, _, _ = self._resolve_unit_states_sync(job, cache, run_full_qa=False)
+            match_count = 0
+            unit_count = 0
+            samples: list[EditorReplaceSample] = []
+            for row in rows:
+                u: TextUnit = row["unit"]
+                if scope == "file" and u.file_name != file_name:
+                    continue
+                cur = row["translated_text"]
+                if not cur or row["is_quarantined"]:
+                    continue
+                new_text, count = _replace_text_tokens_safe(
+                    cur, pattern, replace, custom_tags=custom_tags
+                )
+                if count > 0 and new_text != cur:
+                    match_count += count
+                    unit_count += 1
+                    if len(samples) < 50:
+                        samples.append(
+                            EditorReplaceSample(
+                                unit_id=u.unit_id,
+                                file_name=u.file_name,
+                                before=cur,
+                                after=new_text,
+                            )
+                        )
+            return EditorReplacePreviewResponse(
+                match_count=match_count,
+                unit_count=unit_count,
+                samples=tuple(samples),
+            )
+
+        async with job.artifact_lock:
+            return await _run_in_daemon_thread(_preview_sync)
+
+    async def apply_replace_units(
+        self,
+        job_id: str,
+        *,
+        find: str,
+        replace: str,
+        scope: EditorScope = "all",
+        file_name: str | None = None,
+        case_sensitive: bool = False,
+        whole_word: bool = False,
+    ) -> EditorReplaceApplyResponse:
+        """Apply tag-safe Find & Replace, validate each unit, and push undo snapshot."""
+        job = self._require_editable_job(job_id, check_db_conflict=True)
+        pattern = _compile_replace_pattern(
+            find, case_sensitive=case_sensitive, whole_word=whole_word
+        )
+        if scope == "file" and not file_name:
+            raise ValueError("file_name wajib diisi saat scope='file'.")
+        ws = job.workspace
+        custom_tags = ws.profile.plugins.custom_text_macros
+
+        def _apply_sync() -> EditorReplaceApplyResponse:
+            with TranslationCache(ws.db_path) as cache:
+                rows, _, _, _ = self._resolve_unit_states_sync(job, cache, run_full_qa=False)
+                to_upsert: list[CacheEntry] = []
+                undo_snapshot: list[tuple[str, CacheEntry | None]] = []
+                skipped_invalid = 0
+                for row in rows:
+                    u: TextUnit = row["unit"]
+                    if scope == "file" and u.file_name != file_name:
+                        continue
+                    cur = row["translated_text"]
+                    if not cur or row["is_quarantined"]:
+                        continue
+                    new_text, count = _replace_text_tokens_safe(
+                        cur, pattern, replace, custom_tags=custom_tags
+                    )
+                    if count == 0 or new_text == cur:
+                        continue
+                    if not validate_translation(u.source_text, new_text, bucket=u.bucket).valid:
+                        skipped_invalid += 1
+                        continue
+                    m_key = row["manual_key"]
+                    undo_snapshot.append((m_key, row["manual_entry"]))
+                    to_upsert.append(_build_editor_cache_entry(u, m_key, new_text))
+
+                if to_upsert:
+                    cache.upsert_translations(to_upsert, allow_overwrite_human=True)
+                    job.editor_undo_stack.append(undo_snapshot)
+
+            dirty = bool(to_upsert or job.snapshot.artifacts_dirty)
+            return EditorReplaceApplyResponse(
+                updated_count=len(to_upsert),
+                skipped_invalid=skipped_invalid,
+                artifacts_dirty=dirty,
+                can_undo_batch=bool(job.editor_undo_stack),
+            )
+
+        async with job.artifact_lock:
+            result = await _run_in_daemon_thread(_apply_sync)
+            job.editor_state_cache = None
+            if result.updated_count > 0:
+                self._mark_artifacts_dirty(job)
+            return result
+
+    async def undo_editor_batch(self, job_id: str) -> EditorBatchMutationResponse:
+        """Restore the most recent batch Find & Replace / Reset snapshot."""
+        job = self._require_editable_job(job_id, check_db_conflict=True)
+        ws = job.workspace
+
+        def _undo_sync() -> EditorBatchMutationResponse:
+            if not job.editor_undo_stack:
+                return EditorBatchMutationResponse(
+                    affected_count=0,
+                    artifacts_dirty=job.snapshot.artifacts_dirty,
+                    can_undo_batch=False,
+                )
+            snapshot = job.editor_undo_stack.pop()
+            to_delete = [k for k, prev in snapshot if prev is None]
+            to_restore = [prev for _, prev in snapshot if prev is not None]
+            with TranslationCache(ws.db_path) as cache:
+                if to_delete:
+                    cache.delete_translations(to_delete)
+                if to_restore:
+                    cache.upsert_translations(to_restore, allow_overwrite_human=True)
+            return EditorBatchMutationResponse(
+                affected_count=len(snapshot),
+                artifacts_dirty=True,
+                can_undo_batch=bool(job.editor_undo_stack),
+            )
+
+        async with job.artifact_lock:
+            result = await _run_in_daemon_thread(_undo_sync)
+            job.editor_state_cache = None
+            if result.affected_count > 0:
+                self._mark_artifacts_dirty(job)
+            return result
+
+    async def reset_editor_units(
+        self,
+        job_id: str,
+        *,
+        scope: EditorScope = "all",
+        file_name: str | None = None,
+    ) -> EditorBatchMutationResponse:
+        """Delete all `unit_manual_key` edits in scope and record undo snapshot."""
+        job = self._require_editable_job(job_id, check_db_conflict=True)
+        if scope == "file" and not file_name:
+            raise ValueError("file_name wajib diisi saat scope='file'.")
+        ws = job.workspace
+
+        def _reset_all_sync() -> EditorBatchMutationResponse:
+            eligible = self._eligible_units(job)
+            target_units = [u for u in eligible if scope == "all" or u.file_name == file_name]
+            manual_keys = [self._manual_key_for_unit(u) for u in target_units]
+            with TranslationCache(ws.db_path) as cache:
+                existing = cache.get_translations_batch(manual_keys)
+                if existing:
+                    job.editor_undo_stack.append(list(existing.items()))
+                    deleted = cache.delete_translations(list(existing.keys()))
+                else:
+                    deleted = 0
+            dirty = bool(deleted or job.snapshot.artifacts_dirty)
+            return EditorBatchMutationResponse(
+                affected_count=deleted,
+                artifacts_dirty=dirty,
+                can_undo_batch=bool(job.editor_undo_stack),
+            )
+
+        async with job.artifact_lock:
+            result = await _run_in_daemon_thread(_reset_all_sync)
+            job.editor_state_cache = None
+            if result.affected_count > 0:
+                self._mark_artifacts_dirty(job)
+            return result
+
+    async def rebuild_job_artifacts(self, job_id: str) -> EditorRebuildResponse:
+        """Rebuild patch-id.zip and export artifacts if dirty, returning fresh summary."""
+        job = self._require_editable_job(job_id, check_db_conflict=True)
+        async with job.artifact_lock:
+            if (
+                job.summary is None
+                or not job.snapshot.artifacts_ready
+                or job.snapshot.artifacts_dirty
+            ):
+                await _run_in_daemon_thread(self._build_artifacts_sync, job)
+                self._broadcast(job, "snapshot", job.snapshot)
+            job.editor_state_cache = None
+            assert job.summary is not None
+            return EditorRebuildResponse(
+                job_id=job_id,
+                artifacts_dirty=job.snapshot.artifacts_dirty,
+                summary=job.summary,
+            )
 
     async def shutdown(self) -> None:
         """Close SSE streams immediately, cancel daemon jobs, and clean temporary workspaces."""

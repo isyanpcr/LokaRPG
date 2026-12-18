@@ -3816,3 +3816,161 @@ async def test_web_exception_handlers_hide_internal_exception_details(
 
     assert "secret-internal-trace-marker" in caplog.text
     assert "AIzaProfilerSecret999" not in caplog.text
+
+
+@pytest.mark.anyio
+async def test_web_ui_step4_has_editor_entry_and_4_step_pills() -> None:
+    app = create_app(port=18470, session_token="ui-tok-ed1")
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:18470") as client:
+        html = (await client.get("/")).text
+    step_pills = re.findall(r'class="step-pill"[^>]*data-step="(\d+)"', html)
+    assert step_pills == ["1", "2", "3", "4"]
+    assert 'id="step-5"' not in html
+    assert 'id="result-summary-view"' in html
+    assert 'id="result-editor-view"' in html
+    assert 'id="btn-open-editor"' in html
+    assert "Edit Terjemahan" in html
+    assert '<script defer src="/static/editor.js"></script>' in html
+
+
+@pytest.mark.anyio
+async def test_web_ui_editor_js_static_security_and_csp() -> None:
+    app = create_app(port=18470, session_token="ui-tok-ed2")
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:18470") as client:
+        js = await client.get("/static/editor.js")
+    assert js.status_code == 200
+    assert "javascript" in js.headers.get("content-type", "")
+    assert "innerHTML" not in js.text
+    assert "outerHTML" not in js.text
+    assert "insertAdjacentHTML" not in js.text
+    assert ".style." not in js.text
+    assert not re.search(r"https?://", js.text, re.IGNORECASE)
+
+
+def test_web_ui_editor_js_syntax_and_init_probe() -> None:
+    node_bin = shutil.which("node")
+    assert node_bin is not None
+    editor_js_path = REPO_ROOT / "src" / "lokarpg" / "web" / "static" / "editor.js"
+    syntax = subprocess.run(
+        [node_bin, "--check", str(editor_js_path)],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert syntax.returncode == 0, syntax.stderr
+
+    probe = r"""
+const fs = require("fs");
+const assert = require("assert");
+const code = fs.readFileSync(process.argv[1], "utf8");
+const elements = {};
+function makeEl(id) {
+  const classes = new Set();
+  const listeners = {};
+  const attrs = {};
+  return {
+    id,
+    value: "",
+    textContent: "",
+    disabled: false,
+    checked: false,
+    children: [],
+    dataset: {},
+    classList: {
+      add: (...c) => c.forEach((x) => classes.add(x)),
+      remove: (...c) => c.forEach((x) => classes.delete(x)),
+      toggle: (c, f) => {
+        if (f === undefined) {
+          if (classes.has(c)) classes.delete(c);
+          else classes.add(c);
+        } else if (f) {
+          classes.add(c);
+        } else {
+          classes.delete(c);
+        }
+      },
+      contains: (c) => classes.has(c),
+    },
+    setAttribute: (k, v) => { attrs[k] = String(v); },
+    getAttribute: (k) => attrs[k] || null,
+    addEventListener: (ev, fn) => { (listeners[ev] = listeners[ev] || []).push(fn); },
+    append: (...n) => { elements[id].children.push(...n); },
+    appendChild: (n) => { elements[id].children.push(n); },
+    replaceChildren: (...n) => { elements[id].children = n; },
+    querySelector: () => null,
+    focus: () => {},
+    click: async () => { for (const fn of (listeners.click || [])) await fn({}); },
+  };
+}
+[
+  "btn-open-editor", "btn-editor-back", "btn-editor-rebuild-download",
+  "result-summary-view", "result-editor-view", "editor-file-list",
+  "editor-unit-list", "editor-flag-filter", "editor-dirty-badge",
+  "btn-editor-prev", "btn-editor-next", "editor-page-info",
+  "btn-editor-undo", "btn-editor-reset-scope",
+].forEach((id) => { elements[id] = makeEl(id); });
+elements["result-editor-view"].classList.add("hidden");
+const docListeners = {};
+global.document = {
+  getElementById: (id) => elements[id] || null,
+  querySelectorAll: () => [],
+  createElement: (tag) => makeEl(tag),
+  addEventListener: (ev, fn) => { (docListeners[ev] = docListeners[ev] || []).push(fn); },
+};
+let fetched = null;
+global.window = {
+  setTimeout,
+  clearTimeout,
+  __LOKARPG_EDITOR_BRIDGE__: {
+    getJobId: () => "job-probe-1",
+    apiFetch: async (url) => {
+      fetched = url;
+      return {
+        ok: true,
+        json: async () => ({
+          units: [],
+          files: [],
+          total_filtered: 0,
+          summary: {
+            total: 0,
+            translated: 0,
+            edited: 0,
+            flagged: 0,
+            quarantined: 0,
+            artifacts_dirty: false,
+            can_undo_batch: false,
+          },
+          qa_flag_counts: {},
+        }),
+      };
+    },
+    onClose: () => {
+      elements["result-editor-view"].classList.add("hidden");
+      elements["result-summary-view"].classList.remove("hidden");
+    },
+    triggerPatchDownload: async () => {},
+  },
+};
+eval(code);
+(async () => {
+  for (const fn of (docListeners.DOMContentLoaded || [])) fn();
+  await elements["btn-open-editor"].click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert(fetched && fetched.includes("/api/jobs/job-probe-1/units"));
+  assert(!elements["result-editor-view"].classList.contains("hidden"));
+  await elements["btn-editor-back"].click();
+  assert(elements["result-editor-view"].classList.contains("hidden"));
+  process.exit(0);
+})().catch((err) => { console.error(err); process.exit(1); });
+"""
+    proc = subprocess.run(
+        [node_bin, "-e", probe, str(editor_js_path)],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Probe failed:\n{proc.stderr}"
