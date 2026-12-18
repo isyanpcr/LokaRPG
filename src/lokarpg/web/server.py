@@ -52,6 +52,7 @@ from lokarpg.translators.ai_client import (
     AIRefusalError,
     UnsupportedModelStageError,
     check_ollama_status,
+    fetch_openai_compat_models,
     get_provider_catalog_payload,
     sanitize_error_text,
     test_provider_api_key,
@@ -219,6 +220,13 @@ class _CredentialTestBody(BaseModel):
     base_url: str | None = None
 
 
+class _ProviderModelsBody(BaseModel):
+    provider: AIProviderKind = "openai_compat"
+    base_url: str | None = None
+    api_key: str | None = None
+    key_id: str | None = None
+
+
 class _AddPoolKeyBody(BaseModel):
     api_key: str = Field(min_length=1)
     persist: Literal["session", "keyring"] | bool = "session"
@@ -243,6 +251,8 @@ class _StartJobBody(BaseModel):
     model: str | None = None
     base_url: str | None = None
     billing_tier: BillingTier = "free"
+    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+    extra_params: dict[str, Any] = Field(default_factory=dict)
     fallback_chain: list[FallbackProviderEntry] = Field(default_factory=list, max_length=5)
     profile_yaml: str | None = None
     custom_glossary_yaml: str | None = Field(default=None, max_length=524_288)
@@ -263,6 +273,8 @@ class _ResumeJobBody(BaseModel):
     base_url: str | None = None
     billing_tier: BillingTier | None = None
     style_register: RegisterKind | None = Field(default=None, alias="register")
+    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+    extra_params: dict[str, Any] = Field(default_factory=dict)
 
 
 def _enable_windows_dpi_awareness() -> None:
@@ -510,6 +522,34 @@ def create_app(
     async def list_ai_providers() -> dict[str, Any]:
         return get_provider_catalog_payload()
 
+    @app.post("/api/providers/models")
+    async def list_provider_models(body: _ProviderModelsBody) -> dict[str, Any]:
+        if body.provider != "openai_compat":
+            raise HTTPException(
+                status_code=400,
+                detail="Daftar model dinamis hanya didukung untuk penyedia OpenAI-Compatible.",
+            )
+        effective_transport = (
+            transport if transport is not None else getattr(manager, "transport", None)
+        )
+        target_key: Any = None
+        if body.api_key is not None and body.api_key.strip():
+            target_key = body.api_key.strip()
+        elif body.key_id is not None and body.key_id.strip():
+            target_key = store.get_key_by_id(body.provider, body.key_id)
+            if target_key is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="API key tidak ditemukan di penyimpanan.",
+                )
+        else:
+            target_key = store.get_key(body.provider)
+        return await fetch_openai_compat_models(
+            body.base_url,
+            target_key,
+            transport=effective_transport,
+        )
+
     @app.get("/api/ollama/status", response_model=OllamaStatusResponse)
     async def get_ollama_status(base_url: str | None = None) -> OllamaStatusResponse:
         effective_transport = (
@@ -627,7 +667,9 @@ def create_app(
                 )
         elif body.provider != "ollama":
             target_key = store.get_key(body.provider)
-            if target_key is None:
+            if target_key is None and not (
+                body.provider == "openai_compat" and body.base_url and body.base_url.strip()
+            ):
                 raise HTTPException(
                     status_code=400,
                     detail="Masukkan atau pilih API key terlebih dahulu.",
@@ -746,6 +788,8 @@ def create_app(
             model_id=body.model,
             base_url=body.base_url,
             billing_tier=body.billing_tier,
+            temperature=body.temperature,
+            extra_params=body.extra_params,
             fallback_chain=body.fallback_chain,
             profile_yaml=body.profile_yaml,
             custom_glossary_yaml=body.custom_glossary_yaml,
@@ -763,6 +807,11 @@ def create_app(
     ) -> JobSnapshot:
         if body is None:
             return manager.resume_job(job_id)
+        extra_kwargs: dict[str, Any] = {}
+        if body.temperature is not None:
+            extra_kwargs["temperature"] = body.temperature
+        if "extra_params" in body.model_fields_set:
+            extra_kwargs["extra_params"] = body.extra_params
         return manager.resume_job(
             job_id,
             mode=body.mode,
@@ -771,6 +820,7 @@ def create_app(
             base_url=body.base_url,
             billing_tier=body.billing_tier,
             register=body.style_register,
+            **extra_kwargs,
         )
 
     @app.post("/api/jobs/{job_id}/cancel", response_model=JobSnapshot)

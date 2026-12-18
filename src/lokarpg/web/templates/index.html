@@ -285,15 +285,18 @@
               </div>
               <div class="form-field">
                 <label class="field-label" for="ai-model-preset">Model AI</label>
-                <select id="ai-model-preset">
-                  <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (Default)</option>
-                  <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite</option>
-                  <option value="gemini-3.6-flash">gemini-3.6-flash</option>
-                  <option value="gemini-3.8-flash">gemini-3.8-flash</option>
-                  <option value="gemma-4-31b-it">gemma-4-31b-it</option>
-                  <option value="gemma-4-26b-a4b-it">gemma-4-26b-a4b-it</option>
-                  <option value="__custom__">Model kustom...</option>
-                </select>
+                <div class="input-group model-preset-row">
+                  <select id="ai-model-preset">
+                    <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (Default)</option>
+                    <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite</option>
+                    <option value="gemini-3.6-flash">gemini-3.6-flash</option>
+                    <option value="gemini-3.8-flash">gemini-3.8-flash</option>
+                    <option value="gemma-4-31b-it">gemma-4-31b-it</option>
+                    <option value="gemma-4-26b-a4b-it">gemma-4-26b-a4b-it</option>
+                    <option value="__custom__">Model kustom...</option>
+                  </select>
+                  <button id="btn-refresh-models" type="button" class="btn btn-soft btn-compact hidden">Refresh Model</button>
+                </div>
                 <input id="ai-model" type="text" class="hidden" value="gemini-3.5-flash-lite" placeholder="Masukkan nama Model ID kustom" aria-label="Nama Model ID kustom" autocomplete="off" />
                 <small id="ai-model-hint" class="field-hint">Rekomendasi cepat EN&rarr;ID; batas gratis 500 permintaan/hari.</small>
                 <small id="ai-provider-notice" class="field-hint hidden"></small>
@@ -311,6 +314,7 @@
             <div id="base-url-group" class="form-field hidden">
               <label class="field-label" for="ai-base-url">Alamat Server (Opsional)</label>
               <input id="ai-base-url" type="text" placeholder="Contoh: http://localhost:11434" autocomplete="off" />
+              <div id="base-url-presets" class="chip-list hidden" role="group" aria-label="Preset endpoint OpenAI-Compatible"></div>
             </div>
 
             <div id="credential-panel" class="section-band">
@@ -465,6 +469,23 @@
                     <button id="btn-run-profiler" type="button" class="btn btn-soft">Analisis Gaya &amp; Tokoh</button>
                   </div>
                   <textarea id="profile-yaml" rows="7" placeholder="Klik Analisis Gaya &amp; Tokoh atau tempel aturan YAML sapaan tokoh dan glosarium..."></textarea>
+                </div>
+              </details>
+
+              <details id="ai-params-disclosure" class="disclosure">
+                <summary>Parameter Model AI (Temperature &amp; JSON Lanjutan)</summary>
+                <div class="disclosure-body">
+                  <div class="form-field">
+                    <label class="field-label" for="ai-temperature">Temperature (0.0 &ndash; 2.0)</label>
+                    <input id="ai-temperature" type="number" min="0.0" max="2.0" step="0.05" value="0.2" />
+                    <small class="field-hint">Bawaan 0.2 untuk terjemahan konsisten. Nilai lebih tinggi menghasilkan variasi kata lebih bebas.</small>
+                  </div>
+                  <div class="form-field">
+                    <label class="field-label" for="ai-extra-params">Parameter Lanjutan (JSON)</label>
+                    <textarea id="ai-extra-params" rows="4" placeholder='{"top_p": 0.9, "chat_template_kwargs": {"enable_thinking": false}}'></textarea>
+                    <small id="ai-extra-params-error" class="field-error hidden" role="alert"></small>
+                    <small class="field-hint">Opsional. Digabung ke payload API OpenAI-Compatible (field inti seperti model, messages, stream tetap dilindungi).</small>
+                  </div>
                 </div>
               </details>
             </div>

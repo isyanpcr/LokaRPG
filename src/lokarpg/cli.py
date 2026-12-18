@@ -373,9 +373,29 @@ async def _run_translate_async(
 
         valid_providers = set(get_args(AIProviderKind))
         req_billing_tier: Any = getattr(args, "billing_tier", None)
+        req_temperature: Any = getattr(args, "temperature", None)
+        raw_extra_params: Any = getattr(args, "extra_params", None)
+        parsed_extra_params: dict[str, Any] | None = None
+        if raw_extra_params is not None:
+            try:
+                loaded_extra = json.loads(raw_extra_params)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"--extra-params harus berupa JSON valid: {exc.msg}") from exc
+            if not isinstance(loaded_extra, dict):
+                raise ValueError(
+                    "--extra-params harus berupa objek JSON (contoh: '{\"top_p\": 0.9}')."
+                )
+            parsed_extra_params = loaded_extra
+
         created_job = False
         with TranslationCache(db_path) as cache:
             eff_base_url: str | None = args.base_url
+            eff_temperature: float | None = (
+                float(req_temperature) if req_temperature is not None else None
+            )
+            eff_extra_params: dict[str, Any] = (
+                dict(parsed_extra_params) if parsed_extra_params is not None else {}
+            )
             if resume_job_id:
                 existing_job = cache.get_job(resume_job_id)
                 if existing_job is None:
@@ -435,6 +455,16 @@ async def _run_translate_async(
                 else:
                     billing_tier = "free"
 
+                if (
+                    eff_temperature is None
+                    and isinstance(prev_cfg.get("temperature"), (int, float))
+                    and not isinstance(prev_cfg.get("temperature"), bool)
+                ):
+                    eff_temperature = float(prev_cfg["temperature"])
+
+                if parsed_extra_params is None and isinstance(prev_cfg.get("extra_params"), dict):
+                    eff_extra_params = dict(prev_cfg["extra_params"])
+
                 register: RegisterKind | None = args.register
                 if register is None:
                     prev_reg = (
@@ -473,6 +503,8 @@ async def _run_translate_async(
                     api_key=api_key,
                     base_url=eff_base_url,
                     billing_tier=billing_tier,
+                    temperature=0.2 if eff_temperature is None else eff_temperature,
+                    extra_params=eff_extra_params,
                 )
                 for fb_raw in getattr(args, "fallback", ()) or ():
                     fb_prov, fb_model = _parse_fallback_spec(fb_raw)
@@ -1613,6 +1645,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--base-url",
         default=None,
         help="Alamat server AI lokal/kustom (mis. Ollama http://localhost:11434)",
+    )
+    tr_ai.add_argument(
+        "--temperature",
+        type=float,
+        default=None,
+        help="Suhu kreativitas model AI (0.0-2.0, bawaan 0.2)",
+    )
+    tr_ai.add_argument(
+        "--extra-params",
+        default=None,
+        help="Parameter JSON tambahan untuk API AI (mis. '{\"top_p\": 0.9}')",
     )
 
     tr_qa = p_tr.add_argument_group("Kamus & Kualitas")

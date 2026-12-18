@@ -378,6 +378,8 @@ class _ManagedJob:
     style_profile: GameStyleProfile | None
     artifact_dir: Path
     billing_tier: BillingTier = "free"
+    temperature: float = 0.2
+    extra_params: dict[str, Any] = field(default_factory=dict)
     fallback_chain: list[FallbackProviderEntry] = field(default_factory=list)
     persist_style_profile: bool = False
     custom_glossary: dict[str, GlossaryTerm] | None = None
@@ -1080,6 +1082,8 @@ class JobManager:
         model_id: str | None,
         base_url: str | None,
         billing_tier: BillingTier = "free",
+        temperature: float | None = None,
+        extra_params: Mapping[str, Any] | None = None,
     ) -> AIProviderConfig:
         resolved_model = model_id or DEFAULT_MODEL_BY_PROVIDER[provider]
         clean_base_url = (
@@ -1097,6 +1101,8 @@ class JobManager:
             api_keys=keys,
             base_url=clean_base_url,
             billing_tier=billing_tier,
+            temperature=0.2 if temperature is None else temperature,
+            extra_params=dict(extra_params or {}),
         )
 
     async def run_profiler(
@@ -1107,6 +1113,8 @@ class JobManager:
         model_id: str | None = None,
         base_url: str | None = None,
         billing_tier: BillingTier = "free",
+        temperature: float | None = None,
+        extra_params: Mapping[str, Any] | None = None,
     ) -> GameStyleProfile:
         """Run Stage 1 Auto-Profiler for a scanned workspace and persist `style_profile.yaml`."""
         self.ensure_no_running_job("menjalankan analisis gaya bahasa")
@@ -1116,6 +1124,8 @@ class JobManager:
             model_id,
             base_url,
             billing_tier=billing_tier,
+            temperature=temperature,
+            extra_params=extra_params,
         )
         profiler = GameStyleProfiler(ai_cfg, transport=self.transport)
         profile = await profiler.profile_project(ws.parsed)
@@ -1137,6 +1147,8 @@ class JobManager:
         model_id: str | None = None,
         base_url: str | None = None,
         billing_tier: BillingTier = "free",
+        temperature: float | None = None,
+        extra_params: Mapping[str, Any] | None = None,
         fallback_chain: Sequence[FallbackProviderEntry] = (),
         profile_yaml: str | None = None,
         custom_glossary_yaml: str | None = None,
@@ -1156,6 +1168,8 @@ class JobManager:
         self._loop = loop
 
         normalized_chain = list(fallback_chain)
+        eff_temperature = 0.2 if temperature is None else float(temperature)
+        eff_extra_params = dict(extra_params or {})
         if mode == "free":
             resolved_model = "clients5+gtx"
             eff_provider: AIProviderKind = "gemini"
@@ -1167,6 +1181,8 @@ class JobManager:
                 model_id,
                 base_url,
                 billing_tier=billing_tier,
+                temperature=eff_temperature,
+                extra_params=eff_extra_params,
             )
             for fb in normalized_chain:
                 self._build_ai_config(
@@ -1174,6 +1190,8 @@ class JobManager:
                     fb.model_id,
                     fb.base_url,
                     billing_tier=fb.billing_tier,
+                    temperature=eff_temperature,
+                    extra_params=eff_extra_params,
                 )
             resolved_model = ai_cfg.model_id
             eff_provider = provider
@@ -1251,6 +1269,8 @@ class JobManager:
             style_profile=parsed_profile,
             artifact_dir=ws.work_dir / "web_exports" / job_id,
             billing_tier=billing_tier,
+            temperature=eff_temperature,
+            extra_params=eff_extra_params,
             fallback_chain=normalized_chain,
             persist_style_profile=persist_style_profile,
             custom_glossary=parsed_custom_glossary,
@@ -1477,6 +1497,8 @@ class JobManager:
             next_fb.model_id,
             next_fb.base_url,
             billing_tier=next_fb.billing_tier,
+            temperature=job.temperature,
+            extra_params=job.extra_params,
         )
         old_provider = job.provider
         job.provider = next_cfg.provider
@@ -2496,6 +2518,8 @@ class JobManager:
                         job.model_id,
                         job.base_url,
                         billing_tier=job.billing_tier,
+                        temperature=job.temperature,
+                        extra_params=job.extra_params,
                     )
                     if job.mode in ("ai", "hybrid")
                     else None
@@ -3126,6 +3150,8 @@ class JobManager:
         base_url: str | None = None,
         billing_tier: BillingTier | None = None,
         register: RegisterKind | None = None,
+        temperature: float | None = None,
+        extra_params: Mapping[str, Any] | None = None,
     ) -> JobSnapshot:
         """Resume a paused job, optionally switching mode, provider, model, tier, or register."""
         job = self._get_job(job_id)
@@ -3133,7 +3159,17 @@ class JobManager:
             raise JobConflictError(f"Cannot resume job in status {job.snapshot.status!r}")
 
         has_override = any(
-            v is not None for v in (mode, provider, model_id, base_url, billing_tier, register)
+            v is not None
+            for v in (
+                mode,
+                provider,
+                model_id,
+                base_url,
+                billing_tier,
+                register,
+                temperature,
+                extra_params,
+            )
         )
         if has_override and job.snapshot.status != "paused":
             raise JobConflictError("Cannot change mode or provider unless job is paused")
@@ -3150,6 +3186,12 @@ class JobManager:
             billing_tier if billing_tier is not None else job.billing_tier
         )
         target_register: RegisterKind | None = register if register is not None else job.register
+        target_temperature: float = (
+            float(temperature) if temperature is not None else job.temperature
+        )
+        target_extra_params: dict[str, Any] = (
+            dict(extra_params) if extra_params is not None else dict(job.extra_params)
+        )
 
         if target_mode == "free":
             target_model_id = "clients5+gtx"
@@ -3167,6 +3209,8 @@ class JobManager:
                 cand_model,
                 target_base_url,
                 billing_tier=target_billing_tier,
+                temperature=target_temperature,
+                extra_params=target_extra_params,
             )
             target_model_id = ai_cfg.model_id
             target_provider_label = target_provider
@@ -3189,6 +3233,8 @@ class JobManager:
                 "base_url": target_base_url,
                 "billing_tier": target_billing_tier,
                 "register": target_register,
+                "temperature": target_temperature,
+                "extra_params": target_extra_params,
             }
 
         job.mode = target_mode
@@ -3197,6 +3243,8 @@ class JobManager:
         job.base_url = target_base_url
         job.billing_tier = target_billing_tier
         job.register = target_register
+        job.temperature = target_temperature
+        job.extra_params = target_extra_params
 
         if job.snapshot.status == "paused" or has_override:
             ai_units, free_units = _count_route_units(

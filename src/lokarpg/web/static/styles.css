@@ -183,6 +183,7 @@ body {
 
 code,
 textarea#profile-yaml,
+textarea#ai-extra-params,
 #input-project-path {
   font-family: var(--font-mono);
 }
@@ -776,6 +777,8 @@ code {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--space-4) var(--space-5);
+  min-width: 0;
+  max-width: 100%;
 }
 
 .form-field {
@@ -783,6 +786,7 @@ code {
   flex-direction: column;
   gap: 5px;
   min-width: 0;
+  max-width: 100%;
 }
 
 .input-group {
@@ -790,13 +794,23 @@ code {
   flex-wrap: wrap;
   gap: var(--space-2);
   align-items: center;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.model-preset-row {
+  flex-wrap: nowrap;
 }
 
 input[type="text"],
 input[type="password"],
+input[type="number"],
 select,
 textarea {
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   background-color: var(--surface-input);
   color: var(--fg-primary);
   border: 1px solid var(--border-input);
@@ -809,17 +823,51 @@ textarea {
 
 input[type="text"],
 input[type="password"],
+input[type="number"],
 select {
   min-height: 42px;
+}
+
+#ai-temperature {
+  width: 100%;
+  max-width: 180px;
+}
+
+#ai-extra-params {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  font-size: 0.86rem;
+  resize: vertical;
+}
+
+#base-url-presets {
+  margin-top: var(--space-1);
+  min-width: 0;
+  max-width: 100%;
 }
 
 .input-group > input[type="text"],
 .input-group > input[type="password"],
 .input-group > select,
-.input-group > .loka-select-wrap,
 .input-group > input[type="file"] {
   flex: 1 1 220px;
+  min-width: 0;
+  max-width: 100%;
   width: auto;
+}
+
+.input-group > .loka-select-wrap,
+.model-preset-row > .loka-select-wrap {
+  flex: 1 1 0;
+  min-width: 0;
+  max-width: 100%;
+  width: 100%;
+}
+
+#btn-refresh-models {
+  flex: 0 0 auto;
+  white-space: nowrap;
 }
 
 select option {
@@ -835,6 +883,8 @@ select option:checked {
 .loka-select-wrap {
   position: relative;
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .loka-select-native {
@@ -853,12 +903,15 @@ select option:checked {
 
 .loka-select-trigger {
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
   min-height: 42px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-3);
   padding: 0.58rem 0.85rem;
+  overflow: hidden;
   background-color: var(--surface-input);
   color: var(--fg-primary);
   border: 1px solid var(--border-input);
@@ -921,11 +974,15 @@ select option:checked {
   top: calc(100% + 6px);
   left: 0;
   right: 0;
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
   z-index: 60;
   display: flex;
   flex-direction: column;
   gap: 2px;
   max-height: 280px;
+  overflow-x: hidden;
   overflow-y: auto;
   padding: 6px;
   background-color: var(--surface-card);
@@ -943,6 +1000,8 @@ select option:checked {
 
 .loka-select-option {
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -957,6 +1016,7 @@ select option:checked {
   font-weight: 400;
   line-height: 1.4;
   text-align: left;
+  overflow-wrap: anywhere;
   cursor: pointer;
   transition: background-color 0.12s ease, border-color 0.12s ease;
 }
@@ -985,6 +1045,7 @@ select option:checked {
 
 input[type="text"]::placeholder,
 input[type="password"]::placeholder,
+input[type="number"]::placeholder,
 textarea::placeholder {
   color: var(--fg-muted);
   opacity: 0.88;
@@ -992,6 +1053,7 @@ textarea::placeholder {
 
 input[type="text"]:focus,
 input[type="password"]:focus,
+input[type="number"]:focus,
 select:focus,
 textarea:focus {
   border-color: var(--accent-primary);
@@ -2271,7 +2333,7 @@ tr:last-child td {
   .form-grid,
   .custom-rule-controls,
   .mode-switcher {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .summary-strip,

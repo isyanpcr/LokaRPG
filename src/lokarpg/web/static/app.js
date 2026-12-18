@@ -140,6 +140,7 @@
       default_model: "gpt-6-luna",
       hint: "OpenAI (gpt-6-luna / gpt-6.1-terra) atau endpoint /v1/chat/completions.",
       notice: "",
+      base_url_presets: [],
       models: [
         { id: "gpt-6-luna", label: "gpt-6-luna", note: "Cepat, reasoning=none" },
         { id: "gpt-6.1-terra", label: "gpt-6.1-terra", note: "Kualitas tinggi" },
@@ -220,6 +221,7 @@
     customGlossaryError: false,
     customQaRulesYaml: null,
     customQaRulesError: false,
+    extraParamsError: false,
     fallbackChain: [],
   };
 
@@ -477,9 +479,16 @@
 
   function persistSessionState() {
     try {
+      const tempEl = byId("ai-temperature");
+      const extraEl = byId("ai-extra-params");
       window.sessionStorage.setItem(
         "rpgmv_id_session",
-        JSON.stringify({ scanId: state.scanId, jobId: state.jobId })
+        JSON.stringify({
+          scanId: state.scanId,
+          jobId: state.jobId,
+          temperature: tempEl ? tempEl.value : "0.2",
+          extraParamsText: extraEl ? extraEl.value : "",
+        })
       );
     } catch (_err) {
       // Ignore storage access failures.
@@ -2439,6 +2448,199 @@
     }
   }
 
+  function validateExtraParamsInput() {
+    const inputEl = byId("ai-extra-params");
+    const errEl = byId("ai-extra-params-error");
+    const setErr = (msg) => {
+      state.extraParamsError = Boolean(msg);
+      if (errEl) {
+        errEl.textContent = msg;
+        errEl.classList.toggle("hidden", !msg);
+      }
+    };
+    if (!inputEl) {
+      setErr("");
+      return {};
+    }
+    const raw = (inputEl.value || "").trim();
+    if (!raw) {
+      setErr("");
+      return {};
+    }
+    const byteLen =
+      typeof TextEncoder !== "undefined" ? new TextEncoder().encode(raw).length : raw.length;
+    if (byteLen > 8192) {
+      setErr("Parameter lanjutan melebihi batas ukuran 8192 byte.");
+      return null;
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (_err) {
+      setErr("Format JSON parameter lanjutan tidak valid.");
+      return null;
+    }
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+      setErr("Parameter lanjutan harus berupa objek JSON (contoh: {\"top_p\": 0.9}).");
+      return null;
+    }
+    const countShape = (val, depth) => {
+      if (val !== null && typeof val === "object") {
+        if (depth > 4) {
+          return { maxDepth: depth, totalKeys: 0 };
+        }
+        const entries = Array.isArray(val) ? val : Object.values(val);
+        let maxD = depth;
+        let keys = Array.isArray(val) ? 0 : Object.keys(val).length;
+        for (const child of entries) {
+          const sub = countShape(child, depth + 1);
+          maxD = Math.max(maxD, sub.maxDepth);
+          keys += sub.totalKeys;
+        }
+        return { maxDepth: maxD, totalKeys: keys };
+      }
+      return { maxDepth: depth - 1, totalKeys: 0 };
+    };
+    const shape = countShape(parsed, 1);
+    if (shape.totalKeys > 32) {
+      setErr("Parameter lanjutan melebihi batas maksimal 32 kunci.");
+      return null;
+    }
+    if (shape.maxDepth > 4) {
+      setErr("Parameter lanjutan melebihi batas kedalaman nesting 4.");
+      return null;
+    }
+    setErr("");
+    return parsed;
+  }
+
+  function renderBaseUrlPresets(provider) {
+    const container = byId("base-url-presets");
+    if (!container) {
+      return;
+    }
+    const catalog = state.providerCatalog || FALLBACK_PROVIDER_CATALOG;
+    const info = catalog[provider] || {};
+    const presets =
+      provider === "openai_compat" && Array.isArray(info.base_url_presets)
+        ? info.base_url_presets
+        : [];
+    container.replaceChildren();
+    container.classList.toggle("hidden", presets.length === 0);
+    presets.forEach((preset) => {
+      if (!preset || !preset.label || !preset.url) {
+        return;
+      }
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn btn-soft btn-compact";
+      btn.textContent = preset.label;
+      btn.dataset.baseUrl = preset.url;
+      btn.addEventListener("click", () => {
+        if (isMutationLocked()) {
+          return;
+        }
+        const input = byId("ai-base-url");
+        if (input) {
+          input.value = preset.url;
+        }
+        setCredTestBadge("", "muted");
+      });
+      container.appendChild(btn);
+    });
+  }
+
+  function syncRefreshModelsVisibility(provider) {
+    const btn = byId("btn-refresh-models");
+    if (btn) {
+      btn.classList.toggle("hidden", provider !== "openai_compat");
+    }
+  }
+
+  async function refreshOpenAiCompatModels() {
+    if (isMutationLocked()) {
+      return;
+    }
+    const provSel = byId("ai-provider");
+    if (!provSel || provSel.value !== "openai_compat") {
+      return;
+    }
+    const btn = byId("btn-refresh-models");
+    const presetSel = byId("ai-model-preset");
+    const modelInput = byId("ai-model");
+    const apiKeyInput = byId("ai-api-key");
+    hideAlert();
+    setBusy(btn, true);
+    try {
+      const resp = await apiFetch("/api/providers/models", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          provider: "openai_compat",
+          base_url: getAiBaseUrl("openai_compat"),
+          api_key: apiKeyInput && apiKeyInput.value.trim() ? apiKeyInput.value.trim() : null,
+        }),
+      });
+      const data = await resp.json();
+      if (!data || !data.ok) {
+        showAlert((data && data.detail) || "Gagal memuat daftar model dari server.");
+        return;
+      }
+      const models = Array.isArray(data.models) ? data.models : [];
+      if (presetSel) {
+        const currentCustom = modelInput ? modelInput.value.trim() : "";
+        const prevModel =
+          presetSel.value && presetSel.value !== "__custom__" ? presetSel.value : currentCustom;
+        presetSel.replaceChildren();
+        models.forEach((id) => {
+          const opt = document.createElement("option");
+          opt.value = id;
+          opt.textContent = id;
+          opt.dataset.baseLabel = id;
+          presetSel.appendChild(opt);
+        });
+        const customOpt = document.createElement("option");
+        customOpt.value = "__custom__";
+        customOpt.textContent = "Model kustom...";
+        presetSel.appendChild(customOpt);
+
+        if (prevModel && models.includes(prevModel)) {
+          presetSel.value = prevModel;
+          if (modelInput) {
+            modelInput.value = prevModel;
+            modelInput.classList.add("hidden");
+          }
+        } else if (prevModel) {
+          presetSel.value = "__custom__";
+          if (modelInput) {
+            modelInput.value = prevModel;
+            modelInput.classList.remove("hidden");
+          }
+        } else if (models.length > 0) {
+          presetSel.value = models[0];
+          if (modelInput) {
+            modelInput.value = models[0];
+            modelInput.classList.add("hidden");
+          }
+        } else {
+          presetSel.value = "__custom__";
+          if (modelInput) {
+            modelInput.classList.remove("hidden");
+          }
+        }
+        syncCustomSelect(presetSel);
+      }
+      refreshEstimate();
+      if (data.detail) {
+        showAlert(data.detail, "info");
+      }
+    } catch (err) {
+      showAlert((err && err.message) || "Gagal memuat daftar model.");
+    } finally {
+      setBusy(btn, false);
+    }
+  }
+
   async function startJob(mode) {
     if (!state.scanId) {
       showAlert("Lakukan Scan Folder atau ZIP terlebih dahulu.");
@@ -2449,10 +2651,6 @@
       return;
     }
     hideAlert();
-    state.isCancellingJob = false;
-    state.isPausingJob = false;
-    state.isResumingJob = false;
-    state.resumePausedJobId = null;
 
     const body = { scan_id: state.scanId, mode };
     if (state.customGlossaryYaml !== null) {
@@ -2464,10 +2662,37 @@
     if (mode === "free") {
       body.register = state.freeRegister;
     } else {
+      const extraParams = validateExtraParamsInput();
+      if (extraParams === null) {
+        const advDisc = byId("advanced-settings-disclosure");
+        if (advDisc) {
+          advDisc.open = true;
+        }
+        const paramDisc = byId("ai-params-disclosure");
+        if (paramDisc) {
+          paramDisc.open = true;
+        }
+        showAlert("Perbaiki format JSON pada Parameter Lanjutan sebelum memulai.");
+        return;
+      }
+      const tempEl = byId("ai-temperature");
+      let effTemp = 0.2;
+      if (tempEl && String(tempEl.value || "").trim() !== "") {
+        const parsedTemp = Number(tempEl.value);
+        if (!Number.isFinite(parsedTemp) || parsedTemp < 0 || parsedTemp > 2) {
+          showAlert("Temperature harus berupa angka antara 0.0 hingga 2.0.");
+          return;
+        }
+        effTemp = parsedTemp;
+      }
       body.provider = byId("ai-provider").value;
       body.model = byId("ai-model").value.trim() || null;
       body.base_url = getAiBaseUrl(body.provider);
       body.billing_tier = body.provider === "gemini" ? state.geminiBillingTier : "free";
+      body.temperature = effTemp;
+      if (Object.keys(extraParams).length > 0) {
+        body.extra_params = extraParams;
+      }
       const yamlText = byId("profile-yaml").value.trim();
       if (yamlText) {
         body.profile_yaml = yamlText;
@@ -2479,6 +2704,11 @@
         }));
       }
     }
+
+    state.isCancellingJob = false;
+    state.isPausingJob = false;
+    state.isResumingJob = false;
+    state.resumePausedJobId = null;
 
     const resp = await apiFetch("/api/jobs", {
       method: "POST",
@@ -2929,6 +3159,8 @@
       noticeEl: byId("ai-provider-notice"),
       billingGroupEl: byId("gemini-billing-tier-group"),
     });
+    renderBaseUrlPresets(provider);
+    syncRefreshModelsVisibility(provider);
     if (provider === "ollama") {
       if (state.ollamaReachable === true) {
         annotateInstalledOllamaModels(state.ollamaModels);
@@ -3368,6 +3600,31 @@
         if (byId("ai-provider").value === "ollama") {
           checkOllamaStatus();
         }
+      });
+    }
+
+    const refreshModelsBtn = byId("btn-refresh-models");
+    if (refreshModelsBtn) {
+      refreshModelsBtn.addEventListener("click", () => {
+        refreshOpenAiCompatModels();
+      });
+    }
+
+    const aiTempInput = byId("ai-temperature");
+    if (aiTempInput) {
+      aiTempInput.addEventListener("change", () => {
+        persistSessionState();
+      });
+    }
+
+    const aiExtraParamsInput = byId("ai-extra-params");
+    if (aiExtraParamsInput) {
+      aiExtraParamsInput.addEventListener("input", () => {
+        validateExtraParamsInput();
+      });
+      aiExtraParamsInput.addEventListener("change", () => {
+        validateExtraParamsInput();
+        persistSessionState();
       });
     }
 
@@ -4123,6 +4380,17 @@
     async function restoreSession() {
       try {
         const saved = loadSessionState();
+        if (saved) {
+          const tempEl = byId("ai-temperature");
+          if (tempEl && typeof saved.temperature === "string" && saved.temperature.trim() !== "") {
+            tempEl.value = saved.temperature;
+          }
+          const extraEl = byId("ai-extra-params");
+          if (extraEl && typeof saved.extraParamsText === "string" && saved.extraParamsText) {
+            extraEl.value = saved.extraParamsText;
+            validateExtraParamsInput();
+          }
+        }
         if (saved && saved.jobId) {
           try {
             await attachJob(saved.jobId);

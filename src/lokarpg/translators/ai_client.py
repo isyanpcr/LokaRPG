@@ -6,6 +6,7 @@ import asyncio
 import email.utils
 import importlib.util
 import ipaddress
+import json
 import math
 import random
 import re
@@ -354,6 +355,14 @@ PROVIDER_METADATA: dict[AIProviderKind, dict[str, Any]] = {
         "paid_only": False,
         "supports_base_url": True,
         "requires_api_key": False,
+        "base_url_presets": (
+            {"label": "OpenAI", "url": "https://api.openai.com/v1"},
+            {"label": "OpenRouter", "url": "https://openrouter.ai/api/v1"},
+            {"label": "NanoGPT", "url": "https://nano-gpt.com/api/v1"},
+            {"label": "LM Studio", "url": "http://localhost:1234/v1"},
+            {"label": "llama-server", "url": "http://localhost:8080/v1"},
+            {"label": "KoboldCpp", "url": "http://localhost:5001/v1"},
+        ),
     },
     "mistral": {
         "label": "Mistral (Berbayar)",
@@ -378,11 +387,14 @@ def get_provider_catalog_payload() -> dict[str, Any]:
     """Return provider metadata and verified Dec 2026 model presets for the Web UI."""
     providers: dict[str, Any] = {}
     for prov_id, meta in PROVIDER_METADATA.items():
-        providers[prov_id] = {
+        entry: dict[str, Any] = {
             **meta,
             "default_model": DEFAULT_MODEL_BY_PROVIDER[prov_id],
             "models": list(PROVIDER_MODEL_PRESETS[prov_id]),
         }
+        if "base_url_presets" in entry:
+            entry["base_url_presets"] = [dict(p) for p in entry["base_url_presets"]]
+        providers[prov_id] = entry
     return {"default_provider": "gemini", "providers": providers}
 
 
@@ -617,6 +629,183 @@ async def check_ollama_status(
     )
 
 
+_MAX_MODELS_RESPONSE_BYTES = 2 * 1024 * 1024
+_MAX_DISCOVERED_MODELS = 1000
+_NON_CHAT_MODEL_SUBSTRINGS: tuple[str, ...] = (
+    "embedding",
+    "embed",
+    "whisper",
+    "tts",
+    "orpheus",
+    "dall-e",
+    "gpt-image",
+    "imagen",
+    "flux",
+    "moderation",
+    "prompt-guard",
+    "safeguard",
+)
+
+
+def _normalize_openai_compat_base(validated_url: str) -> str:
+    norm_base = validated_url.rstrip("/")
+    if norm_base.lower().endswith("/chat/completions"):
+        norm_base = norm_base[: -len("/chat/completions")].rstrip("/")
+    return norm_base
+
+
+async def fetch_openai_compat_models(
+    base_url: str | None,
+    api_key: str | SecretStr | None = None,
+    *,
+    transport: httpx.AsyncBaseTransport | None = None,
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    """Fetch and filter chat-capable model IDs from an OpenAI-compatible `/models` endpoint."""
+    raw_secret = api_key.get_secret_value() if isinstance(api_key, SecretStr) else (api_key or "")
+    secret = raw_secret.strip()
+
+    raw_base = (base_url or "").strip()
+    if not raw_base:
+        return {
+            "ok": False,
+            "models": [],
+            "detail": "Alamat server (base_url) wajib diisi.",
+        }
+
+    try:
+        validated = _validate_provider_base_url(raw_base, "openai_compat")
+    except ValueError as exc:
+        return {
+            "ok": False,
+            "models": [],
+            "detail": sanitize_error_text(str(exc), secret) or "Alamat server tidak valid.",
+        }
+    if validated is None:
+        return {
+            "ok": False,
+            "models": [],
+            "detail": "Alamat server (base_url) wajib diisi.",
+        }
+
+    norm_base = _normalize_openai_compat_base(validated)
+    parsed_path = urllib.parse.urlparse(norm_base).path.strip("/")
+    urls = (
+        [f"{norm_base}/v1/models", f"{norm_base}/models"]
+        if not parsed_path
+        else [f"{norm_base}/models"]
+    )
+    headers: dict[str, str] = {}
+    if secret:
+        headers["Authorization"] = f"Bearer {secret}"
+
+    status_code = 0
+    raw_bytes = b""
+    try:
+        async with httpx.AsyncClient(
+            transport=transport,
+            timeout=timeout,
+            follow_redirects=False,
+        ) as client:
+            for idx, url in enumerate(urls):
+                async with client.stream("GET", url, headers=headers) as resp:
+                    status_code = resp.status_code
+                    if status_code == 404 and idx + 1 < len(urls):
+                        continue
+                    if 300 <= status_code < 400:
+                        return {
+                            "ok": False,
+                            "models": [],
+                            "detail": "Redirect HTTP tidak diizinkan saat mengambil daftar model.",
+                        }
+                    content_len = resp.headers.get("content-length")
+                    if content_len is not None:
+                        try:
+                            if int(content_len) > _MAX_MODELS_RESPONSE_BYTES:
+                                return {
+                                    "ok": False,
+                                    "models": [],
+                                    "detail": "Respons daftar model melebihi batas 2 MB.",
+                                }
+                        except ValueError:
+                            pass
+                    chunks: list[bytes] = []
+                    total_bytes = 0
+                    async for chunk in resp.aiter_bytes():
+                        total_bytes += len(chunk)
+                        if total_bytes > _MAX_MODELS_RESPONSE_BYTES:
+                            return {
+                                "ok": False,
+                                "models": [],
+                                "detail": "Respons daftar model melebihi batas 2 MB.",
+                            }
+                        chunks.append(chunk)
+                    raw_bytes = b"".join(chunks)
+                    break
+    except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPError):
+        return {
+            "ok": False,
+            "models": [],
+            "detail": "Gagal menghubungi server model. Periksa alamat server atau koneksi.",
+        }
+
+    if status_code in (401, 403):
+        return {
+            "ok": False,
+            "models": [],
+            "detail": f"Autentikasi ditolak server (HTTP {status_code}). Periksa API key Anda.",
+        }
+    if status_code != 200:
+        return {
+            "ok": False,
+            "models": [],
+            "detail": f"Server mengembalikan HTTP {status_code} saat memuat daftar model.",
+        }
+
+    try:
+        payload = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return {
+            "ok": False,
+            "models": [],
+            "detail": "Format respons daftar model bukan JSON yang valid.",
+        }
+
+    if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+        return {
+            "ok": False,
+            "models": [],
+            "detail": "Format respons daftar model tidak sesuai standar OpenAI (/models).",
+        }
+
+    discovered: set[str] = set()
+    for item in payload["data"]:
+        if len(discovered) >= _MAX_DISCOVERED_MODELS:
+            break
+        if not isinstance(item, dict):
+            continue
+        if item.get("available") is False:
+            continue
+        raw_id = item.get("id")
+        if not isinstance(raw_id, str):
+            continue
+        model_id = raw_id.strip()
+        if not model_id:
+            continue
+        lower_id = model_id.lower()
+        if any(sub in lower_id for sub in _NON_CHAT_MODEL_SUBSTRINGS):
+            continue
+        discovered.add(model_id)
+
+    models = sorted(discovered)
+    detail = (
+        f"Ditemukan {len(models)} model chat."
+        if models
+        else "Terhubung, tetapi tidak ada model chat yang ditemukan."
+    )
+    return {"ok": True, "models": models, "detail": detail}
+
+
 async def test_provider_api_key(
     provider: AIProviderKind,
     api_key: str | SecretStr | None,
@@ -654,16 +843,8 @@ async def test_provider_api_key(
             "latency_ms": latency_ms,
         }
 
-    if not secret:
-        return {
-            "valid": False,
-            "status": "invalid",
-            "status_code": None,
-            "detail": "API key tidak boleh kosong.",
-            "latency_ms": 0,
-        }
-
-    raw_base = (base_url or "").strip() or _DEFAULT_BASE_URLS[provider]
+    explicit_base = (base_url or "").strip()
+    raw_base = explicit_base or _DEFAULT_BASE_URLS[provider]
     try:
         validated = _validate_provider_base_url(raw_base, provider)
     except ValueError as exc:
@@ -675,6 +856,18 @@ async def test_provider_api_key(
             "latency_ms": 0,
         }
     assert validated is not None
+
+    if not secret:
+        parsed_host = (urllib.parse.urlparse(validated).hostname or "").strip().lower()
+        if provider != "openai_compat" or not explicit_base or parsed_host == "api.openai.com":
+            return {
+                "valid": False,
+                "status": "invalid",
+                "status_code": None,
+                "detail": "API key tidak boleh kosong.",
+                "latency_ms": 0,
+            }
+
     norm_base = validated.rstrip("/")
     if provider in ("groq", "deepseek", "mistral", "openai_compat") and norm_base.lower().endswith(
         "/chat/completions"
@@ -692,7 +885,8 @@ async def test_provider_api_key(
         headers["X-Title"] = "LokaRPG"
         urls = [f"{norm_base}/key", f"{norm_base}/models"]
     else:
-        headers["Authorization"] = f"Bearer {secret}"
+        if secret:
+            headers["Authorization"] = f"Bearer {secret}"
         urls = [f"{norm_base}/models"]
 
     t0 = time.monotonic()
@@ -762,6 +956,128 @@ async def test_provider_api_key(
     }
 
 
+_EXTRA_PARAMS_MAX_BYTES = 8192
+_EXTRA_PARAMS_MAX_DEPTH = 4
+_EXTRA_PARAMS_MAX_KEYS = 32
+_EXTRA_PARAMS_PROTECTED_KEYS: frozenset[str] = frozenset(
+    {
+        "model",
+        "messages",
+        "prompt",
+        "input",
+        "stream",
+        "api_key",
+        "headers",
+        "base_url",
+        "url",
+        "timeout",
+        "tools",
+        "tool_choice",
+        "functions",
+        "contents",
+        "systeminstruction",
+        "generationconfig",
+        "options",
+    }
+)
+_SAFE_EXTRA_SECRET_SUBSTRINGS: tuple[str, ...] = (
+    "api_key",
+    "apikey",
+    "access_key",
+    "secret",
+    "password",
+    "passwd",
+    "private_key",
+    "credential",
+)
+_SAFE_EXTRA_EXACT_SECRET_KEYS: frozenset[str] = frozenset(
+    {
+        "token",
+        "authorization",
+        "bearer",
+    }
+)
+_SAFE_EXTRA_TOKEN_KEYS: frozenset[str] = frozenset(
+    {
+        "max_tokens",
+        "max_output_tokens",
+        "max_completion_tokens",
+        "prompt_tokens",
+        "completion_tokens",
+        "token_limit",
+        "token_budget",
+        "tokens_per_minute",
+    }
+)
+
+
+def _measure_extra_params_shape(value: Any, depth: int = 1) -> tuple[int, int]:
+    if isinstance(value, dict):
+        max_depth = depth
+        total_keys = len(value)
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise TypeError("Semua kunci extra_params harus berupa string.")
+            child_depth, child_keys = _measure_extra_params_shape(v, depth + 1)
+            max_depth = max(max_depth, child_depth)
+            total_keys += child_keys
+        return max_depth, total_keys
+    if isinstance(value, list):
+        max_depth = depth
+        total_keys = 0
+        for item in value:
+            child_depth, child_keys = _measure_extra_params_shape(item, depth + 1)
+            max_depth = max(max_depth, child_depth)
+            total_keys += child_keys
+        return max_depth, total_keys
+    return depth - 1, 0
+
+
+def _is_safe_storage_key(key: str) -> bool:
+    normalized = key.strip().lower().replace("-", "_")
+    if normalized in _SAFE_EXTRA_TOKEN_KEYS:
+        return True
+    if normalized in _SAFE_EXTRA_EXACT_SECRET_KEYS:
+        return False
+    if any(sub in normalized for sub in _SAFE_EXTRA_SECRET_SUBSTRINGS):
+        return False
+    return not ("token" in normalized and not normalized.endswith("_tokens"))
+
+
+def _sanitize_extra_params_for_storage(value: Any, secret_value: str | None = None) -> Any:
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            key_str = str(k)
+            if not _is_safe_storage_key(key_str):
+                continue
+            out[key_str] = _sanitize_extra_params_for_storage(v, secret_value)
+        return out
+    if isinstance(value, list):
+        return [_sanitize_extra_params_for_storage(item, secret_value) for item in value]
+    if isinstance(value, str):
+        return sanitize_error_text(value, secret_value)
+    return value
+
+
+def merge_extra_params(
+    core_payload: dict[str, Any],
+    extra_params: dict[str, Any] | None,
+    *,
+    has_json_schema: bool,
+) -> dict[str, Any]:
+    """Merge user-supplied extra parameters safely so core LokaRPG fields always win."""
+    if not extra_params:
+        return dict(core_payload)
+    blocked = _EXTRA_PARAMS_PROTECTED_KEYS | ({"response_format"} if has_json_schema else set())
+    sanitized = {
+        k: v
+        for k, v in extra_params.items()
+        if isinstance(k, str) and k.strip().lower() not in blocked
+    }
+    return {**sanitized, **core_payload}
+
+
 class AIProviderConfig(BaseModel):
     """Validated configuration for cloud or local Ollama AI providers."""
 
@@ -779,6 +1095,30 @@ class AIProviderConfig(BaseModel):
     output_format: AIOutputFormat = "auto"
     rpm_limit: int | None = Field(default=None, ge=0)
     tpm_limit: int | None = Field(default=None, ge=0)
+    extra_params: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("extra_params")
+    @classmethod
+    def _validate_extra_params(cls, value: dict[str, Any]) -> dict[str, Any]:
+        try:
+            max_depth, total_keys = _measure_extra_params_shape(value, depth=1)
+        except TypeError as exc:
+            raise ValueError(str(exc)) from exc
+        if total_keys > _EXTRA_PARAMS_MAX_KEYS:
+            raise ValueError(
+                f"extra_params melebihi batas maksimal {_EXTRA_PARAMS_MAX_KEYS} kunci."
+            )
+        if max_depth > _EXTRA_PARAMS_MAX_DEPTH:
+            raise ValueError(
+                f"extra_params melebihi batas kedalaman nesting {_EXTRA_PARAMS_MAX_DEPTH}."
+            )
+        try:
+            encoded = json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"extra_params harus dapat diserialisasi sebagai JSON: {exc}") from exc
+        if len(encoded) > _EXTRA_PARAMS_MAX_BYTES:
+            raise ValueError(f"extra_params melebihi batas ukuran {_EXTRA_PARAMS_MAX_BYTES} byte.")
+        return value
 
     @field_validator("base_url")
     @classmethod
@@ -867,6 +1207,9 @@ class AIProviderConfig(BaseModel):
 
     def to_safe_config(self) -> dict[str, Any]:
         """Serialize non-secret provider metadata cleanly for SQLite job logs."""
+        secret_vals = [k.get_secret_value() for k in self.resolved_api_keys()]
+        first_secret = secret_vals[0] if secret_vals else None
+        safe_extra = _sanitize_extra_params_for_storage(self.extra_params, first_secret)
         return {
             "provider": self.provider,
             "model_id": self.model_id,
@@ -877,6 +1220,7 @@ class AIProviderConfig(BaseModel):
             "timeout_seconds": self.resolved_timeout(),
             "output_format": self.output_format,
             "auth_configured": bool(self.resolved_api_keys()),
+            "extra_params": safe_extra,
         }
 
 
@@ -1773,6 +2117,11 @@ class AIClient:
             }
             if self.config.provider == "openrouter" and self.config.output_format == "json_schema":
                 body["provider"] = {"require_parameters": True}
+        body = merge_extra_params(
+            body,
+            self.config.extra_params,
+            has_json_schema=json_schema is not None,
+        )
         return url, headers, body
 
     def _parse_response(self, data: Any) -> AIChatResult:
@@ -2204,7 +2553,22 @@ class AIClient:
 
             if resp.status_code >= 500 or resp.status_code != 200:
                 active_pacer.reconcile_tokens(-est_tokens)
-                snippet = sanitize_error_text(resp.text, active_secret)[:200]
+                detail_text = ""
+                if resp.status_code == 400:
+                    err_payload = _unwrap_error_payload(resp)
+                    if isinstance(err_payload, dict):
+                        err_param = err_payload.get("param")
+                        err_msg = err_payload.get("message")
+                        parts: list[str] = []
+                        if isinstance(err_param, str) and err_param.strip():
+                            parts.append(f"param={err_param.strip()}")
+                        if isinstance(err_msg, str) and err_msg.strip():
+                            parts.append(err_msg.strip())
+                        if parts:
+                            detail_text = sanitize_error_text(" - ".join(parts), active_secret)[
+                                :240
+                            ]
+                snippet = detail_text or sanitize_error_text(resp.text, active_secret)[:200]
                 http_err = TranslationBackendError(
                     f"AI provider HTTP {resp.status_code}: {snippet}",
                     status_code=resp.status_code,
