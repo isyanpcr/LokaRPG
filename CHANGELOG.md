@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.8](https://github.com/isyanpcr/LokaRPG/compare/v0.3.7...v0.3.8) (2026-12-18)
+
+
+### Features
+
+* add Chrome Built-in Translator in-tab browser bridge ([0438a21](https://github.com/isyanpcr/LokaRPG/commit/0438a21825b7a1334246ac48f71262bbf61ef48d))
+
 ## [0.3.7](https://github.com/isyanpcr/LokaRPG/compare/v0.3.6...v0.3.7) (2026-12-18)
 
 
