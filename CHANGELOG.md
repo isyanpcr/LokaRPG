@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.7](https://github.com/isyanpcr/LokaRPG/compare/v0.3.6...v0.3.7) (2026-12-18)
+
+
+### Features
+
+* add OpenAI-compatible presets, live model discovery, temperature, and extra JSON params ([b6d60f9](https://github.com/isyanpcr/LokaRPG/commit/b6d60f99e4693d501326a7df868880abe4f7ca1f))
+
 ## [0.3.6](https://github.com/isyanpcr/LokaRPG/compare/v0.3.5...v0.3.6) (2026-12-18)
 
 
