@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.6](https://github.com/isyanpcr/LokaRPG/compare/v0.3.5...v0.3.6) (2026-12-18)
+
+
+### Bug Fixes
+
+* harden MV/MZ VisuMZ layout, shield tags, and ShortPhraseDict lookup ([02df0d3](https://github.com/isyanpcr/LokaRPG/commit/02df0d3d4a0b197cbc94876fede7d6d5f46f236a))
+
 ## [0.3.5](https://github.com/isyanpcr/LokaRPG/compare/v0.3.4...v0.3.5) (2026-12-17)
 
 
