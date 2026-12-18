@@ -2131,3 +2131,50 @@ def test_wave1_void_tag_trail_space_bracket_custom_tags_and_ep_acronym() -> None
     assert unshield_text("Memulihkan EP MP HP untuk sekutu.", p_ep) == (
         "Memulihkan EP MP HP untuk sekutu."
     )
+
+
+def test_free_plain_anchors_outer_structural_tags_without_touching_inline_or_other_modes() -> None:
+    """Anchor outer alignment/font tags in free_plain only without altering inline/break tags."""
+    p_center = shield_text("<Center>Conquest Card Game", mode="free_plain")
+    assert p_center.leading_tags == "<Center>"
+    assert p_center.trailing_tags == ""
+    assert "<Center>" not in p_center.masked_text
+    assert p_center.masked_text == "Conquest Card Game"
+    assert unshield_text("Permainan Kartu Conquest", p_center) == "<Center>Permainan Kartu Conquest"
+
+    p_wrapped = shield_text(
+        r"\FontChange<GameFont><Left>Status Menu</Left></WordWrap>",
+        mode="free_plain",
+    )
+    assert p_wrapped.leading_tags == r"\FontChange<GameFont><Left>"
+    assert p_wrapped.trailing_tags == "</Left></WordWrap>"
+    assert p_wrapped.masked_text == "Status Menu"
+    assert (
+        unshield_text("Menu Status", p_wrapped)
+        == r"\FontChange<GameFont><Left>Menu Status</Left></WordWrap>"
+    )
+
+    # Non-free_plain modes must keep leading_tags/trailing_tags empty.
+    for other_mode in ("free_html", "ai"):
+        p_other = shield_text("<Center>Conquest Card Game", mode=other_mode)
+        assert p_other.leading_tags == ""
+        assert p_other.trailing_tags == ""
+        assert "<Center>" in p_other.inline_map.values()
+
+    # Inline formatting tags, <br>, and pause escapes must not be anchored.
+    p_inline = shield_text(
+        "<hl>West<rhl>: Westwind Port<br>",
+        mode="free_plain",
+        custom_tags=("hl", "rhl"),
+    )
+    assert p_inline.leading_tags == ""
+    assert p_inline.trailing_tags == ""
+    assert "<hl>" in p_inline.inline_map.values()
+    assert "<br>" in p_inline.inline_map.values()
+    assert unshield_text(p_inline.masked_text, p_inline) == "<hl>West<rhl>: Westwind Port<br>"
+
+    lyra_line = r"\n<Lyra>Thank goodness!\. W-wait...\|"
+    p_lyra = shield_text(lyra_line, mode="free_plain")
+    assert p_lyra.leading_tags == ""
+    assert p_lyra.trailing_tags == ""
+    assert p_lyra.masked_text == "Thank goodness!ZXC00 Wait...ZXC01"

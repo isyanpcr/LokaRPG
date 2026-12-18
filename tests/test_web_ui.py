@@ -1535,6 +1535,16 @@ eval(code);
   assert.strictEqual(ids["live-metric-req-free"].textContent, "3");
   assert.strictEqual(ids["live-metric-429"].textContent, "1");
   assert.strictEqual(ids["live-metric-rpm"].textContent, "11,2");
+  assert(flattenText(ids["live-breakdown-list"]).includes("Respons Server AI"));
+
+  await pushSse({ ...runningSnap, mode: "free", free_engine: "google_free" });
+  assert(flattenText(ids["live-breakdown-list"]).includes("Respons Terjemahan Gratis"));
+
+  await pushSse({ ...runningSnap, mode: "free", free_engine: "chrome_builtin" });
+  assert(flattenText(ids["live-breakdown-list"]).includes("Respons Chrome Translator"));
+
+  await pushSse({ ...runningSnap, mode: "ai" });
+  assert(flattenText(ids["live-breakdown-list"]).includes("Respons Server AI"));
 
   assert.strictEqual(ids["live-events-list"].children.length, 2);
   const evText = flattenText(ids["live-events-list"]);

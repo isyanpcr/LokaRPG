@@ -189,6 +189,11 @@
     engineDisplayName: "RPG Maker MV",
     gameTitle: "",
     freeRegister: "santai",
+    freeEngine: "google_free",
+    chromeTranslator: null,
+    chromeBridgeController: null,
+    chromeBridgeJobId: null,
+    chromeAvailability: "unknown",
     mode: "free",
     persistMode: "session",
     persistTouched: false,
@@ -366,10 +371,16 @@
     });
     timelineEl.replaceChildren(...tlNodes);
 
+    const networkLabel =
+      snap && snap.mode === "free"
+        ? snap.free_engine === "chrome_builtin"
+          ? "Respons Chrome Translator"
+          : "Respons Terjemahan Gratis"
+        : "Respons Server AI";
     const bd = (snap && snap.timing_breakdown) || {};
     const bdItems = [
       { label: "Antre Batas Kecepatan", seconds: Number(bd.pacer_wait_seconds || 0) },
-      { label: "Respons Server AI", seconds: Number(bd.api_network_seconds || 0) },
+      { label: networkLabel, seconds: Number(bd.api_network_seconds || 0) },
       { label: "Jeda Coba Ulang (429)", seconds: Number(bd.retry_backoff_seconds || 0) },
       { label: "Proses Lokal Komputer", seconds: Number(bd.local_cpu_db_seconds || 0) },
     ];
@@ -1159,8 +1170,11 @@
 
   function formatActiveModeLabel(snap) {
     const mode = (snap && snap.mode) || state.mode || "free";
+    const freeEngine = (snap && snap.free_engine) || state.freeEngine || "google_free";
     if (mode === "free") {
-      return "Gratis Otomatis";
+      return freeEngine === "chrome_builtin"
+        ? "Gratis On-Device · Chrome Translator"
+        : "Gratis Otomatis";
     }
     const catalog = state.providerCatalog || FALLBACK_PROVIDER_CATALOG;
     const provSel = byId("ai-provider");
@@ -1169,7 +1183,11 @@
     const provLabel = provMeta.label || provId;
     const modelId = (snap && (snap.model_id || snap.model)) || "";
     const prefix = mode === "hybrid" ? "Campuran Pintar" : "AI Penuh";
-    return modelId ? `${prefix} · ${provLabel} (${modelId})` : `${prefix} · ${provLabel}`;
+    const baseLabel = modelId ? `${prefix} · ${provLabel} (${modelId})` : `${prefix} · ${provLabel}`;
+    if (mode === "hybrid" && freeEngine === "chrome_builtin") {
+      return `${baseLabel} + Chrome Translator`;
+    }
+    return baseLabel;
   }
 
   function updateActiveConfigBar(stepNum, snap) {
@@ -1736,9 +1754,266 @@
     if (hybridNote) {
       hybridNote.classList.toggle("hidden", !isHybrid);
     }
+    const hybridFreeGroup = byId("hybrid-free-engine-group");
+    if (hybridFreeGroup) {
+      hybridFreeGroup.classList.toggle("hidden", !isHybrid);
+    }
     const aiBtnLabel = byId("btn-start-ai-label");
     if (aiBtnLabel && !state.isStartingJob) {
       aiBtnLabel.textContent = getAiStartIdleLabel(normalized);
+    }
+  }
+
+  function supportsChromeTranslator() {
+    return (
+      typeof self !== "undefined" &&
+      "Translator" in self &&
+      Boolean(self.Translator) &&
+      typeof self.Translator.create === "function"
+    );
+  }
+
+  function setChromeDownloadStatus(text) {
+    ["chrome-download-status", "hybrid-chrome-download-status"].forEach((id) => {
+      const el = byId(id);
+      if (el) {
+        el.textContent = text || "";
+        el.classList.toggle("hidden", !text);
+      }
+    });
+  }
+
+  function setChromeNotice(text) {
+    ["chrome-translator-notice", "hybrid-chrome-translator-notice"].forEach((id) => {
+      const el = byId(id);
+      if (el) {
+        el.textContent = text || "";
+        el.classList.toggle("hidden", !text);
+      }
+    });
+  }
+
+  function setFreeEngine(engine) {
+    const normalized = engine === "chrome_builtin" ? "chrome_builtin" : "google_free";
+    if (normalized === "chrome_builtin" && !supportsChromeTranslator()) {
+      state.freeEngine = "google_free";
+    } else {
+      state.freeEngine = normalized;
+    }
+    document.querySelectorAll(".free-engine-pill").forEach((btn) => {
+      const pillEngine = btn.dataset.freeEngine || "google_free";
+      btn.setAttribute("aria-pressed", pillEngine === state.freeEngine ? "true" : "false");
+    });
+  }
+
+  async function initChromeTranslatorSupport() {
+    const pills = Array.from(document.querySelectorAll(".free-engine-pill"));
+    const chromePills = pills.filter((btn) => btn.dataset.freeEngine === "chrome_builtin");
+    if (!supportsChromeTranslator()) {
+      state.chromeAvailability = "unsupported";
+      chromePills.forEach((btn) => {
+        btn.setAttribute("aria-disabled", "true");
+        btn.disabled = true;
+      });
+      setChromeNotice("Tersedia di Google Chrome 138+ / Microsoft Edge 148+ desktop.");
+      setFreeEngine("google_free");
+      return;
+    }
+
+    chromePills.forEach((btn) => {
+      btn.removeAttribute("aria-disabled");
+      btn.disabled = false;
+    });
+    if (typeof self.Translator.availability === "function") {
+      try {
+        const avail = await self.Translator.availability({
+          sourceLanguage: "en",
+          targetLanguage: "id",
+        });
+        state.chromeAvailability = avail || "available";
+        if (avail === "unavailable") {
+          chromePills.forEach((btn) => {
+            btn.setAttribute("aria-disabled", "true");
+            btn.disabled = true;
+          });
+          setChromeNotice("Pasangan bahasa EN ke ID belum tersedia pada perangkat ini.");
+          setFreeEngine("google_free");
+        } else if (avail === "downloadable") {
+          setChromeNotice("Paket bahasa EN ke ID akan diunduh otomatis saat tombol Mulai diklik.");
+        } else {
+          setChromeNotice("");
+        }
+      } catch (_err) {
+        state.chromeAvailability = "unknown";
+      }
+    }
+  }
+
+  function destroyChromeTranslator() {
+    if (state.chromeBridgeController) {
+      state.chromeBridgeController.abort();
+      state.chromeBridgeController = null;
+    }
+    state.chromeBridgeJobId = null;
+    if (state.chromeTranslator) {
+      try {
+        if (typeof state.chromeTranslator.destroy === "function") {
+          state.chromeTranslator.destroy();
+        }
+      } catch (_err) {
+        // Ignore cleanup errors on already-closed translator instances.
+      }
+      state.chromeTranslator = null;
+    }
+    setChromeDownloadStatus("");
+  }
+
+  async function prepareChromeTranslatorForGesture(mode) {
+    if (!supportsChromeTranslator()) {
+      throw new Error(
+        "Chrome Built-in Translator tidak didukung di browser ini. Tersedia di Google Chrome 138+ / Microsoft Edge 148+ desktop."
+      );
+    }
+    destroyChromeTranslator();
+    const labelId = mode === "free" ? "btn-start-free-label" : "btn-start-ai-label";
+    const labelEl = byId(labelId);
+    const updateProgress = (pctText) => {
+      const msg = pctText
+        ? `Mengunduh paket bahasa Chrome (${pctText})...`
+        : "Menyiapkan Chrome Built-in Translator...";
+      setChromeDownloadStatus(msg);
+      if (labelEl) {
+        labelEl.textContent = msg;
+      }
+    };
+    updateProgress("");
+    const translator = await self.Translator.create({
+      sourceLanguage: "en",
+      targetLanguage: "id",
+      monitor(m) {
+        if (m && typeof m.addEventListener === "function") {
+          m.addEventListener("downloadprogress", (evt) => {
+            const loaded = Number(evt && evt.loaded ? evt.loaded : 0);
+            const total = Number(evt && evt.total ? evt.total : 0);
+            const pct =
+              total > 0
+                ? Math.min(100, Math.round((loaded / total) * 100))
+                : Math.min(100, Math.round(loaded * 100));
+            updateProgress(`${pct}%`);
+          });
+        }
+      },
+    });
+    state.chromeTranslator = translator;
+    setChromeDownloadStatus("");
+    return translator;
+  }
+
+  async function runChromeBridgeLoop(jobId) {
+    const translator = state.chromeTranslator;
+    if (!translator) {
+      return;
+    }
+    if (state.chromeBridgeController) {
+      state.chromeBridgeController.abort();
+    }
+    const ctrl = new AbortController();
+    state.chromeBridgeController = ctrl;
+    state.chromeBridgeJobId = jobId;
+
+    try {
+      while (state.jobId === jobId && state.chromeTranslator === translator && !ctrl.signal.aborted) {
+        const pollResp = await apiFetch(
+          `/api/jobs/${encodeURIComponent(jobId)}/client-batch`,
+          { signal: ctrl.signal }
+        );
+        const batch = await pollResp.json();
+        if (!batch || batch.status === "done") {
+          break;
+        }
+        if (batch.status === "idle") {
+          if (state.jobStatus === "paused" || ["completed", "cancelled", "failed"].includes(state.jobStatus)) {
+            break;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 150));
+          continue;
+        }
+        if (batch.status !== "batch" || !Array.isArray(batch.texts)) {
+          continue;
+        }
+
+        const translations = [];
+        const failedIndices = [];
+        let fatalError = null;
+
+        for (let i = 0; i < batch.texts.length; i += 1) {
+          if (ctrl.signal.aborted || state.chromeTranslator !== translator) {
+            fatalError = "Sesi Chrome Translator dihentikan.";
+            break;
+          }
+          const text = String(batch.texts[i] ?? "");
+          try {
+            if (
+              typeof translator.measureInputUsage === "function" &&
+              typeof translator.inputQuota === "number" &&
+              Number.isFinite(translator.inputQuota)
+            ) {
+              const usage = await translator.measureInputUsage(text);
+              if (Number.isFinite(usage) && usage > translator.inputQuota) {
+                failedIndices.push(i);
+                translations.push("");
+                continue;
+              }
+            }
+            const translated = await translator.translate(text);
+            translations.push(String(translated ?? ""));
+          } catch (itemErr) {
+            const errName = itemErr && itemErr.name ? itemErr.name : "";
+            const errMsg = itemErr && itemErr.message ? itemErr.message : String(itemErr || "");
+            if (errName === "QuotaExceededError" || /quota/i.test(errMsg)) {
+              failedIndices.push(i);
+              translations.push("");
+              continue;
+            }
+            if (errName === "InvalidStateError" || errName === "NotSupportedError" || errName === "NotReadableError") {
+              fatalError = errMsg || errName;
+              break;
+            }
+            failedIndices.push(i);
+            translations.push("");
+          }
+        }
+
+        if (ctrl.signal.aborted) {
+          break;
+        }
+
+        const submitPayload = {
+          batch_id: batch.batch_id,
+          translations,
+          failed_indices: failedIndices,
+        };
+        if (fatalError) {
+          submitPayload.error = fatalError;
+        }
+        await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}/client-batch`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(submitPayload),
+          signal: ctrl.signal,
+        });
+        if (fatalError) {
+          break;
+        }
+      }
+    } catch (err) {
+      if (!err || err.name !== "AbortError") {
+        // Bridge pause/error state is surfaced through JobSnapshot SSE.
+      }
+    } finally {
+      if (state.chromeTranslator === translator) {
+        destroyChromeTranslator();
+      }
     }
   }
 
@@ -1752,7 +2027,11 @@
     if (pauseReason === "payment_required") {
       reason = "Kredit atau saldo provider habis.";
     } else if (pauseReason === "quota_rpd") {
-      reason = "Kuota harian (RPD) atau batas laju provider tercapai.";
+      if (snap.free_engine === "chrome_builtin" && rawErr) {
+        reason = localizeErrorMessage(rawErr, { provider: snap.provider });
+      } else {
+        reason = "Kuota harian (RPD) atau batas laju provider tercapai.";
+      }
     } else if (pauseReason === "auth_error") {
       reason = "API key tidak valid atau ditolak provider (HTTP 401).";
     } else if (rawErr) {
@@ -1831,6 +2110,7 @@
     const isTerminal = ["completed", "cancelled", "failed"].includes(snap.status);
     if (isPaused || isTerminal) {
       state.isPausingJob = false;
+      destroyChromeTranslator();
     }
     if (isTerminal) {
       state.isCancellingJob = false;
@@ -2653,6 +2933,9 @@
     hideAlert();
 
     const body = { scan_id: state.scanId, mode };
+    const usesFreeLane = mode === "free" || mode === "hybrid";
+    const selectedFreeEngine = usesFreeLane ? state.freeEngine || "google_free" : "google_free";
+    body.free_engine = selectedFreeEngine;
     if (state.customGlossaryYaml !== null) {
       body.custom_glossary_yaml = state.customGlossaryYaml;
     }
@@ -2705,17 +2988,28 @@
       }
     }
 
+    // Create on-device Translator inside click gesture before async /api/jobs fetch.
+    if (usesFreeLane && selectedFreeEngine === "chrome_builtin") {
+      await prepareChromeTranslatorForGesture(mode);
+    }
+
     state.isCancellingJob = false;
     state.isPausingJob = false;
     state.isResumingJob = false;
     state.resumePausedJobId = null;
 
-    const resp = await apiFetch("/api/jobs", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    const snap = await resp.json();
+    let snap;
+    try {
+      const resp = await apiFetch("/api/jobs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      snap = await resp.json();
+    } catch (err) {
+      destroyChromeTranslator();
+      throw err;
+    }
     state.jobId = snap.job_id;
     state.jobStatus = snap.status;
     state.maxStep = Math.max(state.maxStep, 3);
@@ -2726,6 +3020,9 @@
       bc.postMessage({ type: "job", jobId: snap.job_id });
     }
     connectJobStream(snap.job_id);
+    if (snap.free_engine === "chrome_builtin" && state.chromeTranslator) {
+      runChromeBridgeLoop(snap.job_id);
+    }
   }
 
   async function downloadArtifact(kind) {
@@ -3536,6 +3833,15 @@
       });
     });
 
+    document.querySelectorAll(".free-engine-pill").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (isMutationLocked() || btn.getAttribute("aria-disabled") === "true" || btn.disabled) {
+          return;
+        }
+        setFreeEngine(btn.dataset.freeEngine || "google_free");
+      });
+    });
+
     document.querySelectorAll(".slot-option").forEach((btn) => {
       btn.addEventListener("click", () => {
         if (isMutationLocked() || btn.getAttribute("aria-disabled") === "true") {
@@ -4073,6 +4379,19 @@
       hideAlert();
       setResumeBusy(true);
       try {
+        const targetMode =
+          (payload && payload.mode) || (state.lastJobSnap && state.lastJobSnap.mode) || state.mode;
+        const targetFreeEngine =
+          (payload && payload.free_engine) ||
+          (state.lastJobSnap && state.lastJobSnap.free_engine) ||
+          "google_free";
+        const needsBridge =
+          (targetMode === "free" || targetMode === "hybrid") &&
+          targetFreeEngine === "chrome_builtin";
+        if (needsBridge) {
+          await prepareChromeTranslatorForGesture(targetMode);
+        }
+
         const opts = { method: "POST" };
         if (payload !== null && payload !== undefined) {
           const reqPayload = Object.assign({}, payload);
@@ -4094,7 +4413,11 @@
         if (!["completed", "cancelled", "failed"].includes(snap.status) && !state.sseController) {
           connectJobStream(snap.job_id);
         }
+        if (snap.free_engine === "chrome_builtin" && state.chromeTranslator) {
+          runChromeBridgeLoop(snap.job_id);
+        }
       } catch (err) {
+        destroyChromeTranslator();
         showAlert(err.message);
       } finally {
         setResumeBusy(false);
@@ -4155,6 +4478,7 @@
         phaseDetailEl.classList.remove("hidden");
       }
       try {
+        destroyChromeTranslator();
         const resp = await apiFetch(`/api/jobs/${encodeURIComponent(state.jobId)}/cancel`, {
           method: "POST",
         });
@@ -4190,7 +4514,11 @@
     const resumeFreeBtn = byId("btn-resume-free");
     if (resumeFreeBtn) {
       resumeFreeBtn.addEventListener("click", () =>
-        executeResume({ mode: "free", register: state.freeRegister || "santai" })
+        executeResume({
+          mode: "free",
+          free_engine: "google_free",
+          register: state.freeRegister || "santai",
+        })
       );
     }
 
@@ -4297,9 +4625,10 @@
       }
     });
 
-    async function attachJob(jobId) {
+    async function attachJob(jobId, options = {}) {
+      const fromRestore = Boolean(options && options.fromRestore);
       const resp = await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}`);
-      const snap = await resp.json();
+      let snap = await resp.json();
       state.jobId = snap.job_id;
       state.scanId = snap.scan_id;
       state.jobStatus = snap.status;
@@ -4317,6 +4646,28 @@
       }
       if (snap.mode === "free" || snap.mode === "hybrid" || snap.mode === "ai") {
         setMode(snap.mode);
+      }
+      if (snap.free_engine === "chrome_builtin" || snap.free_engine === "google_free") {
+        setFreeEngine(snap.free_engine);
+      }
+      if (
+        fromRestore &&
+        snap.free_engine === "chrome_builtin" &&
+        (snap.status === "running" || snap.status === "queued") &&
+        !state.chromeTranslator
+      ) {
+        try {
+          const pauseResp = await apiFetch(`/api/jobs/${encodeURIComponent(snap.job_id)}/pause`, {
+            method: "POST",
+          });
+          snap = await pauseResp.json();
+          showAlert(
+            "Halaman dimuat ulang. Klik Lanjutkan untuk mengaktifkan kembali Chrome Built-in Translator.",
+            "info"
+          );
+        } catch (_pauseErr) {
+          // Best-effort pause when restoring a reloaded bridge job.
+        }
       }
       const aiProvSel = byId("ai-provider");
       if (snap.provider && aiProvSel && state.providerCatalog[snap.provider]) {
@@ -4393,7 +4744,7 @@
         }
         if (saved && saved.jobId) {
           try {
-            await attachJob(saved.jobId);
+            await attachJob(saved.jobId, { fromRestore: true });
             return;
           } catch (_err) {
             clearSessionState();
@@ -4414,7 +4765,7 @@
             ? jobs.find((j) => ["queued", "running", "paused"].includes(j.status))
             : null;
           if (active) {
-            await attachJob(active.job_id);
+            await attachJob(active.job_id, { fromRestore: true });
           }
         } catch (_err) {
           // Fresh server session with no active jobs.
@@ -4495,8 +4846,12 @@
           event.returnValue = "";
         }
       });
+      window.addEventListener("pagehide", () => {
+        destroyChromeTranslator();
+      });
     }
 
+    initChromeTranslatorSupport();
     applyUiLockState();
     restoreSession();
   });

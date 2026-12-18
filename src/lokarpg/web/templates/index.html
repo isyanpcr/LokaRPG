@@ -248,6 +248,17 @@
           <div id="panel-mode-free" class="mode-panel">
             <p class="hint">Menggunakan terjemahan gratis otomatis, kamus istilah RPG, dan perapian bahasa Indonesia (EN &rarr; ID).</p>
 
+            <div class="field-block" id="free-engine-group">
+              <span class="field-label">Mesin Terjemahan Gratis</span>
+              <div class="pill-group" role="group" aria-label="Pilih Mesin Terjemahan Gratis">
+                <button type="button" class="choice-pill free-engine-pill" data-free-engine="google_free" aria-pressed="true">Google Translate (Otomatis)</button>
+                <button type="button" class="choice-pill free-engine-pill" data-free-engine="chrome_builtin" aria-pressed="false">Chrome Built-in Translator (On-Device, Tanpa Kuota)</button>
+              </div>
+              <small id="free-engine-hint" class="field-hint">Google Translate berjalan otomatis tanpa API key. Chrome Built-in Translator berjalan lokal di browser Anda tanpa kuota.</small>
+              <small id="chrome-translator-notice" class="field-hint chrome-translator-notice hidden" role="status">Tersedia di Google Chrome 138+ / Microsoft Edge 148+ desktop.</small>
+              <small id="chrome-download-status" class="field-hint chrome-download-status hidden" role="status" aria-live="polite"></small>
+            </div>
+
             <div class="field-block">
               <span class="field-label">Gaya Bahasa Dialog</span>
               <div class="pill-group" role="group" aria-label="Pilih Gaya Bahasa Dialog">
@@ -268,6 +279,17 @@
           <div id="panel-mode-ai" class="mode-panel hidden">
             <div id="hybrid-routing-note" class="hybrid-routing-note hidden" role="status" aria-live="polite">
               <strong>Mode Campuran Pintar:</strong> Dialog cerita dan narasi pertarungan diterjemahkan dengan AI agar lebih alami, sedangkan menu, pilihan tombol, serta frasa singkat diproses otomatis secara gratis ($0).
+            </div>
+
+            <div class="field-block hidden" id="hybrid-free-engine-group">
+              <span class="field-label">Mesin Jalur Gratis</span>
+              <div class="pill-group" role="group" aria-label="Pilih Mesin Jalur Gratis">
+                <button type="button" class="choice-pill free-engine-pill" data-free-engine="google_free" aria-pressed="true">Google Translate (Otomatis)</button>
+                <button type="button" class="choice-pill free-engine-pill" data-free-engine="chrome_builtin" aria-pressed="false">Chrome Built-in Translator (On-Device, Tanpa Kuota)</button>
+              </div>
+              <small id="hybrid-free-engine-hint" class="field-hint">Pilih mesin untuk jalur gratis (menu, pilihan, dan frasa singkat).</small>
+              <small id="hybrid-chrome-translator-notice" class="field-hint chrome-translator-notice hidden" role="status">Tersedia di Google Chrome 138+ / Microsoft Edge 148+ desktop.</small>
+              <small id="hybrid-chrome-download-status" class="field-hint chrome-download-status hidden" role="status" aria-live="polite"></small>
             </div>
 
             <div class="form-grid">

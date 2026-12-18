@@ -47,6 +47,7 @@ from lokarpg.core.models import (
     BillingTier,
     CostEstimate,
     FallbackProviderEntry,
+    FreeEngineKind,
     GameStyleProfile,
     GlossaryTerm,
     JobEventEntry,
@@ -103,7 +104,8 @@ from lokarpg.translators.base import (
     PaymentRequiredError,
     TranslationBackendError,
 )
-from lokarpg.translators.free_google import FreeGoogleTranslator
+from lokarpg.translators.chrome_bridge import ChromeBridgeTranslator, StaleClientBatchError
+from lokarpg.translators.free_google import BaseFreeTranslator, FreeGoogleTranslator
 from lokarpg.translators.profiler import GameStyleProfiler
 from lokarpg.web.security import MAX_RULES_YAML_BYTES, CredentialStore, safe_extract_zip
 
@@ -377,6 +379,7 @@ class _ManagedJob:
     base_url: str | None
     style_profile: GameStyleProfile | None
     artifact_dir: Path
+    free_engine: FreeEngineKind = "google_free"
     billing_tier: BillingTier = "free"
     temperature: float = 0.2
     extra_params: dict[str, Any] = field(default_factory=dict)
@@ -402,6 +405,8 @@ class _ManagedJob:
     worker_thread: threading.Thread | None = None
     loop: asyncio.AbstractEventLoop | None = None
     task: asyncio.Task[None] | None = None
+    chrome_bridge: ChromeBridgeTranslator | None = None
+    bridge_ready_event: asyncio.Event = field(default_factory=asyncio.Event)
     telemetry: _JobTelemetry = field(default_factory=_JobTelemetry)
 
 
@@ -427,6 +432,7 @@ class _HybridBatchSync:
     progress_lock: asyncio.Lock
     stop_event: asyncio.Event
     pause_exc: tuple[BaseException, PauseReason] | None = None
+    pause_from_free_bridge: bool = False
 
 
 def _count_route_units(
@@ -631,6 +637,8 @@ class JobManager:
             for job in tuple(self._jobs.values()):
                 job.cancel_event.set()
                 job.pause_event.set()
+                if job.chrome_bridge is not None:
+                    job.chrome_bridge.cancel_pending("Server sedang dimatikan.")
                 for sub_q in tuple(job.subscribers):
                     if sub_q.full():
                         with suppress(asyncio.QueueEmpty):
@@ -1142,6 +1150,7 @@ class JobManager:
         *,
         scan_id: str,
         mode: TranslationMode,
+        free_engine: FreeEngineKind = "google_free",
         register: RegisterKind | None = None,
         provider: AIProviderKind = "gemini",
         model_id: str | None = None,
@@ -1171,9 +1180,13 @@ class JobManager:
         eff_temperature = 0.2 if temperature is None else float(temperature)
         eff_extra_params = dict(extra_params or {})
         if mode == "free":
-            resolved_model = "clients5+gtx"
+            if free_engine == "chrome_builtin":
+                resolved_model = "chrome-translator-api"
+                eff_provider_label = "chrome_builtin"
+            else:
+                resolved_model = "clients5+gtx"
+                eff_provider_label = "google_free"
             eff_provider: AIProviderKind = "gemini"
-            eff_provider_label = "google_free"
             normalized_chain = []
         else:
             ai_cfg = self._build_ai_config(
@@ -1239,6 +1252,7 @@ class JobManager:
             job_id=job_id,
             scan_id=scan_id,
             mode=mode,
+            free_engine=free_engine,
             provider=eff_provider_label,
             model_id=resolved_model,
             billing_tier=billing_tier,
@@ -1268,6 +1282,7 @@ class JobManager:
             base_url=base_url,
             style_profile=parsed_profile,
             artifact_dir=ws.work_dir / "web_exports" / job_id,
+            free_engine=free_engine,
             billing_tier=billing_tier,
             temperature=eff_temperature,
             extra_params=eff_extra_params,
@@ -1528,6 +1543,7 @@ class JobManager:
         exc: BaseException,
         *,
         allow_breaker_failover: bool = False,
+        from_free_bridge: bool = False,
     ) -> None:
         reason = _classify_pause_reason(exc)
         if reason is None and not (allow_breaker_failover and _is_failover_eligible(exc)):
@@ -1536,6 +1552,7 @@ class JobManager:
         async with sync.progress_lock:
             if sync.pause_exc is None:
                 sync.pause_exc = (exc, reason or "quota_rpd")
+                sync.pause_from_free_bridge = from_free_bridge
         sync.stop_event.set()
 
     async def _commit_hybrid_chunk(
@@ -1597,7 +1614,7 @@ class JobManager:
         self,
         job: _ManagedJob,
         cache: TranslationCache,
-        free_tr: FreeGoogleTranslator,
+        free_tr: BaseFreeTranslator,
         chunks: list[list[TranslationItem]],
         state: _JobProgressState,
         sync: _HybridBatchSync,
@@ -1627,7 +1644,11 @@ class JobManager:
             try:
                 chunk_res = await self._await_cancellable(job, free_tr.translate_batch(chunk))
             except (PauseableBackendError, TranslationBackendError) as exc:
-                await self._record_hybrid_pause_exc(sync, exc)
+                await self._record_hybrid_pause_exc(
+                    sync,
+                    exc,
+                    from_free_bridge=isinstance(free_tr, ChromeBridgeTranslator),
+                )
                 return
 
             merged = {r.unit_id: r for r in chunk_res.results}
@@ -1670,7 +1691,11 @@ class JobManager:
                                     job, free_tr.translate_batch(retry_items)
                                 )
                             except (PauseableBackendError, TranslationBackendError) as exc:
-                                await self._record_hybrid_pause_exc(sync, exc)
+                                await self._record_hybrid_pause_exc(
+                                    sync,
+                                    exc,
+                                    from_free_bridge=isinstance(free_tr, ChromeBridgeTranslator),
+                                )
                                 return
                             d_hits += retry_res.stats.get("cache_hits", 0)
                             d_instant += _extract_instant_hits(retry_res.stats)
@@ -1803,7 +1828,7 @@ class JobManager:
         items: Sequence[TranslationItem],
         state: _JobProgressState,
         key_for_item: Mapping[str, str],
-        free_tr: FreeGoogleTranslator | None,
+        free_tr: BaseFreeTranslator | None,
         ai_tr: AITranslator | None,
         pause_on_error: Callable[[BaseException, PauseReason], Awaitable[bool]],
     ) -> Literal["done", "rebuild", "cancelled"]:
@@ -1890,7 +1915,11 @@ class JobManager:
                     state.quarantined,
                     state.skipped,
                 ) = await self._sync_partial_chunk_progress(job, cache, chunk, key_for_item)
-                if can_failover and self._try_advance_fallback(job, exc):
+                if (
+                    can_failover
+                    and not isinstance(free_tr, ChromeBridgeTranslator)
+                    and self._try_advance_fallback(job, exc)
+                ):
                     return "rebuild"
                 if reason is None:
                     raise
@@ -1977,7 +2006,7 @@ class JobManager:
         items: Sequence[TranslationItem],
         state: _JobProgressState,
         key_for_item: Mapping[str, str],
-        free_tr: FreeGoogleTranslator,
+        free_tr: BaseFreeTranslator,
         ai_tr: AITranslator,
         pause_on_error: Callable[[BaseException, PauseReason], Awaitable[bool]],
     ) -> Literal["done", "rebuild", "cancelled"]:
@@ -2107,7 +2136,7 @@ class JobManager:
                     ) = await self._sync_partial_chunk_progress(
                         job, cache, interrupted_items, key_for_item
                     )
-                if self._try_advance_fallback(job, exc):
+                if not sync.pause_from_free_bridge and self._try_advance_fallback(job, exc):
                     return "rebuild"
                 if await pause_on_error(exc, reason):
                     return "cancelled"
@@ -2740,8 +2769,10 @@ class JobManager:
 
                 free_reg: RegisterKind = derive_free_register(job.register, job.style_profile)
                 async with AsyncExitStack() as stack:
-                    free_tr: FreeGoogleTranslator | None = None
+                    free_tr: BaseFreeTranslator | None = None
                     ai_tr: AITranslator | None = None
+                    job.chrome_bridge = None
+                    job.bridge_ready_event.clear()
                     if job.mode in ("free", "hybrid"):
                         free_glossary_hash = compute_free_rules_hash(
                             job.style_profile, job.custom_qa_rules
@@ -2755,28 +2786,44 @@ class JobManager:
                             if job.style_profile is not None
                             else ()
                         )
-                        free_tr = await stack.enter_async_context(
-                            FreeGoogleTranslator(
-                                cache=cache,
-                                transport=self.transport,
-                                post_editor=PostEditor(
-                                    default_register=free_reg,
-                                    extra_replacements=(
-                                        job.custom_qa_rules.replacements
-                                        if job.custom_qa_rules
-                                        else ()
-                                    ),
-                                ),
-                                glossary_hash=free_glossary_hash,
-                                glossary_keep_terms=free_keep_terms,
-                                style_profile=job.style_profile,
-                                style_guide_hash=build_free_style_guide_hash(
-                                    free_reg, job.style_profile
-                                ),
-                                telemetry=job.telemetry.free_telemetry,
-                                custom_tags=ws.parsed.profile.plugins.custom_text_macros,
-                            )
+                        free_post_editor = PostEditor(
+                            default_register=free_reg,
+                            extra_replacements=(
+                                job.custom_qa_rules.replacements if job.custom_qa_rules else ()
+                            ),
                         )
+                        free_style_hash = build_free_style_guide_hash(free_reg, job.style_profile)
+                        if job.free_engine == "chrome_builtin":
+                            bridge_tr = await stack.enter_async_context(
+                                ChromeBridgeTranslator(
+                                    cache=cache,
+                                    post_editor=free_post_editor,
+                                    glossary_hash=free_glossary_hash,
+                                    glossary_keep_terms=free_keep_terms,
+                                    style_profile=job.style_profile,
+                                    style_guide_hash=free_style_hash,
+                                    telemetry=job.telemetry.free_telemetry,
+                                    custom_tags=ws.parsed.profile.plugins.custom_text_macros,
+                                )
+                            )
+                            free_tr = bridge_tr
+                            job.chrome_bridge = bridge_tr
+                            stack.callback(setattr, job, "chrome_bridge", None)
+                            job.bridge_ready_event.set()
+                        else:
+                            free_tr = await stack.enter_async_context(
+                                FreeGoogleTranslator(
+                                    cache=cache,
+                                    transport=self.transport,
+                                    post_editor=free_post_editor,
+                                    glossary_hash=free_glossary_hash,
+                                    glossary_keep_terms=free_keep_terms,
+                                    style_profile=job.style_profile,
+                                    style_guide_hash=free_style_hash,
+                                    telemetry=job.telemetry.free_telemetry,
+                                    custom_tags=ws.parsed.profile.plugins.custom_text_macros,
+                                )
+                            )
                     if job.mode in ("ai", "hybrid"):
                         assert ai_cfg is not None
                         sizing = recommended_batch_sizing(ai_cfg)
@@ -2802,16 +2849,24 @@ class JobManager:
                             )
                         )
 
+                    free_shield_mode = (
+                        "free_plain" if job.free_engine == "chrome_builtin" else "free_html"
+                    )
                     if job.mode == "free":
                         assert free_tr is not None
-                        db_mode = "free_html"
-                        cfg_meta: dict[str, Any] = {"mode": "free", "register": free_reg}
+                        db_mode = free_shield_mode
+                        cfg_meta: dict[str, Any] = {
+                            "mode": "free",
+                            "free_engine": job.free_engine,
+                            "register": free_reg,
+                        }
 
                         def _key_for(
                             it: TranslationItem,
-                            _free_tr: FreeGoogleTranslator = free_tr,
+                            _free_tr: BaseFreeTranslator = free_tr,
+                            _mode: str = free_shield_mode,
                         ) -> str:
-                            return _free_tr._build_key(it, "free_html")
+                            return _free_tr._build_key(it, _mode)
                     elif job.mode == "ai":
                         assert ai_cfg is not None and ai_tr is not None
                         db_mode = "ai_cerdas"
@@ -2829,16 +2884,18 @@ class JobManager:
                         db_mode = "hybrid"
                         cfg_meta = ai_cfg.to_safe_config()
                         cfg_meta["mode"] = "hybrid"
+                        cfg_meta["free_engine"] = job.free_engine
                         cfg_meta["register"] = job.register or "profile"
                         cfg_meta["free_register"] = free_reg
 
                         def _key_for(
                             it: TranslationItem,
-                            _free_tr: FreeGoogleTranslator = free_tr,
+                            _free_tr: BaseFreeTranslator = free_tr,
                             _ai_tr: AITranslator = ai_tr,
+                            _mode: str = free_shield_mode,
                         ) -> str:
                             if classify_hybrid_route(it) == "free":
-                                return _free_tr._build_key(it, "free_html")
+                                return _free_tr._build_key(it, _mode)
                             return _ai_tr._build_key(it)
 
                     if not created_in_db:
@@ -3145,6 +3202,7 @@ class JobManager:
         job_id: str,
         *,
         mode: TranslationMode | None = None,
+        free_engine: FreeEngineKind | None = None,
         provider: AIProviderKind | None = None,
         model_id: str | None = None,
         base_url: str | None = None,
@@ -3153,7 +3211,7 @@ class JobManager:
         temperature: float | None = None,
         extra_params: Mapping[str, Any] | None = None,
     ) -> JobSnapshot:
-        """Resume a paused job, optionally switching mode, provider, model, tier, or register."""
+        """Resume a paused job, optionally switching mode, free engine, provider, or register."""
         job = self._get_job(job_id)
         if job.snapshot.status in _TERMINAL_STATUSES:
             raise JobConflictError(f"Cannot resume job in status {job.snapshot.status!r}")
@@ -3162,6 +3220,7 @@ class JobManager:
             v is not None
             for v in (
                 mode,
+                free_engine,
                 provider,
                 model_id,
                 base_url,
@@ -3175,6 +3234,9 @@ class JobManager:
             raise JobConflictError("Cannot change mode or provider unless job is paused")
 
         target_mode: TranslationMode = mode if mode is not None else job.mode
+        target_free_engine: FreeEngineKind = (
+            free_engine if free_engine is not None else job.free_engine
+        )
         target_provider: AIProviderKind = provider if provider is not None else job.provider
         if base_url is not None:
             target_base_url: str | None = base_url
@@ -3194,8 +3256,12 @@ class JobManager:
         )
 
         if target_mode == "free":
-            target_model_id = "clients5+gtx"
-            target_provider_label = "google_free"
+            if target_free_engine == "chrome_builtin":
+                target_model_id = "chrome-translator-api"
+                target_provider_label = "chrome_builtin"
+            else:
+                target_model_id = "clients5+gtx"
+                target_provider_label = "google_free"
         else:
             if model_id is not None and model_id.strip():
                 cand_model: str | None = model_id.strip()
@@ -3228,6 +3294,7 @@ class JobManager:
             job.backend_dirty = True
             job.pending_resume_config = {
                 "mode": target_mode,
+                "free_engine": target_free_engine,
                 "provider": target_provider,
                 "model_id": target_model_id,
                 "base_url": target_base_url,
@@ -3238,6 +3305,7 @@ class JobManager:
             }
 
         job.mode = target_mode
+        job.free_engine = target_free_engine
         job.provider = target_provider
         job.model_id = target_model_id
         job.base_url = target_base_url
@@ -3255,6 +3323,7 @@ class JobManager:
             self._update_snapshot(
                 job,
                 mode=target_mode,
+                free_engine=target_free_engine,
                 provider=target_provider_label,
                 model_id=target_model_id,
                 billing_tier=target_billing_tier,
@@ -3276,11 +3345,66 @@ class JobManager:
         job.cancel_flag.set()
         job.cancel_event.set()
         job.pause_event.set()
+        if job.chrome_bridge is not None:
+            job.chrome_bridge.cancel_pending("Proses terjemahan dibatalkan oleh pengguna.")
         self._update_snapshot(
             job,
             phase_detail="Membatalkan proses & menyimpan progres cache…",
         )
         return job.snapshot
+
+    async def claim_client_batch(
+        self,
+        job_id: str,
+        *,
+        timeout: float = 15.0,
+    ) -> dict[str, Any]:
+        """Return next Chrome Translator batch for `job_id`, or `idle`/`done` status."""
+        job = self._get_job(job_id)
+        if job.snapshot.status in _TERMINAL_STATUSES:
+            return {"status": "done"}
+        if job.snapshot.status == "paused" or job.free_engine != "chrome_builtin":
+            return {"status": "idle"}
+        if job.chrome_bridge is None:
+            wait_sec = min(1.0, max(0.05, float(timeout)))
+            with suppress(TimeoutError):
+                await asyncio.wait_for(job.bridge_ready_event.wait(), timeout=wait_sec)
+        if job.snapshot.status in _TERMINAL_STATUSES:
+            return {"status": "done"}
+        bridge = job.chrome_bridge
+        if bridge is None or job.snapshot.status == "paused":
+            return {"status": "idle"}
+        batch = await bridge.claim_next_batch(timeout=timeout)
+        if batch is not None:
+            return batch
+        if job.snapshot.status in _TERMINAL_STATUSES:
+            return {"status": "done"}
+        return {"status": "idle"}
+
+    async def submit_client_batch(
+        self,
+        job_id: str,
+        *,
+        batch_id: str,
+        translations: Sequence[str],
+        failed_indices: Sequence[int] = (),
+        error: str | None = None,
+    ) -> dict[str, str]:
+        """Deliver browser-translated strings (or error) to the active bridge batch."""
+        job = self._get_job(job_id)
+        bridge = job.chrome_bridge
+        if bridge is None:
+            raise JobConflictError("Jembatan Chrome Translator tidak aktif untuk tugas ini.")
+        try:
+            await bridge.submit_batch_result(
+                batch_id,
+                translations=translations,
+                failed_indices=failed_indices,
+                error=error,
+            )
+        except StaleClientBatchError as exc:
+            raise JobConflictError(str(exc)) from exc
+        return {"status": "ok"}
 
     def get_snapshot(self, job_id: str) -> JobSnapshot:
         """Return the latest immutable JobSnapshot for a job."""
@@ -3443,6 +3567,8 @@ class JobManager:
             job.cancel_flag.set()
             job.cancel_event.set()
             job.pause_event.set()
+            if job.chrome_bridge is not None:
+                job.chrome_bridge.cancel_pending("Server dimatikan.")
             if job.worker is not None:
                 job.worker.stop()
             if job.task is not None and not job.task.done():

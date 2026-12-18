@@ -1549,9 +1549,18 @@ input[type="text"][readonly] {
   transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
 }
 
-.choice-pill:hover:not(:disabled) {
+.choice-pill:hover:not(:disabled):not([aria-disabled="true"]) {
   color: var(--fg-primary);
   border-color: var(--accent-bronze);
+}
+
+.choice-pill:disabled,
+.choice-pill[aria-disabled="true"] {
+  background-color: var(--disabled-bg);
+  color: var(--disabled-fg);
+  border-color: var(--border-hairline);
+  cursor: not-allowed;
+  opacity: 0.72;
 }
 
 .choice-pill[aria-pressed="true"] {
@@ -1561,8 +1570,18 @@ input[type="text"][readonly] {
 }
 
 .billing-tier-pill,
-.resume-billing-tier-pill {
+.resume-billing-tier-pill,
+.free-engine-pill {
   min-height: 44px;
+}
+
+.chrome-translator-notice {
+  color: var(--warn-fg);
+}
+
+.chrome-download-status {
+  color: var(--accent-ink);
+  font-weight: 600;
 }
 
 .mode-switcher {

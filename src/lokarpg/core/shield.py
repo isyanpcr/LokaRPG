@@ -4130,6 +4130,30 @@ def _protect_urls_and_domains(
     return out
 
 
+_FREE_PLAIN_OUTER_TAG_PAT = r"(?:</?(?:center|left|right|wordwrap)>|\\FontChange<[^>\r\n]+>)"
+_FREE_PLAIN_OUTER_LEAD_RE = re.compile(
+    rf"^(?:{_FREE_PLAIN_OUTER_TAG_PAT}[ \t]*)+",
+    re.IGNORECASE,
+)
+_FREE_PLAIN_OUTER_TRAIL_RE = re.compile(
+    rf"(?:[ \t]*{_FREE_PLAIN_OUTER_TAG_PAT})+$",
+    re.IGNORECASE,
+)
+
+
+def _peel_free_plain_outer_tags(text: str) -> tuple[str, str, str]:
+    """Separate outer alignment/font tags at string edges for free_plain."""
+    lead_m = _FREE_PLAIN_OUTER_LEAD_RE.match(text)
+    leading = lead_m.group(0) if lead_m is not None else ""
+    rest = text[len(leading) :]
+    trail_m = _FREE_PLAIN_OUTER_TRAIL_RE.search(rest)
+    trailing = trail_m.group(0) if trail_m is not None else ""
+    core = rest[: trail_m.start()] if trail_m is not None else rest
+    if not core:
+        return "", text, ""
+    return leading, core, trailing
+
+
 def shield_text(
     text: str,
     *,
@@ -4164,7 +4188,15 @@ def shield_text(
             key=lambda t: (-len(t), t),
         )
     )
-    tokens = tokenize_mv_escapes(state.normalized_body, custom_tags=custom_tag_set)
+    leading_tags = ""
+    trailing_tags = ""
+    body_for_mask = state.normalized_body
+    if mode == "free_plain":
+        leading_tags, body_for_mask, trailing_tags = _peel_free_plain_outer_tags(
+            state.normalized_body
+        )
+
+    tokens = tokenize_mv_escapes(body_for_mask, custom_tags=custom_tag_set)
     case_insensitive = state.was_all_caps if ignore_case is None else ignore_case
     items = split_text_with_terms(tokens, sorted_terms, ignore_case=case_insensitive)
     items = _protect_urls_and_domains(items)
@@ -4205,6 +4237,8 @@ def shield_text(
         pair_map=pair_map,
         void_spacing=void_spacing,
         pair_outer_spacing=pair_outer_spacing,
+        leading_tags=leading_tags,
+        trailing_tags=trailing_tags,
     )
 
 
@@ -4568,6 +4602,12 @@ def unshield_text(
 
         merged_name_map = {**legacy_name_map, **payload.name_map}
         body = _restore_name_map(body, merged_name_map)
+        if payload.leading_tags or payload.trailing_tags:
+            if payload.leading_tags.endswith((" ", "\t")):
+                body = body.lstrip(" \t")
+            if payload.trailing_tags.startswith((" ", "\t")):
+                body = body.rstrip(" \t")
+            body = f"{payload.leading_tags}{body}{payload.trailing_tags}"
     elif payload.mode == "ai":
         lookup = {k.upper(): v for k, v in payload.inline_map.items()}
         if payload.void_spacing:

@@ -19,7 +19,7 @@ from contextlib import asynccontextmanager, suppress
 from typing import Annotated, Any, Literal
 
 import yaml
-from fastapi import Body, FastAPI, HTTPException, Request, Response, UploadFile
+from fastapi import Body, FastAPI, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from openpyxl.utils.exceptions import InvalidFileException
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
@@ -40,6 +40,7 @@ from lokarpg.core.models import (
     CostEstimate,
     CredentialStatus,
     FallbackProviderEntry,
+    FreeEngineKind,
     JobSnapshot,
     OllamaStatusResponse,
     ProjectInspectionError,
@@ -246,6 +247,7 @@ class _StartJobBody(BaseModel):
 
     scan_id: str
     mode: TranslationMode
+    free_engine: FreeEngineKind = "google_free"
     style_register: RegisterKind | None = Field(default=None, alias="register")
     provider: AIProviderKind = "gemini"
     model: str | None = None
@@ -268,6 +270,7 @@ class _ResumeJobBody(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
     mode: TranslationMode | None = None
+    free_engine: FreeEngineKind | None = None
     provider: AIProviderKind | None = None
     model: str | None = None
     base_url: str | None = None
@@ -275,6 +278,13 @@ class _ResumeJobBody(BaseModel):
     style_register: RegisterKind | None = Field(default=None, alias="register")
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
     extra_params: dict[str, Any] = Field(default_factory=dict)
+
+
+class _ClientBatchSubmitBody(BaseModel):
+    batch_id: str = Field(min_length=1)
+    translations: list[str] = Field(default_factory=list)
+    failed_indices: list[int] = Field(default_factory=list)
+    error: str | None = None
 
 
 def _enable_windows_dpi_awareness() -> None:
@@ -783,6 +793,7 @@ def create_app(
         return await manager.start_job(
             scan_id=body.scan_id,
             mode=body.mode,
+            free_engine=body.free_engine,
             register=body.style_register,
             provider=body.provider,
             model_id=body.model,
@@ -808,6 +819,8 @@ def create_app(
         if body is None:
             return manager.resume_job(job_id)
         extra_kwargs: dict[str, Any] = {}
+        if body.free_engine is not None:
+            extra_kwargs["free_engine"] = body.free_engine
         if body.temperature is not None:
             extra_kwargs["temperature"] = body.temperature
         if "extra_params" in body.model_fields_set:
@@ -834,6 +847,26 @@ def create_app(
     @app.get("/api/jobs/{job_id}", response_model=JobSnapshot)
     async def get_job_status(job_id: str) -> JobSnapshot:
         return manager.get_snapshot(job_id)
+
+    @app.get("/api/jobs/{job_id}/client-batch")
+    async def claim_client_batch_route(
+        job_id: str,
+        timeout: Annotated[float, Query(ge=0.05, le=15.0)] = 15.0,
+    ) -> dict[str, Any]:
+        return await manager.claim_client_batch(job_id, timeout=timeout)
+
+    @app.post("/api/jobs/{job_id}/client-batch")
+    async def submit_client_batch_route(
+        job_id: str,
+        body: _ClientBatchSubmitBody,
+    ) -> dict[str, str]:
+        return await manager.submit_client_batch(
+            job_id,
+            batch_id=body.batch_id,
+            translations=body.translations,
+            failed_indices=body.failed_indices,
+            error=body.error,
+        )
 
     @app.get("/api/jobs/{job_id}/events")
     async def stream_job_events(job_id: str) -> StreamingResponse:

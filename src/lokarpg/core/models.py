@@ -152,6 +152,7 @@ ContainerKind = Literal[
 ]
 ShieldMode = Literal["free_html", "free_plain", "ai"]
 TranslationMode = Literal["free", "ai", "hybrid"]
+FreeEngineKind = Literal["google_free", "chrome_builtin"]
 PauseReason = Literal["user", "payment_required", "quota_rpd", "auth_error"]
 TranslationOrigin = Literal["draft_mt", "ai_cerdas", "human_edit"]
 JobUnitStatus = Literal["pending", "translated", "quarantined", "skipped"]
@@ -407,6 +408,8 @@ class ShieldedPayload(BaseModel):
     pair_map: dict[str, tuple[str, str, bool, bool]] = Field(default_factory=dict)
     void_spacing: dict[str, tuple[bool, bool]] = Field(default_factory=dict)
     pair_outer_spacing: dict[str, tuple[bool, bool]] = Field(default_factory=dict)
+    leading_tags: str = ""
+    trailing_tags: str = ""
 
 
 class ValidationIssue(BaseModel):
@@ -1308,6 +1311,7 @@ class JobSnapshot(BaseModel):
     job_id: str
     scan_id: str
     mode: TranslationMode
+    free_engine: FreeEngineKind = "google_free"
     provider: str
     model_id: str
     billing_tier: BillingTier = "free"
