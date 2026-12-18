@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lokarpg"
-version = "0.3.8"
+version = "0.3.9"
 description = "LokaRPG — Penerjemah otomatis dialog game RPG Maker MV & MZ (EN -> ID) dengan Pronoun Matrix, Layout Engine, dan Web UI Lokal"
 readme = "README.md"
 license = { text = "MIT" }
