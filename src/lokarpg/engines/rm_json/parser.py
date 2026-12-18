@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import re
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -69,6 +69,25 @@ _HEADER_DATE_OR_SECTION_RE = re.compile(
     r"|\bCHAPTER\b)"
 )
 _TERMINAL_PUNCT_RE = re.compile(r"[.!?…][\"')\]”’]*$")
+_BLOCK_BOUNDARY_TAG_RE = re.compile(
+    r"<(?:/?(?:center|left|right|wordwrap)|nowordwrap|next\s+page"
+    r"|(?:position|coordinates|dimensions):[^>\r\n]+|auto[^>\r\n]*)>"
+    r"|(?<!\\)(?:\\\\)*\\(?:ta|align|px|py|mx|my|pop|ignoreautolinebreak)\[[^\]\r\n]*\]",
+    re.IGNORECASE,
+)
+_LEADING_BOX_POS_OR_DIM_RE = re.compile(
+    r"^\s*<(?:position|dimensions):[^>\r\n]+>",
+    re.IGNORECASE,
+)
+_INLINE_BR_TAG_RE = re.compile(r"<(?:br|line\s+break)>", re.IGNORECASE)
+_INLINE_POSITION_TAG_RE = re.compile(
+    r"<position:\s*([^,>\r\n]+),\s*([^,>\r\n]+),\s*([^,>\r\n]+),\s*([^>\r\n]+)>",
+    re.IGNORECASE,
+)
+_NEXT_PAGE_TAG_RE = re.compile(r"<next\s+page>", re.IGNORECASE)
+_TRAILING_BR_TAG_RE = re.compile(r"<(?:br|line\s+break)>\s*$", re.IGNORECASE)
+_YEP_MSG_ROWS_CMD_RE = re.compile(r"^MessageRows\s+(\d+)$", re.IGNORECASE)
+_YEP_MSG_WIDTH_CMD_RE = re.compile(r"^MessageWidth\s+(\d+)$", re.IGNORECASE)
 _UNKNOWN_CHOICE_TAG_RE = re.compile(
     r"^<(?:if|cond|hide|disable|show|enable)\b[^>]*>",
     re.IGNORECASE,
@@ -227,10 +246,12 @@ def _is_protected_text(text: str, protected_literals: frozenset[str]) -> bool:
 def _canonicalize_mz_speaker_name(
     raw_speaker: str,
     actor_names_by_id: Mapping[int, str],
+    *,
+    custom_tags: Iterable[str] = (),
 ) -> str:
     """Resolve `\\N[id]` references and strip visual escapes from MZ 101[4] speakerName."""
     parts: list[str] = []
-    for tok in tokenize_mv_escapes(raw_speaker):
+    for tok in tokenize_mv_escapes(raw_speaker, custom_tags=custom_tags):
         if tok.kind == "TEXT":
             parts.append(tok.raw)
         elif tok.kind == "ESCAPE_LITERAL":
@@ -258,12 +279,16 @@ def _resolve_speaker(
         cleaned = _canonicalize_mz_speaker_name(
             header_params[4],
             profile.database.actor_names_by_id,
+            custom_tags=profile.plugins.custom_text_macros,
         )
         if cleaned:
             return cleaned
         if any(
             tok.kind == "ESCAPE_CORE" and tok.raw.startswith("[")
-            for tok in tokenize_mv_escapes(header_params[4])
+            for tok in tokenize_mv_escapes(
+                header_params[4],
+                custom_tags=profile.plugins.custom_text_macros,
+            )
         ):
             return header_params[4].strip()
 
@@ -295,6 +320,7 @@ def _resolve_speaker(
             resolved_inline = _canonicalize_mz_speaker_name(
                 inline_speaker,
                 profile.database.actor_names_by_id,
+                custom_tags=profile.plugins.custom_text_macros,
             )
             return resolved_inline or inline_speaker
 
@@ -416,12 +442,31 @@ def _group_dialogue_lines(
                 TextSegment(is_spacer=True, text="", original_lines=(line,), unit_id=None)
             )
             continue
+        box_m = _LEADING_BOX_POS_OR_DIM_RE.match(line)
+        if box_m is not None:
+            rest = line[box_m.end() :]
+            if (
+                rest.strip()
+                and _BLOCK_BOUNDARY_TAG_RE.search(rest) is None
+                and _INLINE_BR_TAG_RE.search(rest) is None
+                and not _is_structured_dialogue_line(line, raw_lines, idx)
+            ):
+                flush_buffer()
+                buffer.append(line)
+                continue
+        if _BLOCK_BOUNDARY_TAG_RE.search(line) is not None:
+            flush_buffer()
+            buffer.append(line)
+            flush_buffer()
+            continue
         if _is_structured_dialogue_line(line, raw_lines, idx):
             flush_buffer()
             buffer.append(line)
             flush_buffer()
             continue
         buffer.append(line)
+        if _TRAILING_BR_TAG_RE.search(line) is not None:
+            flush_buffer()
 
     flush_buffer()
     return segments, units
@@ -497,6 +542,96 @@ def _group_scroll_lines(
     return segments, units
 
 
+def _parse_positive_int_prop(raw: Any) -> int | None:
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw > 0 else None
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if stripped.isdigit():
+            val = int(stripped)
+            return val if val > 0 else None
+    return None
+
+
+def _update_page_layout_state(
+    code: Any,
+    params: list[Any],
+    layout_rows: int | None,
+    layout_width: int | None,
+    layout_word_wrap: bool | None,
+) -> tuple[int | None, int | None, bool | None]:
+    if code == 357:
+        if (
+            len(params) >= 4
+            and params[0] == "VisuMZ_1_MessageCore"
+            and params[1] == "MessageWindowProperties"
+            and isinstance(params[3], Mapping)
+        ):
+            props = params[3]
+            raw_rows = props.get("Rows:num") if "Rows:num" in props else props.get("Rows")
+            parsed_rows = _parse_positive_int_prop(raw_rows)
+            if parsed_rows is not None:
+                layout_rows = parsed_rows
+
+            raw_width = props.get("Width:num") if "Width:num" in props else props.get("Width")
+            parsed_width = _parse_positive_int_prop(raw_width)
+            if parsed_width is not None:
+                layout_width = parsed_width
+
+            raw_ww = props.get("WordWrap:str") if "WordWrap:str" in props else props.get("WordWrap")
+            if isinstance(raw_ww, bool):
+                layout_word_wrap = raw_ww
+            elif isinstance(raw_ww, str):
+                low = raw_ww.strip().lower()
+                if low == "true":
+                    layout_word_wrap = True
+                elif low == "false":
+                    layout_word_wrap = False
+    elif code == 356:
+        cmd_str = params[0].strip() if params and isinstance(params[0], str) else ""
+        if cmd_str:
+            m_rows = _YEP_MSG_ROWS_CMD_RE.match(cmd_str)
+            if m_rows is not None:
+                val = int(m_rows.group(1))
+                if val > 0:
+                    layout_rows = val
+                return layout_rows, layout_width, layout_word_wrap
+            m_width = _YEP_MSG_WIDTH_CMD_RE.match(cmd_str)
+            if m_width is not None:
+                val = int(m_width.group(1))
+                if val > 0:
+                    layout_width = val
+                return layout_rows, layout_width, layout_word_wrap
+            low = cmd_str.lower()
+            if low == "enablewordwrap":
+                layout_word_wrap = True
+            elif low == "disablewordwrap":
+                layout_word_wrap = False
+            elif low == "resetmessagerows":
+                layout_rows = None
+            elif low == "resetmessagewidth":
+                layout_width = None
+    return layout_rows, layout_width, layout_word_wrap
+
+
+def _extract_inline_position_width(raw_lines: Sequence[str]) -> int | None:
+    found: int | None = None
+    for line in raw_lines:
+        for match in _INLINE_POSITION_TAG_RE.finditer(line):
+            raw_w = match.group(3).strip()
+            if not raw_w:
+                continue
+            try:
+                val = round(float(raw_w))
+            except ValueError:
+                continue
+            if val > 0:
+                found = val
+    return found
+
+
 def _extract_command_list(
     cmd_list: list[Any],
     loc: CommandLocation,
@@ -510,6 +645,11 @@ def _extract_command_list(
 ) -> None:
     idx = 0
     length = len(cmd_list)
+    layout_rows: int | None = None
+    layout_width: int | None = None
+    layout_word_wrap: bool | None = None
+    pos_inherit_width: int | None = None
+    pos_inherit_rows_used: int = 0
 
     while idx < length:
         cmd = cmd_list[idx]
@@ -542,6 +682,8 @@ def _extract_command_list(
                 end_idx += 1
 
             if not raw_lines or all(line.strip() == "" for line in raw_lines):
+                pos_inherit_width = None
+                pos_inherit_rows_used = 0
                 idx = end_idx
                 continue
 
@@ -565,7 +707,11 @@ def _extract_command_list(
             ):
                 raw_sp = params[4]
                 speaker_name_source = raw_sp
-                plain_sp = _canonicalize_mz_speaker_name(raw_sp, {})
+                plain_sp = _canonicalize_mz_speaker_name(
+                    raw_sp,
+                    {},
+                    custom_tags=profile.plugins.custom_text_macros,
+                )
                 has_alpha = bool(re.search(r"[A-Za-z]", plain_sp))
                 protected_terms_cf = {
                     t.strip().casefold() for t in profile.database.protected_terms
@@ -596,6 +742,19 @@ def _extract_command_list(
                         location=f"{loc_prefix}/101[{idx}].speaker",
                     )
 
+            has_next_page = any(_NEXT_PAGE_TAG_RE.search(line) is not None for line in raw_lines)
+            inline_pos_width = _extract_inline_position_width(raw_lines)
+            block_layout_width = layout_width
+            block_layout_word_wrap = layout_word_wrap
+            if (
+                pos_inherit_width is not None
+                and layout_rows is not None
+                and layout_rows > 4
+                and inline_pos_width is None
+            ):
+                block_layout_width = pos_inherit_width
+                block_layout_word_wrap = False
+
             segments, new_units = _group_dialogue_lines(
                 raw_lines=raw_lines,
                 block_id=block_id,
@@ -621,13 +780,34 @@ def _extract_command_list(
                     unit_ids=tuple(u.unit_id for u in new_units),
                     speaker_name_unit_id=speaker_name_unit_id,
                     speaker_name_source=speaker_name_source,
+                    layout_rows=layout_rows,
+                    layout_width=block_layout_width,
+                    layout_word_wrap=block_layout_word_wrap,
                 )
             )
+            if has_next_page or has_choices_after or layout_rows is None or layout_rows <= 4:
+                pos_inherit_width = None
+                pos_inherit_rows_used = 0
+            elif inline_pos_width is not None:
+                if len(raw_lines) < layout_rows:
+                    pos_inherit_width = inline_pos_width
+                    pos_inherit_rows_used = len(raw_lines)
+                else:
+                    pos_inherit_width = None
+                    pos_inherit_rows_used = 0
+            elif pos_inherit_width is not None:
+                pos_inherit_rows_used += len(raw_lines)
+                if pos_inherit_rows_used >= layout_rows:
+                    pos_inherit_width = None
+                    pos_inherit_rows_used = 0
             if speaker_unit is not None:
                 units_out.append(speaker_unit)
             units_out.extend(new_units)
             idx = end_idx
             continue
+
+        pos_inherit_width = None
+        pos_inherit_rows_used = 0
 
         if code == 102:
             raw_choices = params[0] if params and isinstance(params[0], list) else []
@@ -750,6 +930,15 @@ def _extract_command_list(
             units_out.extend(new_units)
             idx = end_idx
             continue
+
+        if code in (356, 357):
+            layout_rows, layout_width, layout_word_wrap = _update_page_layout_state(
+                code,
+                params,
+                layout_rows,
+                layout_width,
+                layout_word_wrap,
+            )
 
         idx += 1
 

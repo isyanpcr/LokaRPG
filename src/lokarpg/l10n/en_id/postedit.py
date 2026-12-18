@@ -16,6 +16,7 @@ from lokarpg._paths import EN_ID_DATA_DIR
 from lokarpg.core.cache import hash_source_text
 from lokarpg.core.models import EscapeToken, GameStyleProfile, UnitBucket
 from lokarpg.core.shield import (
+    COMMON_ENGLISH_TERMS,
     STAT_ACRONYMS,
     extract_inline_speaker_prefix,
     split_text_with_terms,
@@ -93,6 +94,23 @@ _MEDAL_TERRAIN_EXEMPT_RE = re.compile(
     re.IGNORECASE,
 )
 _MEDAN_TARGET_RE = re.compile(r"(?<!\w)medan(?!\w)", re.IGNORECASE)
+_PARTY_CONTEXT_RULES: tuple[tuple[re.Pattern[str], re.Pattern[str], str], ...] = (
+    (
+        re.compile(r"\b(?:joins?|joined)\s+the\s+party\b", re.IGNORECASE),
+        re.compile(r"(?<!\w)bergabung[ \t]+dengan[ \t]+pesta(?!\w)", re.IGNORECASE),
+        "bergabung dengan party",
+    ),
+    (
+        re.compile(r"\b(?:left|leaves|leave|leaving)\s+the\s+party\b", re.IGNORECASE),
+        re.compile(r"(?<!\w)meninggalkan[ \t]+pesta(?!\w)", re.IGNORECASE),
+        "meninggalkan party",
+    ),
+    (
+        re.compile(r"\bparty\s+members?\b", re.IGNORECASE),
+        re.compile(r"(?<!\w)anggota[ \t]+partai(?!\w)", re.IGNORECASE),
+        "anggota party",
+    ),
+)
 _LOWERCASE_PRONOUN_RE = re.compile(r"(?<!\w)(?:aku|kamu)(?!\w)")
 _MID_SENTENCE_TITLE_PRONOUN_RE = re.compile(r"(?<![\w-])(?:Aku|Kamu)(?!\w)")
 _STUTTER_PRONOUN_RE = re.compile(r"(?<!\w)([A-Za-z])-(saya|anda)(?!\w)", re.IGNORECASE)
@@ -322,7 +340,245 @@ _DOUBLE_CLITIC_SAFE_BASES: frozenset[str] = frozenset(
 )
 _DOUBLE_NYA_SAFE_STEMS: tuple[str, ...] = ("tanya", "nanya", "hanya", "punya", "nyonya")
 _DOUBLE_NYA_RE = re.compile(r"\b([A-Za-z]+?)(nya)nya\b", re.IGNORECASE)
-_ACRONYM_RE = re.compile(r"\b(?:" + "|".join(sorted(STAT_ACRONYMS, key=len, reverse=True)) + r")\b")
+_ACRONYM_TOKENS_SORTED: tuple[str, ...] = tuple(sorted(STAT_ACRONYMS, key=len, reverse=True))
+_ACRONYM_ALT = "|".join(_ACRONYM_TOKENS_SORTED)
+_ACRONYM_RE = re.compile(rf"\b(?:{_ACRONYM_ALT})\b")
+_GLUED_STAT_RUN_RE = re.compile(rf"(?<![A-Za-z0-9])((?:{_ACRONYM_ALT}){{2,}})(?![A-Za-z0-9])")
+_CAP_FANTASY_CANDIDATE_RE = re.compile(r"\b([A-Z][a-z]{5,})\b")
+_LOWER_ALPHA_WORD_RE = re.compile(r"\b([a-z]{5,})\b")
+_NON_HYBRID_SUFFIXES: frozenset[str] = frozenset(
+    {
+        "tion",
+        "sion",
+        "ment",
+        "ness",
+        "able",
+        "ible",
+        "less",
+        "ship",
+        "hood",
+        "ward",
+        "wise",
+        "ical",
+        "ious",
+        "eous",
+        "ance",
+        "ence",
+        "ings",
+        "ally",
+        "self",
+        "tude",
+        "logy",
+    }
+)
+_NON_FANTASY_ENGLISH_WORDS: frozenset[str] = frozenset(
+    {
+        "action",
+        "always",
+        "animal",
+        "answer",
+        "around",
+        "battle",
+        "become",
+        "before",
+        "behind",
+        "better",
+        "castle",
+        "center",
+        "change",
+        "course",
+        "create",
+        "danger",
+        "design",
+        "detail",
+        "dragon",
+        "during",
+        "effect",
+        "energy",
+        "enough",
+        "expect",
+        "family",
+        "figure",
+        "finish",
+        "follow",
+        "forest",
+        "forget",
+        "former",
+        "friend",
+        "future",
+        "garden",
+        "gather",
+        "global",
+        "ground",
+        "happen",
+        "health",
+        "height",
+        "hidden",
+        "impact",
+        "inside",
+        "island",
+        "leader",
+        "length",
+        "letter",
+        "listen",
+        "little",
+        "living",
+        "manage",
+        "market",
+        "master",
+        "matter",
+        "member",
+        "memory",
+        "method",
+        "middle",
+        "minute",
+        "modern",
+        "moment",
+        "mother",
+        "nation",
+        "native",
+        "nature",
+        "nearby",
+        "nearly",
+        "normal",
+        "notice",
+        "number",
+        "object",
+        "option",
+        "origin",
+        "parent",
+        "people",
+        "period",
+        "person",
+        "planet",
+        "please",
+        "pocket",
+        "powers",
+        "prefer",
+        "pretty",
+        "prison",
+        "proper",
+        "public",
+        "reason",
+        "reduce",
+        "refuse",
+        "region",
+        "remain",
+        "remind",
+        "remove",
+        "repair",
+        "repeat",
+        "report",
+        "result",
+        "return",
+        "reveal",
+        "review",
+        "reward",
+        "safety",
+        "school",
+        "search",
+        "season",
+        "second",
+        "secret",
+        "select",
+        "senior",
+        "series",
+        "server",
+        "settle",
+        "shadow",
+        "shield",
+        "should",
+        "signal",
+        "silent",
+        "silver",
+        "simple",
+        "single",
+        "sister",
+        "smooth",
+        "social",
+        "source",
+        "speech",
+        "spirit",
+        "spring",
+        "square",
+        "stable",
+        "status",
+        "steady",
+        "stream",
+        "street",
+        "strike",
+        "string",
+        "strong",
+        "studio",
+        "sudden",
+        "suffer",
+        "summer",
+        "supply",
+        "switch",
+        "symbol",
+        "system",
+        "target",
+        "temple",
+        "thanks",
+        "theory",
+        "things",
+        "threat",
+        "toward",
+        "travel",
+        "unique",
+        "unless",
+        "update",
+        "useful",
+        "valley",
+        "values",
+        "vessel",
+        "victim",
+        "vision",
+        "visual",
+        "volume",
+        "weapon",
+        "weight",
+        "window",
+        "winter",
+        "within",
+        "wonder",
+        "worker",
+        "writer",
+        "yellow",
+    }
+)
+_COMMON_ID_WORD_GUARDS: frozenset[str] = frozenset(
+    {
+        "abnormal",
+        "dokter",
+        "dramatik",
+        "elektronik",
+        "energi",
+        "fantastik",
+        "heksagon",
+        "hipermarket",
+        "karakter",
+        "komentar",
+        "komputer",
+        "maksimal",
+        "mekanik",
+        "minimal",
+        "minimarket",
+        "oktagon",
+        "optimal",
+        "organik",
+        "pentagon",
+        "poligon",
+        "printer",
+        "romantik",
+        "semester",
+        "senter",
+        "statistik",
+        "subnormal",
+        "supermarket",
+        "teori",
+    }
+)
 _PRINTING_ESCAPE_KINDS: frozenset[str] = frozenset(
     {"ESCAPE_CORE", "ESCAPE_NESTED", "ESCAPE_PRINTF", "ESCAPE_LITERAL"}
 )
@@ -1261,6 +1517,182 @@ def _fix_medal_medan_span(span: str) -> str:
     return _MEDAN_TARGET_RE.sub(lambda m: _preserve_replacement_case(m.group(0), "medali"), span)
 
 
+def _active_party_context_rules(
+    source_text: str | None,
+) -> tuple[tuple[re.Pattern[str], str], ...]:
+    if not source_text:
+        return ()
+    return tuple(
+        (target_re, replacement)
+        for src_re, target_re, replacement in _PARTY_CONTEXT_RULES
+        if src_re.search(source_text) is not None
+    )
+
+
+def _fix_party_context_span(
+    span: str,
+    active_rules: Sequence[tuple[re.Pattern[str], str]],
+) -> str:
+    out = span
+    for target_re, replacement in active_rules:
+        out = target_re.sub(
+            lambda m, rep=replacement: _preserve_replacement_case(m.group(0), rep),
+            out,
+        )
+    return out
+
+
+def _extract_spaced_stat_pairs(source_text: str | None) -> frozenset[tuple[str, str]]:
+    if not source_text:
+        return frozenset()
+    pairs: set[tuple[str, str]] = set()
+    for tok in tokenize_mv_escapes(source_text):
+        if tok.kind != "TEXT":
+            continue
+        matches = list(_ACRONYM_RE.finditer(tok.raw))
+        for idx in range(len(matches) - 1):
+            cur_m, nxt_m = matches[idx], matches[idx + 1]
+            gap = tok.raw[cur_m.end() : nxt_m.start()]
+            if gap and gap.isspace():
+                pairs.add((cur_m.group(0), nxt_m.group(0)))
+    return frozenset(pairs)
+
+
+def _segment_glued_stat_run(
+    run: str,
+    spaced_pairs: frozenset[tuple[str, str]],
+) -> list[str] | None:
+    n = len(run)
+
+    def _dfs(pos: int, prev: str | None) -> list[str] | None:
+        if pos == n:
+            return []
+        for acr in _ACRONYM_TOKENS_SORTED:
+            if not run.startswith(acr, pos):
+                continue
+            if prev is not None and (prev, acr) not in spaced_pairs:
+                continue
+            rest = _dfs(pos + len(acr), acr)
+            if rest is not None:
+                return [acr, *rest]
+        return None
+
+    parts = _dfs(0, None)
+    if parts is None or len(parts) < 2:
+        return None
+    return parts
+
+
+def _split_glued_stat_acronyms_span(
+    span: str,
+    spaced_pairs: frozenset[tuple[str, str]],
+) -> str:
+    if not spaced_pairs or not span:
+        return span
+
+    def _repl(match: re.Match[str]) -> str:
+        run = match.group(1)
+        parts = _segment_glued_stat_run(run, spaced_pairs)
+        return " ".join(parts) if parts is not None else run
+
+    return _GLUED_STAT_RUN_RE.sub(_repl, span)
+
+
+def _extract_hybrid_fantasy_candidates(
+    source_text: str | None,
+) -> tuple[tuple[str, str, str], ...]:
+    """Return `(suffix_lower, src_prefix_lower, original_word)` ordered longest-suffix first."""
+    if not source_text:
+        return ()
+    words: list[str] = []
+    seen_words: set[str] = set()
+    for tok in tokenize_mv_escapes(source_text):
+        if tok.kind != "TEXT":
+            continue
+        for match in _CAP_FANTASY_CANDIDATE_RE.finditer(tok.raw):
+            word = match.group(1)
+            lower = word.lower()
+            if (
+                lower in seen_words
+                or lower in COMMON_ENGLISH_TERMS
+                or lower in _NON_FANTASY_ENGLISH_WORDS
+            ):
+                continue
+            seen_words.add(lower)
+            words.append(word)
+
+    entries: list[tuple[str, str, str]] = []
+    for word in words:
+        lower = word.lower()
+        for prefix_len in range(2, len(lower) - 3):
+            suf = lower[prefix_len:]
+            if len(suf) < 4 or suf in _NON_HYBRID_SUFFIXES:
+                continue
+            entries.append((suf, lower[:prefix_len], word))
+    entries.sort(key=lambda item: (-len(item[0]), -len(item[2]), item[2]))
+    return tuple(entries)
+
+
+def _recover_hybrid_fantasy_span(
+    span: str,
+    candidates: Sequence[tuple[str, str, str]],
+) -> str:
+    if not candidates or not span:
+        return span
+
+    def _repl(match: re.Match[str]) -> str:
+        tok = match.group(1)
+        if tok in _COMMON_ID_WORD_GUARDS:
+            return tok
+        for bad_suf in _NON_HYBRID_SUFFIXES:
+            if tok.endswith(bad_suf):
+                return tok
+        for suf, src_prefix, orig_word in candidates:
+            if not tok.endswith(suf):
+                continue
+            if tok == orig_word.lower() or tok.endswith(orig_word.lower()):
+                return tok
+            target_prefix = tok[: -len(suf)]
+            if (
+                len(target_prefix) >= 2
+                and target_prefix != src_prefix
+                and any(v in target_prefix for v in "aiueo")
+            ):
+                return orig_word
+        return tok
+
+    return _LOWER_ALPHA_WORD_RE.sub(_repl, span)
+
+
+def recover_hybrid_fantasy_words(
+    text: str,
+    source_text: str | None,
+    *,
+    protected_terms: Sequence[str] = (),
+) -> str:
+    """Restore hybrid ID+EN fantasy compounds (e.g. `bintangwell` -> `Starwell`) on TEXT spans."""
+    candidates = _extract_hybrid_fantasy_candidates(source_text)
+    if not text or not candidates:
+        return text
+    items = split_text_with_terms(
+        tokenize_mv_escapes(text),
+        _sorted_non_stat_terms(protected_terms),
+    )
+    out: list[str] = []
+    for is_term, payload in items:
+        if is_term:
+            assert isinstance(payload, str)
+            out.append(payload)
+        else:
+            assert isinstance(payload, EscapeToken)
+            out.append(
+                _recover_hybrid_fantasy_span(payload.raw, candidates)
+                if payload.kind == "TEXT"
+                else payload.raw
+            )
+    return "".join(out)
+
+
 def _sorted_non_stat_terms(protected_terms: Sequence[str]) -> tuple[str, ...]:
     return tuple(
         sorted(
@@ -1555,6 +1987,9 @@ class PostEditor:
             narrator_cleanup_active = False
         in_quote = False
         fix_medal_medan = _should_fix_medal_medan(source_text)
+        active_party_rules = _active_party_context_rules(source_text)
+        spaced_stat_pairs = _extract_spaced_stat_pairs(source_text)
+        hybrid_fantasy_candidates = _extract_hybrid_fantasy_candidates(source_text)
 
         at_sentence_start = True
         cap_next_text = False
@@ -1677,6 +2112,12 @@ class PostEditor:
                 span, in_quote = _cleanup_narrator_nggak_with_quotes(span, in_quote)
             if fix_medal_medan:
                 span = _fix_medal_medan_span(span)
+            if active_party_rules:
+                span = _fix_party_context_span(span, active_party_rules)
+            if spaced_stat_pairs:
+                span = _split_glued_stat_acronyms_span(span, spaced_stat_pairs)
+            if hybrid_fantasy_candidates:
+                span = _recover_hybrid_fantasy_span(span, hybrid_fantasy_candidates)
             span = _fix_duplicate_clitics(span)
             span = _fix_misused_deity_nya(
                 span,

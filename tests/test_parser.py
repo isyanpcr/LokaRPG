@@ -1543,3 +1543,305 @@ def test_inject_preserves_standalone_namebox_and_spacer_verbatim(tmp_path: Path)
     cmds = read_mv_json(out_dir / "Map001.json")["events"][1]["pages"][0]["list"]
     lines_401 = [c["parameters"][0] for c in cmds if c["code"] == 401]
     assert lines_401 == ["\\n<[ ??? ]> ", "Berapa nomor kamarnya?", "   "]
+
+
+def test_dialogue_hard_boundaries_and_357_356_layout_state_tracking(tmp_path: Path) -> None:
+    """Split 401 groups across block/alignment/<br> boundaries and track 357/356 state."""
+    root = _make_minimal_project(tmp_path)
+    data_dir = root / "www" / "data"
+    _write_json(
+        data_dir / "Map001.json",
+        {
+            "displayName": "Test",
+            "events": [
+                None,
+                {
+                    "id": 1,
+                    "name": "BoundaryAndLayoutState",
+                    "pages": [
+                        {
+                            "list": [
+                                {
+                                    "code": 357,
+                                    "indent": 0,
+                                    "parameters": [
+                                        "VisuMZ_1_MessageCore",
+                                        "MessageWindowProperties",
+                                        "Message: Properties",
+                                        {
+                                            "Rows:num": "10",
+                                            "Width:num": "752",
+                                            "WordWrap:str": "No Change",
+                                        },
+                                    ],
+                                },
+                                {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2]},
+                                {
+                                    "code": 401,
+                                    "indent": 0,
+                                    "parameters": [
+                                        (
+                                            "<Position: 64, 64, 800, 344>"
+                                            "<Center><hl>Notice Title<rhl></Center>"
+                                        )
+                                    ],
+                                },
+                                {
+                                    "code": 401,
+                                    "indent": 0,
+                                    "parameters": ["First line of notice from "],
+                                },
+                                {
+                                    "code": 401,
+                                    "indent": 0,
+                                    "parameters": ["<hl>example.org<rhl> ends here.<br>"],
+                                },
+                                {
+                                    "code": 401,
+                                    "indent": 0,
+                                    "parameters": ["Please confirm this notice."],
+                                },
+                                {
+                                    "code": 357,
+                                    "indent": 0,
+                                    "parameters": [
+                                        "VisuMZ_1_MessageCore",
+                                        "MessageWindowProperties",
+                                        "Message: Properties",
+                                        {
+                                            "Rows:num": "3",
+                                            "Width:num": "640",
+                                            "WordWrap:str": "true",
+                                        },
+                                    ],
+                                },
+                                {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2]},
+                                {"code": 401, "indent": 0, "parameters": ["Second block text."]},
+                                {"code": 356, "indent": 0, "parameters": ["MessageRows 6"]},
+                                {"code": 356, "indent": 0, "parameters": ["MessageWidth 700"]},
+                                {"code": 356, "indent": 0, "parameters": ["DisableWordWrap"]},
+                                {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2]},
+                                {"code": 401, "indent": 0, "parameters": [r"\TA[1]Aligned line"]},
+                                {"code": 401, "indent": 0, "parameters": ["Normal prose line."]},
+                                {"code": 356, "indent": 0, "parameters": ["ResetMessageRows"]},
+                                {"code": 356, "indent": 0, "parameters": ["ResetMessageWidth"]},
+                                {"code": 356, "indent": 0, "parameters": ["EnableWordWrap"]},
+                                {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2]},
+                                {"code": 401, "indent": 0, "parameters": ["Final block text."]},
+                                {"code": 0, "indent": 0, "parameters": []},
+                            ]
+                        }
+                    ],
+                },
+            ],
+        },
+    )
+
+    parsed = extract_project(inspect_project(root))
+    blocks = parsed.dialogue_blocks
+    assert len(blocks) == 4
+
+    b0, b1, b2, b3 = blocks
+    assert [s.text for s in b0.segments if not s.is_spacer] == [
+        "<Position: 64, 64, 800, 344><Center><hl>Notice Title<rhl></Center>",
+        "First line of notice from <hl>example.org<rhl> ends here.<br>",
+        "Please confirm this notice.",
+    ]
+    assert b0.layout_rows == 10
+    assert b0.layout_width == 752
+    assert b0.layout_word_wrap is None
+
+    assert b1.layout_rows == 3
+    assert b1.layout_width == 640
+    assert b1.layout_word_wrap is True
+
+    assert [s.text for s in b2.segments if not s.is_spacer] == [
+        r"\TA[1]Aligned line",
+        "Normal prose line.",
+    ]
+    assert b2.layout_rows == 6
+    assert b2.layout_width == 700
+    assert b2.layout_word_wrap is False
+
+    assert b3.layout_rows is None
+    assert b3.layout_width is None
+    assert b3.layout_word_wrap is True
+
+
+def test_mz_custom_tag_only_speaker_skipped_and_common_ui_plugin_labels_not_protected(
+    tmp_path: Path,
+) -> None:
+    """MZ speaker containing only a custom tag is skipped, and UI plugin labels stay unblocked."""
+    root = tmp_path / "mz_speaker_and_ui_choice"
+    data_dir = root / "data"
+    js_dir = root / "js"
+    js_dir.mkdir(parents=True)
+    _write_json(
+        data_dir / "System.json",
+        {
+            "gameTitle": "MZ Synth",
+            "locale": "en_US",
+            "currencyUnit": "G",
+            "advanced": {"screenWidth": 816, "uiAreaWidth": 816, "fontSize": 26},
+            "terms": {"commands": ["Fight"], "messages": {}},
+        },
+    )
+    for tbl in ("Actors", "Items", "Skills", "Weapons", "Armors", "Enemies", "Classes", "States"):
+        _write_json(data_dir / f"{tbl}.json", [None])
+    _write_json(data_dir / "MapInfos.json", [None])
+    (js_dir / "plugins.js").write_text(
+        "var $plugins = "
+        + json.dumps(
+            [
+                {
+                    "name": "VisuMZ_1_MessageCore",
+                    "status": True,
+                    "parameters": {
+                        "TextMacros:arraystruct": json.dumps(
+                            [json.dumps({"Match:str": "rhl", "TextStr:str": r"\c[0]"})]
+                        )
+                    },
+                },
+                {
+                    "name": "VisuMZ_1_OptionsCore",
+                    "status": True,
+                    "parameters": {
+                        "Rebind:struct": json.dumps({"ok:str": "Confirm", "cancel:str": "Cancel"}),
+                        "StatusWindow:struct": json.dumps({"Consumable:str": "Yes"}),
+                    },
+                },
+            ]
+        )
+        + ";",
+        encoding="utf-8",
+    )
+    _write_json(
+        data_dir / "Map001.json",
+        {
+            "displayName": "Square",
+            "events": [
+                None,
+                {
+                    "id": 1,
+                    "name": "TownNPC",
+                    "pages": [
+                        {
+                            "list": [
+                                {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2, "<rhl>"]},
+                                {"code": 401, "indent": 0, "parameters": ["Hello traveler!"]},
+                                {
+                                    "code": 102,
+                                    "indent": 0,
+                                    "parameters": [["Confirm", "Yes", "Exit"], -1, 0, 1, 0],
+                                },
+                                {"code": 404, "indent": 0, "parameters": []},
+                                {"code": 0, "indent": 0, "parameters": []},
+                            ]
+                        }
+                    ],
+                },
+            ],
+        },
+    )
+
+    profile = inspect_project(root)
+    assert "rhl" in profile.plugins.custom_text_macros
+    scan = scan_project_logic(profile)
+    assert "Confirm" not in scan.protected_literals
+    assert "Yes" not in scan.protected_literals
+
+    parsed = extract_project(profile, logic_scan=scan)
+    assert not any(u.unit_id.endswith(":speaker") for u in parsed.units)
+    choice_units = {u.source_text: u for u in parsed.units if u.bucket == "CHOICE"}
+    assert choice_units["Confirm"].protected_logic is False
+    assert choice_units["Yes"].protected_logic is False
+
+
+def test_position_inheritance_stops_on_next_page_357_choice_and_row_budget(
+    tmp_path: Path,
+) -> None:
+    """Stop inheriting <Position:...> width on <Next Page>, 357, 102, or reaching layout_rows."""
+    root = tmp_path / "mz_pos_stop"
+    data_dir = root / "data"
+    js_dir = root / "js"
+    js_dir.mkdir(parents=True)
+    _write_json(
+        data_dir / "System.json",
+        {"gameTitle": "Stop Test", "locale": "en_US", "currencyUnit": "G"},
+    )
+    for tbl in ("Actors", "Items", "Skills", "Weapons", "Armors", "Enemies", "Classes", "States"):
+        _write_json(data_dir / f"{tbl}.json", [None])
+    _write_json(data_dir / "MapInfos.json", [None])
+    (js_dir / "plugins.js").write_text(
+        "var $plugins = "
+        + json.dumps([{"name": "VisuMZ_1_MessageCore", "status": True, "parameters": {}}])
+        + ";",
+        encoding="utf-8",
+    )
+    _write_json(
+        data_dir / "Map001.json",
+        {
+            "displayName": "Test",
+            "events": [
+                None,
+                {
+                    "id": 1,
+                    "name": "Boundaries",
+                    "pages": [
+                        {
+                            "list": [
+                                {
+                                    "code": 357,
+                                    "indent": 0,
+                                    "parameters": [
+                                        "VisuMZ_1_MessageCore",
+                                        "MessageWindowProperties",
+                                        "Message: Properties",
+                                        {
+                                            "Rows:num": "6",
+                                            "Width:num": "700",
+                                            "WordWrap:str": "true",
+                                        },
+                                    ],
+                                },
+                                {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2, ""]},
+                                {
+                                    "code": 401,
+                                    "indent": 0,
+                                    "parameters": ["<Position: 10, 10, 820, 300>First<Next Page>"],
+                                },
+                                {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2, ""]},
+                                {"code": 401, "indent": 0, "parameters": ["After Next Page."]},
+                                {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2, ""]},
+                                {
+                                    "code": 401,
+                                    "indent": 0,
+                                    "parameters": ["<Position: 10, 10, 820, 300>Line A"],
+                                },
+                                {"code": 401, "indent": 0, "parameters": ["Line B"]},
+                                {"code": 401, "indent": 0, "parameters": ["Line C"]},
+                                {"code": 401, "indent": 0, "parameters": ["Line D"]},
+                                {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2, ""]},
+                                {"code": 401, "indent": 0, "parameters": ["Line E"]},
+                                {"code": 401, "indent": 0, "parameters": ["Line F"]},
+                                {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2, ""]},
+                                {"code": 401, "indent": 0, "parameters": ["Overflow box line."]},
+                                {"code": 0, "indent": 0, "parameters": []},
+                            ]
+                        }
+                    ],
+                },
+            ],
+        },
+    )
+
+    parsed = extract_project(inspect_project(root))
+    _b0, b1, b2, b3, b4 = parsed.dialogue_blocks
+    assert b1.layout_width == 700
+    assert b1.layout_word_wrap is True
+    assert b2.layout_width == 700
+    assert b3.layout_width == 820
+    assert b3.layout_word_wrap is False
+    # Total rows used reached layout_rows (4 + 2 == 6), so b4 stops inheriting.
+    assert b4.layout_width == 700
+    assert b4.layout_word_wrap is True

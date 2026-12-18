@@ -507,3 +507,116 @@ def test_layout_visumz_structs_alignment_control_line_break_and_style_carry(
     )
     assert len(pages_reset) == 2
     assert pages_reset[1][0] == "Lima"
+
+
+def test_visumz_wordwrap_messagewindow_key_macros_and_opentype_pixel_font(tmp_path: Path) -> None:
+    """Detect WordWrap MessageWindow:eval, TextMacros, and OpenTypePixelFont fontList."""
+    ww_flags = PluginFlags(
+        visumz_message_core=True,
+        plugin_params={
+            "VisuMZ_1_MessageCore": {
+                "WordWrap:struct": json.dumps(
+                    {
+                        "EnableWordWrap": "",
+                        "MessageWindow:eval": "true",
+                        "HelpWindow:eval": "false",
+                    }
+                )
+            }
+        },
+    )
+    ww_prof = _make_mz_profile(tmp_path / "ww_msg_win", plugins=ww_flags)
+    ww_cfg = resolve_layout_config(ww_prof)
+    assert ww_cfg.visumz_word_wrap is True
+    assert ww_cfg.auto_word_wrap is True
+
+    proj = tmp_path / "ot_mz_proj"
+    data_dir = proj / "data"
+    fonts_dir = proj / "fonts"
+    js_dir = proj / "js"
+    data_dir.mkdir(parents=True)
+    fonts_dir.mkdir(parents=True)
+    js_dir.mkdir(parents=True)
+    sample_font = (
+        Path(__file__).parent / "fixtures" / "sample_mz_game" / "fonts" / "mplus-1m-regular.woff"
+    )
+    (fonts_dir / "PixelTest.woff").write_bytes(sample_font.read_bytes())
+    (data_dir / "System.json").write_text(
+        json.dumps(
+            {
+                "gameTitle": "Synth MZ",
+                "locale": "en_US",
+                "currencyUnit": "G",
+                "advanced": {
+                    "screenWidth": 960,
+                    "screenHeight": 540,
+                    "uiAreaWidth": 960,
+                    "uiAreaHeight": 540,
+                    "fontSize": 28,
+                    "mainFontFilename": "mplus-1m-regular.woff",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    for tbl in ("Actors", "Items", "Skills", "Weapons", "Armors", "Enemies", "Classes", "States"):
+        (data_dir / f"{tbl}.json").write_text(json.dumps([None]), encoding="utf-8")
+    (data_dir / "MapInfos.json").write_text(json.dumps([None]), encoding="utf-8")
+
+    text_macros = [
+        json.dumps(
+            {
+                "Match:str": "Example Macro",
+                "TextStr:str": "Plain prose without control tags",
+                "TextJS:func": '"return 1;"',
+            }
+        ),
+        json.dumps({"Match:str": "hl", "TextStr:str": "\\C[14]", "TextJS:func": '""'}),
+        json.dumps({"Match:str": "rhl", "TextStr:str": "\\C[0]", "TextJS:func": '""'}),
+        json.dumps(
+            {
+                "Match:str": "announcement",
+                "TextStr:str": "<Center><Auto Height>",
+                "TextJS:func": '""',
+            }
+        ),
+    ]
+    font_list = [
+        json.dumps(
+            {
+                "family": "rmmz-mainfont",
+                "file": "PixelTest.woff",
+                "snapToPixel": "true",
+                "baseSize": "16",
+            }
+        )
+    ]
+    plugins_payload = [
+        {
+            "name": "VisuMZ_1_MessageCore",
+            "status": True,
+            "parameters": {
+                "TextMacros:arraystruct": json.dumps(text_macros),
+                "WordWrap:struct": json.dumps({"EnableWordWrap": "", "MessageWindow:eval": "true"}),
+            },
+        },
+        {
+            "name": "OpenTypePixelFont",
+            "status": True,
+            "parameters": {"fontList": json.dumps(font_list)},
+        },
+    ]
+    (js_dir / "plugins.js").write_text(
+        f"var $plugins = {json.dumps(plugins_payload)};",
+        encoding="utf-8",
+    )
+
+    inspected = inspect_project(proj)
+    assert inspected.plugins.custom_text_macros == ("hl", "rhl", "announcement")
+    assert inspected.font.font_filename == "PixelTest.woff"
+    assert inspected.font.font_path == (fonts_dir / "PixelTest.woff").resolve()
+    assert inspected.font.base_size == 16
+
+    ot_cfg = resolve_layout_config(inspected)
+    assert ot_cfg.visumz_word_wrap is True
+    assert ot_cfg.font_size == 32

@@ -1142,6 +1142,7 @@ class AITranslator:
         raise_on_breaker_exhausted: bool = False,
         cancel_event: asyncio.Event | None = None,
         on_cooldown_wait: Callable[[float, int, int, str], Awaitable[None] | None] | None = None,
+        custom_tags: Sequence[str] = (),
     ) -> None:
         self.config = config
         self.provider_name = config.provider
@@ -1193,6 +1194,11 @@ class AITranslator:
             dict(speaker_role_cache) if speaker_role_cache else {}
         )
         self.custom_qa_rules = custom_qa_rules
+        self.custom_tags: tuple[str, ...] = tuple(
+            dict.fromkeys(
+                t.strip().lower() for t in custom_tags if isinstance(t, str) and t.strip()
+            )
+        )
         avoid_list: list[str] = []
         if style_profile is not None:
             for w in style_profile.prompt_avoid_words:
@@ -2036,6 +2042,7 @@ class AITranslator:
                 normalize=False,
                 ignore_case=prep.state.was_all_caps,
                 bucket=prep.item.bucket,
+                custom_tags=self.custom_tags,
             )
             for prep in sub_prepared
         ]
@@ -2845,7 +2852,9 @@ class AITranslator:
         if self.style_profile is not None:
             self._refresh_profile_hashes(self.style_profile)
         for idx, item in enumerate(items):
-            state = normalize_for_translation(item.source_text, bucket=item.bucket)
+            state = normalize_for_translation(
+                item.source_text, bucket=item.bucket, custom_tags=self.custom_tags
+            )
             if state.skip_translation:
                 results_by_unit[item.unit_id] = TranslatedItemResult(
                     unit_id=item.unit_id,

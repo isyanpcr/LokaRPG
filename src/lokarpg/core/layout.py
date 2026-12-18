@@ -171,21 +171,27 @@ def _parse_int_param(
     return default
 
 
+def _parse_single_bool_param(raw: Any) -> bool | None:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return bool(raw)
+    if isinstance(raw, str):
+        low = raw.strip().lower()
+        if low in ("true", "1", "yes", "return true", "return true;"):
+            return True
+        if low in ("false", "0", "no", "return false", "return false;"):
+            return False
+    return None
+
+
 def _parse_bool_param(params: Mapping[str, Any], keys: Sequence[str], default: bool) -> bool:
     for key in keys:
         if key not in params:
             continue
-        raw = params[key]
-        if isinstance(raw, bool):
-            return raw
-        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
-            return bool(raw)
-        if isinstance(raw, str):
-            low = raw.strip().lower()
-            if low in ("true", "1", "yes", "return true", "return true;"):
-                return True
-            if low in ("false", "0", "no", "return false", "return false;"):
-                return False
+        parsed = _parse_single_bool_param(params[key])
+        if parsed is not None:
+            return parsed
     return default
 
 
@@ -252,9 +258,30 @@ def _parse_bool_from_sources(
 ) -> bool:
     for src in sources:
         for key in keys:
-            if key in src:
-                return _parse_bool_param(src, (key,), default)
+            if key not in src:
+                continue
+            parsed = _parse_single_bool_param(src[key])
+            if parsed is not None:
+                return parsed
     return default
+
+
+def _apply_opentype_base_size(
+    font_size: int,
+    base_size: int | Mapping[int, int] | None,
+) -> int:
+    """Apply OpenTypePixelFont findOptimalSize() scaling/mapping when configured."""
+    if base_size is None:
+        return font_size
+    if isinstance(base_size, Mapping):
+        mapped = base_size.get(font_size)
+        return mapped if isinstance(mapped, int) and mapped > 0 else font_size
+    if isinstance(base_size, int) and base_size > 0:
+        if base_size > 1 and font_size > base_size:
+            return math.floor(font_size / base_size + 0.5) * base_size
+        if font_size <= base_size:
+            return base_size
+    return font_size
 
 
 def resolve_layout_config(
@@ -372,6 +399,8 @@ def resolve_layout_config(
         visumz_word_wrap = _parse_bool_from_sources(
             ww_sources,
             (
+                "MessageWindow:eval",
+                "MessageWindow",
                 "EnableWordWrap:eval",
                 "EnableWordWrap",
                 "Enable Word Wrap",
@@ -439,6 +468,7 @@ def resolve_layout_config(
 
     box_width = max(240, box_width)
     default_rows = max(1, default_rows)
+    font_size = _apply_opentype_base_size(font_size, profile.font.base_size)
     font_size = max(_MIN_FONT_SIZE, min(_MAX_FONT_SIZE, font_size))
     face_indent = max(0, face_indent)
     choice_max_width = float(max(120, box_width - _DEFAULT_CHOICE_MARGIN))
@@ -517,6 +547,61 @@ def has_visumz_layout_control(text: str) -> bool:
         )
         for tok in tokenize_mv_escapes(text)
     )
+
+
+def _parse_inline_positive_int(raw_arg: str) -> int | None:
+    stripped = raw_arg.strip()
+    if not stripped:
+        return None
+    try:
+        val = round(float(stripped))
+    except ValueError:
+        return None
+    return val if val > 0 else None
+
+
+def _extract_token_box_width(code_key: str) -> int | None:
+    if not code_key.endswith(">"):
+        return None
+    if code_key.startswith("<position:"):
+        parts = code_key[len("<position:") : -1].split(",")
+        if len(parts) >= 3:
+            return _parse_inline_positive_int(parts[2])
+        return None
+    if code_key.startswith("<dimensions:"):
+        parts = code_key[len("<dimensions:") : -1].split(",")
+        if parts:
+            return _parse_inline_positive_int(parts[0])
+        return None
+    return None
+
+
+def _extract_inline_box_width(text: str) -> int | None:
+    """Extract explicit box width `w` from `<Position: x, y, w, h>` or `<Dimensions: w, h>`."""
+    if "<" not in text:
+        return None
+    found: int | None = None
+    for tok in tokenize_mv_escapes(text):
+        if tok.kind == "ESCAPE_YANFLY":
+            w = _extract_token_box_width(tok.code_key)
+            if w is not None:
+                found = w
+    return found
+
+
+def _has_blocking_visumz_layout_control(text: str) -> bool:
+    """Return True if VisuMZ layout tags require disabling hard-wrap globally on the block."""
+    if "<" not in text:
+        return False
+    for tok in tokenize_mv_escapes(text):
+        if tok.kind != "ESCAPE_YANFLY":
+            continue
+        ck = tok.code_key
+        if ck == "<next page>" or ck.startswith(("<auto", "<coordinates:", "<offset:")):
+            return True
+        if ck.startswith(("<position:", "<dimensions:")) and _extract_token_box_width(ck) is None:
+            return True
+    return False
 
 
 def _clamp_font_size(size: int) -> int:
@@ -1450,13 +1535,31 @@ def apply_layout(
         has_face = bool(block.header_parameters and block.header_parameters[0]) or (
             has_dynamic_face_code(full_text)
         )
-        max_w = config.effective_width(has_face=has_face)
-        word_wrap_active = config.auto_word_wrap or "<wordwrap>" in full_text.lower()
-        has_alignment = has_visumz_alignment_tag(full_text)
+        eff_box_width = block.layout_width if block.layout_width is not None else config.box_width
+        eff_rows = block.layout_rows if block.layout_rows is not None else config.default_rows
+        eff_word_wrap = (
+            block.layout_word_wrap if block.layout_word_wrap is not None else config.auto_word_wrap
+        )
+        inline_box_width = _extract_inline_box_width(full_text)
+        if inline_box_width is not None:
+            eff_box_width = inline_box_width
+            eff_word_wrap = False
+        elif "<wordwrap>" in full_text.lower():
+            eff_word_wrap = True
+
+        block_config = config.model_copy(
+            update={
+                "box_width": max(120, eff_box_width),
+                "default_rows": max(1, eff_rows),
+            }
+        )
+        max_w = block_config.effective_width(has_face=has_face)
+        word_wrap_active = eff_word_wrap
         has_layout_ctrl = has_visumz_layout_control(full_text)
+        has_blocking_layout_ctrl = _has_blocking_visumz_layout_control(full_text)
 
         combined_lines: list[str] = []
-        active_font = config.font_size
+        active_font = block_config.font_size
         block_has_translated_seg = False
         for seg in block.segments:
             if seg.is_spacer:
@@ -1472,14 +1575,14 @@ def apply_layout(
                 continue
 
             block_has_translated_seg = True
+            seg_text = normalized[seg.unit_id]
+            seg_has_alignment = parsed.profile.engine == "mz" and has_visumz_alignment_tag(seg_text)
             wrapped, active_font = wrap_text_to_lines(
-                normalized[seg.unit_id],
+                seg_text,
                 max_width=max_w,
                 measurer=measurer,
                 word_wrap_mode=word_wrap_active,
-                disable_hard_wrap=(
-                    has_layout_ctrl or (parsed.profile.engine == "mz" and has_alignment)
-                ),
+                disable_hard_wrap=(has_blocking_layout_ctrl or seg_has_alignment),
                 initial_font_size=active_font,
             )
             normalized[seg.unit_id] = "\n".join(wrapped)
@@ -1503,7 +1606,7 @@ def apply_layout(
 
         pages = paginate_dialogue_lines(
             combined_lines,
-            max_rows=config.default_rows,
+            max_rows=block_config.default_rows,
             allow_pagination=(disabled_reason is None),
             measurer=measurer,
             max_width=max_w,
@@ -1518,7 +1621,7 @@ def apply_layout(
                     line,
                     max_width=max_w,
                     measurer=measurer,
-                    font_size=config.font_size,
+                    font_size=block_config.font_size,
                 )
                 for line in combined_lines
             )
@@ -1534,7 +1637,7 @@ def apply_layout(
                 warnings=warnings,
             )
 
-        if disabled_reason is not None and sim_rows > config.default_rows:
+        if disabled_reason is not None and sim_rows > block_config.default_rows:
             warnings.append(
                 LayoutWarning(
                     code="pagination_disabled",

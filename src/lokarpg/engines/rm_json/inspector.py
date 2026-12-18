@@ -66,6 +66,8 @@ _KNOWN_PLUGIN_FLAGS: dict[str, str] = {
 }
 
 _CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+_CUSTOM_MACRO_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+_OPENTYPE_SIZE_PAIR_RE = re.compile(r"['\"]?(\d+)['\"]?\s*:\s*(\d+)")
 _FONT_FACE_BLOCK_RE = re.compile(r"@font-face\s*\{([^}]*)\}", re.IGNORECASE | re.DOTALL)
 _GAMEFONT_FAMILY_RE = re.compile(
     r"font-family\s*:\s*(?:(['\"])GameFont\1|GameFont)(?=\s*(?:[,;}]|$))",
@@ -454,6 +456,66 @@ def _find_plugins_array_start(text: str) -> int | None:
     return None
 
 
+def _extract_visumz_custom_text_macros(params: dict[str, Any]) -> tuple[str, ...]:
+    """Extract short tag macro names from VisuMZ_1_MessageCore TextMacros:arraystruct."""
+    raw = params.get("TextMacros:arraystruct")
+    if raw is None:
+        raw = params.get("TextMacros")
+    entries: Any = None
+    if isinstance(raw, list):
+        entries = raw
+    elif isinstance(raw, str) and raw.strip():
+        stripped = raw.strip()
+        try:
+            _check_json_nesting_depth(stripped, path="plugins.js")
+            entries = json.loads(stripped, parse_constant=_reject_non_standard_json_constant)
+        except (
+            json.JSONDecodeError,
+            TypeError,
+            ValueError,
+            RecursionError,
+            EncryptedOrCorruptDataError,
+        ):
+            return ()
+    if not isinstance(entries, list):
+        return ()
+
+    macros: list[str] = []
+    seen: set[str] = set()
+    for item in entries:
+        obj: Any = None
+        if isinstance(item, dict):
+            obj = item
+        elif isinstance(item, str) and item.strip():
+            try:
+                _check_json_nesting_depth(item, path="plugins.js")
+                obj = json.loads(item, parse_constant=_reject_non_standard_json_constant)
+            except (
+                json.JSONDecodeError,
+                TypeError,
+                ValueError,
+                RecursionError,
+                EncryptedOrCorruptDataError,
+            ):
+                continue
+        if not isinstance(obj, dict):
+            continue
+        raw_match = obj.get("Match:str") if "Match:str" in obj else obj.get("Match")
+        raw_text = obj.get("TextStr:str") if "TextStr:str" in obj else obj.get("TextStr")
+        if not isinstance(raw_match, str) or not isinstance(raw_text, str):
+            continue
+        name = raw_match.strip()
+        if not _CUSTOM_MACRO_NAME_RE.fullmatch(name):
+            continue
+        if not any(ch in raw_text for ch in ("\\", "<", ">")):
+            continue
+        lowered = name.lower()
+        if lowered not in seen:
+            seen.add(lowered)
+            macros.append(lowered)
+    return tuple(macros)
+
+
 def parse_plugins_js(app_root: Path) -> PluginFlags:
     """Parse active plugin flags (`status === true` only) from `js/plugins.js`."""
     plugins_path = app_root / "js" / "plugins.js"
@@ -508,6 +570,7 @@ def parse_plugins_js(app_root: Path) -> PluginFlags:
     mog_plugins: list[str] = []
     active_plugins: list[str] = []
     plugin_params: dict[str, dict[str, Any]] = {}
+    custom_text_macros: list[str] = []
 
     for entry in entries:
         if not isinstance(entry, dict) or entry.get("status") is not True:
@@ -523,13 +586,19 @@ def parse_plugins_js(app_root: Path) -> PluginFlags:
             mog_plugins.append(name)
 
         params = entry.get("parameters")
-        plugin_params[name] = dict(params) if isinstance(params, dict) else {}
+        parsed_params = dict(params) if isinstance(params, dict) else {}
+        plugin_params[name] = parsed_params
+        if name == "VisuMZ_1_MessageCore":
+            for macro in _extract_visumz_custom_text_macros(parsed_params):
+                if macro not in custom_text_macros:
+                    custom_text_macros.append(macro)
 
     return PluginFlags(
         **bool_flags,
         mog_plugins=tuple(mog_plugins),
         active_plugins=tuple(active_plugins),
         plugin_params=plugin_params,
+        custom_text_macros=tuple(custom_text_macros),
     )
 
 
@@ -612,6 +681,134 @@ def resolve_mz_font(app_root: Path, system_data: dict[str, Any]) -> FontInfo:
                             font_path=candidate if candidate.is_file() else None,
                         )
     return parse_gamefont_css(app_root)
+
+
+def _parse_opentype_base_size(raw: Any) -> int | dict[int, int] | None:
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw if raw > 0 else None
+    if isinstance(raw, dict):
+        out: dict[int, int] = {}
+        for k, v in raw.items():
+            try:
+                ki, vi = int(k), int(v)
+            except (TypeError, ValueError):
+                continue
+            if ki > 0 and vi > 0:
+                out[ki] = vi
+        return out or None
+    if not isinstance(raw, str):
+        return None
+    stripped = raw.strip()
+    if not stripped:
+        return None
+    if stripped.isdigit():
+        val = int(stripped)
+        return val if val > 0 else None
+    if stripped.startswith("{") and stripped.endswith("}"):
+        pairs = _OPENTYPE_SIZE_PAIR_RE.findall(stripped)
+        out_map: dict[int, int] = {}
+        for k_s, v_s in pairs:
+            ki, vi = int(k_s), int(v_s)
+            if ki > 0 and vi > 0:
+                out_map[ki] = vi
+        return out_map or None
+    return None
+
+
+def resolve_opentype_pixel_font(
+    app_root: Path,
+    plugins: PluginFlags,
+    base_font: FontInfo,
+) -> FontInfo:
+    """Apply active OpenTypePixelFont fontList entry for rmmz-mainfont or GameFont."""
+    ot_params = plugins.plugin_params.get("OpenTypePixelFont")
+    if not isinstance(ot_params, dict):
+        return base_font
+
+    raw_list = ot_params.get("fontList")
+    entries: Any = None
+    if isinstance(raw_list, list):
+        entries = raw_list
+    elif isinstance(raw_list, str) and raw_list.strip():
+        try:
+            _check_json_nesting_depth(raw_list.strip(), path="plugins.js")
+            entries = json.loads(
+                raw_list.strip(), parse_constant=_reject_non_standard_json_constant
+            )
+        except (
+            json.JSONDecodeError,
+            TypeError,
+            ValueError,
+            RecursionError,
+            EncryptedOrCorruptDataError,
+        ):
+            return base_font
+    if not isinstance(entries, list):
+        return base_font
+
+    parsed_entries: list[dict[str, Any]] = []
+    for item in entries:
+        if isinstance(item, dict):
+            parsed_entries.append(item)
+        elif isinstance(item, str) and item.strip():
+            try:
+                _check_json_nesting_depth(item, path="plugins.js")
+                obj = json.loads(item, parse_constant=_reject_non_standard_json_constant)
+            except (
+                json.JSONDecodeError,
+                TypeError,
+                ValueError,
+                RecursionError,
+                EncryptedOrCorruptDataError,
+            ):
+                continue
+            if isinstance(obj, dict):
+                parsed_entries.append(obj)
+
+    chosen: dict[str, Any] | None = None
+    for target_family in ("rmmz-mainfont", "gamefont"):
+        for obj in parsed_entries:
+            fam = obj.get("family")
+            if isinstance(fam, str) and fam.strip().casefold() == target_family:
+                chosen = obj
+                break
+        if chosen is not None:
+            break
+    if chosen is None:
+        return base_font
+
+    raw_file = chosen.get("file")
+    resolved_app_root = app_root.resolve()
+    resolved_fonts_dir = (app_root / "fonts").resolve()
+    new_filename = base_font.font_filename
+    new_path = base_font.font_path
+    if isinstance(raw_file, str) and raw_file.strip():
+        cleaned = raw_file.strip()
+        if (
+            "\x00" not in cleaned
+            and ".." not in cleaned
+            and "/" not in cleaned
+            and "\\" not in cleaned
+            and ":" not in cleaned
+        ):
+            safe_name = Path(cleaned).name
+            if (
+                safe_name == cleaned
+                and safe_name not in (".", "..", "")
+                and resolved_fonts_dir.is_relative_to(resolved_app_root)
+            ):
+                candidate = (resolved_fonts_dir / safe_name).resolve()
+                if candidate.is_relative_to(resolved_fonts_dir) and candidate.is_file():
+                    new_filename = safe_name
+                    new_path = candidate
+
+    base_size = _parse_opentype_base_size(chosen.get("baseSize"))
+    return FontInfo(
+        css_path=base_font.css_path,
+        font_filename=new_filename,
+        font_path=new_path,
+        base_size=base_size if base_size is not None else base_font.base_size,
+    )
 
 
 def _record_actor_entry(
@@ -821,6 +1018,8 @@ def inspect_project(project_root: Path) -> ProjectProfile:
         engine=engine,
     )
 
+    plugins = parse_plugins_js(app_root)
+
     system_font_size: int | None = None
     ui_area_width: int | None = None
     if engine == "mz":
@@ -836,7 +1035,7 @@ def inspect_project(project_root: Path) -> ProjectProfile:
     else:
         font_info = parse_gamefont_css(app_root)
 
-    plugins = parse_plugins_js(app_root)
+    font_info = resolve_opentype_pixel_font(app_root, plugins, font_info)
     from lokarpg.engines.rm_json.external_l10n import detect_hendrix_localization
 
     ext_l10n = detect_hendrix_localization(effective_root, app_root, plugins)

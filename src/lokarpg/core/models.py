@@ -66,6 +66,7 @@ class PluginFlags(BaseModel):
     mog_plugins: tuple[str, ...] = ()
     active_plugins: tuple[str, ...] = ()
     plugin_params: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    custom_text_macros: tuple[str, ...] = ()
 
 
 class FontInfo(BaseModel):
@@ -76,6 +77,7 @@ class FontInfo(BaseModel):
     css_path: Path | None = None
     font_filename: str | None = None
     font_path: Path | None = None
+    base_size: int | dict[int, int] | None = None
 
 
 class DatabaseTerms(BaseModel):
@@ -253,6 +255,9 @@ class DialogueBlock(BaseModel):
     unit_ids: tuple[str, ...]
     speaker_name_unit_id: str | None = None
     speaker_name_source: str | None = None
+    layout_rows: int | None = None
+    layout_width: int | None = None
+    layout_word_wrap: bool | None = None
 
 
 class ChoiceItem(BaseModel):

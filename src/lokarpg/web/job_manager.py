@@ -13,7 +13,7 @@ import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -430,12 +430,16 @@ class _HybridBatchSync:
 def _count_route_units(
     items: Sequence[TranslationItem],
     mode: TranslationMode,
+    *,
+    custom_tags: Iterable[str] = (),
 ) -> tuple[int, int]:
     """Return `(ai_units, free_units)` over non-skipped items for the given mode."""
     ai_count = 0
     free_count = 0
     for it in items:
-        if normalize_for_translation(it.source_text, bucket=it.bucket).skip_translation:
+        if normalize_for_translation(
+            it.source_text, bucket=it.bucket, custom_tags=custom_tags
+        ).skip_translation:
             continue
         if mode == "free":
             free_count += 1
@@ -496,6 +500,8 @@ def _build_progress_updates(
     chunk: Sequence[TranslationItem],
     merged_results: Mapping[str, TranslatedItemResult],
     key_for_item: Mapping[str, str],
+    *,
+    custom_tags: Iterable[str] = (),
 ) -> tuple[list[UnitProgressRecord], int, int, int]:
     """Build UnitProgressRecords and return `(updates, translated, quarantined, skipped)`."""
     updates: list[UnitProgressRecord] = []
@@ -504,7 +510,9 @@ def _build_progress_updates(
     d_skipped = 0
     for it in chunk:
         res = merged_results[it.unit_id]
-        is_noise = normalize_for_translation(it.source_text, bucket=it.bucket).skip_translation
+        is_noise = normalize_for_translation(
+            it.source_text, bucket=it.bucket, custom_tags=custom_tags
+        ).skip_translation
         if res.quarantined:
             u_status: Literal["translated", "quarantined", "skipped"] = "quarantined"
             d_quarantined += 1
@@ -1201,7 +1209,11 @@ class JobManager:
             else:
                 clear_custom_qa_rules = True
 
-        ai_units, free_units = _count_route_units(ws.items, mode)
+        ai_units, free_units = _count_route_units(
+            ws.items,
+            mode,
+            custom_tags=ws.profile.plugins.custom_text_macros,
+        )
         job_id = f"job-{uuid.uuid4().hex[:12]}"
         worker = _DaemonJobWorker(f"lokarpg-worker-{job_id}")
         worker.start()
@@ -1340,7 +1352,11 @@ class JobManager:
             item_key = key_for_item.get(it.unit_id)
             if item_key is None:
                 continue
-            is_noise = normalize_for_translation(it.source_text, bucket=it.bucket).skip_translation
+            is_noise = normalize_for_translation(
+                it.source_text,
+                bucket=it.bucket,
+                custom_tags=job.workspace.profile.plugins.custom_text_macros,
+            ).skip_translation
             if is_noise:
                 updates.append(
                     UnitProgressRecord(
@@ -1530,6 +1546,7 @@ class JobManager:
                     target_chunk,
                     chunk_results,
                     key_for_item,
+                    custom_tags=job.workspace.profile.plugins.custom_text_macros,
                 )
                 state.translated += d_tr
                 state.quarantined += d_qa
@@ -1610,6 +1627,7 @@ class JobManager:
                     and not normalize_for_translation(
                         item_map[res.unit_id].source_text,
                         bucket=item_map[res.unit_id].bucket,
+                        custom_tags=job.workspace.profile.plugins.custom_text_macros,
                     ).skip_translation
                 ]
                 if retry_items:
@@ -1872,6 +1890,7 @@ class JobManager:
                     and not normalize_for_translation(
                         item_map[res.unit_id].source_text,
                         bucket=item_map[res.unit_id].bucket,
+                        custom_tags=job.workspace.profile.plugins.custom_text_macros,
                     ).skip_translation
                 ]
                 if retry_items:
@@ -1894,7 +1913,11 @@ class JobManager:
 
             state.in_flight_ai_completed = 0
             updates, d_tr, d_qa, d_sk = _build_progress_updates(
-                job_id, chunk, merged_results, key_for_item
+                job_id,
+                chunk,
+                merged_results,
+                key_for_item,
+                custom_tags=job.workspace.profile.plugins.custom_text_macros,
             )
             state.translated += d_tr
             state.quarantined += d_qa
@@ -1950,7 +1973,11 @@ class JobManager:
             free_items: list[TranslationItem] = []
             ai_items: list[TranslationItem] = []
             for it in state.pending_units:
-                if normalize_for_translation(it.source_text, bucket=it.bucket).skip_translation:
+                if normalize_for_translation(
+                    it.source_text,
+                    bucket=it.bucket,
+                    custom_tags=job.workspace.profile.plugins.custom_text_macros,
+                ).skip_translation:
                     skip_items.append(it)
                 elif classify_hybrid_route(it) == "free":
                     free_items.append(it)
@@ -2383,7 +2410,11 @@ class JobManager:
             items, cache, prepared_profile = await self._run_job_sync(job, _prepare_sync)
             job.style_profile = prepared_profile
             self._raise_if_aborted(job)
-            init_ai_units, init_free_units = _count_route_units(items, job.mode)
+            init_ai_units, init_free_units = _count_route_units(
+                items,
+                job.mode,
+                custom_tags=ws.profile.plugins.custom_text_macros,
+            )
             job.telemetry.phases["prepare"].finish(
                 time.monotonic(), "done", f"{len(items)} unit siap"
             )
@@ -2454,7 +2485,11 @@ class JobManager:
 
             while True:
                 self._raise_if_aborted(job)
-                ai_units, free_units = _count_route_units(items, job.mode)
+                ai_units, free_units = _count_route_units(
+                    items,
+                    job.mode,
+                    custom_tags=ws.profile.plugins.custom_text_macros,
+                )
                 ai_cfg = (
                     self._build_ai_config(
                         job.provider,
@@ -2715,6 +2750,7 @@ class JobManager:
                                     free_reg, job.style_profile
                                 ),
                                 telemetry=job.telemetry.free_telemetry,
+                                custom_tags=ws.parsed.profile.plugins.custom_text_macros,
                             )
                         )
                     if job.mode in ("ai", "hybrid"):
@@ -2738,6 +2774,7 @@ class JobManager:
                                 raise_on_breaker_exhausted=bool(job.fallback_chain),
                                 cancel_event=job.cancel_event,
                                 on_cooldown_wait=_on_ai_cooldown_wait,
+                                custom_tags=ws.parsed.profile.plugins.custom_text_macros,
                             )
                         )
 
@@ -2861,7 +2898,11 @@ class JobManager:
                                 now_tr, "skipped", "Tidak ada unit AI"
                             )
 
-                    rem_ai, rem_free = _count_route_units(state.pending_units, job.mode)
+                    rem_ai, rem_free = _count_route_units(
+                        state.pending_units,
+                        job.mode,
+                        custom_tags=ws.profile.plugins.custom_text_macros,
+                    )
                     ai_chunk_len = (
                         recommended_batch_sizing(ai_tr.config).ai_chunk_items
                         if ai_tr is not None
@@ -3158,7 +3199,11 @@ class JobManager:
         job.register = target_register
 
         if job.snapshot.status == "paused" or has_override:
-            ai_units, free_units = _count_route_units(job.workspace.items, target_mode)
+            ai_units, free_units = _count_route_units(
+                job.workspace.items,
+                target_mode,
+                custom_tags=job.workspace.profile.plugins.custom_text_macros,
+            )
             self._update_snapshot(
                 job,
                 mode=target_mode,

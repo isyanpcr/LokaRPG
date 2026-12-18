@@ -989,3 +989,299 @@ def test_paginate_dialogue_lines_word_wrap_with_standalone_namebox_respects_max_
     assert len(pages) >= 3
     assert all(page[0] == "\\n<Elena>" for page in pages)
     assert all(len(page) <= 4 for page in pages)
+
+
+def test_position_with_width_wraps_prose_segments_and_keeps_center_header_single_line(
+    tmp_path: Path,
+) -> None:
+    """<Position: x, y, w, h> uses width w, disables word-wrap & pagination, wraps prose only."""
+    root = tmp_path / "mz_pos_wrap"
+    data_dir = root / "data"
+    fonts_dir = root / "fonts"
+    js_dir = root / "js"
+    data_dir.mkdir(parents=True)
+    fonts_dir.mkdir(parents=True)
+    js_dir.mkdir(parents=True)
+
+    (data_dir / "System.json").write_text(
+        json.dumps(
+            {
+                "gameTitle": "Synth Pos",
+                "locale": "en_US",
+                "currencyUnit": "G",
+                "advanced": {"screenWidth": 960, "uiAreaWidth": 960, "fontSize": 24},
+            }
+        ),
+        encoding="utf-8",
+    )
+    for tbl in ("Actors", "Items", "Skills", "Weapons", "Armors", "Enemies", "Classes", "States"):
+        (data_dir / f"{tbl}.json").write_text(json.dumps([None]), encoding="utf-8")
+    (data_dir / "MapInfos.json").write_text(json.dumps([None]), encoding="utf-8")
+    (js_dir / "plugins.js").write_text(
+        "var $plugins = "
+        + json.dumps(
+            [
+                {
+                    "name": "VisuMZ_1_MessageCore",
+                    "status": True,
+                    "parameters": {
+                        "General:struct": json.dumps(
+                            {"MessageRows:num": "3", "MessageWidth:num": "640"}
+                        ),
+                        "WordWrap:struct": json.dumps(
+                            {"EnableWordWrap": "", "MessageWindow:eval": "true"}
+                        ),
+                    },
+                }
+            ]
+        )
+        + ";",
+        encoding="utf-8",
+    )
+    (data_dir / "Map001.json").write_text(
+        json.dumps(
+            {
+                "displayName": "Test",
+                "events": [
+                    None,
+                    {
+                        "id": 1,
+                        "name": "Notice",
+                        "pages": [
+                            {
+                                "list": [
+                                    {
+                                        "code": 357,
+                                        "indent": 0,
+                                        "parameters": [
+                                            "VisuMZ_1_MessageCore",
+                                            "MessageWindowProperties",
+                                            "Message: Properties",
+                                            {
+                                                "Rows:num": "10",
+                                                "Width:num": "752",
+                                                "WordWrap:str": "No Change",
+                                            },
+                                        ],
+                                    },
+                                    {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2, ""]},
+                                    {
+                                        "code": 401,
+                                        "indent": 0,
+                                        "parameters": [
+                                            (
+                                                "<Position: 64, 64, 800, 344>"
+                                                "<Center>Title Notice Header That Stays "
+                                                "Centered On One Line</Center>"
+                                            )
+                                        ],
+                                    },
+                                    {
+                                        "code": 401,
+                                        "indent": 0,
+                                        "parameters": [
+                                            " ".join(f"kalimatpanjang{i}" for i in range(18))
+                                        ],
+                                    },
+                                    {"code": 0, "indent": 0, "parameters": []},
+                                ]
+                            }
+                        ],
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    parsed = extract_project(inspect_project(root))
+    block = parsed.dialogue_blocks[0]
+    assert block.layout_rows == 10
+    assert block.layout_width == 752
+    header_uid, body_uid = block.unit_ids
+    translations = {u.unit_id: u.source_text for u in parsed.units}
+    plan = apply_layout(parsed, translations, force_fallback_font=True)
+
+    assert "\n" not in plan.translations[header_uid]
+    assert "\n" in plan.translations[body_uid]
+    assert block.block_id not in plan.paginated_blocks
+    assert not any(w.code == "pagination_disabled" for w in plan.report.warnings)
+
+    # Lines wrapped at width 800 must exceed 640-box safe width (showing 800 override took effect).
+    cfg_640 = resolve_layout_config(parsed.profile, used_fallback_font=True)
+    measurer = TextWidthMeasurer(parsed.profile, config=cfg_640, force_fallback=True)
+    max_line_px = max(measurer.measure_line(ln) for ln in plan.translations[body_uid].split("\n"))
+    assert max_line_px > cfg_640.effective_width(has_face=False)
+    assert max_line_px <= (800 - cfg_640.padding) * cfg_640.safety_margin + 1e-6
+
+
+def test_position_width_inherited_to_followup_101_when_rows_gt_4_and_non_align_position_joins(
+    tmp_path: Path,
+) -> None:
+    """Inherit <Position: x,y,w,h> to next 101 in >4-row box and merge non-align <Position>."""
+    root = tmp_path / "mz_pos_inherit"
+    data_dir = root / "data"
+    fonts_dir = root / "fonts"
+    js_dir = root / "js"
+    data_dir.mkdir(parents=True)
+    fonts_dir.mkdir(parents=True)
+    js_dir.mkdir(parents=True)
+
+    (data_dir / "System.json").write_text(
+        json.dumps(
+            {
+                "gameTitle": "Synth Inherit",
+                "locale": "en_US",
+                "currencyUnit": "G",
+                "advanced": {"screenWidth": 960, "uiAreaWidth": 960, "fontSize": 24},
+            }
+        ),
+        encoding="utf-8",
+    )
+    for tbl in ("Actors", "Items", "Skills", "Weapons", "Armors", "Enemies", "Classes", "States"):
+        (data_dir / f"{tbl}.json").write_text(json.dumps([None]), encoding="utf-8")
+    (data_dir / "MapInfos.json").write_text(json.dumps([None]), encoding="utf-8")
+    (js_dir / "plugins.js").write_text(
+        "var $plugins = "
+        + json.dumps(
+            [
+                {
+                    "name": "VisuMZ_1_MessageCore",
+                    "status": True,
+                    "parameters": {
+                        "General:struct": json.dumps(
+                            {"MessageRows:num": "4", "MessageWidth:num": "640"}
+                        ),
+                        "WordWrap:struct": json.dumps(
+                            {"EnableWordWrap": "", "MessageWindow:eval": "true"}
+                        ),
+                    },
+                }
+            ]
+        )
+        + ";",
+        encoding="utf-8",
+    )
+    long_followup = " ".join(f"kalimatlanjutan{i}" for i in range(18))
+    (data_dir / "Map001.json").write_text(
+        json.dumps(
+            {
+                "displayName": "Test",
+                "events": [
+                    None,
+                    {
+                        "id": 1,
+                        "name": "NoticeAndNarration",
+                        "pages": [
+                            {
+                                "list": [
+                                    {
+                                        "code": 357,
+                                        "indent": 0,
+                                        "parameters": [
+                                            "VisuMZ_1_MessageCore",
+                                            "MessageWindowProperties",
+                                            "Message: Properties",
+                                            {
+                                                "Rows:num": "10",
+                                                "Width:num": "752",
+                                                "WordWrap:str": "No Change",
+                                            },
+                                        ],
+                                    },
+                                    {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2, ""]},
+                                    {
+                                        "code": 401,
+                                        "indent": 0,
+                                        "parameters": [
+                                            "<Position: 64, 64, 800, 344><Center>Notice</Center>"
+                                        ],
+                                    },
+                                    {"code": 401, "indent": 0, "parameters": ["Line two here."]},
+                                    {"code": 401, "indent": 0, "parameters": ["Line three here."]},
+                                    {"code": 401, "indent": 0, "parameters": ["Line four here."]},
+                                    {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2, ""]},
+                                    {"code": 401, "indent": 0, "parameters": [long_followup]},
+                                    {
+                                        "code": 102,
+                                        "indent": 0,
+                                        "parameters": [["Confirm", "Cancel"], -1, 0, 1, 0],
+                                    },
+                                    {"code": 404, "indent": 0, "parameters": []},
+                                    {
+                                        "code": 357,
+                                        "indent": 0,
+                                        "parameters": [
+                                            "VisuMZ_1_MessageCore",
+                                            "MessageWindowProperties",
+                                            "Message: Properties",
+                                            {
+                                                "Rows:num": "14",
+                                                "Width:num": "0",
+                                                "WordWrap:str": "false",
+                                            },
+                                        ],
+                                    },
+                                    {"code": 101, "indent": 0, "parameters": ["", 0, 2, 2, ""]},
+                                    {
+                                        "code": 401,
+                                        "indent": 0,
+                                        "parameters": [
+                                            "<Position: 184, 16, 640, 500>The sun rises slowly "
+                                        ],
+                                    },
+                                    {
+                                        "code": 401,
+                                        "indent": 0,
+                                        "parameters": [
+                                            "over the northern valley while travelers prepare "
+                                        ],
+                                    },
+                                    {
+                                        "code": 401,
+                                        "indent": 0,
+                                        "parameters": ["their supplies for a long journey ahead."],
+                                    },
+                                    {"code": 0, "indent": 0, "parameters": []},
+                                ]
+                            }
+                        ],
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    parsed = extract_project(inspect_project(root))
+    _b0, b1, b2 = parsed.dialogue_blocks
+    assert b1.layout_width == 800
+    assert b1.layout_word_wrap is False
+    assert len(b2.unit_ids) == 1
+    assert b2.paragraphs == (
+        (
+            "<Position: 184, 16, 640, 500>The sun rises slowly "
+            "over the northern valley while travelers prepare "
+            "their supplies for a long journey ahead."
+        ),
+    )
+
+    translations = {u.unit_id: u.source_text for u in parsed.units}
+    plan = apply_layout(parsed, translations, force_fallback_font=True)
+
+    b1_uid = b1.unit_ids[0]
+    assert "\n" in plan.translations[b1_uid]
+    cfg_640 = resolve_layout_config(parsed.profile, used_fallback_font=True)
+    measurer = TextWidthMeasurer(parsed.profile, config=cfg_640, force_fallback=True)
+    b1_max_px = max(measurer.measure_line(ln) for ln in plan.translations[b1_uid].split("\n"))
+    assert b1_max_px > cfg_640.effective_width(has_face=False)
+    assert b1_max_px <= (800 - cfg_640.padding) * cfg_640.safety_margin + 1e-6
+
+    b2_uid = b2.unit_ids[0]
+    assert "\n" in plan.translations[b2_uid]
+    b2_lines = plan.translations[b2_uid].split("\n")
+    assert b2_lines[0].startswith("<Position: 184, 16, 640, 500>The sun")
+    assert (
+        max(measurer.measure_line(ln) for ln in b2_lines)
+        <= (640 - cfg_640.padding) * cfg_640.safety_margin + 1e-6
+    )

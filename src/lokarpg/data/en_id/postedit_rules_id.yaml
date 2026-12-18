@@ -341,6 +341,14 @@ calques:
     - pattern: "keterampilan mengunci"
       replacement: "keterampilan membobol kunci"
       preserve_initial_case: true
+    - pattern: '\bdi\s+tempat\s+di\s*mana\b'
+      replacement: "di tempat"
+      regex: true
+      preserve_initial_case: true
+    - pattern: '\btempat\s+di\s*mana\b'
+      replacement: "tempat"
+      regex: true
+      preserve_initial_case: true
   by_bucket:
     BATTLE_LOG:
       - pattern: "Tidak ada efek pada"

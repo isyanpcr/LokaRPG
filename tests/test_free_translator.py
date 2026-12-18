@@ -3977,3 +3977,53 @@ def test_ui_menu_rpg_classic_and_location_short_phrases_scoped_no_dialogue_bleed
     after = read_mv_json(sys_path)
     assert report.commands_translated == 1
     assert after["terms"]["commands"] == ["Pengaturan"]
+
+
+def test_short_phrase_dict_choice_ui_fallback_and_outer_tag_preservation() -> None:
+    """CHOICE falls back to UI_MENU (preserving CHOICE overrides) and keeps outer tags."""
+    from lokarpg.translators.free_google import ShortPhraseDict
+
+    phrases = ShortPhraseDict()
+    assert phrases.lookup("Confirm", "CHOICE") == "Konfirmasi"
+    assert phrases.lookup("Load Game<Continue>", "CHOICE") == "Muat Permainan<Continue>"
+    assert phrases.lookup("Load Game<Continue>", "UI_MENU") == "Muat Permainan<Continue>"
+    assert phrases.lookup(r"\C[1]Confirm\C[0]", "CHOICE") == r"\C[1]Konfirmasi\C[0]"
+    assert phrases.lookup("<Center>Confirm</Center>", "CHOICE") == "<Center>Konfirmasi</Center>"
+    assert (
+        phrases.lookup("<hl>Confirm<rhl>", "CHOICE", custom_tags=("hl", "rhl"))
+        == "<hl>Konfirmasi<rhl>"
+    )
+    # CHOICE-specific mappings must take precedence over UI_MENU.
+    assert phrases.lookup("Back", "CHOICE") == "Mundur"
+    assert phrases.lookup("Save", "CHOICE") == "Selamatkan"
+    assert phrases.lookup("Back", "UI_MENU") == "Kembali"
+
+    calls = 0
+
+    def fail_if_called(_req: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(500)
+
+    items = [
+        TranslationItem(unit_id="c1", source_text="Confirm", bucket="CHOICE"),
+        TranslationItem(unit_id="c2", source_text="Load Game<Continue>", bucket="CHOICE"),
+        TranslationItem(unit_id="u1", source_text="Load Game<Continue>", bucket="UI_MENU"),
+    ]
+
+    async def run() -> BatchTranslationResult:
+        _, clock, sleep_fn = _instant_clock_and_sleep()
+        async with FreeGoogleTranslator(
+            transport=httpx.MockTransport(fail_if_called),
+            sleep_fn=sleep_fn,  # type: ignore[arg-type]
+            clock=clock,  # type: ignore[arg-type]
+        ) as tr:
+            return await tr.translate_batch(items)
+
+    res = asyncio.run(run())
+    assert calls == 0
+    assert [r.translated_text for r in res.results] == [
+        "Konfirmasi",
+        "Muat Permainan<Continue>",
+        "Muat Permainan<Continue>",
+    ]

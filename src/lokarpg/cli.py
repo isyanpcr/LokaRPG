@@ -6,7 +6,7 @@ import argparse
 import os
 import re
 import sys
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -232,6 +232,8 @@ def _sync_cli_partial_progress(
     job_id: str,
     active_items: Sequence[TranslationItem],
     key_for_item: dict[str, str],
+    *,
+    custom_tags: Iterable[str] = (),
 ) -> tuple[int, int]:
     """Sync any cached translations from `active_items` into `job_unit_progress`."""
     from lokarpg.core.models import UnitProgressRecord
@@ -250,7 +252,11 @@ def _sync_cli_partial_progress(
         item_key = key_for_item.get(it.unit_id)
         if item_key is None:
             continue
-        if normalize_for_translation(it.source_text, bucket=it.bucket).skip_translation:
+        if normalize_for_translation(
+            it.source_text,
+            bucket=it.bucket,
+            custom_tags=custom_tags,
+        ).skip_translation:
             updates.append(
                 UnitProgressRecord(
                     job_id=job_id,
@@ -554,6 +560,7 @@ async def _run_translate_async(
                         glossary_keep_terms=free_keep_terms,
                         style_profile=free_profile,
                         style_guide_hash=build_free_style_guide_hash(free_register, free_profile),
+                        custom_tags=project_profile.plugins.custom_text_macros,
                     ) as free_tr:
                         cfg_meta: dict[str, Any] = {"mode": "free", "register": free_register}
                         key_for_item = {
@@ -658,6 +665,7 @@ async def _run_translate_async(
                                     register=register,
                                     custom_qa_rules=custom_qa_rules,
                                     raise_on_breaker_exhausted=has_more,
+                                    custom_tags=project_profile.plugins.custom_text_macros,
                                 ) as ai_tr:
                                     safe_cfg: dict[str, Any] = active_cfg.to_safe_config()
                                     safe_cfg["mode"] = "ai"
@@ -708,7 +716,9 @@ async def _run_translate_async(
                             else:
                                 ai_needed = any(
                                     not normalize_for_translation(
-                                        it.source_text, bucket=it.bucket
+                                        it.source_text,
+                                        bucket=it.bucket,
+                                        custom_tags=project_profile.plugins.custom_text_macros,
                                     ).skip_translation
                                     and classify_hybrid_route(it) == "ai"
                                     for it in active_items
@@ -772,6 +782,7 @@ async def _run_translate_async(
                                         style_guide_hash=build_free_style_guide_hash(
                                             free_register, style_profile
                                         ),
+                                        custom_tags=project_profile.plugins.custom_text_macros,
                                     ) as free_tr,
                                     AITranslator(
                                         active_cfg,
@@ -786,6 +797,7 @@ async def _run_translate_async(
                                         register=register,
                                         custom_qa_rules=custom_qa_rules,
                                         raise_on_breaker_exhausted=has_more,
+                                        custom_tags=project_profile.plugins.custom_text_macros,
                                     ) as ai_tr,
                                 ):
                                     safe_cfg = active_cfg.to_safe_config()
@@ -797,7 +809,9 @@ async def _run_translate_async(
                                     ai_sub: list[Any] = []
                                     for it in active_items:
                                         if normalize_for_translation(
-                                            it.source_text, bucket=it.bucket
+                                            it.source_text,
+                                            bucket=it.bucket,
+                                            custom_tags=project_profile.plugins.custom_text_macros,
                                         ).skip_translation:
                                             key_for_item[it.unit_id] = free_tr._build_key(
                                                 it, "free_html"
@@ -879,7 +893,11 @@ async def _run_translate_async(
                                 raise
                             if created_job:
                                 _sync_cli_partial_progress(
-                                    cache, job_id, active_items, key_for_item
+                                    cache,
+                                    job_id,
+                                    active_items,
+                                    key_for_item,
+                                    custom_tags=project_profile.plugins.custom_text_macros,
                                 )
                                 resumable_ids = {
                                     r.unit_id for r in cache.get_resumable_units(job_id)
@@ -909,7 +927,9 @@ async def _run_translate_async(
                 for it in active_items:
                     res = results_by_unit[it.unit_id]
                     is_noise = normalize_for_translation(
-                        it.source_text, bucket=it.bucket
+                        it.source_text,
+                        bucket=it.bucket,
+                        custom_tags=project_profile.plugins.custom_text_macros,
                     ).skip_translation
                     if res.quarantined:
                         status: JobUnitStatus = "quarantined"
@@ -984,7 +1004,11 @@ async def _run_translate_async(
                         ],
                     )
                 done_count, total_count = _sync_cli_partial_progress(
-                    cache, job_id, active_items, key_for_item
+                    cache,
+                    job_id,
+                    active_items,
+                    key_for_item,
+                    custom_tags=project_profile.plugins.custom_text_macros,
                 )
                 cache.update_job_status(job_id, "paused")
                 progress.clear_bar()
@@ -1001,7 +1025,11 @@ async def _run_translate_async(
                 progress.clear_bar()
                 if created_job:
                     done_count, total_count = _sync_cli_partial_progress(
-                        cache, job_id, active_items, key_for_item
+                        cache,
+                        job_id,
+                        active_items,
+                        key_for_item,
+                        custom_tags=project_profile.plugins.custom_text_macros,
                     )
                     cache.update_job_status(job_id, "paused")
                     console.status(

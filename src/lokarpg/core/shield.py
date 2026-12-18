@@ -26,7 +26,7 @@ SHIELD_TERM_TABLES: tuple[str, ...] = (
 )
 
 STAT_ACRONYMS: frozenset[str] = frozenset(
-    {"HP", "MP", "TP", "SP", "EXP", "ATK", "DEF", "MAT", "MDF", "AGI", "LUK"}
+    {"HP", "MP", "TP", "SP", "EP", "EXP", "ATK", "DEF", "MAT", "MDF", "AGI", "LUK"}
 )
 
 _COMMON_FUNCTION_WORDS: frozenset[str] = frozenset(
@@ -1227,6 +1227,9 @@ _VISUMZ_ANGLE_TAG_RE = re.compile(
     r")>",
     re.IGNORECASE,
 )
+_CUSTOM_ANGLE_TAG_RE = re.compile(r"<(/?)([A-Za-z0-9_-]{1,32})>")
+_CUSTOM_BRACKET_TAG_RE = re.compile(r"\[(/?)([A-Za-z0-9_-]{1,32})\]")
+_CUSTOM_TAG_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 _PRINTF_RE = re.compile(r"%\d+")
 _MZ_SLUG_MACRO_RE = re.compile(r"\[([a-z][a-z0-9_]{1,31})\]")
 _MZ_SLUG_UI_COMMON_WORDS: frozenset[str] = frozenset(
@@ -1245,6 +1248,27 @@ _MZ_SLUG_UI_COMMON_WORDS: frozenset[str] = frozenset(
         "locked",
         "optional",
         "default",
+    }
+)
+_CUSTOM_BRACKET_UI_GUARD_WORDS: frozenset[str] = _MZ_SLUG_UI_COMMON_WORDS | frozenset(
+    {
+        "hp",
+        "mp",
+        "tp",
+        "sp",
+        "ep",
+        "exp",
+        "atk",
+        "def",
+        "mat",
+        "mdf",
+        "agi",
+        "luk",
+        "tip",
+        "armor",
+        "weapon",
+        "leader",
+        "avatar",
     }
 )
 _LEADING_NAMEBOX_RE = re.compile(r"^(?:\\(?:nd[cr]?|nt[cr]?|n[cr]?)<[^>]+>)", re.IGNORECASE)
@@ -2445,7 +2469,29 @@ def _classify_bracket_kind(prefix: str, raw: str) -> EscapeTokenKind:
     return "ESCAPE_YANFLY"
 
 
-def _match_escape_at(text: str, pos: int) -> EscapeToken | None:
+def _normalize_custom_tags(custom_tags: Iterable[str]) -> frozenset[str]:
+    if not custom_tags:
+        return frozenset()
+    out: set[str] = set()
+    for tag in custom_tags:
+        if not isinstance(tag, str):
+            continue
+        cleaned = tag.strip().lower()
+        if (cleaned.startswith("<") and cleaned.endswith(">")) or (
+            cleaned.startswith("[") and cleaned.endswith("]")
+        ):
+            cleaned = cleaned[1:-1].lstrip("/").strip()
+        if cleaned and _CUSTOM_TAG_NAME_RE.fullmatch(cleaned):
+            out.add(cleaned)
+    return frozenset(out)
+
+
+def _match_escape_at(
+    text: str,
+    pos: int,
+    *,
+    custom_tag_set: frozenset[str] = frozenset(),
+) -> EscapeToken | None:
     ch = text[pos]
     if ch == "\\":
         if text.startswith("\\\\", pos):
@@ -2520,6 +2566,11 @@ def _match_escape_at(text: str, pos: int) -> EscapeToken | None:
             if html_match is not None:
                 raw = html_match.group(0)
                 return EscapeToken(kind="ESCAPE_YANFLY", raw=raw, code_key=raw.lower())
+        if custom_tag_set:
+            custom_match = _CUSTOM_ANGLE_TAG_RE.match(text, pos)
+            if custom_match is not None and custom_match.group(2).lower() in custom_tag_set:
+                raw = custom_match.group(0)
+                return EscapeToken(kind="ESCAPE_YANFLY", raw=raw, code_key=raw.lower())
         return None
 
     if ch == "%":
@@ -2530,10 +2581,20 @@ def _match_escape_at(text: str, pos: int) -> EscapeToken | None:
         return None
 
     if ch == "[":
+        if custom_tag_set:
+            custom_b_match = _CUSTOM_BRACKET_TAG_RE.match(text, pos)
+            if custom_b_match is not None:
+                is_closing = custom_b_match.group(1) == "/"
+                tag_name = custom_b_match.group(2).lower()
+                if tag_name in custom_tag_set and (
+                    is_closing or tag_name not in _CUSTOM_BRACKET_UI_GUARD_WORDS
+                ):
+                    raw = custom_b_match.group(0)
+                    return EscapeToken(kind="ESCAPE_YANFLY", raw=raw, code_key=raw.lower())
         slug_match = _MZ_SLUG_MACRO_RE.match(text, pos)
         if slug_match is not None:
             slug = slug_match.group(1)
-            if slug in _MZ_SLUG_UI_COMMON_WORDS:
+            if slug in _CUSTOM_BRACKET_UI_GUARD_WORDS:
                 end_pos = slug_match.end()
                 is_chained = (pos > 0 and text[pos - 1] == "]") or (
                     _MZ_SLUG_MACRO_RE.match(text, end_pos) is not None
@@ -2597,16 +2658,21 @@ def match_choice_directive_at(text: str, pos: int) -> tuple[str, int] | None:
     return text[pos:end_pos], end_pos
 
 
-def tokenize_mv_escapes(text: str) -> tuple[EscapeToken, ...]:
+def tokenize_mv_escapes(
+    text: str,
+    *,
+    custom_tags: Iterable[str] = (),
+) -> tuple[EscapeToken, ...]:
     """Tokenize MV core, nested, printf, choice-cond, and Yanfly escape codes."""
     tokens: list[EscapeToken] = []
     text_buf: list[str] = []
     pos = 0
     length = len(text)
+    custom_tag_set = _normalize_custom_tags(custom_tags)
 
     while pos < length:
         if text[pos] in ("\\", "<", "%", "["):
-            matched = _match_escape_at(text, pos)
+            matched = _match_escape_at(text, pos, custom_tag_set=custom_tag_set)
             if matched is not None:
                 if text_buf:
                     tokens.append(EscapeToken(kind="TEXT", raw="".join(text_buf)))
@@ -3025,9 +3091,10 @@ def normalize_for_translation(
     text: str,
     *,
     bucket: UnitBucket = "DIALOGUE",
+    custom_tags: Iterable[str] = (),
 ) -> NormalizationState:
     """Filter non-translatable noise and strip outer metadata, ALL CAPS, and stutters."""
-    tokens = tokenize_mv_escapes(text)
+    tokens = tokenize_mv_escapes(text, custom_tags=custom_tags)
     plain = "".join(t.raw for t in tokens if t.kind == "TEXT")
     if not re.search(r"[A-Za-z]", plain):
         return NormalizationState(
@@ -3067,7 +3134,11 @@ def normalize_for_translation(
         if raw_sp_prefix:
             leading_speaker_prefix = raw_sp_prefix
             work = work[len(leading_speaker_prefix) :]
-            rem_plain = "".join(t.raw for t in tokenize_mv_escapes(work) if t.kind == "TEXT")
+            rem_plain = "".join(
+                t.raw
+                for t in tokenize_mv_escapes(work, custom_tags=custom_tags)
+                if t.kind == "TEXT"
+            )
             if not re.search(r"[A-Za-z]", rem_plain):
                 return NormalizationState(
                     original_text=text,
@@ -3951,6 +4022,7 @@ def _mask_ai(
     source_text: str,
     *,
     void_spacing: dict[str, tuple[bool, bool]] | None = None,
+    custom_tag_set: frozenset[str] = frozenset(),
 ) -> tuple[str, dict[str, str]]:
     inline_map: dict[str, str] = {}
     counters: dict[str, int] = {}
@@ -3987,7 +4059,16 @@ def _mask_ai(
                 "\\c[0]",
                 "\\c",
             )
-            if payload.raw.lower() in _AI_SPACE_RESTORE_KEYS or is_nonreset_color:
+            is_custom_tag = (
+                bool(custom_tag_set)
+                and payload.kind == "ESCAPE_YANFLY"
+                and (
+                    (payload.code_key.startswith("<") and payload.code_key.endswith(">"))
+                    or (payload.code_key.startswith("[") and payload.code_key.endswith("]"))
+                )
+                and payload.code_key[1:-1].lstrip("/") in custom_tag_set
+            )
+            if payload.raw.lower() in _AI_SPACE_RESTORE_KEYS or is_nonreset_color or is_custom_tag:
                 had_before = idx > 0 and _item_ends_with_space(items[idx - 1])
                 had_after = idx + 1 < len(items) and _item_starts_with_space(items[idx + 1])
                 if had_before or had_after or is_nonreset_color:
@@ -4057,10 +4138,12 @@ def shield_text(
     normalize: bool = True,
     ignore_case: bool | None = None,
     bucket: UnitBucket = "DIALOGUE",
+    custom_tags: Iterable[str] = (),
 ) -> ShieldedPayload:
     """Normalize and mask MV escape codes and optional database terms."""
+    custom_tag_set = _normalize_custom_tags(custom_tags)
     if normalize:
-        state = normalize_for_translation(text, bucket=bucket)
+        state = normalize_for_translation(text, bucket=bucket, custom_tags=custom_tag_set)
     else:
         state = NormalizationState(original_text=text, normalized_body=text)
     if state.skip_translation:
@@ -4081,7 +4164,7 @@ def shield_text(
             key=lambda t: (-len(t), t),
         )
     )
-    tokens = tokenize_mv_escapes(state.normalized_body)
+    tokens = tokenize_mv_escapes(state.normalized_body, custom_tags=custom_tag_set)
     case_insensitive = state.was_all_caps if ignore_case is None else ignore_case
     items = split_text_with_terms(tokens, sorted_terms, ignore_case=case_insensitive)
     items = _protect_urls_and_domains(items)
@@ -4107,6 +4190,7 @@ def shield_text(
             items,
             state.normalized_body,
             void_spacing=void_spacing,
+            custom_tag_set=custom_tag_set,
         )
     else:
         raise ValueError(f"Unsupported shield mode: {mode}")
@@ -4312,11 +4396,25 @@ _TIGHT_PREFIX_CODES: tuple[str, ...] = (
 )
 
 
+_TIGHT_LAYOUT_EXACT_CODES: frozenset[str] = frozenset(
+    {"<br>", "<line break>", "<center>", "<left>", "<right>"}
+)
+_TIGHT_LAYOUT_PREFIX_CODES: tuple[str, ...] = ("<auto", "<position:")
+
+
 def _is_tight_prefix_escape(orig: str) -> bool:
     lower = orig.lower()
     if lower in ("\\c[0]", "\\c"):
         return False
-    return lower.startswith(_TIGHT_PREFIX_CODES)
+    if lower.startswith(_TIGHT_PREFIX_CODES):
+        return True
+    if lower in _TIGHT_LAYOUT_EXACT_CODES or lower.startswith(_TIGHT_LAYOUT_PREFIX_CODES):
+        return True
+    angle_m = _CUSTOM_ANGLE_TAG_RE.fullmatch(orig)
+    if angle_m is not None and not angle_m.group(1):
+        return True
+    bracket_m = _CUSTOM_BRACKET_TAG_RE.fullmatch(orig)
+    return bracket_m is not None and not bracket_m.group(1)
 
 
 def _needs_void_word_guard_before(prev_txt: str, orig: str) -> bool:

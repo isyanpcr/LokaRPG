@@ -28,6 +28,81 @@ _ASSET_EXT_RE = re.compile(
 )
 _WORD_RE = re.compile(r"[A-Za-z]{2,}")
 _THIS_INDEX_RE = re.compile(r"\bthis\._index\b")
+_PLUGIN_PARAM_COMMON_UI_WORDS: frozenset[str] = frozenset(
+    {
+        "yes",
+        "no",
+        "confirm",
+        "cancel",
+        "ok",
+        "back",
+        "next",
+        "prev",
+        "previous",
+        "close",
+        "exit",
+        "quit",
+        "continue",
+        "resume",
+        "retry",
+        "options",
+        "settings",
+        "save",
+        "load",
+        "delete",
+        "clear",
+        "reset",
+        "default",
+        "help",
+        "none",
+        "on",
+        "off",
+        "accept",
+        "decline",
+        "agree",
+        "refuse",
+        "buy",
+        "sell",
+        "equip",
+        "remove",
+        "optimize",
+        "item",
+        "items",
+        "skill",
+        "skills",
+        "status",
+        "formation",
+        "attack",
+        "guard",
+        "escape",
+        "fight",
+        "run",
+        "wait",
+        "stop",
+        "open",
+        "enter",
+        "leave",
+        "stay",
+        "use",
+        "check",
+        "ask",
+        "talk",
+        "search",
+        "look",
+        "listen",
+        "left",
+        "right",
+        "up",
+        "down",
+        "all",
+        "new game",
+        "load game",
+        "save game",
+        "exit game",
+        "close game",
+        "to title",
+    }
+)
 
 
 def _is_english_like(text: str) -> bool:
@@ -432,8 +507,15 @@ def _scan_plugin_value(
     quoted = extract_js_string_literals(stripped)
     if quoted:
         for lit in quoted:
+            if (
+                source_kind == "plugin_param"
+                and lit.strip().casefold() in _PLUGIN_PARAM_COMMON_UI_WORDS
+            ):
+                continue
             _record_literal(lit, file_name, source_kind, param_path, protected, hits, counts)
     elif _is_english_like(stripped):
+        if source_kind == "plugin_param" and stripped.casefold() in _PLUGIN_PARAM_COMMON_UI_WORDS:
+            return
         _record_literal(stripped, file_name, source_kind, param_path, protected, hits, counts)
 
 

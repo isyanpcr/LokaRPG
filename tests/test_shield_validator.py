@@ -2048,3 +2048,86 @@ def test_wave_d_battle_log_printf1_uses_dummy_name_only_in_battle_log() -> None:
     p_dlg = shield_text(r"%1's \C[2]Fire Sword\C[0]", mode="free_html", bucket="DIALOGUE")
     assert "%1" in p_dlg.inline_map.values()
     assert "%1" not in p_dlg.name_map.values()
+
+
+def test_custom_tags_preserve_boundary_space_across_shield_modes() -> None:
+    """Custom <hl>/<rhl> tags are masked as void/AI tags and recover lost leading spaces."""
+    src = "Obtain this item from <hl>example.org<rhl> safely."
+
+    p_html = shield_text(src, mode="free_html", custom_tags=("hl", "rhl"))
+    assert "<hl>" in p_html.inline_map.values()
+    assert "<rhl>" in p_html.inline_map.values()
+    assert "example.org" in p_html.inline_map.values()
+    assert "<hl>" not in p_html.masked_text
+    hl_id = next(k for k, v in p_html.inline_map.items() if v == "<hl>")
+    ex_id = next(k for k, v in p_html.inline_map.items() if v == "example.org")
+    rhl_id = next(k for k, v in p_html.inline_map.items() if v == "<rhl>")
+    assert p_html.void_spacing[hl_id] == (True, False)
+    simulated_mt = (
+        f'Dapatkan item ini dari<x id="{hl_id}"/><x id="{ex_id}"/><x id="{rhl_id}"/> secara aman.'
+    )
+    assert (
+        unshield_text(simulated_mt, p_html)
+        == "Dapatkan item ini dari <hl>example.org<rhl> secara aman."
+    )
+
+    p_plain = shield_text(src, mode="free_plain", custom_tags=("hl", "rhl"))
+    assert "<hl>" in p_plain.inline_map.values()
+    assert "<rhl>" in p_plain.inline_map.values()
+    assert "<hl>" not in p_plain.masked_text
+    assert unshield_text(p_plain.masked_text, p_plain) == src
+
+    p_ai = shield_text(src, mode="ai", custom_tags=("HL", "RHL"))
+    assert "<hl>" in {v.lower() for v in p_ai.inline_map.values()}
+    assert "<rhl>" in {v.lower() for v in p_ai.inline_map.values()}
+    hl_ai_tag = next(k for k, v in p_ai.inline_map.items() if v.lower() == "<hl>")
+    assert p_ai.void_spacing[hl_ai_tag] == (True, False)
+    ex_ai_tag = next(k for k, v in p_ai.inline_map.items() if v == "example.org")
+    rhl_ai_tag = next(k for k, v in p_ai.inline_map.items() if v.lower() == "<rhl>")
+    assert (
+        unshield_text(f"Ambil dari{hl_ai_tag}{ex_ai_tag}{rhl_ai_tag} dengan aman.", p_ai)
+        == "Ambil dari <hl>example.org<rhl> dengan aman."
+    )
+
+
+def test_wave1_void_tag_trail_space_bracket_custom_tags_and_ep_acronym() -> None:
+    """Verify tight prefix space trimming, [tag] vs [UI] guards, and EP in STAT_ACRONYMS."""
+    from lokarpg.core.shield import STAT_ACRONYMS
+
+    assert "EP" in STAT_ACRONYMS
+
+    # 1. Strip MT-inserted extra space after <hl> and <br> only when had_after=False.
+    p_tight = shield_text(
+        "<hl>Mana Marksman<rhl><br>Party member",
+        mode="free_html",
+        custom_tags=("hl", "rhl"),
+    )
+    hl_id = next(k for k, v in p_tight.inline_map.items() if v == "<hl>")
+    rhl_id = next(k for k, v in p_tight.inline_map.items() if v == "<rhl>")
+    br_id = next(k for k, v in p_tight.inline_map.items() if v == "<br>")
+    mt_extra_space = f'<x id="{hl_id}"/> Mana Marksman<x id="{rhl_id}"/><x id="{br_id}"/> Anggota'
+    assert unshield_text(mt_extra_space, p_tight) == "<hl>Mana Marksman<rhl><br>Anggota"
+
+    p_spaced = shield_text("<br> World", mode="free_html")
+    br_sp_id = next(k for k, v in p_spaced.inline_map.items() if v == "<br>")
+    assert unshield_text(f'<x id="{br_sp_id}"/> Dunia', p_spaced) == "<br> Dunia"
+
+    # 2. Bracket custom_tags [hl]/[rhl]/[2hl]/[announcement] protected; [Tip]/[Armor] left as TEXT.
+    macros = ("hl", "rhl", "2hl", "announcement", "tip", "armor", "hp", "mp", "weapon")
+    toks_macro = tokenize_mv_escapes("[hl]Boost [2hl]x2[/hl][rhl]", custom_tags=macros)
+    assert [t.raw for t in toks_macro if t.kind == "ESCAPE_YANFLY"] == [
+        "[hl]",
+        "[2hl]",
+        "[/hl]",
+        "[rhl]",
+    ]
+    toks_ui = tokenize_mv_escapes("[Tip] Check [Armor] and [HP] first.", custom_tags=macros)
+    assert all(t.kind == "TEXT" for t in toks_ui)
+    assert normalize_for_translation("[Tip]", custom_tags=macros).skip_translation is False
+    assert normalize_for_translation("[rhl]", custom_tags=macros).skip_translation is True
+
+    # 3. EP MP HP stays intact through shield + unshield.
+    p_ep = shield_text("Restores EP MP HP for allies.", mode="free_html")
+    assert unshield_text("Memulihkan EP MP HP untuk sekutu.", p_ep) == (
+        "Memulihkan EP MP HP untuk sekutu."
+    )

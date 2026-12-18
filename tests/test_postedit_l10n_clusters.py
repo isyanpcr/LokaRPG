@@ -1656,3 +1656,129 @@ def test_strip_unexpected_non_latin_chars_and_postedit_preserve_safe_unicode() -
 
     assert strip_unexpected_non_latin_chars("Kredit: かずち", "Credit: かずち") == "Kredit: かずち"
     assert strip_unexpected_non_latin_chars("Kredit: が", "Credit: か\u3099") == "Kredit: が"
+
+
+def test_postedit_rpg_party_context_and_tempat_di_mana_calque() -> None:
+    """Fix RPG party mistranslations only under matching source context, plus calque cleanup."""
+    editor = PostEditor(default_register="santai")
+
+    assert (
+        editor.postedit(
+            "Alden bergabung dengan pesta.",
+            bucket="DIALOGUE",
+            source_text="Alden joins the party.",
+        )
+        == "Alden bergabung dengan party."
+    )
+    assert (
+        editor.postedit(
+            "Alden meninggalkan pesta.",
+            bucket="DIALOGUE",
+            source_text="Alden left the party.",
+        )
+        == "Alden meninggalkan party."
+    )
+    assert (
+        editor.postedit(
+            "Anggota partai sedang beristirahat, dan anggota partai siap.",
+            bucket="DIALOGUE",
+            source_text="Party members are resting, and party members are ready.",
+        )
+        == "Anggota party sedang beristirahat, dan anggota party siap."
+    )
+    # Without RPG party context in source_en, literal "pesta" must remain intact.
+    assert (
+        editor.postedit(
+            "Mereka menikmati pesta itu.",
+            bucket="DIALOGUE",
+            source_text="They enjoyed the party.",
+        )
+        == "Mereka menikmati pesta itu."
+    )
+
+    # Safe calque cleanup for tempat di mana without touching standalone questions.
+    assert (
+        editor.postedit("Kita berdiri di tempat di mana jalan bercabang.", bucket="DIALOGUE")
+        == "Kita berdiri di tempat jalan bercabang."
+    )
+    assert (
+        editor.postedit("Ini di tempat dimana mereka berkumpul.", bucket="DIALOGUE")
+        == "Ini di tempat mereka berkumpul."
+    )
+    assert (
+        editor.postedit("Tempat di mana kita bertemu sudah tutup.", bucket="DIALOGUE")
+        == "Tempat kita bertemu sudah tutup."
+    )
+    assert (
+        editor.postedit("Ini tempat dimana kunci itu disimpan.", bucket="DIALOGUE")
+        == "Ini tempat kunci itu disimpan."
+    )
+    assert editor.postedit("Di mana mereka sekarang?", bucket="DIALOGUE") == (
+        "Di mana mereka sekarang?"
+    )
+
+
+def test_postedit_splits_glued_stat_acronyms_and_recovers_hybrid_fantasy_names() -> None:
+    """Split MT-glued STAT_ACRONYMS pairs and restore hybrid ID+EN fantasy compounds."""
+    from lokarpg.l10n.en_id.postedit import recover_hybrid_fantasy_words
+
+    editor = PostEditor(default_register="santai")
+
+    # 1. Glued STAT_ACRONYMS split only when space-separated pair exists in source_text.
+    assert (
+        editor.postedit(
+            "Status EPMP HP meningkat.",
+            bucket="DIALOGUE",
+            source_text="EP MP HP status increased.",
+        )
+        == "Status EP MP HP meningkat."
+    )
+    assert (
+        editor.postedit(
+            "Memulihkan EPMPHP.",
+            bucket="BATTLE_LOG",
+            source_text="Restores EP MP HP.",
+        )
+        == "Memulihkan EP MP HP."
+    )
+    assert (
+        editor.postedit(
+            "HPMP tetap utuh jika sumber tidak terpisah spasi.",
+            bucket="DIALOGUE",
+            source_text="HP/MP stays intact.",
+        )
+        == "HPMP tetap utuh jika sumber tidak terpisah spasi."
+    )
+
+    # 2. Hybrid ID+EN fantasy compound recovery with false-positive guards.
+    assert (
+        editor.postedit(
+            "Selamat datang di bintangwell.",
+            bucket="DIALOGUE",
+            source_text="Welcome to Starwell.",
+        )
+        == "Selamat datang di Starwell."
+    )
+    assert (
+        recover_hybrid_fantasy_words(
+            r"Dia membawa \C[2]bulanblade\C[0] dari bintangwell.",
+            r"He carries \C[2]Moonblade\C[0] from Starwell.",
+        )
+        == r"Dia membawa \C[2]Moonblade\C[0] dari Starwell."
+    )
+    # Must NOT alter Indonesian words with common suffixes or unrelated words.
+    assert (
+        editor.postedit(
+            "Pergi ke supermarket untuk latihan.",
+            bucket="DIALOGUE",
+            source_text="Go to the Market for Friendship.",
+        )
+        == "Pergi ke supermarket untuk latihan."
+    )
+    assert (
+        recover_hybrid_fantasy_words(
+            "Itu hanyalah temanship dan perasaanment belaka.",
+            "That is just Friendship and Sentiment alone.",
+        )
+        == "Itu hanyalah temanship dan perasaanment belaka."
+    )

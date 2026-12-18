@@ -9,7 +9,7 @@ import json
 import random
 import re
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from itertools import pairwise
 from pathlib import Path
 from typing import Any, Literal, Self
@@ -653,6 +653,10 @@ class _NeedsBisectionError(Exception):
     """Internal signal to split an oversized or misaligned batch."""
 
 
+_OUTER_ANGLE_TAG_LEAD_RE = re.compile(r"^<(/?[A-Za-z][A-Za-z0-9_:\- ]{0,60})>([ \t]*)")
+_OUTER_ANGLE_TAG_TRAIL_RE = re.compile(r"([ \t]*)<(/?[A-Za-z][A-Za-z0-9_:\- ]{0,60})>$")
+
+
 class ShortPhraseDict:
     """Static EN->ID lookup table respecting context buckets with CI fallback."""
 
@@ -676,19 +680,92 @@ class ShortPhraseDict:
         for key, val in self._shared.items():
             self._shared_ci.setdefault(key.lower(), val)
 
-    def lookup(self, normalized_body: str, bucket: UnitBucket) -> str | None:
-        """Return static Indonesian phrase on exact match, falling back to case-insensitive."""
-        bucket_hit = self._by_bucket.get(bucket, {}).get(normalized_body)
+    def _lookup_plain(self, phrase: str, bucket: UnitBucket) -> str | None:
+        bucket_hit = self._by_bucket.get(bucket, {}).get(phrase)
         if bucket_hit is not None:
             return bucket_hit
-        lower_body = normalized_body.lower()
-        bucket_ci_hit = self._by_bucket_ci.get(bucket, {}).get(lower_body)
+        lower_phrase = phrase.lower()
+        bucket_ci_hit = self._by_bucket_ci.get(bucket, {}).get(lower_phrase)
         if bucket_ci_hit is not None:
             return bucket_ci_hit
-        shared_hit = self._shared.get(normalized_body)
+        shared_hit = self._shared.get(phrase)
         if shared_hit is not None:
             return shared_hit
-        return self._shared_ci.get(lower_body)
+        shared_ci_hit = self._shared_ci.get(lower_phrase)
+        if shared_ci_hit is not None:
+            return shared_ci_hit
+        if bucket == "CHOICE":
+            ui_hit = self._by_bucket.get("UI_MENU", {}).get(phrase)
+            if ui_hit is not None:
+                return ui_hit
+            return self._by_bucket_ci.get("UI_MENU", {}).get(lower_phrase)
+        return None
+
+    @staticmethod
+    def _peel_outer_tags(
+        text: str,
+        *,
+        custom_tags: Iterable[str] = (),
+    ) -> tuple[str, str, str] | None:
+        lead_parts: list[str] = []
+        trail_parts: list[str] = []
+        work = text
+
+        while work:
+            tokens = tokenize_mv_escapes(work, custom_tags=custom_tags)
+            if tokens and tokens[0].kind != "TEXT":
+                raw_tok = tokens[0].raw
+                rest = work[len(raw_tok) :]
+                ws_len = len(rest) - len(rest.lstrip(" \t"))
+                lead_parts.append(raw_tok + rest[:ws_len])
+                work = rest[ws_len:]
+                continue
+            lead_m = _OUTER_ANGLE_TAG_LEAD_RE.match(work)
+            if lead_m is not None:
+                lead_parts.append(lead_m.group(0))
+                work = work[lead_m.end() :]
+                continue
+            break
+
+        while work:
+            tokens = tokenize_mv_escapes(work, custom_tags=custom_tags)
+            if tokens and tokens[-1].kind != "TEXT":
+                raw_tok = tokens[-1].raw
+                rest = work[: -len(raw_tok)]
+                ws_stripped = rest.rstrip(" \t")
+                trail_parts.append(rest[len(ws_stripped) :] + raw_tok)
+                work = ws_stripped
+                continue
+            trail_m = _OUTER_ANGLE_TAG_TRAIL_RE.search(work)
+            if trail_m is not None:
+                trail_parts.append(trail_m.group(0))
+                work = work[: trail_m.start()]
+                continue
+            break
+
+        if not (lead_parts or trail_parts) or not work:
+            return None
+        return "".join(lead_parts), work, "".join(reversed(trail_parts))
+
+    def lookup(
+        self,
+        normalized_body: str,
+        bucket: UnitBucket,
+        *,
+        custom_tags: Iterable[str] = (),
+    ) -> str | None:
+        """Return static Indonesian phrase (with outer-tag peeling) and CI fallback."""
+        direct = self._lookup_plain(normalized_body, bucket)
+        if direct is not None:
+            return direct
+        peeled = self._peel_outer_tags(normalized_body, custom_tags=custom_tags)
+        if peeled is None:
+            return None
+        prefix, core, suffix = peeled
+        core_hit = self._lookup_plain(core, bucket)
+        if core_hit is None:
+            return None
+        return f"{prefix}{core_hit}{suffix}"
 
 
 def _chunk_by_char_budget(
@@ -777,6 +854,7 @@ class FreeGoogleTranslator:
         style_profile: GameStyleProfile | None = None,
         request_timeout: float = 10.0,
         telemetry: BackendTelemetry | None = None,
+        custom_tags: Sequence[str] = (),
     ) -> None:
         self.cache = cache
         self._owns_client = client is None
@@ -826,6 +904,11 @@ class FreeGoogleTranslator:
         self.pronoun_matrix_hash = pronoun_matrix_hash
         self.style_guide_hash = style_guide_hash
         self.style_profile = style_profile
+        self.custom_tags: tuple[str, ...] = tuple(
+            dict.fromkeys(
+                t.strip().lower() for t in custom_tags if isinstance(t, str) and t.strip()
+            )
+        )
 
     def _record_pacer_wait(self, seconds: float) -> None:
         self.telemetry.pacer_wait_seconds += seconds
@@ -1112,7 +1195,9 @@ class FreeGoogleTranslator:
         eff_state = (
             state
             if state is not None
-            else normalize_for_translation(item.source_text, bucket=item.bucket)
+            else normalize_for_translation(
+                item.source_text, bucket=item.bucket, custom_tags=self.custom_tags
+            )
         )
         punct_source = (
             eff_state.normalized_body if not eff_state.skip_translation else item.source_text
@@ -1297,7 +1382,9 @@ class FreeGoogleTranslator:
                 if not raw_line.strip():
                     sub_entries.append((raw_line, None, None))
                     continue
-                sub_state = normalize_for_translation(raw_line, bucket=rep.bucket)
+                sub_state = normalize_for_translation(
+                    raw_line, bucket=rep.bucket, custom_tags=self.custom_tags
+                )
                 if sub_state.skip_translation:
                     sub_entries.append((raw_line, None, None))
                     continue
@@ -1308,6 +1395,7 @@ class FreeGoogleTranslator:
                     normalize=False,
                     ignore_case=sub_state.was_all_caps,
                     bucket=rep.bucket,
+                    custom_tags=self.custom_tags,
                 )
                 sub_entries.append((raw_line, sub_state, sub_payload))
                 tier1_slots.append((g_idx, l_idx, sub_payload))
@@ -1342,6 +1430,7 @@ class FreeGoogleTranslator:
                     normalize=False,
                     ignore_case=sub_state.was_all_caps,
                     bucket=rep.bucket,
+                    custom_tags=self.custom_tags,
                 )
                 tier2_slots.append((g_idx, l_idx, rep, raw_line, sub_state, plain_payload))
 
@@ -1478,7 +1567,9 @@ class FreeGoogleTranslator:
         skip_count = 0
         last_skip_file = ""
         for item in items:
-            state = normalize_for_translation(item.source_text, bucket=item.bucket)
+            state = normalize_for_translation(
+                item.source_text, bucket=item.bucket, custom_tags=self.custom_tags
+            )
             states_by_unit[item.unit_id] = state
             if state.skip_translation:
                 results_by_unit[item.unit_id] = TranslatedItemResult(
@@ -1538,7 +1629,11 @@ class FreeGoogleTranslator:
                     last_instant_file = item.file_name
                     continue
 
-            static_hit = self.short_phrases.lookup(state.normalized_body, item.bucket)
+            static_hit = self.short_phrases.lookup(
+                state.normalized_body,
+                item.bucket,
+                custom_tags=self.custom_tags,
+            )
             if (
                 static_hit is not None
                 and (
@@ -1629,6 +1724,7 @@ class FreeGoogleTranslator:
                 normalize=False,
                 ignore_case=states_by_unit[rep.unit_id].was_all_caps,
                 bucket=rep.bucket,
+                custom_tags=self.custom_tags,
             )
             for rep in unique_reps
         ]
@@ -1709,6 +1805,7 @@ class FreeGoogleTranslator:
                         normalize=False,
                         ignore_case=member_state.was_all_caps,
                         bucket=member.bucket,
+                        custom_tags=self.custom_tags,
                     )
                     tier2_pending.append((member, plain_payload, last_issues))
                 else:
