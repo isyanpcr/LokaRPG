@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.9](https://github.com/isyanpcr/LokaRPG/compare/v0.3.8...v0.3.9) (2026-12-18)
+
+
+### Features
+
+* **web:** add in-app translation review editor ([5665252](https://github.com/isyanpcr/LokaRPG/commit/56652523fce4b689320bd31ef594b9d17bf956e5))
+
 ## [0.3.8](https://github.com/isyanpcr/LokaRPG/compare/v0.3.7...v0.3.8) (2026-12-18)
 
 
