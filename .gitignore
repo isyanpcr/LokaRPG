@@ -25,7 +25,9 @@ patch-delta*.json
 review*.xlsx
 coverage_report*.json
 refused_segments*.json
+ManualTransFile*.json
 local_games/
+benchmarks/real_games/
 
 # Local logs, temp files, coverage, OS artifacts
 *.log

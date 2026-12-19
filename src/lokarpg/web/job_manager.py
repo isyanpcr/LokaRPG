@@ -16,12 +16,14 @@ from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from queue import SimpleQueue
 from typing import Any, Literal
 
 import httpx
 
+from lokarpg import __version__ as _LOKARPG_VERSION
 from lokarpg.core.builder import (
     _build_unit_manual_xlsx_key,
     build_coverage_report,
@@ -814,6 +816,18 @@ def _chunk_translation_items(
     if cur_chunk:
         chunks.append(cur_chunk)
     return chunks
+
+
+def _write_json_atomic(path: Path, payload: Mapping[str, Any], *, prefix: str) -> None:
+    encoded = json.dumps(payload, ensure_ascii=False, indent=2)
+    fd, tmp_name = tempfile.mkstemp(prefix=prefix, suffix=".tmp", dir=path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+            handle.write(encoded)
+        os.replace(tmp_path, path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 class JobManager:
@@ -2532,6 +2546,7 @@ class JobManager:
         xlsx_path = job.artifact_dir / "review.xlsx"
         mtool_path = job.artifact_dir / "ManualTransFile.json"
         report_path = job.artifact_dir / "coverage_report.json"
+        telemetry_path = job.artifact_dir / "benchmark_telemetry.json"
 
         emit("packaging", "Menyuntikkan JSON, memvalidasi integritas & mengemas arsip ZIP...", 97)
         _, manifest = build_patch_zip(ws.parsed, raw_translations, zip_path, layout_plan=plan)
@@ -2558,15 +2573,40 @@ class JobManager:
             system_report=sys_report,
             layout_report=plan.report,
         )
-        cov_json = json.dumps(cov.model_dump(mode="json"), ensure_ascii=False, indent=2)
-        fd, tmp_rep = tempfile.mkstemp(prefix=".coverage.", suffix=".tmp", dir=job.artifact_dir)
-        tmp_rep_path = Path(tmp_rep)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
-                handle.write(cov_json)
-            os.replace(tmp_rep_path, report_path)
-        finally:
-            tmp_rep_path.unlink(missing_ok=True)
+        _write_json_atomic(report_path, cov.model_dump(mode="json"), prefix=".coverage.")
+        telemetry_fields = self._build_telemetry_fields(job)
+        has_started = job.telemetry.started_at is not None
+        elapsed_val = (
+            telemetry_fields["elapsed_seconds"] if has_started else job.snapshot.elapsed_seconds
+        )
+        paused_val = (
+            telemetry_fields["paused_seconds"] if has_started else job.snapshot.paused_seconds
+        )
+        upm_val = (
+            telemetry_fields["units_per_minute"]
+            if telemetry_fields["units_per_minute"] is not None
+            else job.snapshot.units_per_minute
+        )
+        telemetry_payload: dict[str, Any] = {
+            "lokarpg_version": _LOKARPG_VERSION,
+            "timestamp_utc": datetime.now(UTC).isoformat(),
+            "mode": job.snapshot.mode,
+            "free_engine": job.snapshot.free_engine,
+            "provider": job.snapshot.provider,
+            "model_id": job.snapshot.model_id,
+            "billing_tier": job.snapshot.billing_tier,
+            "cache_hits": job.snapshot.cache_hits,
+            "elapsed_seconds": elapsed_val,
+            "paused_seconds": paused_val,
+            "units_per_minute": upm_val,
+            "ai_units": job.snapshot.ai_units,
+            "free_units": job.snapshot.free_units,
+            "timing_breakdown": telemetry_fields["timing_breakdown"].model_dump(mode="json"),
+            "phase_steps": [
+                step.model_dump(mode="json") for step in telemetry_fields["phase_steps"]
+            ],
+        }
+        _write_json_atomic(telemetry_path, telemetry_payload, prefix=".telemetry.")
 
         job.artifact_paths = {
             "zip": zip_path,

@@ -530,3 +530,202 @@ def test_v030_benchmark_shares_pacer_and_records_rate_limit_stats(
     assert run_stats["retry_count"] == 1
     # Offline mock emits synthetic aku+Anda lines; collective QA repair uses at most 1 batch retry.
     assert run_stats["batch_retries"] <= 1
+
+
+def _load_real_collector_module() -> ModuleType:
+    collector_path = REPO_ROOT / "benchmarks" / "collect_real_benchmark.py"
+    spec = importlib.util.spec_from_file_location("lokarpg_collect_real_bench", collector_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_collect_real_benchmark_anonymizes_and_renders_markdown(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Collector strips game_title and quarantined_items while keeping aggregate metrics."""
+    mod = _load_real_collector_module()
+    export_dir = tmp_path / "web_exports" / "job-1"
+    export_dir.mkdir(parents=True)
+
+    coverage = {
+        "game_title": "Secret Commercial RPG",
+        "engine": "mz",
+        "engine_display_name": "RPG Maker MZ",
+        "total_units": 1200,
+        "translated_units": 1188,
+        "translated_percent": 99.0,
+        "quarantined_count": 2,
+        "quarantined_items": [
+            {
+                "unit_id": "u_secret_1",
+                "file_name": "Map042.json",
+                "location": "Event 99",
+                "reason": "Secret dialogue leak",
+            }
+        ],
+        "qa_flagged_count": 7,
+        "qa_flag_counts": {"qa_untranslated_exact": 5, "qa_anda_remnant": 2},
+        "system_report": {"messages_translated": 40, "commands_translated": 12},
+        "layout_report": {
+            "total_units": 1200,
+            "paginated_blocks_count": 15,
+            "extra_pages_added": 18,
+            "used_fallback_font": False,
+            "warnings": [{"detail": "Secret layout line detail", "measured_px": 500.0}],
+        },
+        "mapinfos_untouched": True,
+        "untouched_logic_counts": {"355": 11},
+        "untouched_logic_total": 11,
+    }
+    telemetry = {
+        "lokarpg_version": "0.3.9",
+        "timestamp_utc": "2026-12-18T12:00:00+00:00",
+        "mode": "hybrid",
+        "free_engine": "google_free",
+        "provider": "gemini",
+        "model_id": "gemini-3.5-flash-lite",
+        "billing_tier": "free",
+        "cache_hits": 120,
+        "elapsed_seconds": 84.5,
+        "paused_seconds": 0.0,
+        "units_per_minute": 843.5,
+        "ai_units": 900,
+        "free_units": 300,
+        "timing_breakdown": {
+            "requests_ai": 18,
+            "requests_free": 6,
+            "rate_limit_429_count": 1,
+            "retry_count": 1,
+            "api_network_seconds": 40.2,
+            "pacer_wait_seconds": 12.1,
+            "retry_backoff_seconds": 2.0,
+            "local_cpu_db_seconds": 4.5,
+            "effective_rpm": 14.5,
+        },
+        "phase_steps": [{"id": "ai_translate", "status": "done", "elapsed_seconds": 70.0}],
+    }
+    (export_dir / "coverage_report.json").write_text(json.dumps(coverage), encoding="utf-8")
+    (export_dir / "benchmark_telemetry.json").write_text(json.dumps(telemetry), encoding="utf-8")
+
+    out_json = tmp_path / "real_games_results.json"
+    rc = mod.main(
+        [
+            "--export-dir",
+            str(export_dir),
+            "--profile-id",
+            "Game-A",
+            "--profile-label",
+            "RPG Maker MZ · 54 map · VisuMZ",
+            "--map-count",
+            "54",
+            "--cost-usd",
+            "0.0125",
+            "--peak-ram-gb",
+            "0.42",
+            "--notes",
+            "Clean run",
+            "--out",
+            str(out_json),
+        ]
+    )
+    assert rc == 0
+    md_out = capsys.readouterr().out
+    raw_json_text = out_json.read_text(encoding="utf-8")
+
+    for forbidden in (
+        "Secret Commercial RPG",
+        "u_secret_1",
+        "Map042.json",
+        "Secret dialogue leak",
+        "Secret layout line detail",
+        "quarantined_items",
+    ):
+        assert forbidden not in raw_json_text
+        assert forbidden not in md_out
+
+    store = json.loads(raw_json_text)
+    assert len(store["entries"]) == 1
+    entry = store["entries"][0]
+    assert entry["profile_id"] == "Game-A"
+    assert len(entry["corpus_fingerprint"]) == 64
+    assert entry["total_units"] == 1200
+    assert entry["translated_units"] == 1188
+    assert entry["translated_percent"] == 99.0
+    assert entry["quarantined_count"] == 2
+    assert entry["qa_flagged_count"] == 7
+    assert entry["mapinfos_untouched"] is True
+    assert entry["untouched_logic_total"] == 11
+    assert entry["elapsed_seconds"] == 84.5
+    assert entry["units_per_minute"] == 843.5
+    assert entry["timing_breakdown"]["requests_ai"] == 18
+    assert entry["timing_breakdown"]["requests_free"] == 6
+    assert entry["cost_usd"] == 0.0125
+    assert entry["peak_ram_gb"] == 0.42
+    assert "`Game-A` (RPG Maker MZ · 54 map · VisuMZ)" in md_out
+    assert "99.00%" in md_out
+    assert "18 / 6" in md_out
+
+    rc_render = mod.main(["--render-markdown", str(out_json)])
+    assert rc_render == 0
+    assert capsys.readouterr().out == md_out
+
+
+def test_collect_real_benchmark_upsert_replaces_same_run_key(tmp_path: Path) -> None:
+    """Re-running collector with identical run key updates entry without duplication."""
+    mod = _load_real_collector_module()
+    export_dir = tmp_path / "web_exports" / "job-upsert"
+    export_dir.mkdir(parents=True)
+    out_json = tmp_path / "real_games_results.json"
+
+    cov_first = {
+        "game_title": "Hidden Game",
+        "engine": "mv",
+        "engine_display_name": "RPG Maker MV",
+        "total_units": 500,
+        "translated_units": 490,
+        "translated_percent": 98.0,
+        "quarantined_count": 10,
+        "qa_flagged_count": 5,
+        "mapinfos_untouched": True,
+        "untouched_logic_total": 4,
+    }
+    tel_first = {
+        "lokarpg_version": "0.3.9",
+        "mode": "ai",
+        "free_engine": "google_free",
+        "provider": "gemini",
+        "model_id": "gemini-3.5-flash-lite",
+        "elapsed_seconds": 50.0,
+        "timing_breakdown": {"requests_ai": 10, "requests_free": 0},
+    }
+    (export_dir / "coverage_report.json").write_text(json.dumps(cov_first), encoding="utf-8")
+    (export_dir / "benchmark_telemetry.json").write_text(json.dumps(tel_first), encoding="utf-8")
+
+    mod.collect_real_benchmark(
+        export_dir,
+        profile_id="Game-B",
+        map_count=20,
+        out_path=out_json,
+    )
+
+    cov_second = {**cov_first, "translated_units": 500, "translated_percent": 100.0}
+    tel_second = {**tel_first, "elapsed_seconds": 42.5}
+    (export_dir / "coverage_report.json").write_text(json.dumps(cov_second), encoding="utf-8")
+    (export_dir / "benchmark_telemetry.json").write_text(json.dumps(tel_second), encoding="utf-8")
+
+    store, _ = mod.collect_real_benchmark(
+        export_dir,
+        profile_id="Game-B",
+        map_count=20,
+        notes="Re-run updated",
+        out_path=out_json,
+    )
+    assert len(store["entries"]) == 1
+    assert store["entries"][0]["translated_units"] == 500
+    assert store["entries"][0]["translated_percent"] == 100.0
+    assert store["entries"][0]["elapsed_seconds"] == 42.5
+    assert store["entries"][0]["notes"] == "Re-run updated"

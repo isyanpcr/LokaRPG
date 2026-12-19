@@ -17,7 +17,7 @@ Penerjemah otomatis game RPG Maker ke Bahasa Indonesia yang natural, aman dari *
 <a href="https://deepwiki.com/isyanpcr/LokaRPG"><img src="https://img.shields.io/badge/DeepWiki-Ask%20AI-4F46E5?logo=readthedocs&logoColor=white" alt="Ask DeepWiki" /></a>
 <a href="https://www.bestpractices.dev/projects/17939"><img src="https://www.bestpractices.dev/projects/17939/badge" alt="OpenSSF Best Practices" /></a>
 
-[Fitur](#kenapa-lokarpg) · [Cara Pakai](#cara-pakai) · [Benchmark](#benchmark-nyata) · [Roadmap v1.0](#roadmap-menuju-v10) · [Developer](#developer)
+[Fitur](#kenapa-lokarpg) · [Cara Pakai](#cara-pakai) · [Spesifikasi](#spesifikasi-sistem) · [Benchmark](#benchmark-nyata) · [Roadmap v1.0](#roadmap-menuju-v10) · [Developer](#developer)
 
 </div>
 
@@ -25,9 +25,9 @@ Penerjemah otomatis game RPG Maker ke Bahasa Indonesia yang natural, aman dari *
 
 - **Aman untuk event dan save game**, melindungi skrip, variabel, nama karakter, pilihan bercabang, serta struktur data game agar tidak rusak atau *crash* (termasuk pesan pertarungan `Skills.json` `message1..2` dan `States.json` `message1..4` pada *bucket* `BATTLE_LOG`).
 - **Teks rapi dan anti-terpotong**, mengukur lebar font layar game secara nyata dan membagi dialog panjang otomatis menjadi maksimal 4 baris per kotak.
-- **Bahasa Indonesia yang mengalir**, mengubah terjemahan kaku seperti *Anda*, *gawai*, atau *studi saya* menjadi dialog natural lengkap dengan audit QA otomatis, dukungan *scoping* `buckets` per istilah glosarium, serta aturan kustom (`--glossary` & `--qa-rules`).
-- **Mode Gratis (`$0`), Mode Hybrid, atau Mode AI Penuh**, langsung berjalan tanpa API key lewat Mode Gratis (butuh internet), gabungkan efisiensi dan kualitas dengan Mode Hybrid, atau hubungkan Gemini, DeepSeek, Groq, OpenRouter, Mistral, endpoint OpenAI-Compatible, maupun **Ollama** lokal untuk terjemahan 100% offline setelah model diunduh, lengkap dengan **Tes API Key (0 token)**, **Multi-Key Pool** (rotasi otomatis per provider), dan **Multi-Provider Fallback Chain** (failover otomatis lintas provider lewat Web UI maupun CLI `--fallback`).
-- **Tinggal klik lewat Web UI lokal**, berjalan di browser komputer sendiri tanpa mengunggah file game ke server luar, hadir dengan **tema Terang/Gelap Brand Kit LokaRPG** dan **penguncian pengaturan saat proses berjalan (*state-locking*)**, unggah glosarium kustom (`--glossary`) & aturan QA (`--qa-rules`) dengan tombol unduh *starter template* YAML dan validasi *inline* untuk **Mode Gratis**, **Hybrid**, dan **AI Cerdas**, **Live Telemetry Web UI**, **Pause/Resume lintas-mode**, serta ekspor `patch-id.zip`, suntingan manual `review.xlsx` (termasuk opsi checkbox *Collapsed Review* di Web UI & `--collapsed-review` di CLI), dan `patch-delta.json` yang aman dibagikan ke komunitas.
+- **Bahasa Indonesia yang mengalir**, mengubah terjemahan kaku seperti *Anda*, *gawai*, atau *studi saya* menjadi dialog natural lengkap dengan audit QA otomatis, dukungan *scoping* `buckets` per istilah glosarium, aturan kustom (`--glossary` & `--qa-rules`), serta **Hardening VisuMZ & Post-Editing (`v0.3.6`)** (`ShortPhraseDict`, proteksi `VisuMZ` `TextMacros`, dan pemecah stat `EP`).
+- **Mode Gratis (`$0`), Mode Hybrid, atau Mode AI Penuh**, langsung berjalan tanpa API key lewat Mode Gratis Google Web (butuh internet) atau **Chrome Built-in Translator (`v0.3.8`)** langsung di browser **Chrome 138+ / Edge 148+** (*on-device*, tanpa batas rate-limit `429`, bisa dipakai di Mode Gratis maupun Hybrid), hubungkan AI cloud atau **OpenAI-Compatible Power-Up (`v0.3.7`)** (6 preset cepat: `OpenAI`, `OpenRouter`, `NanoGPT`, `LM Studio`, `llama-server`, `KoboldCpp`; *Refresh Model* live; API key opsional untuk server lokal; pengaturan `temperature` & `extra_params`), maupun **Ollama** lokal untuk terjemahan 100% offline setelah model diunduh, lengkap dengan **Tes API Key (0 token)**, **Multi-Key Pool**, dan **Multi-Provider Fallback Chain** (`--fallback`).
+- **Tinggal klik lewat Web UI lokal**, berjalan di browser komputer sendiri tanpa mengunggah file game ke server luar, hadir dengan **tema Terang/Gelap Brand Kit LokaRPG**, **Mode Edit Terjemahan In-App (`v0.3.9`)** (editor 2-panel pasca-terjemah dengan daftar per file & nama map dari `MapInfos.json`, filter `Catatan Kualitas` Bahasa Indonesia, Ganti Massal aman-tag 2 langkah, rollback ke hasil mesin murni + Undo batch, dan rebuild atomik `patch-id.zip`), **state-locking**, glosarium/QA YAML kustom dengan validasi *inline*, **Live Telemetry Web UI**, **Pause/Resume lintas-mode**, serta ekspor `patch-id.zip`, `review.xlsx` (termasuk *Collapsed Review*), dan `patch-delta.json`.
 - **CLI/CMD ramah pemula**, mendukung `lokarpg` (dan alias `mv-id`) dengan panduan cepat interaktif, bantuan `--help` terkategori berbahasa Indonesia, bar progres multi-tahap 1-baris aman 80 kolom Windows CMD (`cp1252` & `NO_COLOR`), pesan error "Penyebab & Solusi" tanpa raw traceback, serta ringkasan QA ter-dedup dan panduan pasang patch MV/MZ.
 
 ## Pratinjau Web UI
@@ -59,6 +59,10 @@ Penerjemah otomatis game RPG Maker ke Bahasa Indonesia yang natural, aman dari *
 
 <img src="docs/previews/06_hasil_dark.png" alt="Tahap Hasil LokaRPG dalam Tema Gelap dengan ringkasan cakupan dan tombol unduh patch" width="100%" />
 
+**Mode Edit Terjemahan (Tema Terang):** editor 2-panel pasca-terjemah untuk menyaring baris per file/status QA, menyunting aman-tag, dan membangun ulang `patch-id.zip`.
+
+<img src="docs/previews/07_editor_terjemahan_light.png" alt="Mode Edit Terjemahan LokaRPG 2-panel dalam Tema Terang dengan daftar file, filter status, dan editor per unit" width="100%" />
+
 </details>
 
 ## Contoh Dialog Sebelum & Sesudah (`EN → ID`)
@@ -72,7 +76,16 @@ Penerjemah otomatis game RPG Maker ke Bahasa Indonesia yang natural, aman dari *
 
 ## Cara Pakai
 
-> **Info Koneksi:** Instalasi dependensi awal (`pip install`, `uvx`, atau `run.bat`) serta penerjemahan **Mode Gratis** dan AI cloud membutuhkan koneksi internet aktif. Untuk terjemahan **100% offline** setelah mengunduh model, gunakan [Mode Offline (Ollama)](#mode-offline-ollama).
+> **Info Koneksi:** Instalasi dependensi awal (`pip install`, `uvx`, atau `run.bat`) serta penerjemahan **Mode Gratis** (Google Web) dan AI cloud membutuhkan koneksi internet aktif. Untuk terjemahan **100% offline** setelah mengunduh model, gunakan **Mode Gratis Chrome/Edge On-Device**, [Mode Offline (Ollama)](#mode-offline-ollama), atau server lokal (`LM Studio` / `llama-server`).
+
+### Perbandingan 4 Mode
+
+| Mode | Biaya | Koneksi | API Key | Cocok Untuk |
+|---|---|---|---|---|
+| **Gratis Google Web** | `$0` | Butuh internet | Tidak perlu | Uji cepat & game kecil-menengah tanpa setup tambahan |
+| **Gratis Chrome/Edge On-Device** | `$0` | **100% offline** (setelah model browser terunduh) | Tidak perlu | Terjemahan gratis tercepat tanpa batas rate-limit `429` |
+| **Hybrid / AI Cloud** | Free tier `$0` / BYOK | Butuh internet | Perlu (BYOK) | Kualitas dialog cerita natural dengan efisiensi kuota/biaya |
+| **AI Lokal (`Ollama` / `LM Studio` / `llama-server`)** | `$0` | **100% offline** (setelah model diunduh) | Tidak perlu | Privasi penuh & terjemahan offline berkualitas AI di PC sendiri |
 
 ### Opsi 1: Instal Cepat lewat PyPI (Direkomendasikan)
 
@@ -150,57 +163,55 @@ Untuk menerjemahkan **100% offline** tanpa API key dan tanpa koneksi internet sa
 
 - **Estimasi ruang penyimpanan:** sekitar `~1 GB` untuk instalasi standar LokaRPG, atau `~10-15 GB` jika menyertakan Ollama dan satu model lokal.
 
+## Spesifikasi Sistem
+
+| Skenario Penggunaan | Kebutuhan Minimum / Rekomendasi |
+|---|---|
+| **Dasar (CLI & Web UI)** | Windows 10/11, macOS, atau Linux · Python `3.11-3.13` · RAM `2 GB+` · Disk `~1 GB` |
+| **Mode Gratis Chrome/Edge On-Device** | Desktop **Chrome 138+** atau **Edge 148+** (bukan HP/Firefox/Safari) · Disk kosong `>= 22 GB` di drive profil browser · `16 GB RAM` + CPU 4+ core atau GPU `> 4 GB VRAM` |
+| **Mode AI Lokal (`Ollama` / `LM Studio` / `llama-server`)** | Rekomendasi GPU `6-8 GB+ VRAM` (atau `16 GB RAM`) untuk model 7B-8B terkuantisasi · Disk `10-15 GB` |
+
 ## Benchmark Nyata
 
-Uji *head-to-head* langsung pada lingkungan terisolasi terhadap [`benchmarks/mv_bench_game/`](https://github.com/isyanpcr/LokaRPG/tree/main/benchmarks/mv_bench_game) (`80` baris dialog, menu, pilihan bercabang, dan jebakan skrip; model AI `gemini-3.5-flash-lite`):
+Pengujian **Game Nyata Teranonimkan (`Game-A`)** pada proyek **RPG Maker MZ** (`54` map · `975` unit · `VisuMZ` · *cold cache*, `cache.db` dihapus sebelum tiap run) di `Windows 11 · Intel i5-11400 · 16 GB RAM · Chrome 158 · Gemini Free tier ($0.00)`:
 
-| Tool / Pipeline | Coverage | Logic & `MapInfos` | Escape & Namebox | Layout 4-Line | Forbidden Free | `chrF` | Status (`live`) |
-|---|---:|---:|---:|---:|---:|---:|---|
-| [**`LokaRPG` `v0.3.0` (Mode Hybrid)**](https://github.com/isyanpcr/LokaRPG) | **100.0%** | **100.0%** | **100.0%** | **100.0%** | 96.2% | **80.17** | `gemini-3.5-flash-lite` (`26.83s`, `6` req AI) |
-| [**`LokaRPG` `v0.3.0` (Mode AI Penuh)**](https://github.com/isyanpcr/LokaRPG) | **100.0%** | **100.0%** | **100.0%** | **100.0%** | 97.5% | 79.39 | `gemini-3.5-flash-lite` (`21.46s`, `5` req AI) |
-| [**`LokaRPG` `v0.3.0` (Mode Gratis)**](https://github.com/isyanpcr/LokaRPG) | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **100.0%** | 76.50 | Lolos *headless* (`4.69s`, `0` req AI) |
-| Raw Gemini (tanpa LokaRPG) | 100.0% | N/A (`text-only`) | 100.0% | 27.5% | 95.0% | 76.98 | `gemini-3.5-flash-lite` (`8.13s`, `2` req AI) |
-| [huchukato/RPGM-Translator-Tool](https://github.com/huchukato/RPGM-Translator-Tool) | 100.0% | 98.6% | 92.5% | 30.0% | 96.2% | 72.24 | Venv terisolasi (`bing_turbo`, `53.30s`) |
-| [Lord0fTurk/RPGMLocalizer](https://github.com/Lord0fTurk/RPGMLocalizer) | 100.0% | 97.2% | 100.0% | 30.0% | 97.5% | 71.61 | Venv `PyQt6` *offscreen* (`136.69s`) |
-| Raw Google Translate (`clients5`) | 100.0% | N/A (`text-only`) | 100.0% | 30.0% | 97.5% | 68.47 | Baseline *string-only* (`1.99s`) |
-| [davide97l/rpgmaker-mv-translator](https://github.com/davide97l/rpgmaker-mv-translator) | 62.5% | 100.0% | 83.8% | 47.5% | 100.0% | 14.31 | Venv + `legacy-cgi` (`50.26s`) |
+| Mode & Engine (`Game-A`) | Coverage | Unit Terjemah | `MapInfos` & `62.329` Skrip | QA Flag | Waktu | Kecepatan | Req (AI / Free) |
+|---|---:|---:|---|---:|---:|---:|---:|
+| **Mode Gratis (Google Free)** | **100.00%** | `975 / 975` (`0` karantina) | **100% Aman** | `1` | `46.14s` | `1.158,4 u/m` | `0 / 38` |
+| **Mode Gratis (Chrome Built-in On-Device)** | `99.59%` | `971 / 975` (`4` karantina) | **100% Aman** | `5` | **`27.51s`** | **`2.055,7 u/m`** | `0 / 43` |
+| **Mode Hybrid (`gemini-3.5-flash-lite`)** | **100.00%** | `975 / 975` (`0` karantina) | **100% Aman** | `17` | `301.83s` | `160,2 u/m` | `54 / 1` |
+| **Mode AI Penuh (`gemini-3.5-flash-lite`)** | **100.00%** | `975 / 975` (`0` karantina) | **100% Aman** | `11` | `595.51s` | `76,9 u/m` | `75 / 0` |
 
-Pada evaluasi **Blind LLM-as-a-Judge 2 Juri** (Gemini Web & Claude, 30 item teracak x 2 juri = 60 penilaian, `seed=42`), **`LokaRPG` `v0.3.0` (Mode Hybrid)** meraih skor rata-rata tertinggi **9.22/10** (`22/60` menang) dan `chrF` tertinggi **80.17** sekaligus menjaga **100%** keamanan *Logic*, *Escape*, dan *Layout 4-Line*, sementara `Raw Gemini (tanpa LokaRPG)` hanya meraih `9.14/10` (`14/60` menang) dengan keamanan *Layout 4-Line* hanya **27.5%** (`N/A` *Logic*).
+Mode Hybrid menghemat **28% request AI** (`54` vs `75`) dan selesai **~2x lebih cepat** (`301.83s` vs `595.51s`) dibanding Mode AI Penuh pada cakupan **100.00%**, sementara seluruh **62.329** entri logika/skrip dan `MapInfos.json` tetap 100% utuh di semua mode.
 
 <details>
-<summary>Rincian hasil Blind LLM-as-a-Judge 2 Juri & tautan laporan lengkap</summary>
+<summary>Lihat rincian benchmark lengkap &amp; perbandingan antar-tool (Synthetic CI Harness)</summary>
 
-| System | Gemini Web (`/10`) | Menang (Gemini) | Claude (`/10`) | Menang (Claude) | Rata-rata (`/10`) | Total Menang (`60`) |
-|---|---:|---:|---:|---:|---:|---:|
-| **`LokaRPG v0.3.0 (Mode Hybrid)`** | **9.28** | **9W** | **9.16** | **13W** | **9.22/10** | **22/60** |
-| `Raw Gemini (tanpa LokaRPG)` | 9.26 | 8W | 9.02 | 6W | 9.14/10 | 14/60 |
-| `LokaRPG v0.3.0 (Mode AI Penuh)` | 9.16 | 7W | 8.72 | 7W | 8.94/10 | 14/60 |
-| `LokaRPG v0.3.0 (Mode Gratis)` | 8.96 | 6W | 8.79 | 4W | 8.88/10 | 10/60 |
-| `Raw Google Translate (clients5)` | 8.62 | 0W | 8.43 | 0W | 8.53/10 | 0/60 |
-
-Lihat metodologi uji, contoh keluaran `www/data/`, **Feature Comparison Matrix**, dan arsip skor di [`benchmarks/REPORT.md`](https://github.com/isyanpcr/LokaRPG/blob/main/benchmarks/REPORT.md).
+Lihat data mentah teragregasi (`Game-A`), spek lingkungan uji, serta benchmark komparatif terbuka terhadap 3 tool OSS RPG Maker (`mv_bench_game/` + **Blind LLM-as-a-Judge 2 Juri**: `LokaRPG Mode Hybrid` **9.22/10**, `chrF` **80.17**) di [`benchmarks/REPORT.md`](https://github.com/isyanpcr/LokaRPG/blob/main/benchmarks/REPORT.md).
 
 </details>
 
 ## Roadmap Menuju v1.0
 
 - [x] **`v0.2`:** RPG Maker MV (`EN → ID`), Mode Gratis &amp; AI, Web UI lokal, Layout Engine 4 baris, QA Bahasa Indonesia, dan benchmark 5 alat.
-- [x] **`v0.3` (Saat ini):** RPG Maker MZ (Fase 1 &amp; 2: VisuStella &amp; FOSSIL), Mode Hybrid, multi-provider AI (termasuk Ollama Offline), Pause/Resume lintas-mode, serta panel Live Telemetry Web UI.
-- [ ] **`v0.4-v0.5`:** Dukungan bahasa sumber **Jepang (`JP → ID`)** dan **Mandarin (`ZH → ID`)**, serta dukungan lanjutan **RPG Maker MZ** (misalnya plugin command `357`/`657` dan dekripsi aset).
+- [x] **`v0.3`:** RPG Maker MZ (Fase 1 &amp; 2: VisuStella &amp; FOSSIL), Mode Hybrid, multi-provider AI (termasuk Ollama Offline), Pause/Resume lintas-mode, serta panel Live Telemetry Web UI.
+- [x] **`v0.4` (Saat ini):** Chrome Built-in On-Device, Mode Edit Terjemahan In-App, OpenAI-Compatible Power-Up, Hardening VisuMZ &amp; Post-Editing, serta Benchmark Game Nyata Teranonimkan.
+- [ ] **`v0.5`:** Dukungan bahasa sumber **Jepang (`JP → ID`)** dan **Mandarin (`ZH → ID`)**, serta dukungan lanjutan **RPG Maker MZ** (misalnya plugin command `357`/`657` dan dekripsi aset).
 - [ ] **`v1.0`:** Lokalisasi otomatis lintas **keluarga RPG Maker** (MV, MZ, VX Ace, XP, dan varian lainnya) untuk bahasa **Inggris, Jepang, dan Mandarin → Indonesia**.
 
 ## Developer
 
 <details>
-<summary>Untuk Developer & Testing (505 tests passed)</summary>
+<summary>Untuk Developer & Testing (633+ tests passed)</summary>
 
 Suite pengujian berjalan 100% offline di Python `3.11`, `3.12`, dan `3.13`:
 
 ```bash
 pytest -v
-ruff check src tests scripts/spike_roundtrip.py benchmarks/
-ruff check --select E501 src tests scripts/spike_roundtrip.py benchmarks/
+ruff check .
+ruff format --check .
 node --check src/lokarpg/web/static/app.js
+node --check src/lokarpg/web/static/editor.js
 python benchmarks/run_real_tools_benchmark.py --export-judge-pack
 ```
 
