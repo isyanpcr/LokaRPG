@@ -173,6 +173,24 @@ Untuk menerjemahkan **100% offline** tanpa API key dan tanpa koneksi internet sa
 
 ## Benchmark Nyata
 
+Perbandingan **Head-to-Head** `LokaRPG v0.4.0` terhadap 3 tool OSS RPG Maker dan baseline mentah (`80` unit uji sintetis MIT-safe, model AI `gemini-3.5-flash-lite` Free tier, *isolated cache*):
+
+| Tool / Pipeline | Coverage | Logic & `MapInfos` | Escape | Layout 4-Line | Forbidden Free | `chrF` | Blind Judge (2 LLM) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`LokaRPG v0.4.0` (Mode Gratis)** | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **100.0%** | 75.28 | 4.62 / 5.0 |
+| **`LokaRPG v0.4.0` (Mode Hybrid)** | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **77.80** | **4.70 / 5.0** |
+| **`LokaRPG v0.4.0` (Mode AI Penuh)** | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **100.0%** | 74.87 | 4.43 / 5.0 |
+| Raw Gemini (tanpa Shield/Layout/QA) | 100.0% | N/A (`text-only`) | 100.0% | 27.5% | 93.8% | 75.79 | 4.67 / 5.0 |
+| Raw Google Translate (`clients5`) | 100.0% | N/A (`text-only`) | 100.0% | 30.0% | 97.5% | 68.45 | 4.45 / 5.0 |
+| `davide97l/rpgmaker-mv-translator` | 90.0% | 100.0% | 85.0% | 51.2% | 98.8% | 44.15 | - |
+| `huchukato/RPGM-Translator-Tool` | 96.2% | 98.6% | 88.8% | 30.0% | 97.5% | 70.76 | - |
+| `Lord0fTurk/RPGMLocalizer` | 100.0% | 97.2% | 100.0% | 30.0% | 97.5% | 72.83 | - |
+
+Skor **Blind Judge** adalah rata-rata independen Gemini dan Claude pada 30 sampel acak (`seed=42`, skala 5.0). Raw Gemini/Google tidak bisa dipakai langsung karena hanya 27.5%-30.0% lolos Layout 4-Line; **Mode Hybrid** menjadi rekomendasi utama (tertinggi di `chrF` **77.80** dan Blind Judge **4.70/5.0**).
+
+<details>
+<summary>Lihat hasil uji game nyata (Game-A, RPG Maker MZ, 975 unit, Cold Cache)</summary>
+
 Pengujian **Game Nyata Teranonimkan (`Game-A`)** pada proyek **RPG Maker MZ** (`54` map · `975` unit · `VisuMZ` · *cold cache*, `cache.db` dihapus sebelum tiap run) di `Windows 11 · Intel i5-11400 · 16 GB RAM · Chrome 158 · Gemini Free tier ($0.00)`:
 
 | Mode & Engine (`Game-A`) | Coverage | Unit Terjemah | `MapInfos` & `62.329` Skrip | QA Flag | Waktu | Kecepatan | Req (AI / Free) |
@@ -184,10 +202,7 @@ Pengujian **Game Nyata Teranonimkan (`Game-A`)** pada proyek **RPG Maker MZ** (`
 
 Mode Hybrid menghemat **28% request AI** (`54` vs `75`) dan selesai **~2x lebih cepat** (`301.83s` vs `595.51s`) dibanding Mode AI Penuh pada cakupan **100.00%**, sementara seluruh **62.329** entri logika/skrip dan `MapInfos.json` tetap 100% utuh di semua mode.
 
-<details>
-<summary>Lihat rincian benchmark lengkap &amp; perbandingan antar-tool (Synthetic CI Harness)</summary>
-
-Lihat data mentah teragregasi (`Game-A`), spek lingkungan uji, serta benchmark komparatif terbuka terhadap 3 tool OSS RPG Maker (`mv_bench_game/` + **Blind LLM-as-a-Judge 2 Juri**: `LokaRPG Mode Hybrid` **9.22/10**, `chrF` **80.17**) di [`benchmarks/REPORT.md`](https://github.com/isyanpcr/LokaRPG/blob/main/benchmarks/REPORT.md).
+Lihat rincian lengkap, sub-tabel Dual Blind LLM-as-a-Judge, serta data mentah teragregasi (`Game-A`) di [`benchmarks/REPORT.md`](https://github.com/isyanpcr/LokaRPG/blob/main/benchmarks/REPORT.md).
 
 </details>
 
