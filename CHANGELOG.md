@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.4.0](https://github.com/isyanpcr/LokaRPG/compare/v0.3.9...v0.4.0) (2026-12-19)
+
+
+### Bug Fixes
+
+* **security:** harden shield and validator against polynomial ReDoS ([9807ba3](https://github.com/isyanpcr/LokaRPG/commit/9807ba3378dad102123702937b99db4733639d49))
+
+
+### Documentation
+
+* **benchmark:** add v0.4.0 head-to-head and dual blind LLM judge results ([eafa186](https://github.com/isyanpcr/LokaRPG/commit/eafa186be768a1a5ffbe8f0a75035e5c2787a4a9))
+* **release:** update README, specs, and anonymized real-game benchmarks ([dc7e2d4](https://github.com/isyanpcr/LokaRPG/commit/dc7e2d4ab7cae8a07671e726db4915cac1003a5a))
+
 ## [0.3.9](https://github.com/isyanpcr/LokaRPG/compare/v0.3.8...v0.3.9) (2026-12-18)
 
 
