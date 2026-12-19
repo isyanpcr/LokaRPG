@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import time
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,7 @@ from lokarpg.core.shield import (
     restore_normalization,
     restore_stutters,
     shield_text,
+    strip_trailing_ornaments,
     tokenize_mv_escapes,
     unshield_text,
 )
@@ -2178,3 +2180,33 @@ def test_free_plain_anchors_outer_structural_tags_without_touching_inline_or_oth
     assert p_lyra.leading_tags == ""
     assert p_lyra.trailing_tags == ""
     assert p_lyra.masked_text == "Thank goodness!ZXC00 Wait...ZXC01"
+
+
+def test_redos_hardening_linear_time_inputs() -> None:
+    adv_bracket = r"\C[" + "9" * 5000
+    adv_yanfly = r"\fn<" + r"\n<" * 2000
+    adv_ornament = "teks" + " " * 5000 + "…" + "~" * 5000
+
+    start = time.perf_counter()
+    bracket_tokens = tokenize_mv_escapes(adv_bracket)
+    yanfly_tokens = tokenize_mv_escapes(adv_yanfly)
+    stripped_adv = strip_trailing_ornaments(adv_ornament)
+    val_adv = validate_translation(adv_ornament, "teks", bucket="DIALOGUE")
+    elapsed = time.perf_counter() - start
+
+    assert elapsed < 0.5
+    assert "".join(t.raw for t in bracket_tokens) == adv_bracket
+    assert "".join(t.raw for t in yanfly_tokens) == adv_yanfly
+    assert stripped_adv == "teks"
+    assert val_adv.valid is True
+
+    c1_tokens = tokenize_mv_escapes(r"\C[1]")
+    assert [(t.kind, t.raw) for t in c1_tokens] == [("ESCAPE_COLOR", r"\C[1]")]
+
+    fn_tokens = tokenize_mv_escapes(r"\fn<Arial>")
+    assert [(t.kind, t.raw) for t in fn_tokens] == [("ESCAPE_YANFLY", r"\fn<Arial>")]
+
+    assert strip_trailing_ornaments("Halo... ~") == "Halo"
+    norm_halo = normalize_for_translation("Halo... ~")
+    assert norm_halo.normalized_body == "Halo"
+    assert norm_halo.trailing_ornaments == "... ~"

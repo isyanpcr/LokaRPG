@@ -2416,6 +2416,69 @@ _HTML_VOID_RE = re.compile(r"<\s*x\s+id\s*=\s*['\"]?(\d+)['\"]?\s*/?\s*>", re.IG
 _HTML_VOID_SPLIT_RE = re.compile(r"(<\s*x\s+id\s*=\s*['\"]?\d+['\"]?\s*/?\s*>)", re.IGNORECASE)
 _AI_TAG_RE = re.compile(r"<\s*([A-Za-z]+\d+)\s*>")
 
+_YANFLY_ANGLE_PREFIXES: tuple[str, ...] = (
+    "ndc",
+    "ndr",
+    "ntc",
+    "ntr",
+    "nd",
+    "nt",
+    "nc",
+    "nr",
+    "fn",
+    "n",
+)
+
+
+def _match_bracket_num_arg_end(text: str, arg_pos: int) -> int | None:
+    """Match an optional sign, one or more ASCII digits, and a closing ']' linearly."""
+    n = len(text)
+    idx = arg_pos
+    if idx < n and text[idx] in ("+", "-"):
+        idx += 1
+    digit_start = idx
+    while idx < n and "0" <= text[idx] <= "9":
+        idx += 1
+    if idx == digit_start or idx >= n or text[idx] != "]":
+        return None
+    return idx + 1
+
+
+def _match_yanfly_angle_end(text: str, pos: int) -> int | None:
+    """Match a Yanfly angle-bracket escape linearly without regex backtracking."""
+    if pos >= len(text) or text[pos] != "\\":
+        return None
+    head = text[pos + 1 : pos + 5].lower()
+    for pfx in _YANFLY_ANGLE_PREFIXES:
+        if head.startswith(pfx) and len(head) > len(pfx) and head[len(pfx)] == "<":
+            body_start = pos + 1 + len(pfx) + 1
+            close = text.find(">", body_start)
+            if close > body_start:
+                return close + 1
+            return None
+    return None
+
+
+def strip_trailing_ornaments(text: str) -> str:
+    """Trim trailing ellipsis/tilde/note ornaments and preceding spaces in O(n) time."""
+    cut = len(text)
+    while cut > 0:
+        scan = cut
+        last = text[scan - 1]
+        if last in ("…", "~", "♪"):
+            scan -= 1
+        elif last == ".":
+            while scan > 0 and text[scan - 1] == ".":
+                scan -= 1
+            if cut - scan < 3:
+                break
+        else:
+            break
+        while scan > 0 and text[scan - 1].isspace():
+            scan -= 1
+        cut = scan
+    return text[:cut]
+
 
 def _match_bracket_code(
     text: str,
@@ -2445,10 +2508,9 @@ def _match_bracket_code(
         end_pos = nested_end + 1
         return prefix, text[pos:end_pos], end_pos
 
-    num_match = _BRACKET_NUM_ARG_RE.match(text, arg_pos)
-    if num_match is not None:
-        end_pos = num_match.end()
-        return prefix, text[pos:end_pos], end_pos
+    num_end = _match_bracket_num_arg_end(text, arg_pos)
+    if num_end is not None:
+        return prefix, text[pos:num_end], num_end
 
     if prefix in ("c", "oc"):
         hex_match = _BRACKET_HEX_ARG_RE.match(text, arg_pos)
@@ -2514,9 +2576,9 @@ def _match_escape_at(
                 raw = yanfly_hit.group(0)
                 return EscapeToken(kind="ESCAPE_YANFLY", raw=raw, code_key=raw.lower())
 
-        angle_match = _YANFLY_ANGLE_RE.match(text, pos)
-        if angle_match is not None:
-            raw = angle_match.group(0)
+        angle_end = _match_yanfly_angle_end(text, pos)
+        if angle_end is not None:
+            raw = text[pos:angle_end]
             return EscapeToken(kind="ESCAPE_YANFLY", raw=raw, code_key=raw.lower())
 
         bracket_hit = _match_bracket_code(text, pos)
@@ -3163,10 +3225,10 @@ def normalize_for_translation(
         work = work[len(leading_ornaments) :]
 
     trailing_ornaments = ""
-    trail_orn_match = _TRAILING_ORNAMENTS_RE.search(work)
-    if trail_orn_match is not None:
-        trailing_ornaments = trail_orn_match.group(1)
-        work = work[: trail_orn_match.start()]
+    stripped_trailing = strip_trailing_ornaments(work)
+    if len(stripped_trailing) != len(work):
+        trailing_ornaments = work[len(stripped_trailing) :]
+        work = stripped_trailing
 
     work, was_all_caps = _normalize_all_caps(work)
     work, stutters = _strip_stutters(work)

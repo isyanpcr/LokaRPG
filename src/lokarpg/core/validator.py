@@ -21,10 +21,10 @@ from lokarpg.core.models import (
 from lokarpg.core.shield import (
     _LEADING_NAMEBOX_RE,
     _LEADING_ORNAMENTS_RE,
-    _TRAILING_ORNAMENTS_RE,
     match_choice_directive_at,
     normalize_for_translation,
     strip_inline_speaker_for_check,
+    strip_trailing_ornaments,
     tokenize_mv_escapes,
 )
 
@@ -187,9 +187,7 @@ def _extract_unwrapped_body_plain(
     lead_orn = _LEADING_ORNAMENTS_RE.match(work)
     if lead_orn is not None:
         work = work[len(lead_orn.group(1)) :]
-    trail_orn = _TRAILING_ORNAMENTS_RE.search(work)
-    if trail_orn is not None:
-        work = work[: trail_orn.start()]
+    work = strip_trailing_ornaments(work)
     return "".join(t.raw for t in tokenize_mv_escapes(work) if t.kind == "TEXT")
 
 
