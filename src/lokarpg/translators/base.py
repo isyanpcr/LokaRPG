@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import random
+import threading
 import time
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from dataclasses import dataclass
@@ -93,43 +94,86 @@ class CircuitBreaker:
         self._state: BreakerState = "closed"
         self._failures = 0
         self._opened_until = 0.0
+        self._half_open_probe_in_flight = False
+        self._lock = threading.Lock()
 
-    @property
-    def state(self) -> BreakerState:
+    def _state_unlocked(self) -> BreakerState:
         if self._state == "open" and self._clock() >= self._opened_until:
             self._state = "half_open"
         return self._state
 
+    @property
+    def state(self) -> BreakerState:
+        with self._lock:
+            return self._state_unlocked()
+
+    def is_half_open_probe_in_flight(self) -> bool:
+        """Return True while a half-open probe call currently holds the probe slot."""
+        with self._lock:
+            return self._state_unlocked() == "half_open" and self._half_open_probe_in_flight
+
+    def try_acquire_half_open_probe(self) -> bool:
+        """Atomically claim the single half-open probe slot when state is half_open."""
+        with self._lock:
+            if self._state_unlocked() != "half_open" or self._half_open_probe_in_flight:
+                return False
+            self._half_open_probe_in_flight = True
+            return True
+
+    def try_enter(self) -> bool:
+        """Atomically admit one call; returns True when the caller owns a half-open probe."""
+        with self._lock:
+            current = self._state_unlocked()
+            if current == "open":
+                remaining = self._opened_until - self._clock()
+                raise CircuitBreakerOpenError(remaining)
+            if current == "half_open":
+                if self._half_open_probe_in_flight:
+                    raise CircuitBreakerOpenError(self.cooldown_seconds)
+                self._half_open_probe_in_flight = True
+                return True
+            return False
+
     def ensure_closed(self) -> None:
-        """Raise CircuitBreakerOpenError if the breaker is open and still cooling down."""
-        current = self.state
-        if current == "open":
-            remaining = self._opened_until - self._clock()
-            raise CircuitBreakerOpenError(remaining)
+        """Raise CircuitBreakerOpenError if open or if a half-open probe is already active."""
+        self.try_enter()
+
+    def release_half_open_probe(self) -> None:
+        """Release an in-flight half-open probe slot without changing breaker state."""
+        with self._lock:
+            self._half_open_probe_in_flight = False
 
     def remaining_cooldown_seconds(self) -> float:
         """Return seconds remaining in open cooldown, or 0.0 when not open."""
-        if self.state != "open":
-            return 0.0
-        return max(0.0, self._opened_until - self._clock())
+        with self._lock:
+            if self._state_unlocked() != "open":
+                return 0.0
+            return max(0.0, self._opened_until - self._clock())
 
     def record_success(self) -> None:
         """Reset failure count and close the circuit when closed or probing."""
-        current = self.state
-        if current == "open":
-            return
-        self._failures = 0
-        self._state = "closed"
-        self._opened_until = 0.0
+        with self._lock:
+            current = self._state_unlocked()
+            if current == "open":
+                return
+            self._failures = 0
+            self._state = "closed"
+            self._opened_until = 0.0
+            self._half_open_probe_in_flight = False
 
     def record_failure(self) -> None:
         """Record a rate-limit/service failure and open the circuit once threshold is hit."""
-        current = self.state
-        self._failures += 1
-        if current == "half_open" or self._failures >= self.failure_threshold:
-            jitter = self.cooldown_seconds * self.jitter_ratio * self._rng()
-            self._opened_until = self._clock() + self.cooldown_seconds + jitter
-            self._state = "open"
+        with self._lock:
+            current = self._state_unlocked()
+            # Ignore late in-flight failures so concurrent workers cannot extend an active cooldown.
+            if current == "open":
+                return
+            self._failures += 1
+            self._half_open_probe_in_flight = False
+            if current == "half_open" or self._failures >= self.failure_threshold:
+                jitter = self.cooldown_seconds * self.jitter_ratio * self._rng()
+                self._opened_until = self._clock() + self.cooldown_seconds + jitter
+                self._state = "open"
 
 
 class AsyncRateLimiter:

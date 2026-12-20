@@ -9,6 +9,7 @@ import random
 import re
 import threading
 import time
+import unicodedata
 from collections import Counter, OrderedDict
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import AsyncExitStack, suppress
@@ -46,8 +47,17 @@ from lokarpg.core.models import (
     ValidationIssue,
     _normalize_speaker_lookup_keys,
     canonical_json_sha256,
+    is_exempt_keep_category,
 )
-from lokarpg.core.qa import _QAContext, check_unit_qa
+from lokarpg.core.qa import (
+    _TRAILING_CONTROL_TOKEN_KINDS,
+    _extract_end_punctuation_from_tokens,
+    _foreign_script_of_char,
+    _QAContext,
+    check_unit_qa,
+    is_truncated_translation,
+)
+from lokarpg.core.script_detect import _JP_SCRIPT_RE
 from lokarpg.core.shield import (
     _AI_TAG_RE,
     STAT_ACRONYMS,
@@ -69,9 +79,11 @@ from lokarpg.core.shield import (
 )
 from lokarpg.core.validator import validate_translation
 from lokarpg.l10n.en_id.postedit import (
+    _JP_ELLIPSIS_RUN_RE,
     DEFAULT_AMBIGUOUS_DEITY_NYA_STEMS,
     DEFAULT_DEITY_NYA_WHITELIST,
     _apply_compiled_rules,
+    _capitalize_leading_prose_body,
     _cleanup_punctuation,
     _compile_rule,
     _fix_clitic_hyphens,
@@ -80,6 +92,7 @@ from lokarpg.l10n.en_id.postedit import (
     _fix_duplicate_negations,
     _fix_misused_deity_nya,
     _resolve_narrator_tier,
+    _source_body_starts_upper,
     cleanup_narrator_slang_in_text,
     fix_medal_medan_in_text,
     has_deity_context_in_text,
@@ -203,6 +216,87 @@ _UNIVERSAL_CRITICAL_QA_CODES: frozenset[str] = frozenset(
 )
 _COLLECTIVE_REPAIR_TEMPERATURE = 0.15
 _TAIL_GRACE_ITEMS = 3
+_ELLIPSIS_TERM_RESTORE_SRCS: frozenset[str] = frozenset({"..!", "...!", "..?", "...?"})
+_ELLIPSIS_BARE_DSTS: frozenset[str] = frozenset({"..", "..."})
+_ELLIPSIS_TRAIL_QUOTES = "\"'\u201d\u2019 \t\r\n\ufeff"
+_HALF_OPEN_POLL_WAIT_SECONDS = 1.5
+_JP_SCRIPTS: frozenset[str] = frozenset({"Hiragana", "Katakana", "Han"})
+
+
+def _has_unexpected_foreign_script(
+    text: str,
+    source_text: str,
+    *,
+    source_lang: str = "en",
+) -> bool:
+    """Return True when text introduces foreign script chars absent from source."""
+    for ch in text:
+        if ch in source_text:
+            continue
+        script = _foreign_script_of_char(ch)
+        if script is None:
+            continue
+        if source_lang == "ja" and script in _JP_SCRIPTS:
+            continue
+        return True
+    return False
+
+
+def _normalize_jp_ellipsis_runs(text: str, protected_terms: Sequence[str] = ()) -> str:
+    """Collapse JP ellipsis runs to ASCII '...' inside unprotected TEXT tokens only."""
+    sorted_terms = tuple(
+        sorted({t.strip() for t in protected_terms if t.strip()}, key=lambda t: (-len(t), t))
+    )
+    parts: list[str] = []
+    for is_term, tok_payload in split_text_with_terms(tokenize_mv_escapes(text), sorted_terms):
+        if is_term:
+            assert isinstance(tok_payload, str)
+            parts.append(tok_payload)
+        elif tok_payload.kind == "TEXT":
+            parts.append(_JP_ELLIPSIS_RUN_RE.sub("...", tok_payload.raw))
+        else:
+            parts.append(tok_payload.raw)
+    return "".join(parts)
+
+
+def _restore_missing_ellipsis_terminal_punct(
+    candidate: str,
+    source_text: str,
+    *,
+    normalize_jp: bool = False,
+) -> str:
+    """Append missing '!' or '?' after trailing ellipsis to match source terminal parity."""
+    src_punct = _extract_end_punctuation_from_tokens(
+        tokenize_mv_escapes(source_text),
+        normalize_jp=normalize_jp,
+    )
+    if src_punct not in _ELLIPSIS_TERM_RESTORE_SRCS:
+        return candidate
+    dst_tokens = tokenize_mv_escapes(candidate)
+    dst_punct = _extract_end_punctuation_from_tokens(dst_tokens, normalize_jp=normalize_jp)
+    if dst_punct not in _ELLIPSIS_BARE_DSTS:
+        return candidate
+    tokens = dst_tokens
+    end_idx = len(tokens)
+    while end_idx > 0:
+        last = tokens[end_idx - 1]
+        if last.kind == "TEXT" and not last.raw.strip(_ELLIPSIS_TRAIL_QUOTES):
+            end_idx -= 1
+            continue
+        if last.kind in _TRAILING_CONTROL_TOKEN_KINDS:
+            end_idx -= 1
+            continue
+        break
+    if end_idx == 0 or tokens[end_idx - 1].kind != "TEXT":
+        return candidate
+    trimmed = tokens[end_idx - 1].raw.rstrip(_ELLIPSIS_TRAIL_QUOTES)
+    has_ellipsis = trimmed.endswith("\u2026") or (
+        trimmed.endswith("..") and not trimmed.endswith("....")
+    )
+    if not has_ellipsis:
+        return candidate
+    offset = sum(len(tok.raw) for tok in tokens[: end_idx - 1]) + len(trimmed)
+    return f"{candidate[:offset]}{src_punct[-1]}{candidate[offset:]}"
 
 
 def _format_retry_feedback(
@@ -373,6 +467,25 @@ _INDONESIAN_PRAGMATIC_RULES = (
 )
 
 
+_JA_ID_PRAGMATIC_RULES = (
+    "Tiers: tier_1_sopan_santai (polite aku-kamu/saya-Anda, -kan/-i), "
+    "tier_2_santai_natural (aku-kamu, kok/sih/nih/deh, -in verbs), "
+    "tier_3_sangat_gaul (gue/lu buddies). Use neutral standard Indonesian for NARRATOR. "
+    "Pro-drop: infer omitted subjects/objects from speaker and context, without overusing "
+    "aku/saya where natural Indonesian omits the subject. "
+    "Register: map keigo/teineigo (です/ます) to polite Indonesian and keep per-speaker "
+    "yakuwarigo (俺/僕/私/あたし/わし/拙者 + final particles) consistent with profile/glossary. "
+    "Honorifics: keep consistent (-sama->Tuan/Nona/Yang Mulia, -sensei->Guru/Dokter, "
+    "-senpai->Kak/Senior by genre; never treat shop nouns like 本屋さん as honorifics). "
+    "Naturalize Katakana loanwords and onomatopoeia (giongo/gitaigo) into natural Indonesian. "
+    "EYD V: join ku-/kau-/-ku/-mu/-nya, separate 'apa pun', hyphenate Indonesian affixes on "
+    "foreign words (di-heal). Forbid raw leftover Kana/Kanji and stiff translationese "
+    "(menjadi..., melakukan..., oleh karena itu in casual dialogue). "
+    "Glossary: apply <glossary> for proper names and established terms; preserve all "
+    "placeholders, numbers, emojis, and ending punctuation parity."
+)
+
+
 def _resolve_pronoun_guidance_entry(
     style_profile: GameStyleProfile,
     speaker: str,
@@ -439,6 +552,30 @@ class _SceneBatch:
     row_contexts: dict[str, tuple[str | None, str | None]] | None = None
 
 
+_ANGLE_PLACEHOLDER_RE = re.compile(r"<[^<>\r\n]+>")
+
+
+def _is_katakana_char(ch: str) -> bool:
+    return (
+        "\u30a1" <= ch <= "\u30fa"
+        or "\u30fc" <= ch <= "\u30ff"
+        or "\u31f0" <= ch <= "\u31ff"
+        or "\uff66" <= ch <= "\uff9f"
+    )
+
+
+def _is_pure_katakana(text: str) -> bool:
+    return bool(text) and all(_is_katakana_char(ch) for ch in text)
+
+
+def _is_ascii_alnum(ch: str) -> bool:
+    return ch.isascii() and ch.isalnum()
+
+
+def _has_ja_script(text: str) -> bool:
+    return _JP_SCRIPT_RE.search(text) is not None
+
+
 def _extract_plain_text_haystack(texts: Sequence[str]) -> str:
     if not texts:
         return ""
@@ -461,6 +598,104 @@ def _extract_plain_text_haystack(texts: Sequence[str]) -> str:
     return "\n".join(plain_spans) if plain_spans else ""
 
 
+def _strip_angle_tags_for_ja_scan(text: str) -> str:
+    if "<" not in text:
+        return text
+    # Replace tags with spaces to avoid merging adjacent tokens across tag boundaries.
+    return _ANGLE_PLACEHOLDER_RE.sub(" ", text)
+
+
+def _is_non_ja_alnum(ch: str) -> bool:
+    return ch.isalnum() and ord(ch) < 0x3000
+
+
+def _match_ascii_terms_in_ja(scan_text: str, terms: tuple[str, ...], matched_set: set[str]) -> None:
+    if not terms:
+        return
+    hay_low = unicodedata.normalize("NFKC", scan_text).lower()
+    hay_len = len(hay_low)
+    for term in terms:
+        needle = unicodedata.normalize("NFKC", term).lower()
+        n_len = len(needle)
+        if not n_len:
+            continue
+        left_alnum = _is_non_ja_alnum(needle[0])
+        right_alnum = _is_non_ja_alnum(needle[-1])
+        start = 0
+        while True:
+            pos = hay_low.find(needle, start)
+            if pos == -1:
+                break
+            end = pos + n_len
+            if (not left_alnum or pos == 0 or not _is_non_ja_alnum(hay_low[pos - 1])) and (
+                not right_alnum or end >= hay_len or not _is_non_ja_alnum(hay_low[end])
+            ):
+                matched_set.add(term)
+                break
+            start = pos + 1
+
+
+class _PrefixLongestMatcher:
+    """O(n) prefix-bucket longest-match-first matcher for JA/mixed glossary terms."""
+
+    def __init__(self, terms: Sequence[str]) -> None:
+        buckets: dict[str, list[tuple[str, str, bool, bool, bool]]] = {}
+        for term in terms:
+            cleaned = term.strip()
+            if not cleaned:
+                continue
+            norm = unicodedata.normalize("NFKC", cleaned)
+            if not norm:
+                continue
+            entry = (
+                norm,
+                term,
+                _is_ascii_alnum(norm[0]),
+                _is_ascii_alnum(norm[-1]),
+                _is_pure_katakana(norm),
+            )
+            buckets.setdefault(norm[0], []).append(entry)
+        self._buckets: dict[str, tuple[tuple[str, str, bool, bool, bool], ...]] = {
+            k: tuple(sorted(v, key=lambda e: (-len(e[0]), e[0]))) for k, v in buckets.items()
+        }
+
+    def __bool__(self) -> bool:
+        return bool(self._buckets)
+
+    def match(self, text: str, matched_set: set[str]) -> None:
+        if not self._buckets or not text:
+            return
+        scan_text = _strip_angle_tags_for_ja_scan(text)
+        norm_text = unicodedata.normalize("NFKC", scan_text)
+        n = len(norm_text)
+        pos = 0
+        while pos < n:
+            ch = norm_text[pos]
+            candidates = self._buckets.get(ch)
+            if candidates is None:
+                pos += 1
+                continue
+            hit_len = 0
+            for norm_term, orig_term, left_ascii, right_ascii, pure_kata in candidates:
+                t_len = len(norm_term)
+                end = pos + t_len
+                if end > n or not norm_text.startswith(norm_term, pos):
+                    continue
+                if left_ascii and pos > 0 and _is_ascii_alnum(norm_text[pos - 1]):
+                    continue
+                if right_ascii and end < n and _is_ascii_alnum(norm_text[end]):
+                    continue
+                if pure_kata:
+                    if pos > 0 and _is_katakana_char(norm_text[pos - 1]):
+                        continue
+                    if end < n and _is_katakana_char(norm_text[end]):
+                        continue
+                matched_set.add(orig_term)
+                hit_len = t_len
+                break
+            pos += hit_len if hit_len > 0 else 1
+
+
 @dataclass(frozen=True)
 class _GlossaryIndex:
     """Pre-compiled boundary patterns and \\w+-token inverted index for a glossary."""
@@ -473,11 +708,15 @@ class _GlossaryIndex:
     translate_lower_terms: frozenset[str]
     translate_lower_buckets: dict[str, tuple[UnitBucket, ...]]
     protectable_keep_terms: dict[str, str]
+    ja_matcher: _PrefixLongestMatcher | None = None
+    ascii_in_ja_terms: tuple[str, ...] = ()
 
     @classmethod
     def from_glossary(
         cls,
         glossary: Mapping[str, GlossaryTerm] | Sequence[tuple[str, GlossaryTerm]],
+        *,
+        source_lang: str = "en",
     ) -> _GlossaryIndex:
         items = glossary if isinstance(glossary, Sequence) else tuple(glossary.items())
         glossary_entries = dict(items)
@@ -485,6 +724,8 @@ class _GlossaryIndex:
         indexed_candidates: list[tuple[str, re.Pattern[str], tuple[str, ...]]] = []
         fallback_patterns: list[tuple[str, re.Pattern[str]]] = []
         fallback_cleaned: list[str] = []
+        ja_terms: list[str] = []
+        ascii_in_ja_terms: list[str] = []
         token_freq: Counter[str] = Counter()
         lower_modes: dict[str, str] = {}
         lower_buckets: dict[str, tuple[UnitBucket, ...]] = {}
@@ -494,6 +735,7 @@ class _GlossaryIndex:
             cleaned = term.strip()
             if not cleaned:
                 continue
+            cleaned_is_ja = _has_ja_script(cleaned)
             low_key = cleaned.lower()
             lower_modes[low_key] = entry.mode
             if entry.mode == "translate" and entry.buckets:
@@ -511,9 +753,9 @@ class _GlossaryIndex:
                 and cleaned.upper() not in STAT_ACRONYMS
                 and not is_common_function_word(cleaned)
             ):
-                if not is_custom and has_standalone_conjunction(cleaned):
+                if not is_custom and not cleaned_is_ja and has_standalone_conjunction(cleaned):
                     for sub in expand_conjunction_shield_terms(
-                        cleaned, allow_common=(entry.category == "Actors")
+                        cleaned, allow_common=is_exempt_keep_category(entry.category)
                     ):
                         protectable_keep_terms.setdefault(sub, sub)
                         if sub not in glossary_entries:
@@ -536,10 +778,19 @@ class _GlossaryIndex:
                                 fallback_patterns.append((sub, sub_pat))
                                 fallback_cleaned.append(sub)
                                 term_order.setdefault(sub, len(term_order))
-                elif is_custom or entry.category == "Actors" or not is_common_english_term(cleaned):
+                elif (
+                    is_exempt_keep_category(entry.category)
+                    or source_lang == "ja"
+                    or cleaned_is_ja
+                    or not is_common_english_term(cleaned)
+                ):
                     protectable_keep_terms[term] = cleaned
 
             term_order[term] = idx
+            if cleaned_is_ja:
+                ja_terms.append(term)
+                continue
+            ascii_in_ja_terms.append(term)
             pat = _compile_boundary_pattern(cleaned, ignore_case=True)
             if "\u0345" not in cleaned:
                 tokens = tuple(dict.fromkeys(_WORD_TOKEN_RE.findall(_fold_token_text(cleaned))))
@@ -561,6 +812,7 @@ class _GlossaryIndex:
             if fallback_cleaned
             else None
         )
+        ja_matcher = _PrefixLongestMatcher(ja_terms) if ja_terms else None
         translate_lower_terms = frozenset(
             k_low for k_low, mode in lower_modes.items() if mode == "translate"
         )
@@ -576,6 +828,8 @@ class _GlossaryIndex:
             translate_lower_terms=translate_lower_terms,
             translate_lower_buckets=translate_lower_buckets,
             protectable_keep_terms=protectable_keep_terms,
+            ja_matcher=ja_matcher,
+            ascii_in_ja_terms=tuple(ascii_in_ja_terms),
         )
 
     def match_keys(self, texts: Sequence[str]) -> set[str]:
@@ -585,6 +839,21 @@ class _GlossaryIndex:
         if not haystack:
             return set()
         matched_set: set[str] = set()
+        has_ja_haystack = not haystack.isascii() and _has_ja_script(haystack)
+        if has_ja_haystack:
+            if self.ja_matcher is not None:
+                self.ja_matcher.match(haystack, matched_set)
+            if self.ascii_in_ja_terms:
+                scan_text = _strip_angle_tags_for_ja_scan(haystack)
+                _match_ascii_terms_in_ja(scan_text, self.ascii_in_ja_terms, matched_set)
+            if (
+                self.fallback_any_re is not None
+                and self.fallback_any_re.search(haystack) is not None
+            ):
+                for term, pat in self.fallback_patterns:
+                    if pat.search(haystack) is not None:
+                        matched_set.add(term)
+            return matched_set
         if not haystack.isascii() and "\u0345" in haystack:
             for candidates in self.token_index.values():
                 for term, pat, _ in candidates:
@@ -620,23 +889,25 @@ class _GlossaryIndex:
 _GLOSSARY_INDEX_CACHE_MAX = 8
 _GLOSSARY_INDEX_LOCK = threading.Lock()
 _GLOSSARY_INDEX_CACHE: OrderedDict[
-    int,
+    tuple[int, str],
     tuple[tuple[tuple[str, GlossaryTerm], ...], _GlossaryIndex],
 ] = OrderedDict()
 
 
-def _get_glossary_index(glossary: Mapping[str, GlossaryTerm]) -> _GlossaryIndex:
-    gid = id(glossary)
+def _get_glossary_index(
+    glossary: Mapping[str, GlossaryTerm], *, source_lang: str = "en"
+) -> _GlossaryIndex:
+    cache_key = (id(glossary), source_lang)
     items = tuple(glossary.items())
     with _GLOSSARY_INDEX_LOCK:
-        cached = _GLOSSARY_INDEX_CACHE.get(gid)
+        cached = _GLOSSARY_INDEX_CACHE.get(cache_key)
         if cached is not None and cached[0] == items:
-            _GLOSSARY_INDEX_CACHE.move_to_end(gid)
+            _GLOSSARY_INDEX_CACHE.move_to_end(cache_key)
             return cached[1]
-    index = _GlossaryIndex.from_glossary(items)
+    index = _GlossaryIndex.from_glossary(items, source_lang=source_lang)
     with _GLOSSARY_INDEX_LOCK:
-        _GLOSSARY_INDEX_CACHE[gid] = (items, index)
-        _GLOSSARY_INDEX_CACHE.move_to_end(gid)
+        _GLOSSARY_INDEX_CACHE[cache_key] = (items, index)
+        _GLOSSARY_INDEX_CACHE.move_to_end(cache_key)
         while len(_GLOSSARY_INDEX_CACHE) > _GLOSSARY_INDEX_CACHE_MAX:
             _GLOSSARY_INDEX_CACHE.popitem(last=False)
     return index
@@ -727,24 +998,66 @@ def _build_token_index(
     return index
 
 
+def _build_jp_term_replacements(
+    style_profile: GameStyleProfile | None,
+    source_lang: str,
+    *,
+    bucket: UnitBucket | None = None,
+) -> dict[str, str]:
+    """Return longest-match-first JP actor replacements for mode='translate' entries."""
+    if source_lang != "ja" or style_profile is None or not style_profile.glossary:
+        return {}
+    pairs: list[tuple[str, str]] = []
+    for raw_term, entry in style_profile.glossary.items():
+        if entry.mode != "translate" or entry.category != "Actors":
+            continue
+        if bucket is not None and entry.buckets and bucket not in entry.buckets:
+            continue
+        term = raw_term.strip()
+        target = entry.target.strip()
+        if not term or not target or target == term:
+            continue
+        pairs.append((term, target))
+    if not pairs:
+        return {}
+    pairs.sort(key=lambda kv: (-len(kv[0]), kv[0]))
+    return dict(pairs)
+
+
 def translation_items_from_parsed(
     parsed: ParsedProject,
     database: DatabaseTerms | None = None,
+    source_lang: str = "en",
+    style_profile: GameStyleProfile | None = None,
 ) -> list[TranslationItem]:
     """Convert extracted ParsedProject units into TranslationItems with scene metadata."""
     db = database or parsed.profile.database
-    all_terms = collect_shield_terms(db)
+    # In JP->ID mode, only lock actor names so items/enemies/maps can be translated naturally.
+    all_terms = () if source_lang == "ja" else collect_shield_terms(db)
     actor_terms = collect_actor_shield_terms(db)
-    npc_speaker_terms = collect_safe_speaker_names(
-        parsed.units,
-        exclude_terms=(*all_terms, *actor_terms),
+    if source_lang == "ja" and style_profile is not None:
+        # Release identity locks for JP actors already mapped via term_replacements.
+        jp_replacements = _build_jp_term_replacements(style_profile, source_lang)
+        if jp_replacements:
+            actor_terms = tuple(t for t in actor_terms if t.strip() not in jp_replacements)
+    npc_speaker_terms = (
+        ()
+        if source_lang == "ja"
+        else collect_safe_speaker_names(
+            parsed.units,
+            exclude_terms=(*all_terms, *actor_terms),
+        )
     )
 
     term_patterns: list[tuple[str, re.Pattern[str]]] = []
     indexed_term_candidates: list[tuple[str, re.Pattern[str], tuple[str, ...]]] = []
     fallback_term_patterns: list[tuple[str, re.Pattern[str]]] = []
     term_token_freq: Counter[str] = Counter()
+    ja_combined_terms: list[str] = []
     for term in all_terms:
+        if _has_ja_script(term):
+            ja_combined_terms.append(term)
+            continue
         use_ignore_case = any(ch.isspace() for ch in term) or term.isupper()
         pat = (
             _compile_boundary_pattern(term, ignore_case=True)
@@ -779,6 +1092,9 @@ def translation_items_from_parsed(
     upper_freq: Counter[str] = Counter()
     fallback_actor_patterns: list[tuple[str, re.Pattern[str], re.Pattern[str]]] = []
     for term in (*actor_terms, *npc_speaker_terms):
+        if _has_ja_script(term):
+            ja_combined_terms.append(term)
+            continue
         exact_pat = _compile_boundary_pattern(term)
         upper_term = term.upper()
         upper_pat = _compile_boundary_pattern(upper_term)
@@ -807,6 +1123,7 @@ def translation_items_from_parsed(
         if sorted_fallback_actors
         else None
     )
+    ja_term_matcher = _PrefixLongestMatcher(ja_combined_terms) if ja_combined_terms else None
 
     event_by_unit: dict[str, str] = {}
     for block in parsed.dialogue_blocks:
@@ -836,6 +1153,8 @@ def translation_items_from_parsed(
         src = unit.source_text
         unit_tokens = _WORD_TOKEN_RE.findall(src)
         matched_set: set[str] = set()
+        if ja_term_matcher is not None and _has_ja_script(src):
+            ja_term_matcher.match(src, matched_set)
         if any(ch in src for ch in _RE_I_UNICODE_QUIRK_CHARS):
             for term, pat in term_patterns:
                 if pat.search(src) is not None:
@@ -941,9 +1260,9 @@ _HARD_PROVIDER_REFUSAL_REASONS: frozenset[str] = frozenset(
 )
 
 
-@lru_cache(maxsize=1)
-def _default_short_phrases() -> ShortPhraseDict:
-    return ShortPhraseDict()
+@lru_cache(maxsize=2)
+def _default_short_phrases(source_lang: str = "en") -> ShortPhraseDict:
+    return ShortPhraseDict(source_lang=source_lang)
 
 
 _HYBRID_WORD_RE = re.compile(r"[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*")
@@ -953,24 +1272,31 @@ def classify_hybrid_route(
     item: TranslationItem,
     style_profile: GameStyleProfile | None = None,
     short_phrases: ShortPhraseDict | None = None,
+    *,
+    source_lang: str = "en",
 ) -> Literal["free", "ai"]:
     """Route non-dialogue/short-phrase/nonverbal units to Free ($0) and narrative DIALOGUE to AI."""
     _ = style_profile
     if item.bucket in ("UI_MENU", "SCROLL"):
         return "free"
-    state = normalize_for_translation(item.source_text, bucket=item.bucket)
+    state = normalize_for_translation(item.source_text, bucket=item.bucket, source_lang=source_lang)
     if state.skip_translation:
         return "free"
     if item.bucket == "BATTLE_LOG":
         return "ai"
-    sp_dict = short_phrases if short_phrases is not None else _default_short_phrases()
+    sp_dict = short_phrases if short_phrases is not None else _default_short_phrases(source_lang)
     if item.bucket == "CHOICE":
         plain = "".join(
             t.raw for t in tokenize_mv_escapes(state.normalized_body) if t.kind == "TEXT"
         )
-        words = _HYBRID_WORD_RE.findall(plain)
+        if source_lang == "ja":
+            jp_chars = sum(1 for ch in plain if ch.isalnum() or "\u3040" <= ch <= "\u9fff")
+            is_short_choice = jp_chars <= 2
+        else:
+            words = _HYBRID_WORD_RE.findall(plain)
+            is_short_choice = len(words) <= 1
         if (
-            len(words) <= 1
+            is_short_choice
             or sp_dict.lookup(state.normalized_body, "CHOICE") is not None
             or _is_nonverbal_onomatopoeia(state.normalized_body)
         ):
@@ -1017,6 +1343,21 @@ def _parse_batch_output(
         return {0: _recover_malformed_json_escapes(cleaned)}
 
     parsed_map: dict[int, str] = {}
+    if expected_count <= 0:
+        return parsed_map
+    raw_ids: set[int] = set()
+
+    def _record_entry(entry: Any) -> None:
+        if (
+            isinstance(entry, dict)
+            and type(entry.get("id")) is int
+            and isinstance(entry.get("text"), str)
+        ):
+            item_id = entry["id"]
+            raw_ids.add(item_id)
+            if 0 <= item_id < expected_count:
+                parsed_map[item_id] = _recover_malformed_json_escapes(entry["text"])
+
     if fmt == "json_schema":
         try:
             obj = json.loads(cleaned)
@@ -1024,44 +1365,30 @@ def _parse_batch_output(
             return {}
         if isinstance(obj, dict) and isinstance(obj.get("translations"), list):
             for entry in obj["translations"]:
-                if (
-                    isinstance(entry, dict)
-                    and type(entry.get("id")) is int
-                    and isinstance(entry.get("text"), str)
-                ):
-                    parsed_map[entry["id"]] = _recover_malformed_json_escapes(entry["text"])
-            return parsed_map
-        if (
-            isinstance(obj, dict)
-            and type(obj.get("id")) is int
-            and isinstance(obj.get("text"), str)
-        ):
-            return {obj["id"]: _recover_malformed_json_escapes(obj["text"])}
-        return {}
+                _record_entry(entry)
+        elif isinstance(obj, dict):
+            _record_entry(obj)
+        else:
+            return {}
+    else:
+        # JSONL fallback: parse line-by-line so partial valid lines survive corrupted siblings.
+        for line in cleaned.splitlines():
+            row_text = line.strip()
+            if not row_text:
+                continue
+            try:
+                entry = json.loads(row_text)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(entry, dict) and isinstance(entry.get("translations"), list):
+                for item in entry["translations"]:
+                    _record_entry(item)
+            else:
+                _record_entry(entry)
 
-    # JSONL fallback: parse line-by-line so partial valid lines survive corrupted siblings.
-    for line in cleaned.splitlines():
-        row_text = line.strip()
-        if not row_text:
-            continue
-        try:
-            entry = json.loads(row_text)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(entry, dict) and isinstance(entry.get("translations"), list):
-            for item in entry["translations"]:
-                if (
-                    isinstance(item, dict)
-                    and type(item.get("id")) is int
-                    and isinstance(item.get("text"), str)
-                ):
-                    parsed_map[item["id"]] = _recover_malformed_json_escapes(item["text"])
-        elif (
-            isinstance(entry, dict)
-            and type(entry.get("id")) is int
-            and isinstance(entry.get("text"), str)
-        ):
-            parsed_map[entry["id"]] = _recover_malformed_json_escapes(entry["text"])
+    # Reject pure 1-based shifted ID payloads (e.g. {1..N} without 0) to prevent silent shift.
+    if 0 not in raw_ids and expected_count in raw_ids:
+        return {}
     return parsed_map
 
 
@@ -1071,16 +1398,23 @@ def _effective_protected_terms(
     normalized_body: str,
     *,
     _index: _GlossaryIndex | None = None,
+    source_lang: str = "en",
 ) -> tuple[str, ...]:
     terms: set[str] = {
         t.strip()
         for t in item.protected_terms
-        if t.strip() and t.strip().upper() not in STAT_ACRONYMS and not is_common_english_term(t)
+        if t.strip()
+        and t.strip().upper() not in STAT_ACRONYMS
+        and (source_lang == "ja" or _has_ja_script(t) or not is_common_english_term(t))
     }
     if style_profile is None:
         return tuple(sorted(terms, key=lambda t: (-len(t), t)))
 
-    index = _index if _index is not None else _get_glossary_index(style_profile.glossary)
+    index = (
+        _index
+        if _index is not None
+        else _get_glossary_index(style_profile.glossary, source_lang=source_lang)
+    )
     translate_lower = index.translate_lower_terms
     translate_buckets = index.translate_lower_buckets
     # Remove any term explicitly overridden as 'translate' for this bucket in Stage 1/human YAML.
@@ -1090,6 +1424,30 @@ def _effective_protected_terms(
         if (t_low := t.lower()) not in translate_lower
         or (t_low in translate_buckets and item.bucket not in translate_buckets[t_low])
     }
+    if source_lang == "ja" and any("\u30fb" in t for t in filtered):
+        jp_replacements = _build_jp_term_replacements(
+            style_profile, source_lang, bucket=item.bucket
+        )
+        if jp_replacements:
+            # Release un-kept compound JP actors when a component is translated.
+            explicit_keep = {
+                raw_k.strip()
+                for raw_k, entry in style_profile.glossary.items()
+                if entry.mode == "keep" and (not entry.buckets or item.bucket in entry.buckets)
+            }
+            filtered = {
+                t
+                for t in filtered
+                if not (
+                    "\u30fb" in t
+                    and t not in explicit_keep
+                    and any(
+                        part in jp_replacements
+                        for raw_part in t.split("\u30fb")
+                        if (part := raw_part.strip())
+                    )
+                )
+            }
 
     # Also protect active glossary 'keep' terms unless bucket-mismatched or generic common words.
     if index.term_order and normalized_body:
@@ -1143,7 +1501,15 @@ class AITranslator:
         cancel_event: asyncio.Event | None = None,
         on_cooldown_wait: Callable[[float, int, int, str], Awaitable[None] | None] | None = None,
         custom_tags: Sequence[str] = (),
+        source_lang: str = "en",
+        script_leak_exempt_terms: Sequence[str] | None = None,
     ) -> None:
+        self.source_lang = source_lang
+        self._script_leak_exempt_terms: tuple[str, ...] | None = (
+            tuple(t.strip() for t in script_leak_exempt_terms if isinstance(t, str) and t.strip())
+            if script_leak_exempt_terms is not None
+            else None
+        )
         self.config = config
         self.provider_name = config.provider
         self.model_id = config.model_id
@@ -1161,6 +1527,7 @@ class AITranslator:
             clock=clock,
             rng=rng,
             telemetry=telemetry,
+            cancel_event=cancel_event,
         )
         self.telemetry = self._client.telemetry
         self._sleep_fn = (
@@ -1178,7 +1545,11 @@ class AITranslator:
         self.prompt_ver = prompt_ver
         self.register = register
         self.use_short_phrases = use_short_phrases
-        self.short_phrases = ShortPhraseDict(short_phrases_path) if use_short_phrases else None
+        self.short_phrases = (
+            ShortPhraseDict(short_phrases_path, source_lang=source_lang)
+            if use_short_phrases
+            else None
+        )
         self.qa_retry_enabled = qa_retry_enabled
         self.pack_micro_scenes = pack_micro_scenes
         self.micro_scene_max_items = max(1, micro_scene_max_items)
@@ -1189,7 +1560,9 @@ class AITranslator:
         self._profile_glossary_len: int = -1
         self._profile_pronoun_len: int = -1
         self._profile_hashes: tuple[str, str, str] = ("none", "none", "none")
-        self._cached_qa_context: tuple[GameStyleProfile | None, int, _QAContext] | None = None
+        self._cached_qa_context: (
+            tuple[GameStyleProfile | None, int, str, _QAContext, tuple[str, ...] | None] | None
+        ) = None
         self.speaker_role_cache: dict[str, str] = (
             dict(speaker_role_cache) if speaker_role_cache else {}
         )
@@ -1271,17 +1644,24 @@ class AITranslator:
         label_key = self._normalize_speaker_role_key(label)
         if not label_key:
             return False
-        if any(self._normalize_speaker_role_key(t) == label_key for t in item.protected_terms):
-            return True
         if self.style_profile is not None:
+            matched_keep = False
             for term, entry in self.style_profile.glossary.items():
-                if (
-                    entry.mode == "keep"
-                    and entry.category == "Actors"
-                    and self._normalize_speaker_role_key(term) == label_key
-                ):
-                    return True
-        return False
+                if entry.category != "Actors":
+                    continue
+                if entry.buckets and item.bucket not in entry.buckets:
+                    continue
+                if self._normalize_speaker_role_key(term) != label_key:
+                    continue
+                if entry.mode == "translate":
+                    target = entry.target.strip()
+                    if target and target != term.strip():
+                        return False
+                elif entry.mode == "keep":
+                    matched_keep = True
+            if matched_keep:
+                return True
+        return any(self._normalize_speaker_role_key(t) == label_key for t in item.protected_terms)
 
     def _resolved_profile_hashes(self) -> tuple[str, str, str]:
         prof = self.style_profile
@@ -1322,18 +1702,35 @@ class AITranslator:
         prof = self.style_profile
         if prof is None:
             return None
-        return _get_glossary_index(prof.glossary)
+        return _get_glossary_index(prof.glossary, source_lang=self.source_lang)
 
     def _resolved_qa_context(self) -> _QAContext | None:
         prof = self.style_profile
         if prof is None:
             return None
         gloss_len = len(prof.glossary)
+        # Pass an explicit tuple for JP so QA never falls back to protected_terms.
+        exempt_key: tuple[str, ...] | None = (
+            (self._script_leak_exempt_terms if self._script_leak_exempt_terms is not None else ())
+            if self.source_lang == "ja"
+            else None
+        )
         cached = self._cached_qa_context
-        if cached is not None and cached[0] is prof and cached[1] == gloss_len:
-            return cached[2]
-        ctx = _QAContext((), prof)
-        self._cached_qa_context = (prof, gloss_len, ctx)
+        if (
+            cached is not None
+            and cached[0] is prof
+            and cached[1] == gloss_len
+            and cached[2] == self.source_lang
+            and cached[4] == exempt_key
+        ):
+            return cached[3]
+        ctx = _QAContext(
+            (),
+            prof,
+            source_lang=self.source_lang,
+            script_leak_exempt_terms=exempt_key,
+        )
+        self._cached_qa_context = (prof, gloss_len, self.source_lang, ctx, exempt_key)
         return ctx
 
     def _build_key(self, item: TranslationItem) -> str:
@@ -1349,6 +1746,7 @@ class AITranslator:
             speaker_id=self._effective_speaker_id(item),
             context_bucket=item.bucket,
             normalized_source=item.source_text,
+            source_lang=self.source_lang,
         )
 
     def _build_scene_batches(
@@ -1644,13 +2042,24 @@ class AITranslator:
                 glossary_hints.append(f'"{term}" => keep verbatim')
 
         if fmt == "plain_text":
-            system_prompt = (
-                f"Translate the English RPG line to Indonesian ({tone_hint}). "
-                f"{_INDONESIAN_PRAGMATIC_RULES} "
-                "ALWAYS preserve numbered placeholders (<N1>, <V1>, <C1>, <Y1>, <T0>) verbatim "
-                f"in natural syntax. {_PAUSE_PLACEHOLDER_RULE} {_NO_NEW_TAG_RULE} "
-                "Output ONLY the Indonesian translation of Text (never translate Context lines)."
-            )
+            if self.source_lang == "ja":
+                system_prompt = (
+                    f"Translate the Japanese RPG line to natural Indonesian ({tone_hint}). "
+                    f"{_JA_ID_PRAGMATIC_RULES} "
+                    "ALWAYS preserve numbered placeholders (<N1>, <V1>, <C1>, <Y1>, <T0>) verbatim "
+                    f"in natural syntax. {_PAUSE_PLACEHOLDER_RULE} {_NO_NEW_TAG_RULE} "
+                    "Output ONLY the Indonesian translation of Text "
+                    "(never translate Context lines)."
+                )
+            else:
+                system_prompt = (
+                    f"Translate the English RPG line to Indonesian ({tone_hint}). "
+                    f"{_INDONESIAN_PRAGMATIC_RULES} "
+                    "ALWAYS preserve numbered placeholders (<N1>, <V1>, <C1>, <Y1>, <T0>) verbatim "
+                    f"in natural syntax. {_PAUSE_PLACEHOLDER_RULE} {_NO_NEW_TAG_RULE} "
+                    "Output ONLY the Indonesian translation of Text "
+                    "(never translate Context lines)."
+                )
             only = prepared[0]
             only_payload = payloads[0]
             parts: list[str] = []
@@ -1704,15 +2113,30 @@ class AITranslator:
                 "Do NOT insert <BR> unless <BR> appears in that item's input text."
             )
 
-        system_prompt = (
-            f"You are an expert EN->ID RPG localizer. Style: {tone_hint} "
-            f"{_INDONESIAN_PRAGMATIC_RULES} "
-            f"{fmt_instr} ALWAYS preserve numbered placeholders (<N1>, <V1>, <C1>, <I1>, <F1>, "
-            f"<G1>, <P1>, <Y1>, <T0>, <T1>) verbatim in natural syntax. {_PAUSE_PLACEHOLDER_RULE} "
-            f"{_NO_NEW_TAG_RULE} Follow <speaker_pronouns> (prefer speaker->addressee override). "
-            "Double-escape any backslashes (\\\\) inside JSON strings. "
-            "Never omit items or include context lines."
-        )
+        if self.source_lang == "ja":
+            system_prompt = (
+                f"You are an expert JA->ID RPG localizer. Style: {tone_hint} "
+                f"{_JA_ID_PRAGMATIC_RULES} "
+                f"{fmt_instr} ALWAYS preserve numbered placeholders (<N1>, <V1>, <C1>, <I1>, <F1>, "
+                "<G1>, <P1>, <Y1>, <T0>, <T1>) verbatim in natural syntax. "
+                f"{_PAUSE_PLACEHOLDER_RULE} "
+                f"{_NO_NEW_TAG_RULE} Follow <speaker_pronouns> "
+                "(prefer speaker->addressee override). "
+                "Double-escape any backslashes (\\\\) inside JSON strings. "
+                "Never omit items or include context lines."
+            )
+        else:
+            system_prompt = (
+                f"You are an expert EN->ID RPG localizer. Style: {tone_hint} "
+                f"{_INDONESIAN_PRAGMATIC_RULES} "
+                f"{fmt_instr} ALWAYS preserve numbered placeholders (<N1>, <V1>, <C1>, <I1>, <F1>, "
+                "<G1>, <P1>, <Y1>, <T0>, <T1>) verbatim in natural syntax. "
+                f"{_PAUSE_PLACEHOLDER_RULE} "
+                f"{_NO_NEW_TAG_RULE} Follow <speaker_pronouns> "
+                "(prefer speaker->addressee override). "
+                "Double-escape any backslashes (\\\\) inside JSON strings. "
+                "Never omit items or include context lines."
+            )
 
         speaker_pronouns: dict[str, dict[str, str]] = {}
         has_narrator_unit = False
@@ -1828,6 +2252,7 @@ class AITranslator:
                 translated_text=res.translated_text,
                 origin="ai_cerdas",
                 qa_flags=res.qa_flags,
+                source_lang=self.source_lang,
             )
             for item, res in accepted
         ]
@@ -1872,6 +2297,22 @@ class AITranslator:
                     source_text=prep.item.source_text,
                 )
 
+    def _is_circuit_open(self) -> bool:
+        probe = getattr(self._client, "is_circuit_open", None)
+        if callable(probe):
+            return bool(probe())
+        cb = getattr(self._client, "circuit_breaker", None)
+        return getattr(cb, "state", "closed") == "open"
+
+    def _ensure_circuit_closed(self) -> None:
+        if callable(getattr(self._client, "is_circuit_open", None)):
+            if self._is_circuit_open():
+                raise CircuitBreakerOpenError(self._client.remaining_cooldown_seconds())
+            return
+        cb = getattr(self._client, "circuit_breaker", None)
+        if cb is not None:
+            cb.ensure_closed()
+
     def _resolve_cooldown_wait_seconds(
         self,
         cycle: int,
@@ -1879,7 +2320,13 @@ class AITranslator:
         from_open_breaker: bool,
         min_seconds: float = 0.0,
     ) -> float:
-        remaining = max(min_seconds, self._client.remaining_cooldown_seconds())
+        live_remaining = self._client.remaining_cooldown_seconds()
+        cb = getattr(self._client, "circuit_breaker", None)
+        is_half_open = getattr(cb, "state", "closed") == "half_open"
+        # Poll briefly during half-open probes instead of applying the full cooldown penalty.
+        if from_open_breaker and is_half_open:
+            return _HALF_OPEN_POLL_WAIT_SECONDS
+        remaining = max(min_seconds, live_remaining)
         if remaining > 0.0:
             return remaining
         if from_open_breaker:
@@ -1939,9 +2386,21 @@ class AITranslator:
         commits: list[tuple[TranslationItem, TranslatedItemResult]] = []
         for cand in candidates:
             if cand.qa_fallback is not None:
-                results_by_unit[cand.prep.item.unit_id] = cand.qa_fallback
-                if not cand.qa_fallback.quarantined:
-                    commits.append((cand.prep.item, cand.qa_fallback))
+                fb_item = cand.qa_fallback
+                has_foreign_leak = _has_unexpected_foreign_script(
+                    fb_item.translated_text,
+                    cand.prep.item.source_text,
+                    source_lang=self.source_lang,
+                )
+                if has_foreign_leak and "qa_script_leak" not in fb_item.qa_flags:
+                    fb_item = fb_item.model_copy(
+                        update={"qa_flags": (*fb_item.qa_flags, "qa_script_leak")}
+                    )
+                results_by_unit[cand.prep.item.unit_id] = fb_item
+                if fb_item.quarantined:
+                    stats["quarantined"] = stats.get("quarantined", 0) + 1
+                elif not has_foreign_leak:
+                    commits.append((cand.prep.item, fb_item))
             else:
                 self._quarantine_items(
                     [cand.prep],
@@ -1972,7 +2431,9 @@ class AITranslator:
             fb = fallback_map.get(prep.item.unit_id)
             if fb is not None:
                 results_by_unit[prep.item.unit_id] = fb
-                if not fb.quarantined:
+                if fb.quarantined:
+                    stats["quarantined"] = stats.get("quarantined", 0) + 1
+                else:
                     fb_accepted.append((prep.item, fb))
             else:
                 non_fb_preps.append(prep)
@@ -2025,26 +2486,35 @@ class AITranslator:
             if any(prep.protected_terms is None for prep in sub_prepared)
             else None
         )
+        eff_terms_list = [
+            prep.protected_terms
+            if prep.protected_terms is not None
+            else _effective_protected_terms(
+                prep.item,
+                self.style_profile,
+                prep.state.normalized_body,
+                _index=glossary_index,
+                source_lang=self.source_lang,
+            )
+            for prep in sub_prepared
+        ]
         payloads = [
             shield_text(
                 prep.state.normalized_body,
                 mode="ai",
-                protected_terms=(
-                    prep.protected_terms
-                    if prep.protected_terms is not None
-                    else _effective_protected_terms(
-                        prep.item,
-                        self.style_profile,
-                        prep.state.normalized_body,
-                        _index=glossary_index,
-                    )
+                protected_terms=eff_terms,
+                term_replacements=_build_jp_term_replacements(
+                    self.style_profile,
+                    self.source_lang,
+                    bucket=prep.item.bucket,
                 ),
                 normalize=False,
                 ignore_case=prep.state.was_all_caps,
                 bucket=prep.item.bucket,
                 custom_tags=self.custom_tags,
+                source_lang=self.source_lang,
             )
-            for prep in sub_prepared
+            for prep, eff_terms in zip(sub_prepared, eff_terms_list)
         ]
         system_prompt, user_prompt = self._build_prompts(
             sub_prepared,
@@ -2069,16 +2539,18 @@ class AITranslator:
             0 if (self._client.max_retries == 0 or all_have_fallback) else self.max_cooldown_cycles
         )
 
-        if all_have_fallback and self._client.circuit_breaker.state == "open":
+        if all_have_fallback and self._is_circuit_open():
             transport_error = "Circuit breaker open"
         else:
             cooldown_cycle = 0
+            probe_waits = 0
+            max_probe_waits = 0 if max_cycles <= 0 else max(max_cycles * 4, 20)
             while True:
                 if active_cancel_event is not None and active_cancel_event.is_set():
                     raise asyncio.CancelledError()
                 try:
                     if self._client.max_retries == 0 or all_have_fallback:
-                        self._client.circuit_breaker.ensure_closed()
+                        self._ensure_circuit_closed()
                     stats["api_calls"] = stats.get("api_calls", 0) + 1
                     chat_res = await self._client.complete(
                         system_prompt=system_prompt,
@@ -2095,7 +2567,16 @@ class AITranslator:
                 except PauseableBackendError:
                     raise
                 except CircuitBreakerOpenError as exc:
-                    if cooldown_cycle >= max_cycles:
+                    cb = getattr(self._client, "circuit_breaker", None)
+                    probe_wait = getattr(cb, "state", "closed") == "half_open"
+                    if probe_wait:
+                        if probe_waits >= max_probe_waits:
+                            if self.raise_on_breaker_exhausted and not all_have_fallback:
+                                raise
+                            transport_error = str(exc)
+                            break
+                        probe_waits += 1
+                    elif cooldown_cycle >= max_cycles:
                         if self.raise_on_breaker_exhausted and not all_have_fallback:
                             raise
                         transport_error = str(exc)
@@ -2105,13 +2586,16 @@ class AITranslator:
                         from_open_breaker=True,
                         min_seconds=exc.retry_after_seconds,
                     )
-                    cooldown_cycle += 1
+                    if not probe_wait:
+                        cooldown_cycle += 1
                     stats["retries"] = stats.get("retries", 0) + 1
                     await self._wait_cooldown_cancellable(
                         wait_sec,
                         cycle=cooldown_cycle,
                         max_cycles=max_cycles,
-                        reason="circuit_breaker_open",
+                        reason=(
+                            "circuit_breaker_half_open" if probe_wait else "circuit_breaker_open"
+                        ),
                         cancel_event=active_cancel_event,
                         on_cooldown_wait=active_cooldown_cb,
                     )
@@ -2146,7 +2630,7 @@ class AITranslator:
                     if (
                         self.raise_on_breaker_exhausted
                         and not all_have_fallback
-                        and self._client.circuit_breaker.state == "open"
+                        and self._is_circuit_open()
                     ):
                         raise CircuitBreakerOpenError(
                             self._client.remaining_cooldown_seconds(),
@@ -2234,9 +2718,7 @@ class AITranslator:
 
         assert chat_res is not None
         if chat_res.truncated and len(sub_prepared) > 1:
-            if self._client.circuit_breaker.state == "open" and (
-                all_have_fallback or max_cycles <= 0
-            ):
+            if self._is_circuit_open() and (all_have_fallback or max_cycles <= 0):
                 if fallback_map:
                     await self._resolve_fallbacks_or_quarantine(
                         sub_prepared,
@@ -2257,7 +2739,7 @@ class AITranslator:
                     reason="output_truncated",
                 )
                 return
-            if self._client.circuit_breaker.state == "open" and max_cycles > 0:
+            if self._is_circuit_open() and max_cycles > 0:
                 wait_sec = self._resolve_cooldown_wait_seconds(0, from_open_breaker=True)
                 await self._wait_cooldown_cancellable(
                     wait_sec,
@@ -2311,7 +2793,14 @@ class AITranslator:
             tuple[_PreparedItem, bool, str | None, str, tuple[ValidationIssue, ...]]
         ] = []
 
-        for local_id, (prep, payload) in enumerate(zip(sub_prepared, payloads)):
+        if chat_res.truncated and len(sub_prepared) == 1:
+            # Never silently accept a parsed partial singleton from a length-cut response.
+            failed_entries.append((sub_prepared[0], False, "output_truncated", "", ()))
+            loop_pairs: Sequence[tuple[_PreparedItem, ShieldedPayload, tuple[str, ...]]] = ()
+        else:
+            loop_pairs = tuple(zip(sub_prepared, payloads, eff_terms_list))
+
+        for local_id, (prep, payload, eff_terms) in enumerate(loop_pairs):
             raw_cand = parsed_texts.get(local_id)
             if raw_cand is None:
                 if batch_was_refused:
@@ -2324,7 +2813,12 @@ class AITranslator:
                     failed_entries.append((prep, False, "missing_or_malformed_item", "", ()))
                 continue
 
-            decoded = _BR_TAG_RE.sub("\n", raw_cand) if fmt == "jsonl" else raw_cand
+            has_encoded_nl = (
+                fmt == "jsonl"
+                and ("\n" in payload.masked_text or "\r" in payload.masked_text)
+                and _BR_TAG_RE.search(payload.masked_text) is None
+            )
+            decoded = _BR_TAG_RE.sub("\n", raw_cand) if has_encoded_nl else raw_cand
             soft_refusal = detect_textual_refusal(decoded)
             if soft_refusal is not None:
                 failed_entries.append((prep, True, soft_refusal, decoded[:200], ()))
@@ -2371,7 +2865,7 @@ class AITranslator:
                     sorted(
                         {
                             t.strip()
-                            for t in prep.item.protected_terms
+                            for t in eff_terms
                             if t.strip() and t.strip().upper() not in STAT_ACRONYMS
                         },
                         key=lambda t: (-len(t), t),
@@ -2400,14 +2894,19 @@ class AITranslator:
                 bucket=prep.item.bucket,
                 speaker=prep.item.speaker,
                 style_profile=self.style_profile,
-                protected_terms=prep.item.protected_terms,
+                protected_terms=eff_terms,
             )
             unshielded = fix_medal_medan_in_text(
                 unshielded,
                 source_text=prep.item.source_text,
-                protected_terms=prep.item.protected_terms,
+                protected_terms=eff_terms,
             )
-            cleaned_body = _cleanup_punctuation(unshielded)
+            if self.source_lang == "ja":
+                unshielded = _normalize_jp_ellipsis_runs(unshielded, eff_terms)
+            cleaned_body = _cleanup_punctuation(
+                unshielded,
+                collapse_trailing_ellipsis=(self.source_lang == "ja"),
+            )
             cleaned_body = strip_trailing_ellipsis_punct_garbage(
                 cleaned_body,
                 prep.state.normalized_body,
@@ -2421,21 +2920,33 @@ class AITranslator:
                 cleaned_body,
                 dash_source,
             )
+            if (
+                self.source_lang == "en"
+                and prep.item.bucket != "BATTLE_LOG"
+                and _source_body_starts_upper(prep.item.source_text, bucket=prep.item.bucket)
+            ):
+                cleaned_body = _capitalize_leading_prose_body(cleaned_body)
             candidate = restore_normalization(cleaned_body, prep.state)
             candidate = strip_comma_before_ellipsis(
                 candidate,
                 prep.item.source_text,
-                protected_terms=prep.item.protected_terms,
+                protected_terms=eff_terms,
             )
             candidate = strip_dash_before_ellipsis(
                 candidate,
                 prep.item.source_text,
-                protected_terms=prep.item.protected_terms,
+                protected_terms=eff_terms,
+            )
+            candidate = _restore_missing_ellipsis_terminal_punct(
+                candidate,
+                prep.item.source_text,
+                normalize_jp=(self.source_lang == "ja"),
             )
             validation = validate_translation(
                 prep.item.source_text,
                 candidate,
                 bucket=prep.item.bucket,
+                source_lang=self.source_lang,
             )
             if not validation.valid:
                 failed_entries.append((prep, False, None, "", validation.issues))
@@ -2455,6 +2966,11 @@ class AITranslator:
                 )
             else:
                 gate_codes = _UNIVERSAL_CRITICAL_QA_CODES
+            is_trunc_candidate = is_truncated_translation(
+                prep.item.source_text,
+                candidate,
+                source_lang=self.source_lang,
+            )
             fb_for_unit = fallback_map.get(prep.item.unit_id) if fallback_map else None
             if fb_for_unit is not None:
                 qa_unit = TextUnit(
@@ -2465,23 +2981,65 @@ class AITranslator:
                     speaker=prep.item.speaker,
                     location=prep.item.event_id or "dialogue",
                 )
-                repair_qa = check_unit_qa(
-                    qa_unit,
-                    candidate,
-                    style_profile=self.style_profile,
-                    protected_terms=prep.item.protected_terms,
-                    force_no_lingua=True,
-                    _qa_context=self._resolved_qa_context(),
-                    only_codes=gate_codes,
-                    extra_forbidden_words=self._extra_qa_forbidden_words,
+                repair_qa = list(
+                    check_unit_qa(
+                        qa_unit,
+                        candidate,
+                        style_profile=self.style_profile,
+                        protected_terms=eff_terms,
+                        force_no_lingua=True,
+                        _qa_context=self._resolved_qa_context(),
+                        only_codes=gate_codes,
+                        extra_forbidden_words=self._extra_qa_forbidden_words,
+                        source_lang=self.source_lang,
+                    )
                 )
-                if any(qi.code in gate_codes for qi in repair_qa):
+                has_repair_trunc = is_trunc_candidate or any(
+                    qi.code == "qa_midword_truncation" for qi in repair_qa
+                )
+                if has_repair_trunc and all(qi.code != "qa_midword_truncation" for qi in repair_qa):
+                    repair_qa.append(
+                        QAIssue(
+                            unit_id=prep.item.unit_id,
+                            code="qa_midword_truncation",
+                            detail=(
+                                "Output appears truncated before the end of the source sentence; "
+                                "return the complete translation."
+                            ),
+                        )
+                    )
+                if has_repair_trunc or any(qi.code in gate_codes for qi in repair_qa):
                     merged_flags = tuple(
                         dict.fromkeys((*fb_for_unit.qa_flags, *(qi.code for qi in repair_qa)))
                     )
-                    fb_flagged = fb_for_unit.model_copy(update={"qa_flags": merged_flags})
+                    if has_repair_trunc:
+                        fb_flagged = fb_for_unit.model_copy(
+                            update={
+                                "translated_text": prep.item.source_text,
+                                "qa_flags": merged_flags,
+                                "quarantined": True,
+                            }
+                        )
+                        stats["quarantined"] = stats.get("quarantined", 0) + 1
+                    else:
+                        if fb_for_unit.quarantined:
+                            # Accept complete repair even if another QA flag remains.
+                            fb_flagged = ok_res.model_copy(
+                                update={"qa_flags": merged_flags, "quarantined": False}
+                            )
+                        else:
+                            fb_flagged = fb_for_unit.model_copy(update={"qa_flags": merged_flags})
+                    has_foreign_leak = _has_unexpected_foreign_script(
+                        fb_flagged.translated_text,
+                        prep.item.source_text,
+                        source_lang=self.source_lang,
+                    )
+                    if has_foreign_leak and "qa_script_leak" not in fb_flagged.qa_flags:
+                        fb_flagged = fb_flagged.model_copy(
+                            update={"qa_flags": (*fb_flagged.qa_flags, "qa_script_leak")}
+                        )
                     results_by_unit[prep.item.unit_id] = fb_flagged
-                    if not fb_flagged.quarantined:
+                    if not fb_flagged.quarantined and not has_foreign_leak:
                         accepted_for_cache.append((prep.item, fb_flagged))
                     continue
                 results_by_unit[prep.item.unit_id] = ok_res
@@ -2508,19 +3066,45 @@ class AITranslator:
                     qa_unit,
                     candidate,
                     style_profile=self.style_profile,
-                    protected_terms=prep.item.protected_terms,
+                    protected_terms=eff_terms,
                     force_no_lingua=True,
                     _qa_context=self._resolved_qa_context(),
                     only_codes=gate_codes,
                     extra_forbidden_words=self._extra_qa_forbidden_words,
+                    source_lang=self.source_lang,
                 )
-                actionable_qa = tuple(qi for qi in qa_issues if qi.code in gate_codes)
+                actionable_list = [qi for qi in qa_issues if qi.code in gate_codes]
+                has_trunc = is_trunc_candidate or any(
+                    qi.code == "qa_midword_truncation" for qi in actionable_list
+                )
+                if has_trunc and all(qi.code != "qa_midword_truncation" for qi in actionable_list):
+                    actionable_list.append(
+                        QAIssue(
+                            unit_id=prep.item.unit_id,
+                            code="qa_midword_truncation",
+                            detail=(
+                                "Output appears truncated before the end of the source sentence; "
+                                "return the complete translation."
+                            ),
+                        )
+                    )
+                actionable_qa = tuple(actionable_list)
                 if actionable_qa:
                     qa_feedback = tuple(f"[{qi.code}] {qi.detail}" for qi in actionable_qa)
                     merged_flags = tuple(
                         dict.fromkeys((*ok_res.qa_flags, *(qi.code for qi in actionable_qa)))
                     )
-                    flagged_res = ok_res.model_copy(update={"qa_flags": merged_flags})
+                    flagged_res = (
+                        ok_res.model_copy(
+                            update={
+                                "translated_text": prep.item.source_text,
+                                "qa_flags": merged_flags,
+                                "quarantined": True,
+                            }
+                        )
+                        if has_trunc
+                        else ok_res.model_copy(update={"qa_flags": merged_flags})
+                    )
                     if repair_queue is not None:
                         outer_prev, outer_next = (
                             row_contexts.get(prep.item.unit_id, (None, None))
@@ -2562,7 +3146,10 @@ class AITranslator:
                         qa_retry_candidates.append((prep, flagged_res, actionable_qa))
                     else:
                         results_by_unit[prep.item.unit_id] = flagged_res
-                        accepted_for_cache.append((prep.item, flagged_res))
+                        if flagged_res.quarantined:
+                            stats["quarantined"] = stats.get("quarantined", 0) + 1
+                        else:
+                            accepted_for_cache.append((prep.item, flagged_res))
                     continue
             accepted_for_cache.append((prep.item, ok_res))
             final_subbatch_items.append(prep.item)
@@ -2584,9 +3171,11 @@ class AITranslator:
 
         qa_fallback_commits: list[tuple[TranslationItem, TranslatedItemResult]] = []
         for prep, fallback_res, actionable_qa in qa_retry_candidates:
-            if self._client.circuit_breaker.state == "open":
+            if self._is_circuit_open():
                 results_by_unit[prep.item.unit_id] = fallback_res
-                if not fallback_res.quarantined:
+                if fallback_res.quarantined:
+                    stats["quarantined"] = stats.get("quarantined", 0) + 1
+                else:
                     qa_fallback_commits.append((prep.item, fallback_res))
                 continue
             stats["retries"] = stats.get("retries", 0) + 1
@@ -2656,7 +3245,7 @@ class AITranslator:
                         not f_is_hard
                         and self.max_singleton_retries > 0
                         and (
-                            self._client.circuit_breaker.state != "open"
+                            not self._is_circuit_open()
                             or (self._client.max_retries > 0 and self.max_cooldown_cycles > 0)
                         )
                     ):
@@ -2781,7 +3370,7 @@ class AITranslator:
             not is_hard_refusal
             and singleton_attempt < self.max_singleton_retries
             and (
-                self._client.circuit_breaker.state != "open"
+                not self._is_circuit_open()
                 or (self._client.max_retries > 0 and self.max_cooldown_cycles > 0)
             )
         ):
@@ -2853,7 +3442,10 @@ class AITranslator:
             self._refresh_profile_hashes(self.style_profile)
         for idx, item in enumerate(items):
             state = normalize_for_translation(
-                item.source_text, bucket=item.bucket, custom_tags=self.custom_tags
+                item.source_text,
+                bucket=item.bucket,
+                custom_tags=self.custom_tags,
+                source_lang=self.source_lang,
             )
             if state.skip_translation:
                 results_by_unit[item.unit_id] = TranslatedItemResult(
@@ -2869,7 +3461,22 @@ class AITranslator:
         if self.cache is not None and non_noise:
             batch_cached = self.cache.get_translations_batch([k for _, _, _, k in non_noise])
 
-        tm_memo: dict[tuple[str, str], CacheEntry | None] = {}
+        tm_keys: list[tuple[str, str] | None] = [None] * len(non_noise)
+        tm_hits: dict[tuple[str, str], CacheEntry] = {}
+        if self.cache is not None and non_noise:
+            missing_tm: list[tuple[str, str]] = []
+            for pos, (_idx, item, _state, cache_key) in enumerate(non_noise):
+                cached = batch_cached.get(cache_key)
+                if cached is None or cached.origin != "human_edit":
+                    tm_key = (hash_source_text(item.source_text), item.bucket)
+                    tm_keys[pos] = tm_key
+                    missing_tm.append(tm_key)
+            if missing_tm:
+                tm_hits = self.cache.lookup_human_tm_batch(
+                    missing_tm,
+                    source_lang=self.source_lang,
+                )
+
         short_phrase_accepted: list[tuple[TranslationItem, TranslatedItemResult]] = []
         dedup_groups: dict[
             tuple[tuple[str, str, str], str, tuple[str, ...]],
@@ -2886,14 +3493,15 @@ class AITranslator:
             if self.style_profile is not None
             else None
         )
-        for idx, item, state, cache_key in non_noise:
+        for pos, (idx, item, state, cache_key) in enumerate(non_noise):
             if self.cache is not None:
                 cached = batch_cached.get(cache_key)
-                if cached is None:
-                    tm_key = (hash_source_text(item.source_text), item.bucket)
-                    if tm_key not in tm_memo:
-                        tm_memo[tm_key] = self.cache.lookup_human_tm(*tm_key)
-                    cached = tm_memo[tm_key]
+                if cached is None or cached.origin != "human_edit":
+                    tm_key = tm_keys[pos]
+                    if tm_key is not None:
+                        tm_hit = tm_hits.get(tm_key)
+                        if tm_hit is not None:
+                            cached = tm_hit
                 if cached is not None:
                     stats["cache_hits"] += 1
                     if self._is_speaker_role_unit(item) and not self._is_protected_actor_label(
@@ -2901,6 +3509,7 @@ class AITranslator:
                     ):
                         role_key = self._plain_speaker_role_key(state.normalized_body)
                         if role_key:
+                            # Cached target text is Indonesian, not source_lang.
                             cached_norm = normalize_for_translation(
                                 cached.translated_text, bucket=item.bucket
                             )
@@ -2929,6 +3538,7 @@ class AITranslator:
                         item.source_text,
                         restored,
                         bucket=item.bucket,
+                        source_lang=self.source_lang,
                     ).valid:
                         sp_res = TranslatedItemResult(
                             unit_id=item.unit_id,
@@ -2947,6 +3557,7 @@ class AITranslator:
                 self.style_profile,
                 state.normalized_body,
                 _index=glossary_index,
+                source_lang=self.source_lang,
             )
             is_speaker_role = self._is_speaker_role_unit(
                 item
@@ -2960,6 +3571,7 @@ class AITranslator:
                     item.source_text,
                     restored_role,
                     bucket=item.bucket,
+                    source_lang=self.source_lang,
                 ).valid:
                     role_res = TranslatedItemResult(
                         unit_id=item.unit_id,
@@ -2978,6 +3590,7 @@ class AITranslator:
                 speaker=item.speaker,
                 speaker_style=item.speaker_style,
                 pronoun_speakers=pronoun_speakers,
+                source_lang=self.source_lang,
             ):
                 dedup_speaker = "__neutral__"
             if is_speaker_role and role_key:
@@ -3056,11 +3669,7 @@ class AITranslator:
                     cand.qa_fallback is not None for cand in repair_queue
                 )
                 can_wait_repair = self._client.max_retries > 0 and self.max_cooldown_cycles > 0
-                if (
-                    self._client.circuit_breaker.state == "open"
-                    and not all_repair_have_fallback
-                    and can_wait_repair
-                ):
+                if self._is_circuit_open() and not all_repair_have_fallback and can_wait_repair:
                     wait_sec = self._resolve_cooldown_wait_seconds(0, from_open_breaker=True)
                     await self._wait_cooldown_cancellable(
                         wait_sec,
@@ -3070,9 +3679,7 @@ class AITranslator:
                         cancel_event=active_cancel_event,
                         on_cooldown_wait=active_cooldown_cb,
                     )
-                if self._client.circuit_breaker.state == "open" and (
-                    all_repair_have_fallback or not can_wait_repair
-                ):
+                if self._is_circuit_open() and (all_repair_have_fallback or not can_wait_repair):
                     if self.raise_on_breaker_exhausted and not all_repair_have_fallback:
                         raise CircuitBreakerOpenError(self._client.remaining_cooldown_seconds())
                     await self._finalize_repair_fallbacks(
@@ -3112,7 +3719,7 @@ class AITranslator:
 
                         for chunk in repair_chunks:
                             chunk_all_fallback = all(cand.qa_fallback is not None for cand in chunk)
-                            if self._client.circuit_breaker.state == "open" and (
+                            if self._is_circuit_open() and (
                                 chunk_all_fallback or not can_wait_repair
                             ):
                                 if self.raise_on_breaker_exhausted and not chunk_all_fallback:

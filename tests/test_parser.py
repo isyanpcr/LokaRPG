@@ -164,7 +164,7 @@ def test_target_files_strictly_match_map_nnn_and_skip_null_slots(tmp_path: Path)
     data_dir = root / "www" / "data"
     _write_json(data_dir / "MapInfos.json", [None, {"id": 1, "name": "Secret Admin Map"}])
     _write_json(
-        data_dir / "Map1000.json",
+        data_dir / "Map12.json",
         {"displayName": "Not Three Digits", "events": []},
     )
     _write_json(

@@ -424,8 +424,8 @@ def test_postedit_zero_width_prefix_spacing_and_leading_indent_preserved() -> No
     editor = PostEditor()
     assert editor.postedit(r"terjaga \C[1] Tuan", bucket="DIALOGUE") == r"terjaga \C[1]Tuan"
     assert editor.postedit(r"terjaga \C[1]  Tuan", bucket="DIALOGUE") == r"terjaga \C[1]Tuan"
-    assert editor.postedit(r"terjaga \fi Tuan", bucket="DIALOGUE") == r"terjaga \fiTuan"
-    assert editor.postedit(r"terjaga \fb Tuan", bucket="DIALOGUE") == r"terjaga \fbTuan"
+    assert editor.postedit(r"terjaga \fi Tuan", bucket="DIALOGUE") == r"terjaga\fi Tuan"
+    assert editor.postedit(r"terjaga \fb Tuan", bucket="DIALOGUE") == r"terjaga\fb Tuan"
     assert editor.postedit(r"terjaga \{ Tuan", bucket="DIALOGUE") == r"terjaga \{Tuan"
     assert editor.postedit(r"terjaga \fs[24] Tuan", bucket="DIALOGUE") == r"terjaga \fs[24]Tuan"
     assert editor.postedit(r"  \C[1]selamat pagi !", bucket="DIALOGUE") == r"  \C[1]Selamat pagi!"

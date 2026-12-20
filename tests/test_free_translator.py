@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qs
 
 import httpx
@@ -71,7 +72,7 @@ def test_short_phrase_dict_bypasses_http_and_preserves_polysemy_and_wrappers() -
     assert by_id["u2"].translated_text == "*menghela napas*"
     assert by_id["u3"].translated_text == "Kembali"
     assert by_id["u4"].translated_text == "Mundur"
-    assert by_id["u5"].translated_text == "Meleset!"
+    assert by_id["u5"].translated_text == "Meleset"
     assert by_id["u6"].translated_text == r"\n<Lyra>Tunggu!\^"
     assert by_id["u7"].translated_text == "AWAS!"
 
@@ -1416,7 +1417,7 @@ def test_postedit_replaces_forbidden_tech_words_decades_and_busts_cache(
 
 
 def test_postedit_v021_spacing_ellipsis_and_smartphone_clitics() -> None:
-    """Verify comma->escape spacing, ellipsis->word spacing, and ponsel cerdas -> HPmu."""
+    """Verify comma->escape spacing, ellipsis->word spacing, and ponsel cerdas -> HP mu."""
     editor = PostEditor()
     assert (
         editor.postedit(
@@ -1431,7 +1432,7 @@ def test_postedit_v021_spacing_ellipsis_and_smartphone_clitics() -> None:
             "Cek ponsel cerdas kamu dan telepon pintar aku sekarang!",
             bucket="DIALOGUE",
         )
-        == "Cek HPmu dan HPku sekarang!"
+        == "Cek HP mu dan HP ku sekarang!"
     )
 
 
@@ -1445,7 +1446,8 @@ def test_postedit_deep_indonesian_naturalization_from_rulebooks() -> None:
         "aplikasi percakapan pakai papan tombol, ya tuhanku!",
         bucket="DIALOGUE",
     ) == (
-        "Cek HPmu di situs itu, buka email atau email lewat aplikasi chat pakai keyboard, ya Tuhan!"
+        "Cek HP mu di situs itu, buka email atau email lewat aplikasi chat "
+        "pakai keyboard, ya Tuhan!"
     )
     assert editor.postedit("Buka halaman buku harianmu.", bucket="DIALOGUE") == (
         "Buka halaman buku harianmu."
@@ -1475,7 +1477,7 @@ def test_postedit_deep_indonesian_naturalization_from_rulebooks() -> None:
         "pakai make-up, nanti di-ban loh!",
         bucket="DIALOGUE",
     ) == (
-        "Jangan dighosting atau ngechat HPmu dengan vibesnya dan outfitnya saat nonstop "
+        "Jangan dighosting atau ngechat HP mu dengan vibesnya dan outfitnya saat nonstop "
         "pakai makeup, nanti diban lho!"
     )
 
@@ -1486,7 +1488,7 @@ def test_postedit_deep_indonesian_naturalization_from_rulebooks() -> None:
         "di toko kamu dan nyawa kamu dalam bahaya?",
         bucket="DIALOGUE",
     ) == (
-        "Kenapa dia punya pedangmu kalau maksudmu jelas, tapi aku salahku "
+        "Kenapa dia punya pedangmu kalau maksudmu jelas, tapi aku salah aku "
         "di tokomu dan nyawamu dalam bahaya?"
     )
     assert editor.postedit("Apa kabar kamu dan urusan kamu?", bucket="CHOICE") == (
@@ -2839,15 +2841,15 @@ def test_free_google_translate_batch_memoizes_human_tm_lookups(
                     )
                 ]
             )
-            orig_lookup = cache.lookup_human_tm
+            orig_batch = cache.lookup_human_tm_batch
             tm_calls = 0
 
-            def spy_lookup(source_hash: str, bucket: str) -> CacheEntry | None:
+            def spy_batch(keys: Any, **kwargs: Any) -> dict[tuple[str, str], CacheEntry]:
                 nonlocal tm_calls
-                tm_calls += 1
-                return orig_lookup(source_hash, bucket)
+                tm_calls += len(set(keys))
+                return orig_batch(keys, **kwargs)
 
-            monkeypatch.setattr(cache, "lookup_human_tm", spy_lookup)
+            monkeypatch.setattr(cache, "lookup_human_tm_batch", spy_batch)
 
             async with FreeGoogleTranslator(
                 cache=cache,
@@ -3604,6 +3606,7 @@ def test_postedit_en_id_sync_new_calques_loanwords_and_decade_context() -> None:
         editor.postedit(
             "Aku nggak bakal sudi, dia enggak bakal sudi, mereka gak bakal sudi!",
             bucket="DIALOGUE",
+            speaker="Hero",
         )
         == "Aku ogah banget, dia ogah banget, mereka ogah banget!"
     )

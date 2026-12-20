@@ -14,6 +14,7 @@ from lokarpg.core.models import (
 )
 from lokarpg.core.shield import (
     STAT_ACRONYMS,
+    _compile_terms_regex,
     collect_shield_terms,
     extract_inline_speaker_prefix,
     make_dedup_key,
@@ -1488,7 +1489,7 @@ def test_hybrid_ai_unshield_restores_fi_fb_boundary_spaces() -> None:
     )
     # Must NOT insert space before punctuation like '?'
     assert unshield_text("Kamu berasal <Y1>dari mana<Y2>?", p_where) == (
-        r"Kamu berasal \fi dari mana\fi?"
+        r"Kamu berasal\fi dari mana\fi?"
     )
 
     p_bold = shield_text(r"\fb bold\fb notice", mode="ai")
@@ -2210,3 +2211,102 @@ def test_redos_hardening_linear_time_inputs() -> None:
     norm_halo = normalize_for_translation("Halo... ~")
     assert norm_halo.normalized_body == "Halo"
     assert norm_halo.trailing_ornaments == "... ~"
+
+
+def test_shield_term_replacements_restore_latin_across_modes_and_clitics() -> None:
+    replacements = {
+        "デルカ・ヴァイス": "Deruka Vaisu",
+        "デルカ": "Deruka",
+        "ヴァイス": "Vaisu",
+    }
+
+    # AI mode restores canonical Latin directly from <T#> placeholders.
+    p_ai = shield_text(
+        "デルカの部屋",
+        mode="ai",
+        protected_terms=("デルカ",),
+        term_replacements=replacements,
+        source_lang="ja",
+    )
+    assert "<T0>" in p_ai.masked_text
+    assert p_ai.inline_map["<T0>"] == "Deruka"
+    assert unshield_text("Kamar <T0>nya", p_ai) == "Kamar Derukanya"
+
+    # free_html and free_plain preserve Indonesian clitics via dummy name_map.
+    for mode in ("free_html", "free_plain"):
+        p_free = shield_text(
+            "デルカは来た",
+            mode=mode,
+            term_replacements=replacements,
+            source_lang="ja",
+        )
+        assert len(p_free.name_map) == 1
+        dummy, target = next(iter(p_free.name_map.items()))
+        assert target == "Deruka"
+        assert dummy in p_free.masked_text
+        assert (
+            unshield_text(
+                f"{dummy}nya, {dummy}ku, {dummy}mu, {dummy}kah, {dummy}lah, {dummy}pun",
+                p_free,
+            )
+            == "Derukanya, Derukaku, Derukamu, Derukakah, Derukalah, Derukapun"
+        )
+
+    # Collision guard for dummy name "Maya" stays intact with term_replacements.
+    p_maya = shield_text(
+        "デルカの部屋",
+        mode="free_plain",
+        term_replacements={"デルカ": "Deruka"},
+        source_lang="ja",
+    ).model_copy(update={"name_map": {"Maya": "Deruka"}})
+    assert unshield_text("Dunia maya dan Mayaku", p_maya) == "Dunia maya dan Mayaku"
+
+    # When term_replacements is None or empty, existing identity behavior is unchanged.
+    p_default = shield_text(
+        "デルカの部屋",
+        mode="ai",
+        protected_terms=("デルカ",),
+        term_replacements=None,
+        source_lang="ja",
+    )
+    assert p_default.inline_map["<T0>"] == "デルカ"
+    assert unshield_text("Kamar <T0>", p_default) == "Kamar デルカ"
+
+
+def test_shield_katakana_boundary_treats_nakaguro_as_separator() -> None:
+    # Longest-match-first keeps compound middle-dot names intact over shorter components.
+    pat_compound = _compile_terms_regex(("デルカ・ヴァイス", "デルカ"), ignore_case=False)
+    assert [m.group(0) for m in pat_compound.finditer("デルカ・ヴァイスの部屋")] == [
+        "デルカ・ヴァイス"
+    ]
+
+    # Nakaguro (・) also separates two distinct character names in Japanese RPG text.
+    pat_pair = _compile_terms_regex(("アリス", "ボブ"), ignore_case=False)
+    assert [m.group(0) for m in pat_pair.finditer("アリス・ボブが来た")] == ["アリス", "ボブ"]
+
+    # Katakana substring guard must still block matches inside longer katakana words.
+    pat_ark = _compile_terms_regex(("アーク",), ignore_case=False)
+    assert [m.group(0) for m in pat_ark.finditer("ダークナイトだ")] == []
+    assert [m.group(0) for m in pat_ark.finditer("アークヴァイス")] == []
+
+    # Full middle-dot name wins during masking and restores cleanly to Latin.
+    p_full = shield_text(
+        "デルカ・ヴァイスの部屋",
+        mode="ai",
+        term_replacements={"デルカ・ヴァイス": "Deruka Vaisu", "デルカ": "Deruka"},
+        source_lang="ja",
+    )
+    assert p_full.masked_text == "<T0>の部屋"
+    assert p_full.inline_map["<T0>"] == "Deruka Vaisu"
+    assert unshield_text("Kamar <T0>", p_full) == "Kamar Deruka Vaisu"
+
+    # Katakana term followed by kanji (e.g. honorific or noun) still matches.
+    for sample in ("デルカ様", "デルカ家"):
+        p_kanji = shield_text(
+            sample,
+            mode="ai",
+            term_replacements={"デルカ": "Deruka"},
+            source_lang="ja",
+        )
+        assert p_kanji.masked_text.startswith("<T0>")
+        assert p_kanji.inline_map["<T0>"] == "Deruka"

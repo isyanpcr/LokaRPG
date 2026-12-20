@@ -24,6 +24,7 @@ from lokarpg.core.models import (
     PronounRule,
     TextUnit,
 )
+from lokarpg.core.script_detect import _ASCII_ALPHA_RE, _JP_SCRIPT_RE
 from lokarpg.core.shield import (
     SHIELD_TERM_TABLES,
     expand_conjunction_shield_terms,
@@ -32,6 +33,7 @@ from lokarpg.core.shield import (
     is_common_function_word,
     normalize_for_translation,
 )
+from lokarpg.l10n.ja_id.romanize import expand_jp_actor_name_entries, romanize_katakana
 from lokarpg.translators.ai_client import (
     AIClient,
     AIProviderConfig,
@@ -42,8 +44,13 @@ from lokarpg.translators.ai_client import (
 )
 from lokarpg.translators.base import TokenBucketPacer
 
-_MAP_NUM_RE = re.compile(r"^Map(\d{3})\.json$")
+_MAP_NUM_RE = re.compile(r"^Map(\d{3,})\.json$")
 _PROFILER_PRONOUN_RE = re.compile(r"\b(?:I|you|me|my|your|we)\b", re.IGNORECASE)
+_PROFILER_JA_PRONOUN_RE = re.compile(
+    r"(?:私|わたくし|わたし|あたし|僕|ぼく|ボク|俺|おれ|オレ|わし|拙者"
+    r"|あなた|あんた|君|きみ|お前|おまえ|てめえ|貴様"
+    r"|です|ます|ございます|だぜ|だぞ|わよ|かしら|ですわ|ござる|じゃ)"
+)
 _PROFILER_TERM_TABLES: tuple[str, ...] = ("Actors", *SHIELD_TERM_TABLES)
 
 _PROFILER_SCHEMA: dict[str, Any] = {
@@ -170,17 +177,21 @@ def _pick_diverse_units(units: list[TextUnit], limit: int) -> list[TextUnit]:
 def _pick_informative_speaker_units(
     speaker_units: Sequence[TextUnit],
     limit: int,
+    *,
+    source_lang: str = "en",
 ) -> list[TextUnit]:
     """Select up to `limit` informative units for a speaker, preferring distinct files."""
     if limit <= 0 or not speaker_units:
         return []
+    pronoun_re = _PROFILER_JA_PRONOUN_RE if source_lang == "ja" else _PROFILER_PRONOUN_RE
+    min_len = 8 if source_lang == "ja" else 20
 
     def _score(
         unit: TextUnit, orig_idx: int, *, preferred_diff_file: str | None = None
     ) -> tuple[int, int, int, int, int]:
         stripped = unit.source_text.strip()
-        has_pronoun = 1 if _PROFILER_PRONOUN_RE.search(stripped) is not None else 0
-        is_informative = 1 if (len(stripped) >= 20 or has_pronoun) else 0
+        has_pronoun = 1 if pronoun_re.search(stripped) is not None else 0
+        is_informative = 1 if (len(stripped) >= min_len or has_pronoun) else 0
         diff_file = (
             1 if (preferred_diff_file is not None and unit.file_name != preferred_diff_file) else 0
         )
@@ -201,7 +212,12 @@ def _pick_informative_speaker_units(
     return picked
 
 
-def build_profiler_sample(parsed: ParsedProject, max_samples: int = 36) -> list[TextUnit]:
+def build_profiler_sample(
+    parsed: ParsedProject,
+    max_samples: int = 36,
+    *,
+    source_lang: str = "en",
+) -> list[TextUnit]:
     """Build a deterministic two-phase stratified sample across speakers and game arcs."""
     if max_samples <= 0:
         return []
@@ -212,7 +228,9 @@ def build_profiler_sample(parsed: ParsedProject, max_samples: int = 36) -> list[
         if u.bucket == "DIALOGUE"
         and not u.protected_logic
         and not u.unsupported
-        and not normalize_for_translation(u.source_text, bucket=u.bucket).skip_translation
+        and not normalize_for_translation(
+            u.source_text, bucket=u.bucket, source_lang=source_lang
+        ).skip_translation
     ]
     if len(eligible) <= max_samples:
         return eligible
@@ -237,7 +255,7 @@ def build_profiler_sample(parsed: ParsedProject, max_samples: int = 36) -> list[
             if len(chosen) >= speaker_budget:
                 break
             quota = min(2, speaker_budget - len(chosen))
-            for unit in _pick_informative_speaker_units(sp_units, quota):
+            for unit in _pick_informative_speaker_units(sp_units, quota, source_lang=source_lang):
                 if unit.unit_id not in picked_ids:
                     picked_ids.add(unit.unit_id)
                     chosen.append(unit)
@@ -383,14 +401,49 @@ def _parse_pronoun_rule(
 
 
 def _normalize_mode(val: Any) -> GlossaryMode:
-    return "translate" if str(val or "").strip().lower() == "translate" else "keep"
+    normalized = str(val or "").strip().lower()
+    return "translate" if normalized in ("translate", "terjemahkan") else "keep"
 
 
 def _normalize_confidence(val: Any) -> GlossaryConfidence:
     return "low" if str(val or "").strip().lower() == "low" else "high"
 
 
-def _parse_profiler_response(raw_text: str, parsed: ParsedProject) -> GameStyleProfile:
+def _is_valid_latin_actor_target(term: str, target: str) -> bool:
+    """Return True when target is a non-empty Latin romanization distinct from term."""
+    cleaned = target.strip()
+    if not cleaned or cleaned.casefold() == term.strip().casefold():
+        return False
+    if _JP_SCRIPT_RE.search(cleaned):
+        return False
+    return _ASCII_ALPHA_RE.search(cleaned) is not None
+
+
+def _default_ja_actor_term(key: str, latin: str | None) -> GlossaryTerm:
+    """Build default GlossaryTerm for a Japanese actor key without LLM output."""
+    if latin is not None:
+        return GlossaryTerm(
+            target=latin,
+            mode="translate",
+            confidence="high",
+            category="Actors",
+        )
+    # Keep kanji/mixed names low-confidence so nanori readings are never guessed.
+    confidence: GlossaryConfidence = "low" if _JP_SCRIPT_RE.search(key) else "high"
+    return GlossaryTerm(
+        target=key,
+        mode="keep",
+        confidence=confidence,
+        category="Actors",
+    )
+
+
+def _parse_profiler_response(
+    raw_text: str,
+    parsed: ParsedProject,
+    *,
+    source_lang: str = "en",
+) -> GameStyleProfile:
     try:
         data = json.loads(strip_code_fences(raw_text))
     except json.JSONDecodeError as exc:
@@ -451,10 +504,23 @@ def _parse_profiler_response(raw_text: str, parsed: ParsedProject) -> GameStyleP
 
     # Drop generic English words and descriptive phrases returned by auto-profiler unless
     # they match an actual Actors table entry in the game database.
-    db_actors_cf = {
-        a.strip().casefold()
-        for a in parsed.profile.database.terms_by_table.get("Actors", ())
-        if a.strip()
+    raw_db_actors = parsed.profile.database.terms_by_table.get("Actors", ())
+    raw_db_actors_cf = {a.strip().casefold() for a in raw_db_actors if a.strip()}
+    ja_actor_defaults: dict[str, str | None] = {}
+    ja_actor_defaults_cf: dict[str, str | None] = {}
+    if source_lang == "ja":
+        for raw_actor in raw_db_actors:
+            for key, latin in expand_jp_actor_name_entries(raw_actor).items():
+                key_cf = key.casefold()
+                if key_cf not in ja_actor_defaults_cf:
+                    ja_actor_defaults[key] = latin
+                    ja_actor_defaults_cf[key_cf] = latin
+    db_actors_cf = raw_db_actors_cf | set(ja_actor_defaults_cf)
+    db_terms_cf = {
+        t.strip().casefold()
+        for values in parsed.profile.database.terms_by_table.values()
+        for t in values
+        if t.strip()
     }
     for term in list(glossary):
         entry = glossary[term]
@@ -462,8 +528,46 @@ def _parse_profiler_response(raw_text: str, parsed: ParsedProject) -> GameStyleP
             glossary.pop(term, None)
             continue
         is_custom = entry.category.strip().casefold() == "custom"
-        is_verified_actor = entry.category == "Actors" and term.casefold() in db_actors_cf
-        if not is_verified_actor and not is_custom and is_common_english_term(term):
+        term_cf = term.casefold()
+        if source_lang == "ja" and not is_custom and term_cf in db_actors_cf:
+            if _is_valid_latin_actor_target(term, entry.target):
+                glossary[term] = GlossaryTerm(
+                    target=entry.target.strip(),
+                    mode="translate",
+                    confidence="high",
+                    category="Actors",
+                )
+            elif term_cf in ja_actor_defaults_cf:
+                latin = ja_actor_defaults_cf[term_cf]
+                if latin is None:
+                    latin = romanize_katakana(term)
+                glossary[term] = _default_ja_actor_term(term, latin)
+            else:
+                # Drop honorific-suffixed actor duplicates so expanded base keys win.
+                glossary.pop(term, None)
+            continue
+        is_verified_actor = entry.category == "Actors" and term_cf in db_actors_cf
+        is_db_translate_override = (
+            entry.mode == "translate"
+            and term_cf in db_terms_cf
+            and entry.target.strip().casefold() != term_cf
+        )
+        if (
+            source_lang == "ja"
+            and entry.mode == "keep"
+            and not is_custom
+            and term_cf not in db_actors_cf
+            and term_cf in db_terms_cf
+        ):
+            glossary.pop(term, None)
+            continue
+        if (
+            source_lang != "ja"
+            and not is_db_translate_override
+            and not is_verified_actor
+            and not is_custom
+            and is_common_english_term(term)
+        ):
             glossary.pop(term, None)
             continue
         if not is_custom and entry.mode == "keep" and has_standalone_conjunction(term):
@@ -479,19 +583,27 @@ def _parse_profiler_response(raw_text: str, parsed: ParsedProject) -> GameStyleP
                         category=entry.category,
                     )
 
-    # Default unique database entities to keep, skipping generic single English nouns.
+    # Seed missing DB entities (ja romanizes katakana Actors; en defaults to keep).
     existing_lower = {k.lower() for k in glossary}
-    for table in _PROFILER_TERM_TABLES:
-        for raw_term in parsed.profile.database.terms_by_table.get(table, ()):
-            for term in expand_conjunction_shield_terms(raw_term, allow_common=(table == "Actors")):
-                if term.lower() not in existing_lower:
-                    glossary[term] = GlossaryTerm(
-                        target=term,
-                        mode="keep",
-                        confidence="high",
-                        category=table,
-                    )
-                    existing_lower.add(term.lower())
+    if source_lang == "ja":
+        for key, latin in ja_actor_defaults.items():
+            if key.lower() not in existing_lower:
+                glossary[key] = _default_ja_actor_term(key, latin)
+                existing_lower.add(key.lower())
+    else:
+        for table in _PROFILER_TERM_TABLES:
+            for raw_term in parsed.profile.database.terms_by_table.get(table, ()):
+                for term in expand_conjunction_shield_terms(
+                    raw_term, allow_common=(table == "Actors")
+                ):
+                    if term.lower() not in existing_lower:
+                        glossary[term] = GlossaryTerm(
+                            target=term,
+                            mode="keep",
+                            confidence="high",
+                            category=table,
+                        )
+                        existing_lower.add(term.lower())
 
     return GameStyleProfile(
         version=1,
@@ -510,6 +622,7 @@ def _build_profiler_prompts(
     roster: dict[str, int],
     *,
     include_schema_shape: bool = False,
+    source_lang: str = "en",
 ) -> tuple[str, str]:
     shape_hint = (
         ' Output keys: "genre_and_tone" (str), "default_casualness_tier" '
@@ -525,34 +638,59 @@ def _build_profiler_prompts(
         if include_schema_shape
         else ""
     )
-    system_prompt = (
-        "You are an expert RPG localization director analyzing an English RPG Maker MV game "
-        "before translating it into natural Indonesian. Return ONLY valid JSON matching the "
-        "schema using ONLY evidence from the dialogue sample and speaker/role clues (never "
-        "invent unstated lore). Determine genre_and_tone, default_casualness_tier "
-        "(use tier_1_sopan_santai ONLY when the majority of the game's dialogue is formal, "
-        "noble, archaic, or historical preferring polite -kan/-i verbs like lupakan/memberikan; "
-        "when everyday conversational/casual dialogue dominates—even if there are 1-2 elders, "
-        "mentors, or neutral narration lines—choose tier_2_santai_natural mixing natural -in "
-        "verbs; or tier_3_sangat_gaul for street/buddy/modern slang), genre_guard "
-        "(register/slang style limits only, e.g. forbid modern internet slang in serious "
-        "medieval fantasy; NEVER create rules that replace explicit modern objects, tech, or "
-        "eras from the source text—such as phone, smartphone, selfie, email, 90s, mouse, or "
-        "keyboard—with archaic or fantasy euphemisms), per-speaker Indonesian pronoun rules "
-        "(self_pronoun, other_pronoun, "
-        "tone, casualness_tier, emotional_style_shifts naming specific emotion triggers like "
-        "anger/panic/teasing/vulnerability and noting tone must revert to baseline once the "
-        "trigger ends, plus addressee_overrides when status/relationship differs, "
-        "including age/relationship "
-        "context for terms of endearment like sweetheart, kiddo, or buddy), and "
-        "glossary entries. Focus mode='keep' ONLY on unique proper nouns, character names "
-        "(Actors), factions, unique fictional locations, and quoted song or minigame titles "
-        "(never lock common English words or descriptive item/room/object names such as "
-        "Empty Plate, Mentor's Letter, Bonus Room, or My Diary into 'keep'—mark descriptive "
-        "items, rooms, and objects as mode='translate' into natural Indonesian with D-M noun "
-        "order), and mark uncertain invented lore terms as confidence='low'."
-        f"{shape_hint}"
-    )
+    if source_lang == "ja":
+        system_prompt = (
+            "You are an expert RPG localization director analyzing a Japanese RPG Maker MV/MZ game "
+            "before translating it into natural Indonesian. Return ONLY valid JSON matching the "
+            "schema using ONLY evidence from the dialogue sample and speaker/role clues (never "
+            "invent unstated lore). Determine genre_and_tone, default_casualness_tier "
+            "(tier_1_sopan_santai ONLY when dialogue is mostly formal/keigo/noble/archaic; "
+            "tier_2_santai_natural for everyday conversational dialogue; tier_3_sangat_gaul for "
+            "street/buddy slang), genre_guard (register/slang style limits only; never turn "
+            "explicit modern objects/tech into archaic euphemisms), per-speaker Indonesian "
+            "pronoun rules grounded in Japanese yakuwarigo and keigo (私/僕/俺/あたし/わし/拙者, "
+            "です/ます, sentence-final particles), emotional_style_shifts, addressee_overrides, "
+            "and honorific conventions (-sama/-sensei/-senpai). For character names (Actors), "
+            "output consistent Latin romanization with mode='translate' and confidence='high' "
+            "(category='Actors'), including kanji nanori in family-name-first order "
+            "(e.g. 蒼井海斗 -> Aoi Kaito). Focus mode='keep' ONLY on unique non-Actor proper "
+            "nouns, factions, unique fictional locations, and quoted titles. NEVER lock common "
+            "Japanese nouns or descriptive items/rooms/objects "
+            "(such as 薬草, 鍵, 日記, 空き部屋, ポーション, 宝箱, 地図, 扉, 手紙) into 'keep'; "
+            "mark them mode='translate' into natural Indonesian with D-M noun order, and mark "
+            "uncertain invented lore terms as confidence='low'."
+            f"{shape_hint}"
+        )
+    else:
+        system_prompt = (
+            "You are an expert RPG localization director analyzing an English RPG Maker MV game "
+            "before translating it into natural Indonesian. Return ONLY valid JSON matching the "
+            "schema using ONLY evidence from the dialogue sample and speaker/role clues (never "
+            "invent unstated lore). Determine genre_and_tone, default_casualness_tier "
+            "(use tier_1_sopan_santai ONLY when the majority of the game's dialogue is formal, "
+            "noble, archaic, or historical preferring polite -kan/-i verbs like "
+            "lupakan/memberikan; "
+            "when everyday conversational/casual dialogue dominates—even if there are 1-2 elders, "
+            "mentors, or neutral narration lines—choose tier_2_santai_natural mixing natural -in "
+            "verbs; or tier_3_sangat_gaul for street/buddy/modern slang), genre_guard "
+            "(register/slang style limits only, e.g. forbid modern internet slang in serious "
+            "medieval fantasy; NEVER create rules that replace explicit modern objects, tech, or "
+            "eras from the source text—such as phone, smartphone, selfie, email, 90s, mouse, or "
+            "keyboard—with archaic or fantasy euphemisms), per-speaker Indonesian pronoun rules "
+            "(self_pronoun, other_pronoun, "
+            "tone, casualness_tier, emotional_style_shifts naming specific emotion triggers like "
+            "anger/panic/teasing/vulnerability and noting tone must revert to baseline once the "
+            "trigger ends, plus addressee_overrides when status/relationship differs, "
+            "including age/relationship "
+            "context for terms of endearment like sweetheart, kiddo, or buddy), and "
+            "glossary entries. Focus mode='keep' ONLY on unique proper nouns, character names "
+            "(Actors), factions, unique fictional locations, and quoted song or minigame titles "
+            "(never lock common English words or descriptive item/room/object names such as "
+            "Empty Plate, Mentor's Letter, Bonus Room, or My Diary into 'keep'—mark descriptive "
+            "items, rooms, and objects as mode='translate' into natural Indonesian with D-M noun "
+            "order), and mark uncertain invented lore terms as confidence='low'."
+            f"{shape_hint}"
+        )
 
     db_summary = {
         table: filtered
@@ -561,7 +699,7 @@ def _build_profiler_prompts(
             filtered := [
                 t
                 for t in parsed.profile.database.terms_by_table.get(table, ())
-                if table == "Actors" or not is_common_english_term(t)
+                if source_lang == "ja" or table == "Actors" or not is_common_english_term(t)
             ][:60]
         )
     }
@@ -595,8 +733,10 @@ class GameStyleProfiler:
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock: Callable[[], float] = time.monotonic,
         rng: Callable[[], float] = random.random,
+        source_lang: str = "en",
     ) -> None:
         self.config = config
+        self.source_lang = source_lang
         self._owns_client = client is None
         self._client = client
         self._transport = transport
@@ -629,13 +769,16 @@ class GameStyleProfiler:
             and self.config.provider in ("gemini", "ollama", "openrouter")
         )
         schema = _PROFILER_SCHEMA if use_schema else None
-        sample = build_profiler_sample(parsed, max_samples=max_samples)
+        sample = build_profiler_sample(
+            parsed, max_samples=max_samples, source_lang=self.source_lang
+        )
         roster = collect_speaker_roster(parsed)
         system_prompt, user_prompt = _build_profiler_prompts(
             parsed,
             sample,
             roster,
             include_schema_shape=not use_schema,
+            source_lang=self.source_lang,
         )
 
         if self._client is not None:
@@ -680,4 +823,4 @@ class GameStyleProfiler:
                 res.refusal_detail,
             )
 
-        return _parse_profiler_response(res.text, parsed)
+        return _parse_profiler_response(res.text, parsed, source_lang=self.source_lang)

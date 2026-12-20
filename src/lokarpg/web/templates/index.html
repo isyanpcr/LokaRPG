@@ -35,7 +35,7 @@
             height="64"
             decoding="async"
           />
-          <p class="subtitle">Lokalisasi RPG Maker MV &amp; MZ (EN &rarr; ID)</p>
+          <p class="subtitle">Lokalisasi RPG Maker MV &amp; MZ (EN/JP &rarr; ID)</p>
         </div>
       </div>
       <div class="topbar-meta">
@@ -111,7 +111,7 @@
                   <span class="field-label">Bahasa Terjemahan</span>
                   <div id="target-lang-group" class="slot-options-wrap" role="group" aria-label="Pilih Pasangan Bahasa">
                     <button type="button" class="slot-option" data-lang-slot="en-id" aria-pressed="true">Inggris (EN) &rarr; Indonesia (ID)</button>
-                    <button type="button" class="slot-option" data-lang-slot="jp-id" aria-pressed="false" aria-disabled="true" title="Dukungan bahasa Jepang ke Indonesia akan hadir gratis di pembaruan mendatang.">Jepang (JP) &rarr; Indonesia (ID) <span class="badge-soon">Segera</span></button>
+                    <button type="button" class="slot-option" data-lang-slot="jp-id" aria-pressed="false" title="Terjemahkan game RPG Maker berbahasa Jepang ke Bahasa Indonesia.">Jepang (JP) &rarr; Indonesia (ID)</button>
                     <button type="button" class="slot-option" data-lang-slot="cn-id" aria-pressed="false" aria-disabled="true" title="Dukungan bahasa Mandarin ke Indonesia akan hadir gratis di pembaruan mendatang.">Mandarin (CN) &rarr; Indonesia (ID) <span class="badge-soon">Segera</span></button>
                   </div>
                 </div>
@@ -176,6 +176,7 @@
               <div class="scan-summary-title-group">
                 <h2 id="scan-game-title">Atur Terjemahan</h2>
                 <span id="scan-engine-badge" class="status-tag">RPG Maker MV</span>
+                <span id="scan-detected-lang-badge" class="status-tag hidden"></span>
               </div>
               <button id="btn-change-folder" type="button" class="btn-link">Ganti Game</button>
             </div>
@@ -183,6 +184,18 @@
               <strong id="scan-compact-total" class="tabular">0 teks</strong>
               <span id="scan-compact-breakdown" class="tabular">(0 dialog &middot; 0 pilihan &middot; 0 map &middot; 0 plugin)</span>
             </p>
+            <div id="step2-lang-switcher" class="step2-lang-switcher" role="group" aria-label="Bahasa sumber terjemahan">
+              <span class="step2-lang-label">Bahasa sumber:</span>
+              <div class="step2-lang-buttons">
+                <button type="button" class="step2-lang-btn" data-step2-lang="en" aria-pressed="true">EN &rarr; ID</button>
+                <button type="button" class="step2-lang-btn" data-step2-lang="ja" aria-pressed="false">JP &rarr; ID</button>
+              </div>
+              <small id="step2-lang-hint" class="step2-lang-hint hidden"></small>
+            </div>
+            <div id="scan-lang-mismatch-banner" class="scan-lang-mismatch-banner hidden" role="alert">
+              <span id="scan-lang-mismatch-text" class="scan-lang-mismatch-text"></span>
+              <button id="btn-switch-detected-lang" type="button" class="btn btn-soft btn-compact hidden"></button>
+            </div>
             <p id="scan-engine-notes" class="inline-engine-alert hidden" role="status"></p>
           </div>
 
@@ -229,25 +242,25 @@
           </details>
 
           <div class="mode-switcher" role="tablist" aria-label="Pilihan Cara Terjemah">
-            <button id="tab-mode-free" type="button" class="mode-tab" role="tab" aria-pressed="true" aria-selected="true">
+            <button id="tab-mode-free" type="button" class="mode-tab" role="tab" aria-selected="true" aria-controls="panel-mode-free" tabindex="0">
               <span class="mode-title">Gratis Otomatis</span>
               <span class="mode-sub">Tanpa kunci API</span>
             </button>
-            <button id="tab-mode-hybrid" type="button" class="mode-tab" role="tab" aria-pressed="false" aria-selected="false">
+            <button id="tab-mode-hybrid" type="button" class="mode-tab" role="tab" aria-selected="false" aria-controls="panel-mode-ai" tabindex="-1">
               <span class="mode-title-row">
                 <span class="mode-title">Campuran Pintar</span>
                 <span class="mode-badge">Hemat Kuota</span>
               </span>
               <span class="mode-sub">Cerita pakai AI &middot; Menu &amp; istilah otomatis</span>
             </button>
-            <button id="tab-mode-ai" type="button" class="mode-tab" role="tab" aria-pressed="false" aria-selected="false">
+            <button id="tab-mode-ai" type="button" class="mode-tab" role="tab" aria-selected="false" aria-controls="panel-mode-ai" tabindex="-1">
               <span class="mode-title">AI Penuh</span>
               <span class="mode-sub">Semua teks diterjemahkan AI</span>
             </button>
           </div>
 
-          <div id="panel-mode-free" class="mode-panel">
-            <p class="hint">Menggunakan terjemahan gratis otomatis, kamus istilah RPG, dan perapian bahasa Indonesia (EN &rarr; ID).</p>
+          <div id="panel-mode-free" class="mode-panel" role="tabpanel" aria-labelledby="tab-mode-free">
+            <p class="hint">Menggunakan terjemahan gratis otomatis, kamus istilah RPG, dan perapian bahasa Indonesia (EN/JP &rarr; ID).</p>
 
             <div class="field-block" id="free-engine-group">
               <span class="field-label">Mesin Terjemahan Gratis</span>
@@ -277,7 +290,7 @@
             </div>
           </div>
 
-          <div id="panel-mode-ai" class="mode-panel hidden">
+          <div id="panel-mode-ai" class="mode-panel hidden" role="tabpanel" aria-labelledby="tab-mode-ai">
             <div id="hybrid-routing-note" class="hybrid-routing-note hidden" role="status" aria-live="polite">
               <strong>Mode Campuran Pintar:</strong> Dialog cerita dan narasi pertarungan diterjemahkan dengan AI agar lebih alami, sedangkan menu, pilihan tombol, serta frasa singkat diproses otomatis secara gratis ($0).
             </div>
@@ -321,7 +334,7 @@
                   <button id="btn-refresh-models" type="button" class="btn btn-soft btn-compact hidden">Refresh Model</button>
                 </div>
                 <input id="ai-model" type="text" class="hidden" value="gemini-3.5-flash-lite" placeholder="Masukkan nama Model ID kustom" aria-label="Nama Model ID kustom" autocomplete="off" />
-                <small id="ai-model-hint" class="field-hint">Rekomendasi cepat EN&rarr;ID; batas gratis 500 permintaan/hari.</small>
+                <small id="ai-model-hint" class="field-hint">Rekomendasi cepat EN/JP&rarr;ID; batas gratis 500 permintaan/hari.</small>
                 <small id="ai-provider-notice" class="field-hint hidden"></small>
               </div>
             </div>
@@ -342,7 +355,7 @@
 
             <div id="credential-panel" class="section-band">
               <div class="band-head">
-                <strong>Kunci API</strong>
+                <label for="ai-api-key" class="cred-label">Kunci API</label>
                 <div class="cred-badge-group">
                   <span id="cred-test-badge" class="status-tag status-tag-muted hidden"></span>
                   <span id="cred-status-badge" class="status-tag status-tag-muted">Belum diatur</span>
@@ -814,13 +827,13 @@
           </div>
 
           <div class="table-section">
-            <h3>Contoh Sebelum vs Sesudah (EN vs ID)</h3>
+            <h3 id="preview-compare-heading">Contoh Sebelum vs Sesudah (EN vs ID)</h3>
             <div class="table-wrap">
               <table>
                 <thead>
                   <tr>
                     <th>Tokoh / Kategori</th>
-                    <th>Asli (EN)</th>
+                    <th id="preview-src-header">Asli (EN)</th>
                     <th>Terjemahan (ID)</th>
                   </tr>
                 </thead>
@@ -835,7 +848,7 @@
               <div class="editor-topbar-left">
                 <button id="btn-editor-back" type="button" class="btn btn-soft btn-compact">&larr; Kembali</button>
                 <h2 class="editor-title">Edit Terjemahan</h2>
-                <span id="editor-dirty-badge" class="status-tag">Tersimpan</span>
+                <span id="editor-dirty-badge" class="status-tag" role="status" aria-live="polite">Tersimpan</span>
               </div>
               <div class="editor-topbar-right">
                 <button id="btn-editor-rebuild-download" type="button" class="btn btn-primary btn-compact">
@@ -899,14 +912,15 @@
                   id="editor-reset-confirm"
                   class="editor-inline-confirm hidden"
                   role="alertdialog"
+                  aria-modal="false"
                   aria-labelledby="editor-reset-confirm-msg"
                 >
                   <span id="editor-reset-confirm-msg">Hapus semua edit manual pada cakupan ini?</span>
                   <div class="editor-inline-confirm-actions">
-                    <button id="btn-editor-reset-confirm-yes" type="button" class="btn btn-text-danger btn-compact">
+                    <button id="btn-editor-reset-confirm-yes" type="button" class="btn btn-text-danger btn-compact" aria-label="Ya, Reset semua edit manual pada cakupan ini">
                       Ya, Reset
                     </button>
-                    <button id="btn-editor-reset-confirm-no" type="button" class="btn btn-soft btn-compact">
+                    <button id="btn-editor-reset-confirm-no" type="button" class="btn btn-soft btn-compact" aria-label="Batal reset edit manual">
                       Batal
                     </button>
                   </div>
@@ -952,7 +966,7 @@
                     </div>
                   </div>
                   <div id="editor-replace-preview-box" class="editor-replace-preview hidden">
-                    <p id="editor-replace-preview-summary" class="editor-replace-summary"></p>
+                    <p id="editor-replace-preview-summary" class="editor-replace-summary" role="status" aria-live="polite"></p>
                     <ul id="editor-replace-samples" class="editor-replace-samples"></ul>
                   </div>
                 </div>
@@ -972,7 +986,7 @@
                   <button id="btn-editor-prev" type="button" class="btn btn-soft btn-compact" disabled>
                     Sebelumnya
                   </button>
-                  <span id="editor-page-info" class="editor-page-info tabular">Halaman 1 / 1 &middot; 0 baris</span>
+                  <span id="editor-page-info" class="editor-page-info tabular" role="status" aria-live="polite">Halaman 1 / 1 &middot; 0 baris</span>
                   <button id="btn-editor-next" type="button" class="btn btn-soft btn-compact" disabled>
                     Berikutnya
                   </button>

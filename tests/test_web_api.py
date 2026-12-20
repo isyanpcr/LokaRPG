@@ -6,7 +6,7 @@ import json
 import logging
 import zipfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 from urllib.parse import parse_qs
 
 import httpx
@@ -654,7 +654,16 @@ def test_cli_web_subcommand_invokes_uvicorn_and_loopback_browser(
         launched["log_config"] = log_config
 
     opened_urls: list[str] = []
+
+    class _DummyConn:
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
     monkeypatch.setattr("uvicorn.run", fake_uvicorn_run)
+    monkeypatch.setattr("socket.create_connection", lambda *_args, **_kw: _DummyConn())
     monkeypatch.setattr("webbrowser.open", lambda url: opened_urls.append(url) or True)
 
     rc = cli_main(["web", "--host", "127.0.0.1", "--port", "0", "--no-browser"])
@@ -1222,9 +1231,9 @@ async def test_post_jobs_non_blocking_preparing_phase_and_failure_transition(
         ws = jm._get_workspace(scan_id)
         orig_extract = jm_mod.translation_items_from_parsed
 
-        def slow_extract(parsed_proj: Any) -> Any:
+        def slow_extract(parsed_proj: Any, *args: Any, **kwargs: Any) -> Any:
             time.sleep(0.2)
-            return orig_extract(parsed_proj)
+            return orig_extract(parsed_proj, *args, **kwargs)
 
         ws.items = ()
         monkeypatch.setattr(jm_mod, "translation_items_from_parsed", slow_extract)

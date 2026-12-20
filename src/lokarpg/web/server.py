@@ -21,9 +21,9 @@ from typing import Annotated, Any, Literal
 import yaml
 from fastapi import Body, FastAPI, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
-from openpyxl.utils.exceptions import InvalidFileException
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from lokarpg import __version__
 from lokarpg._paths import WEB_STATIC_DIR, WEB_TEMPLATES_DIR
@@ -75,6 +75,7 @@ from lokarpg.web.job_manager import (
     JobNotFoundError,
     ScanNotFoundError,
     UnitNotFoundError,
+    _JobCancelledError,
 )
 from lokarpg.web.security import (
     DEFAULT_WEB_PORT,
@@ -97,6 +98,11 @@ _STATIC_DIR = WEB_STATIC_DIR
 logger = logging.getLogger(__name__)
 _FAVICON_PATH = _STATIC_DIR / "img" / "favicon.ico"
 _TEMPLATE_PATH = WEB_TEMPLATES_DIR / "index.html"
+_TEMPLATE_CACHE_LOCK = threading.Lock()
+_TEMPLATE_CACHE: tuple[tuple[str, int, int], str] | None = None
+_INVALID_XLSX_DETAIL = "File Excel (.xlsx) rusak atau formatnya tidak didukung."
+MAX_JSON_BODY_BYTES = 4 * 1024 * 1024
+MAX_CUSTOM_RULES_BODY_BYTES = 2 * 1024 * 1024
 mimetypes.add_type("font/woff2", ".woff2")
 _STATIC_MEDIA_TYPES: dict[str, str] = {
     ".css": "text/css; charset=utf-8",
@@ -114,6 +120,24 @@ class _EstimateBody(BaseModel):
     provider: AIProviderKind = "gemini"
     model: str | None = None
     billing_tier: BillingTier = "free"
+    source_lang: Literal["auto", "en", "ja"] = "auto"
+
+
+def _load_index_template() -> str:
+    global _TEMPLATE_CACHE
+    path = _TEMPLATE_PATH
+    st = path.stat()
+    key = (str(path), st.st_mtime_ns, st.st_size)
+    cached = _TEMPLATE_CACHE
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    with _TEMPLATE_CACHE_LOCK:
+        cached = _TEMPLATE_CACHE
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        text = path.read_text(encoding="utf-8")
+        _TEMPLATE_CACHE = (key, text)
+        return text
 
 
 def _safe_json_for_html_script(value: str) -> str:
@@ -160,20 +184,19 @@ _BAD_REQUEST_MESSAGES: tuple[tuple[type[BaseException], str], ...] = (
         "File ZIP rusak atau bukan arsip ZIP yang valid.",
     ),
     (
-        InvalidFileException,
-        "File Excel (.xlsx) rusak atau formatnya tidak didukung.",
-    ),
-    (
         ET.ParseError,
         "Format file XML atau dokumen tidak valid atau rusak.",
     ),
+)
+
+_INTERNAL_ERROR_MESSAGES: tuple[tuple[type[BaseException], str], ...] = (
     (
         sqlite3.Error,
         "Terjadi gangguan saat membaca atau menyimpan basis data cache lokal.",
     ),
     (
         OSError,
-        "Gagal mengakses file atau folder yang dipilih. Periksa keberadaan dan izin aksesnya.",
+        "Terjadi kesalahan sistem saat mengakses file atau folder proyek.",
     ),
 )
 
@@ -216,66 +239,77 @@ def _resolve_static_error_detail(
 
 
 class _ScanJsonBody(BaseModel):
-    project_path: str = Field(min_length=1)
+    project_path: str = Field(min_length=1, max_length=2048)
     provider: AIProviderKind = "gemini"
-    model: str | None = None
+    model: str | None = Field(default=None, max_length=256)
+    source_lang: Literal["auto", "en", "ja"] = "auto"
 
 
 class _CredentialBody(BaseModel):
     provider: AIProviderKind
-    api_key: str = Field(min_length=1)
+    api_key: str = Field(min_length=1, max_length=4096)
     persist: Literal["session", "keyring"] = "session"
 
 
 class _CredentialTestBody(BaseModel):
     provider: AIProviderKind
-    api_key: str | None = None
-    key_id: str | None = None
-    base_url: str | None = None
+    api_key: str | None = Field(default=None, max_length=4096)
+    key_id: str | None = Field(default=None, max_length=128)
+    base_url: str | None = Field(default=None, max_length=2048)
 
 
 class _ProviderModelsBody(BaseModel):
     provider: AIProviderKind = "openai_compat"
-    base_url: str | None = None
-    api_key: str | None = None
-    key_id: str | None = None
+    base_url: str | None = Field(default=None, max_length=2048)
+    api_key: str | None = Field(default=None, max_length=4096)
+    key_id: str | None = Field(default=None, max_length=128)
 
 
 class _AddPoolKeyBody(BaseModel):
-    api_key: str = Field(min_length=1)
+    api_key: str = Field(min_length=1, max_length=4096)
     persist: Literal["session", "keyring"] | bool = "session"
     label: str | None = Field(default=None, max_length=48)
 
 
 class _ProfileBody(BaseModel):
-    scan_id: str
+    scan_id: str = Field(max_length=128)
     provider: AIProviderKind = "gemini"
-    model: str | None = None
-    base_url: str | None = None
+    model: str | None = Field(default=None, max_length=256)
+    base_url: str | None = Field(default=None, max_length=2048)
     billing_tier: BillingTier = "free"
+    source_lang: Literal["auto", "en", "ja"] | None = None
 
 
 class _StartJobBody(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
-    scan_id: str
+    scan_id: str = Field(max_length=128)
     mode: TranslationMode
     free_engine: FreeEngineKind = "google_free"
     style_register: RegisterKind | None = Field(default=None, alias="register")
     provider: AIProviderKind = "gemini"
-    model: str | None = None
-    base_url: str | None = None
+    model: str | None = Field(default=None, max_length=256)
+    base_url: str | None = Field(default=None, max_length=2048)
     billing_tier: BillingTier = "free"
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
     extra_params: dict[str, Any] = Field(default_factory=dict)
     fallback_chain: list[FallbackProviderEntry] = Field(default_factory=list, max_length=5)
-    profile_yaml: str | None = None
+    profile_yaml: str | None = Field(default=None, max_length=524_288)
     custom_glossary_yaml: str | None = Field(default=None, max_length=524_288)
     custom_qa_rules_yaml: str | None = Field(default=None, max_length=524_288)
+    source_lang: Literal["auto", "en", "ja"] = "auto"
+
+    @field_validator("profile_yaml", "custom_glossary_yaml", "custom_qa_rules_yaml")
+    @classmethod
+    def _validate_yaml_bytes(cls, v: str | None) -> str | None:
+        if v is not None and len(v.encode("utf-8")) > MAX_RULES_YAML_BYTES:
+            raise ValueError("YAML payload exceeds 512 KB UTF-8 limit")
+        return v
 
 
 class _CustomRulesValidateBody(BaseModel):
     kind: Literal["glossary", "qa_rules"]
+    # Keep unbounded here so oversized payloads reach the handler's 400/413 check instead of 422.
     content: str
 
 
@@ -285,37 +319,38 @@ class _ResumeJobBody(BaseModel):
     mode: TranslationMode | None = None
     free_engine: FreeEngineKind | None = None
     provider: AIProviderKind | None = None
-    model: str | None = None
-    base_url: str | None = None
+    model: str | None = Field(default=None, max_length=256)
+    base_url: str | None = Field(default=None, max_length=2048)
     billing_tier: BillingTier | None = None
     style_register: RegisterKind | None = Field(default=None, alias="register")
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
     extra_params: dict[str, Any] = Field(default_factory=dict)
+    source_lang: Literal["auto", "en", "ja"] | None = None
 
 
 class _ClientBatchSubmitBody(BaseModel):
-    batch_id: str = Field(min_length=1)
-    translations: list[str] = Field(default_factory=list)
-    failed_indices: list[int] = Field(default_factory=list)
-    error: str | None = None
+    batch_id: str = Field(min_length=1, max_length=128)
+    translations: list[str] = Field(default_factory=list, max_length=1000)
+    failed_indices: list[int] = Field(default_factory=list, max_length=1000)
+    error: str | None = Field(default=None, max_length=4096)
 
 
 class _EditorUnitPatchBody(BaseModel):
-    translated_text: str
+    translated_text: str = Field(max_length=65_536)
 
 
 class _EditorReplaceBody(BaseModel):
-    find: str = Field(min_length=1)
-    replace: str = ""
+    find: str = Field(min_length=1, max_length=4096)
+    replace: str = Field(default="", max_length=4096)
     scope: EditorScope = "all"
-    file_name: str | None = None
+    file_name: str | None = Field(default=None, max_length=256)
     case_sensitive: bool = False
     whole_word: bool = False
 
 
 class _EditorResetAllBody(BaseModel):
     scope: EditorScope = "all"
-    file_name: str | None = None
+    file_name: str | None = Field(default=None, max_length=256)
 
 
 def _enable_windows_dpi_awareness() -> None:
@@ -369,6 +404,93 @@ def _pick_folder_tkinter() -> str | None:
             return str(chosen) if chosen else None
         finally:
             root.destroy()
+
+
+class _JsonBodySizeMiddleware:
+    """Reject oversized non-multipart API bodies before FastAPI buffers or parses JSON."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        method = str(scope.get("method", "GET")).upper()
+        path = str(scope.get("path", ""))
+        if method not in ("POST", "PUT", "PATCH") or not path.startswith("/api/"):
+            await self.app(scope, receive, send)
+            return
+
+        raw_headers = {k.lower(): v for k, v in scope.get("headers", ())}
+        content_type = raw_headers.get(b"content-type", b"").decode("latin-1").lower()
+        is_upload_route = path == "/api/scan" or (
+            path.startswith("/api/jobs/") and path.endswith("/import-xlsx")
+        )
+        if is_upload_route and "multipart/form-data" in content_type:
+            await self.app(scope, receive, send)
+            return
+
+        limit = (
+            MAX_CUSTOM_RULES_BODY_BYTES
+            if path == "/api/custom-rules/validate"
+            else MAX_JSON_BODY_BYTES
+        )
+        raw_cl = raw_headers.get(b"content-length")
+        if raw_cl is not None:
+            try:
+                content_length = int(raw_cl.decode("latin-1").strip())
+            except ValueError:
+                resp = JSONResponse(
+                    {"detail": "Header Content-Length tidak valid."},
+                    status_code=400,
+                )
+                await resp(scope, receive, send)
+                return
+            if content_length < 0:
+                resp = JSONResponse(
+                    {"detail": "Header Content-Length tidak valid."},
+                    status_code=400,
+                )
+                await resp(scope, receive, send)
+                return
+            if content_length > limit:
+                resp = JSONResponse(
+                    {"detail": "Ukuran permintaan melebihi batas yang diizinkan."},
+                    status_code=413,
+                )
+                await resp(scope, receive, send)
+                return
+
+        buffered = bytearray()
+        more_body = True
+        while more_body:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            chunk = message.get("body", b"")
+            if len(buffered) + len(chunk) > limit:
+                resp = JSONResponse(
+                    {"detail": "Ukuran permintaan melebihi batas yang diizinkan."},
+                    status_code=413,
+                )
+                await resp(scope, receive, send)
+                return
+            buffered.extend(chunk)
+            more_body = bool(message.get("more_body", False))
+
+        replayed = False
+        payload = bytes(buffered)
+
+        async def _replay_receive() -> Message:
+            nonlocal replayed
+            if not replayed:
+                replayed = True
+                return {"type": "http.request", "body": payload, "more_body": False}
+            return await receive()
+
+        await self.app(scope, _replay_receive, send)
 
 
 def create_app(
@@ -455,7 +577,7 @@ def create_app(
         logger.warning(
             "Resource tidak ditemukan (%s): %s",
             type(exc).__name__,
-            sanitize_error_text(str(exc)),
+            sanitize_error_text(str(exc), extra_secrets=store.iter_active_secrets()),
         )
         detail = _resolve_static_error_detail(
             exc,
@@ -465,11 +587,12 @@ def create_app(
         return JSONResponse({"detail": detail}, status_code=404)
 
     @app.exception_handler(JobConflictError)
-    async def _handle_conflict(_req: Request, exc: JobConflictError) -> JSONResponse:
+    @app.exception_handler(_JobCancelledError)
+    async def _handle_conflict(_req: Request, exc: Exception) -> JSONResponse:
         logger.warning(
             "Konflik status tugas (%s): %s",
             type(exc).__name__,
-            sanitize_error_text(str(exc)),
+            sanitize_error_text(str(exc), extra_secrets=store.iter_active_secrets()),
         )
         return JSONResponse(
             {
@@ -499,18 +622,13 @@ def create_app(
     @app.exception_handler(UnsupportedModelStageError)
     @app.exception_handler(yaml.YAMLError)
     @app.exception_handler(zipfile.BadZipFile)
-    @app.exception_handler(InvalidFileException)
     @app.exception_handler(ET.ParseError)
-    @app.exception_handler(sqlite3.Error)
-    @app.exception_handler(OSError)
-    @app.exception_handler(KeyError)
-    @app.exception_handler(TypeError)
     @app.exception_handler(ValueError)
     async def _handle_bad_request(_req: Request, exc: Exception) -> JSONResponse:
         logger.warning(
             "Permintaan tidak valid (%s): %s",
             type(exc).__name__,
-            sanitize_error_text(str(exc)),
+            sanitize_error_text(str(exc), extra_secrets=store.iter_active_secrets()),
         )
         detail = _resolve_static_error_detail(
             exc,
@@ -518,6 +636,23 @@ def create_app(
             "Permintaan tidak valid. Periksa kembali input, file, atau pengaturan yang dipilih.",
         )
         return JSONResponse({"detail": detail}, status_code=400)
+
+    @app.exception_handler(sqlite3.Error)
+    @app.exception_handler(OSError)
+    @app.exception_handler(KeyError)
+    @app.exception_handler(TypeError)
+    async def _handle_internal_error(_req: Request, exc: Exception) -> JSONResponse:
+        logger.error(
+            "Kesalahan internal server (%s): %s",
+            type(exc).__name__,
+            sanitize_error_text(str(exc), extra_secrets=store.iter_active_secrets()),
+        )
+        detail = _resolve_static_error_detail(
+            exc,
+            _INTERNAL_ERROR_MESSAGES,
+            "Terjadi kesalahan internal pada server. Silakan coba lagi.",
+        )
+        return JSONResponse({"detail": detail}, status_code=500)
 
     @app.exception_handler(AIProfilerError)
     @app.exception_handler(AIRefusalError)
@@ -527,7 +662,7 @@ def create_app(
         logger.warning(
             "Kesalahan layanan pemrosesan (%s): %s",
             type(exc).__name__,
-            sanitize_error_text(str(exc)),
+            sanitize_error_text(str(exc), extra_secrets=store.iter_active_secrets()),
         )
         detail = _resolve_static_error_detail(
             exc,
@@ -550,7 +685,7 @@ def create_app(
     async def index() -> HTMLResponse:
         nonce = secrets.token_urlsafe(16)
         token_literal = _safe_json_for_html_script(token)
-        template = _TEMPLATE_PATH.read_text(encoding="utf-8")
+        template = _load_index_template()
         html = (
             template.replace("__CSP_NONCE__", nonce)
             .replace("__LOCAL_TOKEN_JSON__", token_literal)
@@ -624,6 +759,7 @@ def create_app(
             provider=body.provider,
             model_id=body.model,
             billing_tier=body.billing_tier,
+            source_lang=body.source_lang,
         )
 
     async def _pick_folder_async() -> str | None:
@@ -639,11 +775,16 @@ def create_app(
         if callable(check_fn):
             check_fn(action)
 
+    picker_lock = asyncio.Lock()
+
     @app.post("/api/pick-folder")
     async def pick_folder_route() -> dict[str, str | None]:
         _guard_no_running_job("memilih folder game")
-        chosen = await _pick_folder_async()
-        return {"path": str(chosen) if chosen else None}
+        if picker_lock.locked():
+            raise JobConflictError("Dialog pemilihan folder sedang terbuka.")
+        async with picker_lock:
+            chosen = await _pick_folder_async()
+            return {"path": str(chosen) if chosen else None}
 
     @app.post("/api/scan", response_model=WebScanSummary)
     async def scan_project(request: Request) -> WebScanSummary:
@@ -651,42 +792,77 @@ def create_app(
         content_type = request.headers.get("content-type", "").lower()
         if "multipart/form-data" in content_type:
             form = await request.form()
-            upload = form.get("file")
-            if not isinstance(upload, UploadFile) and not hasattr(upload, "read"):
-                raise HTTPException(
-                    status_code=400,
-                    detail="File ZIP belum dipilih atau tidak ditemukan pada formulir.",
+            try:
+                upload = form.get("file")
+                if not isinstance(upload, UploadFile) and not hasattr(upload, "read"):
+                    raise HTTPException(
+                        status_code=400,
+                        detail="File ZIP belum dipilih atau tidak ditemukan pada formulir.",
+                    )
+                raw_provider = form.get("provider")
+                provider_str = "gemini" if raw_provider is None else raw_provider
+                if not isinstance(provider_str, str) or not provider_str.strip():
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Pilihan penyedia AI tidak valid.",
+                    )
+                provider = _PROVIDER_ADAPTER.validate_python(provider_str.strip())
+                model_raw = form.get("model")
+                model_id = (
+                    model_raw.strip() if isinstance(model_raw, str) and model_raw.strip() else None
                 )
-            raw_provider = form.get("provider")
-            provider_str = "gemini" if raw_provider is None else raw_provider
-            if not isinstance(provider_str, str) or not provider_str.strip():
-                raise HTTPException(
-                    status_code=400,
-                    detail="Pilihan penyedia AI tidak valid.",
+                raw_source_lang = form.get("source_lang")
+                cleaned_source = (
+                    raw_source_lang.strip().lower() if isinstance(raw_source_lang, str) else ""
                 )
-            provider = _PROVIDER_ADAPTER.validate_python(provider_str.strip())
-            model_raw = form.get("model")
-            model_id = (
-                model_raw.strip() if isinstance(model_raw, str) and model_raw.strip() else None
-            )
-            zip_bytes = await read_upload_bounded(
-                upload,  # type: ignore[arg-type]
-                max_bytes=MAX_ZIP_BYTES,
-                label="Uploaded ZIP archive",
-            )
-            return await manager.register_scan(
-                zip_bytes=zip_bytes,
-                provider=provider,
-                model_id=model_id,
-            )
+                if cleaned_source not in ("", "auto", "en", "ja"):
+                    raise HTTPException(
+                        status_code=422,
+                        detail="Nilai source_lang tidak valid (gunakan auto, en, atau ja).",
+                    )
+                source_lang: Literal["auto", "en", "ja"] = "auto"
+                if cleaned_source == "en":
+                    source_lang = "en"
+                elif cleaned_source == "ja":
+                    source_lang = "ja"
+                zip_bytes = await read_upload_bounded(
+                    upload,  # type: ignore[arg-type]
+                    max_bytes=MAX_ZIP_BYTES,
+                    label="Uploaded ZIP archive",
+                )
+                return await manager.register_scan(
+                    zip_bytes=zip_bytes,
+                    provider=provider,
+                    model_id=model_id,
+                    source_lang=source_lang,
+                )
+            finally:
+                await form.close()
 
         raw_json = await request.json()
         body = _ScanJsonBody.model_validate(raw_json)
-        validated_root = validate_local_mv_project_path(body.project_path)
+        try:
+            validated_root = validate_local_mv_project_path(body.project_path)
+        except OSError as exc:
+            logger.warning(
+                "Validasi folder game gagal (%s): %s",
+                type(exc).__name__,
+                sanitize_error_text(str(exc), extra_secrets=store.iter_active_secrets()),
+            )
+            return JSONResponse(  # type: ignore[return-value]
+                {
+                    "detail": (
+                        "Folder game tidak valid atau tidak dapat diakses. "
+                        "Periksa kembali jalur folder yang dipilih."
+                    )
+                },
+                status_code=400,
+            )
         return await manager.register_scan(
             project_path=validated_root,
             provider=body.provider,
             model_id=body.model,
+            source_lang=body.source_lang,
         )
 
     @app.get("/api/credentials", response_model=dict[str, CredentialStatus])
@@ -729,10 +905,11 @@ def create_app(
                     status_code=400,
                     detail="Masukkan atau pilih API key terlebih dahulu.",
                 )
+        effective_base_url = body.base_url if body.provider in ("ollama", "openai_compat") else None
         return await test_provider_api_key(
             body.provider,
             target_key,
-            base_url=body.base_url,
+            base_url=effective_base_url,
             transport=effective_transport,
         )
 
@@ -757,13 +934,16 @@ def create_app(
     @app.post("/api/profile")
     async def build_style_profile(body: _ProfileBody) -> dict[str, str]:
         _guard_no_running_job("menjalankan analisis gaya bahasa")
-        prof = await manager.run_profiler(
-            scan_id=body.scan_id,
-            provider=body.provider,
-            model_id=body.model,
-            base_url=body.base_url,
-            billing_tier=body.billing_tier,
-        )
+        kwargs: dict[str, Any] = {
+            "scan_id": body.scan_id,
+            "provider": body.provider,
+            "model_id": body.model,
+            "base_url": body.base_url,
+            "billing_tier": body.billing_tier,
+        }
+        if body.source_lang is not None:
+            kwargs["source_lang"] = body.source_lang
+        prof = await manager.run_profiler(**kwargs)
         return {
             "profile_yaml": prof.to_yaml(),
             "glossary_hash": prof.glossary_hash(),
@@ -789,9 +969,9 @@ def create_app(
             )
         try:
             if body.kind == "glossary":
-                terms = parse_custom_glossary_text(body.content)
+                terms = await asyncio.to_thread(parse_custom_glossary_text, body.content)
                 return JSONResponse({"valid": True, "summary": {"terms": len(terms)}})
-            rules = parse_custom_qa_rules_text(body.content)
+            rules = await asyncio.to_thread(parse_custom_qa_rules_text, body.content)
             return JSONResponse(
                 {
                     "valid": True,
@@ -806,7 +986,7 @@ def create_app(
             logger.warning(
                 "Validasi aturan kustom (%s) gagal karena YAML tidak valid: %s",
                 body.kind,
-                sanitize_error_text(str(exc)),
+                sanitize_error_text(str(exc), extra_secrets=store.iter_active_secrets()),
             )
             return JSONResponse(
                 {
@@ -822,7 +1002,7 @@ def create_app(
                 "Validasi aturan kustom (%s) ditolak (%s): %s",
                 body.kind,
                 type(exc).__name__,
-                sanitize_error_text(str(exc)),
+                sanitize_error_text(str(exc), extra_secrets=store.iter_active_secrets()),
             )
             detail = (
                 "Format glosarium kustom tidak valid. Pastikan setiap entri memiliki "
@@ -850,6 +1030,7 @@ def create_app(
             profile_yaml=body.profile_yaml,
             custom_glossary_yaml=body.custom_glossary_yaml,
             custom_qa_rules_yaml=body.custom_qa_rules_yaml,
+            source_lang=body.source_lang,
         )
 
     @app.post("/api/jobs/{job_id}/pause", response_model=JobSnapshot)
@@ -870,6 +1051,8 @@ def create_app(
             extra_kwargs["temperature"] = body.temperature
         if "extra_params" in body.model_fields_set:
             extra_kwargs["extra_params"] = body.extra_params
+        if body.source_lang is not None:
+            extra_kwargs["source_lang"] = body.source_lang
         return manager.resume_job(
             job_id,
             mode=body.mode,
@@ -994,17 +1177,33 @@ def create_app(
 
     @app.post("/api/jobs/{job_id}/import-xlsx")
     async def import_job_xlsx(job_id: str, file: UploadFile) -> dict[str, int]:
-        raw_bytes = await read_upload_bounded(
-            file,
-            max_bytes=MAX_XLSX_BYTES,
-            label="Uploaded XLSX file",
-        )
+        try:
+            raw_bytes = await read_upload_bounded(
+                file,
+                max_bytes=MAX_XLSX_BYTES,
+                label="Uploaded XLSX file",
+            )
+        finally:
+            await file.close()
         if not raw_bytes:
             raise HTTPException(
                 status_code=400,
                 detail="File Excel (.xlsx) yang diunggah kosong.",
             )
-        imported = await manager.import_xlsx_for_job(job_id, raw_bytes)
+        try:
+            imported = await manager.import_xlsx_for_job(job_id, raw_bytes)
+        except Exception as exc:
+            # Check lazily so importing lokarpg.web.server does not eagerly load openpyxl.
+            openpyxl_exc_mod = sys.modules.get("openpyxl.utils.exceptions")
+            invalid_file_exc = getattr(openpyxl_exc_mod, "InvalidFileException", None)
+            if invalid_file_exc is not None and isinstance(exc, invalid_file_exc):
+                logger.warning(
+                    "Permintaan tidak valid (%s): %s",
+                    type(exc).__name__,
+                    sanitize_error_text(str(exc), extra_secrets=store.iter_active_secrets()),
+                )
+                return JSONResponse({"detail": _INVALID_XLSX_DETAIL}, status_code=400)
+            raise
         return {"imported_rows": imported}
 
     @app.get("/api/jobs/{job_id}/units", response_model=EditorUnitsResponse)
@@ -1110,7 +1309,9 @@ def create_app(
     async def rebuild_job_editor_artifacts(job_id: str) -> EditorRebuildResponse:
         return await manager.rebuild_job_artifacts(job_id)
 
-    # Wrap security middlewares LIFO: TrustedHost outermost, LocalSecurity inner.
+    # Wrap security middlewares LIFO: TrustedHost outermost, LocalSecurity middle,
+    # JSON body size cap innermost so auth/origin run first and headers attach to 413.
+    app.add_middleware(_JsonBodySizeMiddleware)
     app.add_middleware(
         LocalSecurityMiddleware,
         allowed_origins=allowed_origins,

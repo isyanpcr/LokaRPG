@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import email.utils
 import hashlib
 import html
 import json
+import math
 import random
 import re
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path
 from typing import Any, Literal, Self
@@ -17,7 +20,7 @@ from urllib.parse import urlencode
 
 import httpx
 
-from lokarpg._paths import EN_ID_DATA_DIR
+from lokarpg._paths import EN_ID_DATA_DIR, get_data_dir
 from lokarpg.core.cache import TranslationCache, build_cache_key, hash_source_text
 from lokarpg.core.models import (
     BatchTranslationResult,
@@ -32,9 +35,16 @@ from lokarpg.core.models import (
     UnitBucket,
     ValidationIssue,
 )
-from lokarpg.core.qa import _EN_STOPWORDS, _ID_STOPWORDS, _LOANWORDS
+from lokarpg.core.qa import (
+    _EN_STOPWORDS,
+    _ID_STOPWORDS,
+    _LOANWORDS,
+    is_strict_en_passthrough,
+)
+from lokarpg.core.script_detect import _JP_SCRIPT_RE, has_translatable_script
 from lokarpg.core.shield import (
     STAT_ACRONYMS,
+    _protect_urls_and_domains,
     is_common_english_term,
     is_expressive_vocalization,
     make_dedup_key,
@@ -64,6 +74,64 @@ from lokarpg.translators.base import (
 DEFAULT_SHORT_PHRASES_PATH = EN_ID_DATA_DIR / "short_phrases_id.json"
 CLIENTS5_URL = "https://clients5.google.com/translate_a/t"
 GTX_URL = "https://translate.googleapis.com/translate_a/single"
+_MAX_FREE_RESPONSE_BYTES = 4 * 1024 * 1024
+
+
+def _is_html_or_captcha_response(resp: httpx.Response, body: bytes) -> bool:
+    ctype = (resp.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+    if ctype in ("text/html", "application/xhtml+xml"):
+        return True
+    head = body.lstrip()[:512].lower()
+    if head.startswith((b"<!doctype html", b"<html", b"<?xml")):
+        return True
+    return b"recaptcha" in head or b"g-recaptcha" in head
+
+
+async def _read_capped_response(
+    client: httpx.AsyncClient,
+    method: str,
+    url: str,
+    *,
+    max_bytes: int = _MAX_FREE_RESPONSE_BYTES,
+    **kwargs: Any,
+) -> httpx.Response:
+    async with client.stream(method, url, **kwargs) as resp:
+        content_len = resp.headers.get("content-length")
+        if content_len is not None:
+            try:
+                if int(content_len) > max_bytes:
+                    raise TranslationBackendError(
+                        f"HTTP response exceeded {max_bytes} byte limit",
+                        status_code=resp.status_code,
+                        fail_fast=True,
+                    )
+            except ValueError:
+                pass
+        chunks: list[bytes] = []
+        total_bytes = 0
+        async for chunk in resp.aiter_bytes():
+            total_bytes += len(chunk)
+            if total_bytes > max_bytes:
+                raise TranslationBackendError(
+                    f"HTTP response exceeded {max_bytes} byte limit",
+                    status_code=resp.status_code,
+                    fail_fast=True,
+                )
+            chunks.append(chunk)
+        headers = httpx.Headers(
+            [
+                (k, v)
+                for k, v in resp.headers.raw
+                if k.lower() not in (b"content-encoding", b"transfer-encoding", b"content-length")
+            ]
+        )
+        return httpx.Response(
+            status_code=resp.status_code,
+            headers=headers,
+            content=b"".join(chunks),
+            request=resp.request,
+        )
+
 
 _RATE_LIMIT_STATUSES = frozenset({302, 403, 429, 503})
 _BISECT_STATUSES = frozenset({400, 414})
@@ -328,17 +396,24 @@ def _has_alnum_translation_body(
     raw_mt: str | None,
     unshielded_body: str | None,
     state: NormalizationState,
+    *,
+    source_lang: str = "en",
 ) -> bool:
-    """Return False when alphabetic source yielded an empty or punctuation-only MT body."""
+    """Return False when translatable source yielded an empty or punctuation-only MT body."""
     if state.skip_translation:
         return True
-    if not _WORD_RE.search(_plain_text_of(state.normalized_body)):
+    if not has_translatable_script(_plain_text_of(state.normalized_body), source_lang):
         return True
-    if raw_mt is None or _ALNUM_RE.search(raw_mt) is None:
+    if raw_mt is None or not (
+        _ALNUM_RE.search(raw_mt) or (source_lang == "ja" and has_translatable_script(raw_mt, "ja"))
+    ):
         return False
     if unshielded_body is None:
         return False
-    return _ALNUM_RE.search(_plain_text_of(unshielded_body)) is not None
+    plain_body = _plain_text_of(unshielded_body)
+    return _ALNUM_RE.search(plain_body) is not None or (
+        source_lang == "ja" and has_translatable_script(plain_body, "ja")
+    )
 
 
 def _strip_protected_terms_from_sentence(
@@ -527,8 +602,15 @@ _TERMINAL_ABBR_OR_VER_RE = re.compile(
 )
 
 
-def _split_trailing_wrapper(text: str) -> tuple[str, str]:
+_JA_TERMINAL_PUNCT_TRANS = str.maketrans({"。": ".", "！": "!", "？": "?"})
+_JA_ELLIPSIS_RUN_RE = re.compile(r"(?:\u2026+|\u30fb{3,}|。{3,})")
+_UNICODE_ELLIPSIS_RE = re.compile(r"(?:\u2026+|\u30fb{3,})")
+_OPEN_TAG_NAME_RE = re.compile(r"<([A-Za-z][A-Za-z0-9_-]*)(?=[\s>/])")
+
+
+def _split_trailing_wrapper(text: str, *, source_lang: str = "en") -> tuple[str, str]:
     """Peel trailing spaces, closing quotes/brackets, and trailing MV escapes."""
+    closing_chars = "\"'”’)]「」『』" if source_lang == "ja" else "\"'”’)]"
     tokens = list(tokenize_mv_escapes(text))
     wrapper_parts: list[str] = []
     while tokens:
@@ -539,7 +621,7 @@ def _split_trailing_wrapper(text: str) -> tuple[str, str]:
             continue
         raw = last.raw
         idx = len(raw)
-        while idx > 0 and (raw[idx - 1].isspace() or raw[idx - 1] in "\"'”’)]"):
+        while idx > 0 and (raw[idx - 1].isspace() or raw[idx - 1] in closing_chars):
             idx -= 1
         if idx < len(raw):
             wrapper_parts.append(raw[idx:])
@@ -563,14 +645,21 @@ def _recover_free_mt_terminal_punctuation(
     translated_text: str,
     *,
     bucket: UnitBucket,
+    source_lang: str = "en",
 ) -> str:
     """Conservatively strip spurious MT period or restore missing source terminal punctuation."""
     if not source_text or not translated_text:
         return translated_text
-    src_core, _ = _split_trailing_wrapper(source_text)
+    src_core, _ = _split_trailing_wrapper(source_text, source_lang=source_lang)
     dst_core, dst_wrapper = _split_trailing_wrapper(translated_text)
     if not src_core or not dst_core:
         return translated_text
+
+    # Normalize Unicode/JP ellipsis runs so recovery never re-injects raw '…' post-PostEditor.
+    if source_lang == "ja":
+        src_core = _JA_ELLIPSIS_RUN_RE.sub("...", src_core).translate(_JA_TERMINAL_PUNCT_TRANS)
+    else:
+        src_core = _UNICODE_ELLIPSIS_RE.sub("...", src_core)
 
     src_punct = _extract_terminal_punct(src_core)
     dst_punct = _extract_terminal_punct(dst_core)
@@ -654,15 +743,15 @@ class _NeedsBisectionError(Exception):
     """Internal signal to split an oversized or misaligned batch."""
 
 
-_OUTER_ANGLE_TAG_LEAD_RE = re.compile(r"^<(/?[A-Za-z][A-Za-z0-9_:\- ]{0,60})>([ \t]*)")
-_OUTER_ANGLE_TAG_TRAIL_RE = re.compile(r"([ \t]*)<(/?[A-Za-z][A-Za-z0-9_:\- ]{0,60})>$")
+_OUTER_ANGLE_TAG_LEAD_RE = re.compile(r"^<(/?[A-Za-z][A-Za-z0-9_:\- ]{0,60})>([ \t\u3000]*)")
+_OUTER_ANGLE_TAG_TRAIL_RE = re.compile(r"([ \t\u3000]*)<(/?[A-Za-z][A-Za-z0-9_:\- ]{0,60})>$")
 
 
 class ShortPhraseDict:
-    """Static EN->ID lookup table respecting context buckets with CI fallback."""
+    """Static EN->ID / JA->ID lookup table respecting context buckets with CI fallback."""
 
-    def __init__(self, path: Path | None = None) -> None:
-        dict_path = path or DEFAULT_SHORT_PHRASES_PATH
+    def __init__(self, path: Path | None = None, *, source_lang: str = "en") -> None:
+        dict_path = path or (get_data_dir(source_lang) / "short_phrases_id.json")
         raw_bytes = dict_path.read_bytes()
         self.phrases_hash: str = hashlib.sha256(raw_bytes).hexdigest()
         data = json.loads(raw_bytes.decode("utf-8"))
@@ -717,7 +806,7 @@ class ShortPhraseDict:
             if tokens and tokens[0].kind != "TEXT":
                 raw_tok = tokens[0].raw
                 rest = work[len(raw_tok) :]
-                ws_len = len(rest) - len(rest.lstrip(" \t"))
+                ws_len = len(rest) - len(rest.lstrip(" \t\u3000"))
                 lead_parts.append(raw_tok + rest[:ws_len])
                 work = rest[ws_len:]
                 continue
@@ -733,7 +822,7 @@ class ShortPhraseDict:
             if tokens and tokens[-1].kind != "TEXT":
                 raw_tok = tokens[-1].raw
                 rest = work[: -len(raw_tok)]
-                ws_stripped = rest.rstrip(" \t")
+                ws_stripped = rest.rstrip(" \t\u3000")
                 trail_parts.append(rest[len(ws_stripped) :] + raw_tok)
                 work = ws_stripped
                 continue
@@ -774,24 +863,139 @@ def _chunk_by_char_budget(
     *,
     max_chars: int,
     max_items: int,
+    max_encoded_bytes: int | None = None,
 ) -> list[list[str]]:
     chunks: list[list[str]] = []
     current: list[str] = []
     current_chars = 0
+    current_bytes = 0
 
     for text in items:
         t_len = len(text)
-        if current and (current_chars + t_len > max_chars or len(current) >= max_items):
+        t_bytes = (
+            len(urlencode([("q", text)]).encode("utf-8")) + 1
+            if max_encoded_bytes is not None
+            else 0
+        )
+        exceeds_bytes = (
+            max_encoded_bytes is not None and current_bytes + t_bytes > max_encoded_bytes
+        )
+        if current and (
+            current_chars + t_len > max_chars or len(current) >= max_items or exceeds_bytes
+        ):
             chunks.append(current)
             current = [text]
             current_chars = t_len
+            current_bytes = t_bytes
         else:
             current.append(text)
             current_chars += t_len
+            current_bytes += t_bytes
 
     if current:
         chunks.append(current)
     return chunks
+
+
+_JA_GTX_SPLIT_RE = re.compile(r"(?<=[。！？!?…\n])")
+_GTX_MAX_URL_BYTES = 1900
+
+
+def _is_ascii_word_char(ch: str) -> bool:
+    return ch.isascii() and (ch.isalnum() or ch == "_")
+
+
+def _find_atomic_tag_end(text: str, tag_start: int) -> int | None:
+    gt = text.find(">", tag_start)
+    if gt == -1:
+        return None
+    open_end = gt + 1
+    tag_m = _OPEN_TAG_NAME_RE.match(text, tag_start, open_end) if text[gt - 1] != "/" else None
+    if tag_m is not None:
+        close_tag = f"</{tag_m.group(1)}>"
+        close_pos = text.find(close_tag, open_end)
+        if close_pos != -1:
+            return close_pos + len(close_tag)
+    return open_end
+
+
+def _gtx_encoded_url_len(text: str, source_lang: str) -> int:
+    query = urlencode(
+        {
+            "client": "gtx",
+            "sl": source_lang,
+            "tl": "id",
+            "dt": "t",
+            "q": text,
+        }
+    )
+    return len(GTX_URL) + 1 + len(query)
+
+
+def _split_ja_gtx_text(text: str, limit: int = 180) -> list[str]:
+    """Split long Japanese text into <= limit char pieces without breaking tags or ASCII words."""
+    if len(text) <= limit:
+        return [text]
+    parts = [p for p in _JA_GTX_SPLIT_RE.split(text) if p]
+    chunks: list[str] = []
+    current = ""
+    for part in parts:
+        if current and len(current) + len(part) > limit:
+            chunks.append(current)
+            current = ""
+        if len(part) <= limit:
+            current += part
+            continue
+        pos = 0
+        while pos < len(part):
+            end = min(len(part), pos + limit)
+            if end < len(part):
+                tag_adjusted = False
+                lt = part.rfind("<", pos, end)
+                if lt > pos:
+                    if part.find(">", lt, end) == -1:
+                        end = lt
+                        tag_adjusted = True
+                    elif part[lt + 1 : lt + 2] != "/":
+                        atomic_end = _find_atomic_tag_end(part, lt)
+                        if atomic_end is not None and atomic_end > end:
+                            end = lt
+                            tag_adjusted = True
+                elif lt == pos:
+                    atomic_end = _find_atomic_tag_end(part, pos)
+                    if atomic_end is not None and atomic_end > end:
+                        end = atomic_end
+                        tag_adjusted = True
+
+                if not tag_adjusted and end < len(part):
+                    clause_cut = max(
+                        part.rfind("、", pos + limit // 2, end),
+                        part.rfind("，", pos + limit // 2, end),
+                        part.rfind(" ", pos + limit // 2, end),
+                    )
+                    if clause_cut > pos:
+                        end = clause_cut + 1
+
+                if (
+                    pos < end < len(part)
+                    and _is_ascii_word_char(part[end - 1])
+                    and _is_ascii_word_char(part[end])
+                ):
+                    tok_start = end
+                    while tok_start > pos and _is_ascii_word_char(part[tok_start - 1]):
+                        tok_start -= 1
+                    if tok_start > pos:
+                        end = tok_start
+                    else:
+                        tok_end = end
+                        while tok_end < len(part) and _is_ascii_word_char(part[tok_end]):
+                            tok_end += 1
+                        end = tok_end
+            chunks.append(part[pos:end])
+            pos = end
+    if current:
+        chunks.append(current)
+    return chunks or [text]
 
 
 def _decode_clients5_payload(
@@ -825,6 +1029,63 @@ def _decode_gtx_payload(data: Any, *, unescape: bool) -> str | None:
     return html.unescape(joined) if unescape else joined
 
 
+_MAX_RETRY_AFTER_SECONDS = 30.0
+
+
+def _parse_retry_after_seconds(
+    resp: httpx.Response,
+    *,
+    max_seconds: float = _MAX_RETRY_AFTER_SECONDS,
+) -> float | None:
+    """Parse HTTP Retry-After header (seconds or HTTP-date) with finite clamping."""
+    retry_after = resp.headers.get("retry-after")
+    if not retry_after:
+        return None
+    raw_hdr = retry_after.strip()
+    try:
+        val = float(raw_hdr)
+        if not math.isfinite(val):
+            return None
+        return max(0.0, min(max_seconds, val))
+    except ValueError:
+        try:
+            dt = email.utils.parsedate_to_datetime(raw_hdr)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=UTC)
+            delta = (dt - datetime.now(UTC)).total_seconds()
+            if not math.isfinite(delta):
+                return None
+            return max(0.0, min(max_seconds, delta))
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+
+def _build_jp_term_replacements(
+    style_profile: GameStyleProfile | None,
+    source_lang: str,
+    *,
+    bucket: UnitBucket | None = None,
+) -> dict[str, str]:
+    """Return longest-match-first JP actor replacements for mode='translate' entries."""
+    if source_lang != "ja" or style_profile is None or not style_profile.glossary:
+        return {}
+    pairs: list[tuple[str, str]] = []
+    for raw_term, entry in style_profile.glossary.items():
+        if entry.mode != "translate" or entry.category != "Actors":
+            continue
+        if bucket is not None and entry.buckets and bucket not in entry.buckets:
+            continue
+        term = raw_term.strip()
+        target = entry.target.strip()
+        if not term or not target or target == term:
+            continue
+        pairs.append((term, target))
+    if not pairs:
+        return {}
+    pairs.sort(key=lambda kv: (-len(kv[0]), kv[0]))
+    return dict(pairs)
+
+
 class BaseFreeTranslator:
     """Shared EN->ID free-draft pipeline (cache, ShortPhraseDict, shield, postedit, 3-tier)."""
 
@@ -844,8 +1105,8 @@ class BaseFreeTranslator:
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock: Callable[[], float] = time.monotonic,
         rng: Callable[[], float] = random.random,
-        max_batch_chars: int = 2000,
-        max_batch_items: int = 25,
+        max_batch_chars: int | None = None,
+        max_batch_items: int | None = None,
         prompt_ver: str | None = None,
         glossary_hash: str = "none",
         glossary_keep_terms: Sequence[str] = (),
@@ -854,17 +1115,24 @@ class BaseFreeTranslator:
         style_profile: GameStyleProfile | None = None,
         telemetry: BackendTelemetry | None = None,
         custom_tags: Sequence[str] = (),
+        source_lang: str = "en",
+        raise_on_breaker_exhausted: bool = False,
     ) -> None:
+        self.source_lang = source_lang
+        self.raise_on_breaker_exhausted = raise_on_breaker_exhausted
         self.cache = cache
         self.telemetry = telemetry or BackendTelemetry()
-        self.post_editor = post_editor or PostEditor()
-        self.short_phrases = ShortPhraseDict(short_phrases_path)
+        self.post_editor = post_editor or PostEditor(source_lang=source_lang)
+        self.short_phrases = ShortPhraseDict(short_phrases_path, source_lang=source_lang)
         self.circuit_breaker = circuit_breaker or CircuitBreaker(clock=clock, rng=rng)
         self._sleep_fn = sleep_fn
         self._clock = clock
         self._rng = rng
-        self.max_batch_chars = max(1, max_batch_chars)
-        self.max_batch_items = max(1, max_batch_items)
+        default_chars = 650 if source_lang == "ja" else 2000
+        default_items = 15 if source_lang == "ja" else 25
+        self._max_encoded_bytes: int | None = 5500 if source_lang == "ja" else None
+        self.max_batch_chars = max(1, default_chars if max_batch_chars is None else max_batch_chars)
+        self.max_batch_items = max(1, default_items if max_batch_items is None else max_batch_items)
         if prompt_ver is None:
             rules_fp = hashlib.sha256(
                 f"{self.post_editor.rules_hash}:{self.short_phrases.phrases_hash}".encode()
@@ -877,7 +1145,9 @@ class BaseFreeTranslator:
             dict.fromkeys(
                 t.strip()
                 for t in glossary_keep_terms
-                if t and t.strip() and not is_common_english_term(t.strip())
+                if t
+                and t.strip()
+                and (source_lang != "en" or not is_common_english_term(t.strip()))
             )
         )
         self.pronoun_matrix_hash = pronoun_matrix_hash
@@ -892,6 +1162,14 @@ class BaseFreeTranslator:
     def _record_pacer_wait(self, seconds: float) -> None:
         self.telemetry.pacer_wait_seconds += seconds
 
+    def _raise_if_breaker_exhausted(self) -> None:
+        if (
+            self.raise_on_breaker_exhausted
+            and self.circuit_breaker.state == "open"
+            and not bool(getattr(self, "_clients5_open_via_5xx", False))
+        ):
+            self.circuit_breaker.ensure_closed()
+
     async def __aenter__(self) -> Self:
         return self
 
@@ -902,9 +1180,43 @@ class BaseFreeTranslator:
         return None
 
     def _effective_protected_terms(self, item: TranslationItem) -> tuple[str, ...]:
-        if not self._glossary_keep_terms:
-            return item.protected_terms
-        return tuple(dict.fromkeys((*item.protected_terms, *self._glossary_keep_terms)))
+        combined = (
+            tuple(dict.fromkeys((*item.protected_terms, *self._glossary_keep_terms)))
+            if self._glossary_keep_terms
+            else item.protected_terms
+        )
+        if self.style_profile is None or not self.style_profile.glossary:
+            return combined
+        translate_lower: set[str] = set()
+        translate_buckets: dict[str, tuple[UnitBucket, ...]] = {}
+        for raw_term, entry in self.style_profile.glossary.items():
+            if entry.mode != "translate":
+                continue
+            key = raw_term.strip().lower()
+            if not key:
+                continue
+            translate_lower.add(key)
+            if entry.buckets:
+                prev = translate_buckets.get(key)
+                translate_buckets[key] = (
+                    entry.buckets
+                    if prev is None
+                    else (prev if not prev else tuple(dict.fromkeys((*prev, *entry.buckets))))
+                )
+            else:
+                translate_buckets[key] = ()
+        if not translate_lower:
+            return combined
+        return tuple(
+            t
+            for t in combined
+            if (t_low := t.strip().lower()) not in translate_lower
+            or (
+                t_low in translate_buckets
+                and bool(translate_buckets[t_low])
+                and item.bucket not in translate_buckets[t_low]
+            )
+        )
 
     def _build_key(self, item: TranslationItem, mode: str) -> str:
         return build_cache_key(
@@ -918,6 +1230,7 @@ class BaseFreeTranslator:
             speaker_id=item.speaker,
             context_bucket=item.bucket,
             normalized_source=item.source_text,
+            source_lang=self.source_lang,
         )
 
     async def _translate_texts(
@@ -926,6 +1239,7 @@ class BaseFreeTranslator:
         *,
         fmt: Literal["html", "text"],
         stats: dict[str, int],
+        failed_5xx_indices: set[int] | None = None,
     ) -> list[str | None]:
         raise NotImplementedError
 
@@ -944,14 +1258,20 @@ class BaseFreeTranslator:
             protected_terms=self._effective_protected_terms(item),
             source_text=item.source_text,
             style_profile=self.style_profile,
+            source_lang=self.source_lang,
         )
         edited = strip_unexpected_zero_width_chars(edited, item.source_text)
-        edited = strip_unexpected_non_latin_chars(edited, item.source_text)
+        edited = strip_unexpected_non_latin_chars(
+            edited, item.source_text, source_lang=self.source_lang
+        )
         eff_state = (
             state
             if state is not None
             else normalize_for_translation(
-                item.source_text, bucket=item.bucket, custom_tags=self.custom_tags
+                item.source_text,
+                bucket=item.bucket,
+                custom_tags=self.custom_tags,
+                source_lang=self.source_lang,
             )
         )
         punct_source = (
@@ -961,6 +1281,7 @@ class BaseFreeTranslator:
             punct_source,
             edited,
             bucket=item.bucket,
+            source_lang=self.source_lang,
         )
 
     def _localize_expressive_vocalization(
@@ -1006,19 +1327,42 @@ class BaseFreeTranslator:
                 cur, body, state=st
             ),
         )
-        if validate_translation(item.source_text, candidate, bucket=item.bucket).valid:
+        if validate_translation(
+            item.source_text, candidate, bucket=item.bucket, source_lang=self.source_lang
+        ).valid:
             return candidate
         return None
 
-    async def _try_tier3_per_segment(
+    async def _translate_tier3_body(
         self,
         item: TranslationItem,
         state: NormalizationState,
         stats: dict[str, int],
-    ) -> tuple[TranslatedItemResult | None, tuple[ValidationIssue, ...]]:
-        """Translate only unprotected alphabetic TEXT spans between escapes and DB terms."""
+        *,
+        term_replacements: Mapping[str, str] | None = None,
+    ) -> tuple[str | None, tuple[ValidationIssue, ...]]:
+        """Translate only unprotected alphabetic TEXT spans and return reassembled body."""
+        raw_replacements = (
+            term_replacements
+            if term_replacements is not None
+            else _build_jp_term_replacements(
+                self.style_profile,
+                self.source_lang,
+                bucket=item.bucket,
+            )
+        )
+        resolved_replacements = (
+            {k.strip(): v for k, v in raw_replacements.items() if k.strip() and v}
+            if raw_replacements
+            else {}
+        )
         effective_terms = self._effective_protected_terms(item)
-        sorted_terms = _sort_protected_terms(effective_terms)
+        combined_terms = (
+            (*effective_terms, *resolved_replacements.keys())
+            if resolved_replacements
+            else effective_terms
+        )
+        sorted_terms = _sort_protected_terms(combined_terms)
         tokens = tokenize_mv_escapes(state.normalized_body)
         expanded = split_text_with_terms(
             tokens,
@@ -1030,6 +1374,7 @@ class BaseFreeTranslator:
             case_insensitive=state.was_all_caps,
             bucket=item.bucket,
         )
+        expanded = _protect_urls_and_domains(expanded)
         expanded = _split_text_items_by_sentence(expanded)
         text_indices = [
             idx
@@ -1037,7 +1382,7 @@ class BaseFreeTranslator:
             if not is_term
             and isinstance(payload, EscapeToken)
             and payload.kind == "TEXT"
-            and _WORD_RE.search(payload.raw)
+            and has_translatable_script(payload.raw, self.source_lang)
         ]
         if not text_indices:
             return None, ()
@@ -1055,14 +1400,23 @@ class BaseFreeTranslator:
 
         translated_segs = await self._translate_texts(seg_inputs, fmt="text", stats=stats)
         if any(
-            seg is None or (_WORD_RE.search(seg_in) and _ALNUM_RE.search(seg) is None)
+            seg is None
+            or (self.source_lang == "ja" and _JP_SCRIPT_RE.search(seg) is not None)
+            or (has_translatable_script(seg_in, self.source_lang) and _ALNUM_RE.search(seg) is None)
             for seg_in, seg in zip(seg_inputs, translated_segs)
         ):
+            has_jp_leak = self.source_lang == "ja" and any(
+                seg is not None and _JP_SCRIPT_RE.search(seg) is not None for seg in translated_segs
+            )
             return None, (
                 ValidationIssue(
                     layer=1,
-                    code="empty_translation_body",
-                    message="Per-segment MT returned empty or non-alphanumeric output",
+                    code="untranslated_jp_script" if has_jp_leak else "empty_translation_body",
+                    message=(
+                        "Per-segment MT left Japanese script untranslated"
+                        if has_jp_leak
+                        else "Per-segment MT returned empty or non-alphanumeric output"
+                    ),
                 ),
             )
 
@@ -1076,12 +1430,14 @@ class BaseFreeTranslator:
                 reassembled_parts.append(seg_lookup[idx])
             elif is_term:
                 assert isinstance(payload, str)
-                reassembled_parts.append(payload)
+                reassembled_parts.append(resolved_replacements.get(payload, payload))
             else:
                 reassembled_parts.append(payload.raw)  # type: ignore[union-attr]
 
         reassembled_body = "".join(reassembled_parts)
-        if _has_partial_english_first_sentence(state, reassembled_body, effective_terms):
+        if self.source_lang == "en" and _has_partial_english_first_sentence(
+            state, reassembled_body, effective_terms
+        ):
             return None, (
                 ValidationIssue(
                     layer=1,
@@ -1089,6 +1445,27 @@ class BaseFreeTranslator:
                     message="Tier 3 MT left first English sentence untranslated",
                 ),
             )
+        return reassembled_body, ()
+
+    async def _try_tier3_per_segment(
+        self,
+        item: TranslationItem,
+        state: NormalizationState,
+        stats: dict[str, int],
+    ) -> tuple[TranslatedItemResult | None, tuple[ValidationIssue, ...]]:
+        """Translate only unprotected alphabetic TEXT spans between escapes and DB terms."""
+        reassembled_body, body_issues = await self._translate_tier3_body(
+            item,
+            state,
+            stats,
+            term_replacements=_build_jp_term_replacements(
+                self.style_profile,
+                self.source_lang,
+                bucket=item.bucket,
+            ),
+        )
+        if reassembled_body is None:
+            return None, body_issues
 
         final_text = restore_normalization(
             reassembled_body,
@@ -1097,7 +1474,9 @@ class BaseFreeTranslator:
                 cur, body, state=st
             ),
         )
-        validation = validate_translation(item.source_text, final_text, bucket=item.bucket)
+        validation = validate_translation(
+            item.source_text, final_text, bucket=item.bucket, source_lang=self.source_lang
+        )
         if not validation.valid:
             return None, validation.issues
 
@@ -1137,7 +1516,10 @@ class BaseFreeTranslator:
                     sub_entries.append((raw_line, None, None))
                     continue
                 sub_state = normalize_for_translation(
-                    raw_line, bucket=rep.bucket, custom_tags=self.custom_tags
+                    raw_line,
+                    bucket=rep.bucket,
+                    custom_tags=self.custom_tags,
+                    source_lang=self.source_lang,
                 )
                 if sub_state.skip_translation:
                     sub_entries.append((raw_line, None, None))
@@ -1146,10 +1528,16 @@ class BaseFreeTranslator:
                     sub_state.normalized_body,
                     mode=self._primary_shield_mode,
                     protected_terms=eff_terms,
+                    term_replacements=_build_jp_term_replacements(
+                        self.style_profile,
+                        self.source_lang,
+                        bucket=rep.bucket,
+                    ),
                     normalize=False,
                     ignore_case=sub_state.was_all_caps,
                     bucket=rep.bucket,
                     custom_tags=self.custom_tags,
+                    source_lang=self.source_lang,
                 )
                 sub_entries.append((raw_line, sub_state, sub_payload))
                 tier1_slots.append((g_idx, l_idx, sub_payload))
@@ -1170,11 +1558,19 @@ class BaseFreeTranslator:
             rep = multiline_groups[group_keys[g_idx]][0]
             raw_line, sub_state, _ = plan[g_idx][l_idx]
             assert sub_state is not None
-            if raw_mt is not None and _all_dummy_names_preserved(raw_mt, payload.name_map):
+            if (
+                raw_mt is not None
+                and not (self.source_lang == "ja" and _JP_SCRIPT_RE.search(raw_mt) is not None)
+                and _all_dummy_names_preserved(raw_mt, payload.name_map)
+            ):
                 unshielded = unshield_text(raw_mt, payload, restore_norm=False)
-                if _has_alnum_translation_body(raw_mt, unshielded, sub_state):
+                if _has_alnum_translation_body(
+                    raw_mt, unshielded, sub_state, source_lang=self.source_lang
+                ):
                     sub_cand = restore_normalization(unshielded, sub_state)
-                    if validate_translation(raw_line, sub_cand, bucket=rep.bucket).valid:
+                    if validate_translation(
+                        raw_line, sub_cand, bucket=rep.bucket, source_lang=self.source_lang
+                    ).valid:
                         rebuilt_lines[(g_idx, l_idx)] = sub_cand
                         continue
             if self.circuit_breaker.state != "open":
@@ -1183,16 +1579,22 @@ class BaseFreeTranslator:
                         sub_state.normalized_body,
                         mode="free_plain",
                         protected_terms=self._effective_protected_terms(rep),
+                        term_replacements=_build_jp_term_replacements(
+                            self.style_profile,
+                            self.source_lang,
+                            bucket=rep.bucket,
+                        ),
                         normalize=False,
                         ignore_case=sub_state.was_all_caps,
                         bucket=rep.bucket,
                         custom_tags=self.custom_tags,
+                        source_lang=self.source_lang,
                     )
                     tier2_slots.append((g_idx, l_idx, rep, raw_line, sub_state, plain_payload))
                 else:
                     tier3_slots.append((g_idx, l_idx, rep, raw_line, sub_state))
 
-        if tier2_slots:
+        if tier2_slots and not stats.get("fail_fast"):
             tier2_raw = await self._translate_texts(
                 [p.masked_text for _, _, _, _, _, p in tier2_slots],
                 fmt="text",
@@ -1201,21 +1603,30 @@ class BaseFreeTranslator:
             for (g_idx, l_idx, rep, raw_line, sub_state, plain_payload), raw_mt in zip(
                 tier2_slots, tier2_raw
             ):
-                if raw_mt is not None and _all_dummy_names_preserved(
-                    raw_mt, plain_payload.name_map
+                if (
+                    raw_mt is not None
+                    and not (self.source_lang == "ja" and _JP_SCRIPT_RE.search(raw_mt) is not None)
+                    and _all_dummy_names_preserved(raw_mt, plain_payload.name_map)
                 ):
                     unshielded = unshield_text(raw_mt, plain_payload, restore_norm=False)
-                    if _has_alnum_translation_body(raw_mt, unshielded, sub_state):
+                    if _has_alnum_translation_body(
+                        raw_mt, unshielded, sub_state, source_lang=self.source_lang
+                    ):
                         sub_cand = restore_normalization(unshielded, sub_state)
-                        if validate_translation(raw_line, sub_cand, bucket=rep.bucket).valid:
+                        if validate_translation(
+                            raw_line, sub_cand, bucket=rep.bucket, source_lang=self.source_lang
+                        ).valid:
                             stats["fallback_tier2"] += 1
                             rebuilt_lines[(g_idx, l_idx)] = sub_cand
                             continue
                 if self.circuit_breaker.state != "open":
                     tier3_slots.append((g_idx, l_idx, rep, raw_line, sub_state))
+                else:
+                    self._raise_if_breaker_exhausted()
 
         for g_idx, l_idx, rep, raw_line, sub_state in tier3_slots:
-            if self.circuit_breaker.state == "open":
+            if self.circuit_breaker.state == "open" or stats.get("fail_fast"):
+                self._raise_if_breaker_exhausted()
                 break
             sub_item = TranslationItem(
                 unit_id=f"{rep.unit_id}#L{l_idx}",
@@ -1262,17 +1673,32 @@ class BaseFreeTranslator:
                         member.source_text,
                         candidate,
                         bucket=member.bucket,
+                        source_lang=self.source_lang,
                     )
                     if validation.valid:
-                        results_by_unit[member.unit_id] = TranslatedItemResult(
-                            unit_id=member.unit_id,
-                            source_text=member.source_text,
-                            translated_text=candidate,
-                            origin="draft_mt",
-                        )
-                        emit_prog(1, member.file_name)
-                        continue
-                    issues = validation.issues
+                        if self.source_lang == "ja" and is_strict_en_passthrough(
+                            member.source_text,
+                            candidate,
+                            protected_terms=self._effective_protected_terms(member),
+                        ):
+                            issues = (
+                                ValidationIssue(
+                                    layer=1,
+                                    code="qa_untranslated_exact",
+                                    message="Multiline MT echoed English source verbatim",
+                                ),
+                            )
+                        else:
+                            results_by_unit[member.unit_id] = TranslatedItemResult(
+                                unit_id=member.unit_id,
+                                source_text=member.source_text,
+                                translated_text=candidate,
+                                origin="draft_mt",
+                            )
+                            emit_prog(1, member.file_name)
+                            continue
+                    else:
+                        issues = validation.issues
                 else:
                     issues = (
                         ValidationIssue(
@@ -1281,12 +1707,17 @@ class BaseFreeTranslator:
                             message="Multiline sub-line translation failed",
                         ),
                     )
+                q_flags = (
+                    ("qa_untranslated_exact",)
+                    if any(iss.code == "qa_untranslated_exact" for iss in issues)
+                    else ("quarantined_fallback_en",)
+                )
                 results_by_unit[member.unit_id] = TranslatedItemResult(
                     unit_id=member.unit_id,
                     source_text=member.source_text,
                     translated_text=member.source_text,
                     origin="draft_mt",
-                    qa_flags=("quarantined_fallback_en",),
+                    qa_flags=q_flags,
                     quarantined=True,
                     issues=issues,
                 )
@@ -1307,6 +1738,7 @@ class BaseFreeTranslator:
         stats: dict[str, int] = {
             "short_phrase_hits": 0,
             "cache_hits": 0,
+            "dedup_hits": 0,
             "api_calls": 0,
             "fallback_tier2": 0,
             "fallback_tier3": 0,
@@ -1325,7 +1757,10 @@ class BaseFreeTranslator:
         last_skip_file = ""
         for item in items:
             state = normalize_for_translation(
-                item.source_text, bucket=item.bucket, custom_tags=self.custom_tags
+                item.source_text,
+                bucket=item.bucket,
+                custom_tags=self.custom_tags,
+                source_lang=self.source_lang,
             )
             states_by_unit[item.unit_id] = state
             if state.skip_translation:
@@ -1345,31 +1780,59 @@ class BaseFreeTranslator:
         if self.cache is not None and non_noise:
             batch_cached = self.cache.get_translations_batch([k for _, _, k in non_noise])
 
-        tm_memo: dict[tuple[str, str], CacheEntry | None] = {}
+        tm_keys: list[tuple[str, str] | None] = [None] * len(non_noise)
+        tm_hits: dict[tuple[str, str], CacheEntry] = {}
+        if self.cache is not None and non_noise:
+            missing_tm: list[tuple[str, str]] = []
+            for idx, (item, _state, cache_key) in enumerate(non_noise):
+                cached = batch_cached.get(cache_key)
+                if cached is None or cached.origin != "human_edit":
+                    tm_key = (hash_source_text(item.source_text), item.bucket)
+                    tm_keys[idx] = tm_key
+                    missing_tm.append(tm_key)
+            if missing_tm:
+                tm_hits = self.cache.lookup_human_tm_batch(missing_tm, source_lang=self.source_lang)
+
         instant_count = 0
         last_instant_file = ""
-        for item, state, cache_key in non_noise:
+        for idx, (item, state, cache_key) in enumerate(non_noise):
             if self.cache is not None:
                 cached = batch_cached.get(cache_key)
-                if cached is None:
-                    tm_key = (hash_source_text(item.source_text), item.bucket)
-                    if tm_key not in tm_memo:
-                        tm_memo[tm_key] = self.cache.lookup_human_tm(*tm_key)
-                    cached = tm_memo[tm_key]
+                if cached is None or cached.origin != "human_edit":
+                    tm_key = tm_keys[idx]
+                    if tm_key is not None:
+                        tm_hit = tm_hits.get(tm_key)
+                        if tm_hit is not None:
+                            cached = tm_hit
                 if cached is not None and cached.origin == "draft_mt":
                     cached_val = validate_translation(
                         item.source_text,
                         cached.translated_text,
                         bucket=item.bucket,
+                        source_lang=self.source_lang,
                     )
                     cached_body = normalize_for_translation(
                         cached.translated_text,
                         bucket=item.bucket,
                     ).normalized_body
-                    if not cached_val.valid or _has_partial_english_first_sentence(
-                        state,
-                        cached_body,
-                        self._effective_protected_terms(item),
+                    if (
+                        not cached_val.valid
+                        or (
+                            self.source_lang == "en"
+                            and _has_partial_english_first_sentence(
+                                state,
+                                cached_body,
+                                self._effective_protected_terms(item),
+                            )
+                        )
+                        or (
+                            self.source_lang == "ja"
+                            and is_strict_en_passthrough(
+                                item.source_text,
+                                cached.translated_text,
+                                protected_terms=self._effective_protected_terms(item),
+                            )
+                        )
                     ):
                         cached = None
                 if cached is not None:
@@ -1457,9 +1920,15 @@ class BaseFreeTranslator:
             )
             terms_key = tuple(sorted(self._effective_protected_terms(item)))
             if "\n" in state.normalized_body:
-                multiline_groups.setdefault((*base_key, terms_key), []).append(item)
+                group = multiline_groups.setdefault((*base_key, terms_key), [])
+                if group:
+                    stats["dedup_hits"] += 1
+                group.append(item)
             else:
-                dedup_groups.setdefault((*base_key, terms_key), []).append(item)
+                group = dedup_groups.setdefault((*base_key, terms_key), [])
+                if group:
+                    stats["dedup_hits"] += 1
+                group.append(item)
 
         _emit_prog(instant_count, last_instant_file)
 
@@ -1472,41 +1941,84 @@ class BaseFreeTranslator:
                 emit_prog=_emit_prog,
             )
 
-        unique_reps = [group[0] for group in dedup_groups.values()]
-        tier1_payloads: list[ShieldedPayload] = [
-            shield_text(
-                states_by_unit[rep.unit_id].normalized_body,
-                mode=self._primary_shield_mode,
-                protected_terms=self._effective_protected_terms(rep),
-                normalize=False,
-                ignore_case=states_by_unit[rep.unit_id].was_all_caps,
-                bucket=rep.bucket,
-                custom_tags=self.custom_tags,
-            )
-            for rep in unique_reps
-        ]
+        tier1_groups: dict[
+            tuple[tuple[str, str, str, tuple[str, ...]], str],
+            tuple[ShieldedPayload, list[TranslationItem]],
+        ] = {}
+        for d_key, members in dedup_groups.items():
+            for member in members:
+                member_state = states_by_unit[member.unit_id]
+                payload = shield_text(
+                    member_state.normalized_body,
+                    mode=self._primary_shield_mode,
+                    protected_terms=self._effective_protected_terms(member),
+                    term_replacements=_build_jp_term_replacements(
+                        self.style_profile,
+                        self.source_lang,
+                        bucket=member.bucket,
+                    ),
+                    normalize=False,
+                    ignore_case=member_state.was_all_caps,
+                    bucket=member.bucket,
+                    custom_tags=self.custom_tags,
+                    source_lang=self.source_lang,
+                )
+                t1_key = (d_key, payload.masked_text)
+                if t1_key not in tier1_groups:
+                    tier1_groups[t1_key] = (payload, [])
+                tier1_groups[t1_key][1].append(member)
+
+        tier1_entries = list(tier1_groups.items())
+        tier1_5xx_indices: set[int] = set()
         tier1_raw = await self._translate_texts(
-            [p.masked_text for p in tier1_payloads],
+            [p.masked_text for _, (p, _) in tier1_entries],
             fmt=self._primary_translate_fmt,
             stats=stats,
+            failed_5xx_indices=tier1_5xx_indices,
         )
 
-        tier2_pending: list[
-            tuple[TranslationItem, ShieldedPayload, tuple[ValidationIssue, ...]]
-        ] = []
-        tier3_pending: list[tuple[TranslationItem, tuple[ValidationIssue, ...]]] = []
-        dedup_keys = list(dedup_groups.keys())
+        tier2_groups: dict[
+            tuple[tuple[str, str, str, tuple[str, ...]], str],
+            tuple[ShieldedPayload, list[tuple[TranslationItem, tuple[ValidationIssue, ...]]]],
+        ] = {}
+        tier3_groups: dict[
+            tuple[tuple[str, str, str, tuple[str, ...]], bool],
+            list[tuple[TranslationItem, tuple[ValidationIssue, ...]]],
+        ] = {}
 
-        for d_key, payload, raw_mt in zip(dedup_keys, tier1_payloads, tier1_raw):
-            if raw_mt is not None and _all_dummy_names_preserved(raw_mt, payload.name_map):
+        for entry_idx, (((d_key, _masked), (payload, members)), raw_mt) in enumerate(
+            zip(tier1_entries, tier1_raw)
+        ):
+            has_jp_leak_t1 = (
+                self.source_lang == "ja"
+                and raw_mt is not None
+                and _JP_SCRIPT_RE.search(raw_mt) is not None
+            )
+            if (
+                raw_mt is not None
+                and not has_jp_leak_t1
+                and _all_dummy_names_preserved(raw_mt, payload.name_map)
+            ):
                 unshielded_body = unshield_text(raw_mt, payload, restore_norm=False)
             else:
                 unshielded_body = None
-            for member in dedup_groups[d_key]:
+            for member in members:
                 member_state = states_by_unit[member.unit_id]
-                last_issues: tuple[ValidationIssue, ...] = ()
+                last_issues: tuple[ValidationIssue, ...] = (
+                    (
+                        ValidationIssue(
+                            layer=1,
+                            code="untranslated_jp_script",
+                            message="Tier 1 MT left Japanese script untranslated",
+                        ),
+                    )
+                    if has_jp_leak_t1
+                    else ()
+                )
                 if unshielded_body is not None:
-                    if not _has_alnum_translation_body(raw_mt, unshielded_body, member_state):
+                    if not _has_alnum_translation_body(
+                        raw_mt, unshielded_body, member_state, source_lang=self.source_lang
+                    ):
                         last_issues = (
                             ValidationIssue(
                                 layer=1,
@@ -1514,14 +2026,17 @@ class BaseFreeTranslator:
                                 message="Tier 1 MT returned empty or non-alphanumeric body",
                             ),
                         )
-                    elif _has_partial_english_first_sentence(
-                        member_state,
-                        unshielded_body,
-                        self._effective_protected_terms(member),
-                    ) or _has_partial_english_pause_clause(
-                        member_state,
-                        unshielded_body,
-                        self._effective_protected_terms(member),
+                    elif self.source_lang == "en" and (
+                        _has_partial_english_first_sentence(
+                            member_state,
+                            unshielded_body,
+                            self._effective_protected_terms(member),
+                        )
+                        or _has_partial_english_pause_clause(
+                            member_state,
+                            unshielded_body,
+                            self._effective_protected_terms(member),
+                        )
                     ):
                         last_issues = (
                             ValidationIssue(
@@ -1542,132 +2057,280 @@ class BaseFreeTranslator:
                             member.source_text,
                             candidate,
                             bucket=member.bucket,
+                            source_lang=self.source_lang,
                         )
                         if validation.valid:
-                            results_by_unit[member.unit_id] = TranslatedItemResult(
-                                unit_id=member.unit_id,
-                                source_text=member.source_text,
-                                translated_text=candidate,
-                                origin="draft_mt",
-                            )
-                            _emit_prog(1, member.file_name)
-                            continue
-                        last_issues = validation.issues
+                            if self.source_lang == "ja" and is_strict_en_passthrough(
+                                member.source_text,
+                                candidate,
+                                protected_terms=self._effective_protected_terms(member),
+                            ):
+                                stats["quarantined"] = stats.get("quarantined", 0) + 1
+                                results_by_unit[member.unit_id] = TranslatedItemResult(
+                                    unit_id=member.unit_id,
+                                    source_text=member.source_text,
+                                    translated_text=member.source_text,
+                                    origin="draft_mt",
+                                    qa_flags=("qa_untranslated_exact",),
+                                    quarantined=True,
+                                    issues=(
+                                        ValidationIssue(
+                                            layer=1,
+                                            code="qa_untranslated_exact",
+                                            message="Tier 1 MT echoed English source verbatim",
+                                        ),
+                                    ),
+                                )
+                                _emit_prog(1, member.file_name)
+                                continue
+                            else:
+                                results_by_unit[member.unit_id] = TranslatedItemResult(
+                                    unit_id=member.unit_id,
+                                    source_text=member.source_text,
+                                    translated_text=candidate,
+                                    origin="draft_mt",
+                                )
+                                _emit_prog(1, member.file_name)
+                                continue
+                        else:
+                            last_issues = validation.issues
 
-                if self.circuit_breaker.state != "open":
+                if (
+                    (
+                        self.circuit_breaker.state != "open"
+                        or getattr(self, "_clients5_open_via_5xx", False)
+                    )
+                    and not stats.get("fail_fast")
+                    and not (raw_mt is None and entry_idx in tier1_5xx_indices)
+                ):
                     if self._enable_tier2_plain_fallback:
                         plain_payload = shield_text(
                             member_state.normalized_body,
                             mode="free_plain",
                             protected_terms=self._effective_protected_terms(member),
+                            term_replacements=_build_jp_term_replacements(
+                                self.style_profile,
+                                self.source_lang,
+                                bucket=member.bucket,
+                            ),
                             normalize=False,
                             ignore_case=member_state.was_all_caps,
                             bucket=member.bucket,
                             custom_tags=self.custom_tags,
+                            source_lang=self.source_lang,
                         )
-                        tier2_pending.append((member, plain_payload, last_issues))
+                        t2_key = (d_key, plain_payload.masked_text)
+                        if t2_key not in tier2_groups:
+                            tier2_groups[t2_key] = (plain_payload, [])
+                        tier2_groups[t2_key][1].append((member, last_issues))
                     else:
-                        tier3_pending.append((member, last_issues))
+                        t3_key = (d_key, member_state.was_all_caps)
+                        tier3_groups.setdefault(t3_key, []).append((member, last_issues))
                 else:
+                    self._raise_if_breaker_exhausted()
+                    q_flags = (
+                        ("qa_untranslated_exact",)
+                        if any(iss.code == "qa_untranslated_exact" for iss in last_issues)
+                        else ("quarantined_fallback_en",)
+                    )
                     results_by_unit[member.unit_id] = TranslatedItemResult(
                         unit_id=member.unit_id,
                         source_text=member.source_text,
                         translated_text=member.source_text,
                         origin="draft_mt",
-                        qa_flags=("quarantined_fallback_en",),
+                        qa_flags=q_flags,
                         quarantined=True,
                         issues=last_issues,
                     )
                     _emit_prog(1, member.file_name)
 
-        if tier2_pending:
+        if tier2_groups and not stats.get("fail_fast"):
+            tier2_entries = list(tier2_groups.items())
             tier2_raw = await self._translate_texts(
-                [p.masked_text for _, p, _ in tier2_pending],
+                [p.masked_text for _, (p, _) in tier2_entries],
                 fmt="text",
                 stats=stats,
             )
-            for (member, plain_payload, prev_issues), raw_mt in zip(tier2_pending, tier2_raw):
-                last_issues = prev_issues
-                if raw_mt is not None and _all_dummy_names_preserved(
-                    raw_mt, plain_payload.name_map
+            for ((d_key, _masked), (plain_payload, members)), raw_mt in zip(
+                tier2_entries, tier2_raw
+            ):
+                has_jp_leak_t2 = (
+                    self.source_lang == "ja"
+                    and raw_mt is not None
+                    and _JP_SCRIPT_RE.search(raw_mt) is not None
+                )
+                if (
+                    raw_mt is not None
+                    and not has_jp_leak_t2
+                    and _all_dummy_names_preserved(raw_mt, plain_payload.name_map)
                 ):
                     unshielded_body = unshield_text(raw_mt, plain_payload, restore_norm=False)
+                else:
+                    unshielded_body = None
+                for member, prev_issues in members:
                     member_state = states_by_unit[member.unit_id]
-                    if not _has_alnum_translation_body(raw_mt, unshielded_body, member_state):
-                        last_issues = (
+                    last_issues = (
+                        (
                             ValidationIssue(
                                 layer=1,
-                                code="empty_translation_body",
-                                message="Tier 2 MT returned empty or non-alphanumeric body",
+                                code="untranslated_jp_script",
+                                message="Tier 2 MT left Japanese script untranslated",
                             ),
                         )
-                    elif _has_partial_english_first_sentence(
+                        if has_jp_leak_t2
+                        else prev_issues
+                    )
+                    if unshielded_body is not None:
+                        if not _has_alnum_translation_body(
+                            raw_mt, unshielded_body, member_state, source_lang=self.source_lang
+                        ):
+                            last_issues = (
+                                ValidationIssue(
+                                    layer=1,
+                                    code="empty_translation_body",
+                                    message="Tier 2 MT returned empty or non-alphanumeric body",
+                                ),
+                            )
+                        elif self.source_lang == "en" and (
+                            _has_partial_english_first_sentence(
+                                member_state,
+                                unshielded_body,
+                                self._effective_protected_terms(member),
+                            )
+                            or _has_partial_english_pause_clause(
+                                member_state,
+                                unshielded_body,
+                                self._effective_protected_terms(member),
+                            )
+                        ):
+                            last_issues = (
+                                ValidationIssue(
+                                    layer=1,
+                                    code="partial_english_first_sentence",
+                                    message="Tier 2 MT left first English sentence untranslated",
+                                ),
+                            )
+                        else:
+                            candidate = restore_normalization(
+                                unshielded_body,
+                                member_state,
+                                postedit_fn=lambda body, cur=member, st=member_state: (
+                                    self._finalize_candidate(cur, body, state=st)
+                                ),
+                            )
+                            validation = validate_translation(
+                                member.source_text,
+                                candidate,
+                                bucket=member.bucket,
+                                source_lang=self.source_lang,
+                            )
+                            if validation.valid:
+                                if self.source_lang == "ja" and is_strict_en_passthrough(
+                                    member.source_text,
+                                    candidate,
+                                    protected_terms=self._effective_protected_terms(member),
+                                ):
+                                    last_issues = (
+                                        ValidationIssue(
+                                            layer=1,
+                                            code="qa_untranslated_exact",
+                                            message="Tier 2 MT echoed English source verbatim",
+                                        ),
+                                    )
+                                else:
+                                    stats["fallback_tier2"] += 1
+                                    results_by_unit[member.unit_id] = TranslatedItemResult(
+                                        unit_id=member.unit_id,
+                                        source_text=member.source_text,
+                                        translated_text=candidate,
+                                        origin="draft_mt",
+                                        qa_flags=("fallback_free_plain",),
+                                    )
+                                    _emit_prog(1, member.file_name)
+                                    continue
+                            else:
+                                last_issues = validation.issues
+
+                    t3_key = (d_key, member_state.was_all_caps)
+                    tier3_groups.setdefault(t3_key, []).append((member, last_issues))
+
+        for members in tier3_groups.values():
+            rep, _ = members[0]
+            rep_state = states_by_unit[rep.unit_id]
+            tier3_body: str | None = None
+            tier3_issues: tuple[ValidationIssue, ...] = ()
+            if self.circuit_breaker.state != "open" and not stats.get("fail_fast"):
+                tier3_body, tier3_issues = await self._translate_tier3_body(
+                    rep,
+                    rep_state,
+                    stats,
+                    term_replacements=_build_jp_term_replacements(
+                        self.style_profile,
+                        self.source_lang,
+                        bucket=rep.bucket,
+                    ),
+                )
+            else:
+                self._raise_if_breaker_exhausted()
+            for member, prev_issues in members:
+                last_issues = tier3_issues if tier3_issues else prev_issues
+                if tier3_body is not None:
+                    member_state = states_by_unit[member.unit_id]
+                    candidate = restore_normalization(
+                        tier3_body,
                         member_state,
-                        unshielded_body,
-                        self._effective_protected_terms(member),
-                    ) or _has_partial_english_pause_clause(
-                        member_state,
-                        unshielded_body,
-                        self._effective_protected_terms(member),
-                    ):
-                        last_issues = (
-                            ValidationIssue(
-                                layer=1,
-                                code="partial_english_first_sentence",
-                                message="Tier 2 MT left first English sentence untranslated",
-                            ),
-                        )
-                    else:
-                        candidate = restore_normalization(
-                            unshielded_body,
-                            member_state,
-                            postedit_fn=lambda body, cur=member, st=member_state: (
-                                self._finalize_candidate(cur, body, state=st)
-                            ),
-                        )
-                        validation = validate_translation(
+                        postedit_fn=lambda body, cur=member, st=member_state: (
+                            self._finalize_candidate(cur, body, state=st)
+                        ),
+                    )
+                    validation = validate_translation(
+                        member.source_text,
+                        candidate,
+                        bucket=member.bucket,
+                        source_lang=self.source_lang,
+                    )
+                    if validation.valid:
+                        if self.source_lang == "ja" and is_strict_en_passthrough(
                             member.source_text,
                             candidate,
-                            bucket=member.bucket,
-                        )
-                        if validation.valid:
-                            stats["fallback_tier2"] += 1
+                            protected_terms=self._effective_protected_terms(member),
+                        ):
+                            last_issues = (
+                                ValidationIssue(
+                                    layer=1,
+                                    code="qa_untranslated_exact",
+                                    message="Tier 3 MT echoed English source verbatim",
+                                ),
+                            )
+                        else:
+                            stats["fallback_tier3"] = stats.get("fallback_tier3", 0) + 1
                             results_by_unit[member.unit_id] = TranslatedItemResult(
                                 unit_id=member.unit_id,
                                 source_text=member.source_text,
                                 translated_text=candidate,
                                 origin="draft_mt",
-                                qa_flags=("fallback_free_plain",),
+                                qa_flags=("fallback_per_segment",),
                             )
                             _emit_prog(1, member.file_name)
                             continue
+                    else:
                         last_issues = validation.issues
-
-                tier3_pending.append((member, last_issues))
-
-        for member, last_issues in tier3_pending:
-            tier3_res: TranslatedItemResult | None = None
-            if self.circuit_breaker.state != "open":
-                tier3_res, tier3_issues = await self._try_tier3_per_segment(
-                    member,
-                    states_by_unit[member.unit_id],
-                    stats,
+                self._raise_if_breaker_exhausted()
+                q_flags = (
+                    ("qa_untranslated_exact",)
+                    if any(iss.code == "qa_untranslated_exact" for iss in last_issues)
+                    else ("quarantined_fallback_en",)
                 )
-                if tier3_issues:
-                    last_issues = tier3_issues
-            if tier3_res is not None:
-                results_by_unit[member.unit_id] = tier3_res
-            else:
                 results_by_unit[member.unit_id] = TranslatedItemResult(
                     unit_id=member.unit_id,
                     source_text=member.source_text,
                     translated_text=member.source_text,
                     origin="draft_mt",
-                    qa_flags=("quarantined_fallback_en",),
+                    qa_flags=q_flags,
                     quarantined=True,
                     issues=last_issues,
                 )
-            _emit_prog(1, member.file_name)
+                _emit_prog(1, member.file_name)
 
         new_cache_entries: list[CacheEntry] = []
         for sp_item in (*short_phrase_items, *nonverbal_items):
@@ -1686,6 +2349,7 @@ class BaseFreeTranslator:
                         translated_text=sp_res.translated_text,
                         origin="draft_mt",
                         qa_flags=sp_res.qa_flags,
+                        source_lang=self.source_lang,
                     )
                 )
         for group in (*dedup_groups.values(), *multiline_groups.values()):
@@ -1707,6 +2371,7 @@ class BaseFreeTranslator:
                             translated_text=member_res.translated_text,
                             origin="draft_mt",
                             qa_flags=member_res.qa_flags,
+                            source_lang=self.source_lang,
                         )
                     )
 
@@ -1740,8 +2405,8 @@ class FreeGoogleTranslator(BaseFreeTranslator):
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock: Callable[[], float] = time.monotonic,
         rng: Callable[[], float] = random.random,
-        max_batch_chars: int = 2000,
-        max_batch_items: int = 25,
+        max_batch_chars: int | None = None,
+        max_batch_items: int | None = None,
         max_rate_limit_retries: int = 1,
         prompt_ver: str | None = None,
         glossary_hash: str = "none",
@@ -1752,6 +2417,8 @@ class FreeGoogleTranslator(BaseFreeTranslator):
         request_timeout: float = 10.0,
         telemetry: BackendTelemetry | None = None,
         custom_tags: Sequence[str] = (),
+        source_lang: str = "en",
+        raise_on_breaker_exhausted: bool = False,
     ) -> None:
         super().__init__(
             cache=cache,
@@ -1771,6 +2438,8 @@ class FreeGoogleTranslator(BaseFreeTranslator):
             style_profile=style_profile,
             telemetry=telemetry,
             custom_tags=custom_tags,
+            source_lang=source_lang,
+            raise_on_breaker_exhausted=raise_on_breaker_exhausted,
         )
         self._owns_client = client is None
         self._client = client or httpx.AsyncClient(
@@ -1792,6 +2461,8 @@ class FreeGoogleTranslator(BaseFreeTranslator):
             on_wait=self._record_pacer_wait,
         )
         self.max_rate_limit_retries = max(0, max_rate_limit_retries)
+        self._clients5_open_via_5xx = False
+        self._clients5_non_5xx_failure_seen = False
 
     async def aclose(self) -> None:
         if self._owns_client:
@@ -1806,7 +2477,7 @@ class FreeGoogleTranslator(BaseFreeTranslator):
     ) -> list[str]:
         query_params = {
             "client": "dict-chrome-ex",
-            "sl": "en",
+            "sl": self.source_lang,
             "tl": "id",
             "format": fmt,
         }
@@ -1814,64 +2485,124 @@ class FreeGoogleTranslator(BaseFreeTranslator):
         form_headers = {"Content-Type": "application/x-www-form-urlencoded"}
 
         for attempt in range(self.max_rate_limit_retries + 1):
-            self.circuit_breaker.ensure_closed()
-            async with self.rate_limiter:
-                stats["api_calls"] = stats.get("api_calls", 0) + 1
-                self.telemetry.requests_count += 1
-                net_start = self._clock()
-                try:
-                    resp = await self._client.post(
-                        CLIENTS5_URL,
-                        params=query_params,
-                        content=encoded_body,
-                        headers=form_headers,
-                    )
-                except httpx.HTTPError as exc:
-                    raise TranslationBackendError(f"clients5 network error: {exc}") from exc
-                finally:
-                    self.telemetry.api_network_seconds += max(0.0, self._clock() - net_start)
-
-            if resp.status_code in _RATE_LIMIT_STATUSES:
-                if resp.status_code == 429:
-                    self.telemetry.rate_limit_429_count += 1
-                self.circuit_breaker.record_failure()
-                if self.circuit_breaker.state == "open" or attempt >= self.max_rate_limit_retries:
-                    raise TranslationBackendError(
-                        f"Rate limited by clients5 (HTTP {resp.status_code})",
-                        status_code=resp.status_code,
-                        retryable=True,
-                    )
-                stats["rate_limit_retries"] = stats.get("rate_limit_retries", 0) + 1
-                backoff = min(8.0, 1.0 * (2**attempt)) + 0.25 * self._rng()
-                self.telemetry.retry_count += 1
-                self.telemetry.retry_backoff_seconds += backoff
-                if self.telemetry.on_rate_limit is not None:
-                    self.telemetry.on_rate_limit(resp.status_code, backoff, None)
-                await self._sleep_fn(backoff)
-                continue
-
-            if resp.status_code in _BISECT_STATUSES:
-                raise _NeedsBisectionError()
-
-            if resp.status_code >= 500 or resp.status_code != 200:
-                raise TranslationBackendError(
-                    f"clients5 HTTP {resp.status_code}",
-                    status_code=resp.status_code,
-                )
-
+            probe_owned = self.circuit_breaker.try_enter()
+            outcome_recorded = False
             try:
+                async with self.rate_limiter:
+                    stats["api_calls"] = stats.get("api_calls", 0) + 1
+                    self.telemetry.requests_count += 1
+                    net_start = self._clock()
+                    try:
+                        resp = await _read_capped_response(
+                            self._client,
+                            "POST",
+                            CLIENTS5_URL,
+                            max_bytes=_MAX_FREE_RESPONSE_BYTES,
+                            params=query_params,
+                            content=encoded_body,
+                            headers=form_headers,
+                        )
+                    except TranslationBackendError:
+                        self._clients5_non_5xx_failure_seen = True
+                        self._clients5_open_via_5xx = False
+                        self.circuit_breaker.record_failure()
+                        outcome_recorded = True
+                        stats["fail_fast"] = stats.get("fail_fast", 0) + 1
+                        raise
+                    except httpx.HTTPError as exc:
+                        self._clients5_non_5xx_failure_seen = True
+                        self._clients5_open_via_5xx = False
+                        self.circuit_breaker.record_failure()
+                        outcome_recorded = True
+                        raise TranslationBackendError(f"clients5 network error: {exc}") from exc
+                    finally:
+                        self.telemetry.api_network_seconds += max(0.0, self._clock() - net_start)
+
+                if resp.status_code in _RATE_LIMIT_STATUSES:
+                    if resp.status_code == 429:
+                        self.telemetry.rate_limit_429_count += 1
+                    self._clients5_non_5xx_failure_seen = True
+                    self._clients5_open_via_5xx = False
+                    self.circuit_breaker.record_failure()
+                    outcome_recorded = True
+                    if (
+                        self.circuit_breaker.state == "open"
+                        or attempt >= self.max_rate_limit_retries
+                    ):
+                        raise TranslationBackendError(
+                            f"Rate limited by clients5 (HTTP {resp.status_code})",
+                            status_code=resp.status_code,
+                            retryable=True,
+                        )
+                    stats["rate_limit_retries"] = stats.get("rate_limit_retries", 0) + 1
+                    base_backoff = min(8.0, 1.0 * (2**attempt)) + 0.25 * self._rng()
+                    retry_after = _parse_retry_after_seconds(resp)
+                    backoff = (
+                        max(base_backoff, retry_after) if retry_after is not None else base_backoff
+                    )
+                    self.telemetry.retry_count += 1
+                    self.telemetry.retry_backoff_seconds += backoff
+                    if self.telemetry.on_rate_limit is not None:
+                        self.telemetry.on_rate_limit(resp.status_code, backoff, retry_after)
+                    await self._sleep_fn(backoff)
+                    continue
+
+                if resp.status_code in _BISECT_STATUSES:
+                    raise _NeedsBisectionError()
+
+                if resp.status_code >= 500 or resp.status_code != 200:
+                    if resp.status_code >= 500:
+                        self.circuit_breaker.record_failure()
+                        outcome_recorded = True
+                        if self.circuit_breaker.state == "open":
+                            self._clients5_open_via_5xx = not self._clients5_non_5xx_failure_seen
+                    raise TranslationBackendError(
+                        f"clients5 HTTP {resp.status_code}",
+                        status_code=resp.status_code,
+                    )
+
+                if _is_html_or_captcha_response(resp, resp.content):
+                    self._clients5_non_5xx_failure_seen = True
+                    self._clients5_open_via_5xx = False
+                    self.circuit_breaker.record_failure()
+                    outcome_recorded = True
+                    stats["fail_fast"] = stats.get("fail_fast", 0) + 1
+                    raise TranslationBackendError(
+                        "clients5 returned HTML/captcha response",
+                        status_code=200,
+                        fail_fast=True,
+                    )
+
+                try:
+                    payload = resp.json()
+                except ValueError as exc:
+                    self._clients5_non_5xx_failure_seen = True
+                    self._clients5_open_via_5xx = False
+                    self.circuit_breaker.record_failure()
+                    outcome_recorded = True
+                    stats["fail_fast"] = stats.get("fail_fast", 0) + 1
+                    raise TranslationBackendError(
+                        "clients5 returned non-JSON HTTP 200 response",
+                        status_code=200,
+                        fail_fast=True,
+                    ) from exc
+
                 decoded = _decode_clients5_payload(
-                    resp.json(),
+                    payload,
                     len(texts),
                     unescape=(fmt == "text"),
                 )
-            except ValueError:
-                decoded = None
-            if decoded is None:
-                raise _NeedsBisectionError()
+                if decoded is None:
+                    raise _NeedsBisectionError()
 
-            self.circuit_breaker.record_success()
-            return decoded
+                self._clients5_open_via_5xx = False
+                self._clients5_non_5xx_failure_seen = False
+                self.circuit_breaker.record_success()
+                outcome_recorded = True
+                return decoded
+            finally:
+                if probe_owned and not outcome_recorded:
+                    self.circuit_breaker.release_half_open_probe()
 
         raise TranslationBackendError("Exhausted clients5 retries", retryable=True)
 
@@ -1884,62 +2615,116 @@ class FreeGoogleTranslator(BaseFreeTranslator):
     ) -> str:
         params = {
             "client": "gtx",
-            "sl": "en",
+            "sl": self.source_lang,
             "tl": "id",
             "dt": "t",
             "q": text,
         }
         for attempt in range(self.max_rate_limit_retries + 1):
-            self.circuit_breaker.ensure_closed()
-            self._gtx_circuit_breaker.ensure_closed()
-            async with self.rate_limiter:
-                stats["api_calls"] = stats.get("api_calls", 0) + 1
-                self.telemetry.requests_count += 1
-                net_start = self._clock()
-                try:
-                    resp = await self._client.get(GTX_URL, params=params)
-                except httpx.HTTPError as exc:
-                    raise TranslationBackendError(f"gtx network error: {exc}") from exc
-                finally:
-                    self.telemetry.api_network_seconds += max(0.0, self._clock() - net_start)
-
-            if resp.status_code in _RATE_LIMIT_STATUSES:
-                if resp.status_code == 429:
-                    self.telemetry.rate_limit_429_count += 1
-                self._gtx_circuit_breaker.record_failure()
-                if (
-                    self._gtx_circuit_breaker.state == "open"
-                    or attempt >= self.max_rate_limit_retries
-                ):
-                    raise TranslationBackendError(
-                        f"Rate limited by gtx (HTTP {resp.status_code})",
-                        status_code=resp.status_code,
-                        retryable=True,
-                    )
-                stats["rate_limit_retries"] = stats.get("rate_limit_retries", 0) + 1
-                backoff = min(8.0, 1.0 * (2**attempt)) + 0.25 * self._rng()
-                self.telemetry.retry_count += 1
-                self.telemetry.retry_backoff_seconds += backoff
-                if self.telemetry.on_rate_limit is not None:
-                    self.telemetry.on_rate_limit(resp.status_code, backoff, None)
-                await self._sleep_fn(backoff)
-                continue
-
-            if resp.status_code != 200:
-                raise TranslationBackendError(
-                    f"gtx HTTP {resp.status_code}",
-                    status_code=resp.status_code,
-                )
-
+            if self.circuit_breaker.state != "open":
+                self._clients5_open_via_5xx = False
+            main_probe_owned = False
+            if not self._clients5_open_via_5xx:
+                main_probe_owned = self.circuit_breaker.try_enter()
+            gtx_probe_owned = False
+            gtx_outcome_recorded = False
             try:
-                decoded = _decode_gtx_payload(resp.json(), unescape=(fmt == "text"))
-            except ValueError:
-                decoded = None
-            if decoded is None:
-                raise TranslationBackendError("Malformed gtx response payload")
+                gtx_probe_owned = self._gtx_circuit_breaker.try_enter()
+                async with self.rate_limiter:
+                    stats["api_calls"] = stats.get("api_calls", 0) + 1
+                    self.telemetry.requests_count += 1
+                    net_start = self._clock()
+                    try:
+                        resp = await _read_capped_response(
+                            self._client,
+                            "GET",
+                            GTX_URL,
+                            max_bytes=_MAX_FREE_RESPONSE_BYTES,
+                            params=params,
+                        )
+                    except TranslationBackendError:
+                        self._gtx_circuit_breaker.record_failure()
+                        gtx_outcome_recorded = True
+                        stats["fail_fast"] = stats.get("fail_fast", 0) + 1
+                        raise
+                    except httpx.HTTPError as exc:
+                        self._gtx_circuit_breaker.record_failure()
+                        gtx_outcome_recorded = True
+                        raise TranslationBackendError(f"gtx network error: {exc}") from exc
+                    finally:
+                        self.telemetry.api_network_seconds += max(0.0, self._clock() - net_start)
 
-            self._gtx_circuit_breaker.record_success()
-            return decoded
+                if resp.status_code in _RATE_LIMIT_STATUSES:
+                    if resp.status_code == 429:
+                        self.telemetry.rate_limit_429_count += 1
+                    self._gtx_circuit_breaker.record_failure()
+                    gtx_outcome_recorded = True
+                    if (
+                        self._gtx_circuit_breaker.state == "open"
+                        or attempt >= self.max_rate_limit_retries
+                    ):
+                        raise TranslationBackendError(
+                            f"Rate limited by gtx (HTTP {resp.status_code})",
+                            status_code=resp.status_code,
+                            retryable=True,
+                        )
+                    stats["rate_limit_retries"] = stats.get("rate_limit_retries", 0) + 1
+                    base_backoff = min(8.0, 1.0 * (2**attempt)) + 0.25 * self._rng()
+                    retry_after = _parse_retry_after_seconds(resp)
+                    backoff = (
+                        max(base_backoff, retry_after) if retry_after is not None else base_backoff
+                    )
+                    self.telemetry.retry_count += 1
+                    self.telemetry.retry_backoff_seconds += backoff
+                    if self.telemetry.on_rate_limit is not None:
+                        self.telemetry.on_rate_limit(resp.status_code, backoff, retry_after)
+                    await self._sleep_fn(backoff)
+                    continue
+
+                if resp.status_code != 200:
+                    if resp.status_code >= 500:
+                        self._gtx_circuit_breaker.record_failure()
+                        gtx_outcome_recorded = True
+                    raise TranslationBackendError(
+                        f"gtx HTTP {resp.status_code}",
+                        status_code=resp.status_code,
+                    )
+
+                if _is_html_or_captcha_response(resp, resp.content):
+                    self._gtx_circuit_breaker.record_failure()
+                    gtx_outcome_recorded = True
+                    stats["fail_fast"] = stats.get("fail_fast", 0) + 1
+                    raise TranslationBackendError(
+                        "gtx returned HTML/captcha response",
+                        status_code=200,
+                        fail_fast=True,
+                    )
+
+                try:
+                    payload = resp.json()
+                except ValueError as exc:
+                    self._gtx_circuit_breaker.record_failure()
+                    gtx_outcome_recorded = True
+                    stats["fail_fast"] = stats.get("fail_fast", 0) + 1
+                    raise TranslationBackendError(
+                        "gtx returned non-JSON HTTP 200 response",
+                        status_code=200,
+                        fail_fast=True,
+                    ) from exc
+
+                decoded = _decode_gtx_payload(payload, unescape=(fmt == "text"))
+                if decoded is None:
+                    raise TranslationBackendError("Malformed gtx response payload")
+
+                self._gtx_circuit_breaker.record_success()
+                gtx_outcome_recorded = True
+                return decoded
+            finally:
+                # GTX fallback never calls record_success/failure on the main clients5 breaker.
+                if main_probe_owned:
+                    self.circuit_breaker.release_half_open_probe()
+                if gtx_probe_owned and not gtx_outcome_recorded:
+                    self._gtx_circuit_breaker.release_half_open_probe()
 
         raise TranslationBackendError("Exhausted gtx retries", retryable=True)
 
@@ -1953,9 +2738,48 @@ class FreeGoogleTranslator(BaseFreeTranslator):
         outs: list[str | None] = []
         for idx, text in enumerate(chunk):
             try:
-                outs.append(await self._get_gtx_singleton(text, fmt=fmt, stats=stats))
+                if self.source_lang == "ja" and (
+                    len(text) > 200
+                    or _gtx_encoded_url_len(text, self.source_lang) > _GTX_MAX_URL_BYTES
+                ):
+                    raw_pieces = _split_ja_gtx_text(text, limit=180)
+                    pieces: list[str] = []
+                    for raw_piece in raw_pieces:
+                        piece_url_len = _gtx_encoded_url_len(raw_piece, self.source_lang)
+                        if piece_url_len > _GTX_MAX_URL_BYTES and len(raw_piece) > 1:
+                            sub_limit = max(
+                                1,
+                                int(len(raw_piece) * (_GTX_MAX_URL_BYTES - 120) / piece_url_len),
+                            )
+                            pieces.extend(_split_ja_gtx_text(raw_piece, limit=sub_limit))
+                        else:
+                            pieces.append(raw_piece)
+                    translated_pieces: list[str] = []
+                    for piece in pieces:
+                        core = piece.rstrip("\r\n")
+                        trail = piece[len(core) :]
+                        if core:
+                            translated_core = await self._get_gtx_singleton(
+                                core, fmt=fmt, stats=stats
+                            )
+                            if (
+                                translated_pieces
+                                and translated_pieces[-1]
+                                and translated_pieces[-1][-1] in ".!?"
+                                and translated_core
+                                and translated_core[0].isalnum()
+                            ):
+                                translated_pieces.append(" ")
+                            translated_pieces.append(f"{translated_core}{trail}")
+                        else:
+                            translated_pieces.append(trail)
+                    outs.append("".join(translated_pieces))
+                else:
+                    outs.append(await self._get_gtx_singleton(text, fmt=fmt, stats=stats))
             except (CircuitBreakerOpenError, TranslationBackendError) as exc:
-                if self.circuit_breaker.state == "open":
+                if isinstance(exc, TranslationBackendError) and exc.fail_fast:
+                    raise
+                if self.circuit_breaker.state == "open" and not self._clients5_open_via_5xx:
                     raise
                 if (
                     isinstance(exc, CircuitBreakerOpenError)
@@ -1972,20 +2796,41 @@ class FreeGoogleTranslator(BaseFreeTranslator):
         *,
         fmt: Literal["html", "text"],
         stats: dict[str, int],
+        out_failed_5xx: list[bool] | None = None,
     ) -> list[str | None]:
         try:
             return list(await self._post_clients5(chunk, fmt=fmt, stats=stats))
+        except CircuitBreakerOpenError:
+            if self._clients5_open_via_5xx and self._gtx_circuit_breaker.state != "open":
+                if out_failed_5xx is not None:
+                    out_failed_5xx.append(True)
+                return await self._fallback_chunk_to_gtx(chunk, fmt=fmt, stats=stats)
+            raise
         except _NeedsBisectionError:
             if len(chunk) > 1:
                 mid = len(chunk) // 2
-                left = await self._translate_chunk(chunk[:mid], fmt=fmt, stats=stats)
-                right = await self._translate_chunk(chunk[mid:], fmt=fmt, stats=stats)
+                left = await self._translate_chunk(
+                    chunk[:mid], fmt=fmt, stats=stats, out_failed_5xx=out_failed_5xx
+                )
+                right = await self._translate_chunk(
+                    chunk[mid:], fmt=fmt, stats=stats, out_failed_5xx=out_failed_5xx
+                )
                 return left + right
             return await self._fallback_chunk_to_gtx(chunk, fmt=fmt, stats=stats)
         except TranslationBackendError as exc:
-            if exc.status_code in _RATE_LIMIT_STATUSES:
+            if (
+                exc.fail_fast
+                or exc.status_code in _RATE_LIMIT_STATUSES
+                or (self.circuit_breaker.state == "open" and not self._clients5_open_via_5xx)
+            ):
                 raise
             # Non-rate-limit upstream errors (e.g. 5xx) go directly to gtx per item.
+            if (
+                out_failed_5xx is not None
+                and exc.status_code is not None
+                and exc.status_code >= 500
+            ):
+                out_failed_5xx.append(True)
             return await self._fallback_chunk_to_gtx(chunk, fmt=fmt, stats=stats)
 
     async def _translate_texts(
@@ -1994,6 +2839,7 @@ class FreeGoogleTranslator(BaseFreeTranslator):
         *,
         fmt: Literal["html", "text"],
         stats: dict[str, int],
+        failed_5xx_indices: set[int] | None = None,
     ) -> list[str | None]:
         """Translate a sequence of masked strings; returns None on items blocked by errors."""
         if not texts:
@@ -2003,6 +2849,7 @@ class FreeGoogleTranslator(BaseFreeTranslator):
             texts,
             max_chars=self.max_batch_chars,
             max_items=self.max_batch_items,
+            max_encoded_bytes=self._max_encoded_bytes,
         )
         chunk_offsets: list[tuple[int, list[str]]] = []
         offset = 0
@@ -2015,14 +2862,26 @@ class FreeGoogleTranslator(BaseFreeTranslator):
 
         async def _run_chunk(start_offset: int, chunk: list[str]) -> None:
             async with semaphore:
-                if self.circuit_breaker.state == "open":
+                if stats.get("fail_fast") or (
+                    self.circuit_breaker.state == "open" and not self._clients5_open_via_5xx
+                ):
+                    self._raise_if_breaker_exhausted()
                     return
+                chunk_5xx: list[bool] = []
                 try:
-                    translated_chunk = await self._translate_chunk(chunk, fmt=fmt, stats=stats)
-                except (CircuitBreakerOpenError, TranslationBackendError):
+                    translated_chunk = await self._translate_chunk(
+                        chunk, fmt=fmt, stats=stats, out_failed_5xx=chunk_5xx
+                    )
+                except CircuitBreakerOpenError:
+                    self._raise_if_breaker_exhausted()
+                    return
+                except TranslationBackendError:
+                    self._raise_if_breaker_exhausted()
                     return
                 for idx, val in enumerate(translated_chunk):
                     outputs[start_offset + idx] = val
+                    if val is None and chunk_5xx and failed_5xx_indices is not None:
+                        failed_5xx_indices.add(start_offset + idx)
 
         await gather_or_cancel(
             [_run_chunk(start_offset, chunk) for start_offset, chunk in chunk_offsets]

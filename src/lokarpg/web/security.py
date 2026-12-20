@@ -13,7 +13,10 @@ import secrets
 import socket
 import stat
 import threading
+import time
+import unicodedata
 import zipfile
+import zlib
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -101,7 +104,13 @@ def validate_local_mv_project_path(raw_path: str) -> Path:
     if ".." in Path(cleaned).parts:
         raise ValueError("Path traversal segments ('..') are not allowed in project path")
 
-    normalized_str = os.path.normpath(os.path.expanduser(cleaned))
+    expanded = os.path.expanduser(cleaned)
+    # Reject UNC and Windows device-namespace paths before normpath/resolve trigger SMB probes.
+    for candidate in (cleaned, expanded):
+        if candidate[:2].replace("\\", "/") == "//" or candidate.startswith(("\\??\\", "/??/")):
+            raise ValueError("UNC or network paths are not allowed for local project path")
+
+    normalized_str = os.path.normpath(expanded)
     try:
         resolved = Path(normalized_str).resolve(strict=True)
     except OSError as exc:
@@ -181,10 +190,15 @@ class CredentialStore:
         *,
         keyring_backend: Any = _UNSET,
         environ: Mapping[str, str] | None = None,
+        keyring_cache_ttl: float = 60.0,
     ) -> None:
         self._lock = threading.RLock()
+        self._keyring_io_lock = threading.Lock()
         self._session: dict[str, list[_StoredKeyEntry]] = {}
         self._known_secrets: set[str] = set()
+        self._keyring_cache: dict[AIProviderKind, tuple[float, tuple[_StoredKeyEntry, ...]]] = {}
+        self._keyring_cache_gen: dict[AIProviderKind, int] = {}
+        self._keyring_cache_ttl = max(0.0, float(keyring_cache_ttl))
         self._environ: Mapping[str, str] = os.environ if environ is None else environ
         self._keyring = _load_default_keyring() if keyring_backend is _UNSET else keyring_backend
         self._keyring_broken = self._keyring is None
@@ -192,10 +206,21 @@ class CredentialStore:
             for env_k in self._read_env_list(p):
                 self._known_secrets.add(env_k.get_secret_value())
 
+    def _invalidate_keyring_cache(self, provider: AIProviderKind | None = None) -> None:
+        with self._lock:
+            if provider is None:
+                for key in list(self._keyring_cache_gen) + list(self._keyring_cache):
+                    self._keyring_cache_gen[key] = self._keyring_cache_gen.get(key, 0) + 1
+                self._keyring_cache.clear()
+                return
+            self._keyring_cache.pop(provider, None)
+            self._keyring_cache_gen[provider] = self._keyring_cache_gen.get(provider, 0) + 1
+
     @property
     def keyring_available(self) -> bool:
         """Return True when a functional OS keyring backend is configured."""
-        return self._keyring is not None and not self._keyring_broken
+        with self._lock:
+            return self._keyring is not None and not self._keyring_broken
 
     def _parse_keyring_payload(
         self,
@@ -213,6 +238,7 @@ class CredentialStore:
                 data = None
             if isinstance(data, dict) and isinstance(data.get("keys"), list):
                 parsed: list[_StoredKeyEntry] = []
+                new_secrets: list[str] = []
                 for idx, item in enumerate(data["keys"]):
                     if not isinstance(item, dict):
                         continue
@@ -228,8 +254,11 @@ class CredentialStore:
                     )
                     lbl = item.get("label")
                     k_lbl = lbl.strip() if isinstance(lbl, str) else ""
-                    self._known_secrets.add(k_clean)
+                    new_secrets.append(k_clean)
                     parsed.append(_StoredKeyEntry(id=k_id, secret=SecretStr(k_clean), label=k_lbl))
+                if new_secrets:
+                    with self._lock:
+                        self._known_secrets.update(new_secrets)
                 return parsed
         with self._lock:
             self._known_secrets.add(cleaned)
@@ -242,17 +271,43 @@ class CredentialStore:
         ]
 
     def _read_keyring_entries(self, provider: AIProviderKind) -> list[_StoredKeyEntry]:
-        if not self.keyring_available or provider == "ollama":
-            return []
-        try:
-            raw = self._keyring.get_password(KEYRING_SERVICE_NAME, provider)
-        except (_KeyringError, OSError, RuntimeError, ValueError):
-            self._keyring_broken = True
-            return []
-        if not isinstance(raw, str) or not raw.strip():
+        if provider == "ollama":
             return []
         with self._lock:
-            return self._parse_keyring_payload(raw, provider=provider)
+            if not self.keyring_available:
+                return []
+            cached = self._keyring_cache.get(provider)
+            if cached is not None:
+                expires_at, entries = cached
+                if time.monotonic() < expires_at:
+                    return list(entries)
+                self._keyring_cache.pop(provider, None)
+            gen = self._keyring_cache_gen.get(provider, 0)
+            backend = self._keyring
+        try:
+            raw = backend.get_password(KEYRING_SERVICE_NAME, provider)
+        except (_KeyringError, OSError, RuntimeError, ValueError):
+            with self._lock:
+                self._keyring_broken = True
+                self._invalidate_keyring_cache(None)
+            return []
+        with self._lock:
+            parsed = (
+                self._parse_keyring_payload(raw, provider=provider)
+                if isinstance(raw, str) and raw.strip()
+                else []
+            )
+            # Guard against caching stale reads if a mutation invalidated this provider mid-IPC.
+            if (
+                self._keyring_cache_ttl > 0
+                and self._keyring_cache_gen.get(provider, 0) == gen
+                and not self._keyring_broken
+            ):
+                self._keyring_cache[provider] = (
+                    time.monotonic() + self._keyring_cache_ttl,
+                    tuple(parsed),
+                )
+            return parsed
 
     def _write_keyring_entries(
         self,
@@ -266,6 +321,8 @@ class CredentialStore:
                 self._keyring.delete_password(KEYRING_SERVICE_NAME, provider)
             except (_KeyringError, OSError, RuntimeError, ValueError):
                 pass
+            finally:
+                self._invalidate_keyring_cache(provider)
             return True
         if len(entries) == 1 and not entries[0].label:
             payload = entries[0].secret.get_secret_value()
@@ -287,9 +344,12 @@ class CredentialStore:
             )
         try:
             self._keyring.set_password(KEYRING_SERVICE_NAME, provider, payload)
+            self._invalidate_keyring_cache(provider)
             return True
         except (_KeyringError, OSError, RuntimeError, ValueError):
-            self._keyring_broken = True
+            with self._lock:
+                self._keyring_broken = True
+                self._invalidate_keyring_cache(None)
             return False
 
     def _read_keyring(self, provider: AIProviderKind) -> SecretStr | None:
@@ -339,11 +399,16 @@ class CredentialStore:
         entry = _StoredKeyEntry(id=f"k-{secrets.token_hex(4)}", secret=SecretStr(cleaned))
         with self._lock:
             self._known_secrets.add(cleaned)
-            if mode == "keyring" and self._write_keyring_entries(provider, [entry]):
-                self._session.pop(provider, None)
+        if mode == "keyring":
+            with self._keyring_io_lock:
+                wrote = self._write_keyring_entries(provider, [entry])
+            if wrote:
+                with self._lock:
+                    self._session.pop(provider, None)
                 return "keyring"
+        with self._lock:
             self._session[provider] = [entry]
-            return "session"
+        return "session"
 
     def add_key(
         self,
@@ -363,38 +428,42 @@ class CredentialStore:
         mode = self._normalize_persist(persist)
         with self._lock:
             self._known_secrets.add(cleaned)
-            sess_entries = list(self._session.get(provider, ()))
+        # Serialize OS keyring read-modify-write outside _lock so readers never stall.
+        with self._keyring_io_lock:
             kr_entries = self._read_keyring_entries(provider)
-            for src_name, pool in (("session", sess_entries), ("keyring", kr_entries)):
-                for existing in pool:
-                    if existing.secret.get_secret_value() == cleaned:
-                        return MaskedKeyInfo(
-                            id=existing.id,
-                            masked_preview=_mask_api_key(cleaned),
-                            source=src_name,  # type: ignore[arg-type]
-                            label=existing.label or clean_label,
-                        )
-            total_stored = len(sess_entries) + len(kr_entries)
-            if total_stored >= MAX_KEYS_PER_PROVIDER:
-                raise ValueError(
-                    f"Maksimal {MAX_KEYS_PER_PROVIDER} API key per provider ({provider})."
-                )
-            new_entry = _StoredKeyEntry(
-                id=f"k-{secrets.token_hex(4)}",
-                secret=SecretStr(cleaned),
-                label=clean_label,
-            )
-            if mode == "keyring" and self.keyring_available:
-                updated_kr = [*kr_entries, new_entry]
-                if self._write_keyring_entries(provider, updated_kr):
-                    return MaskedKeyInfo(
-                        id=new_entry.id,
-                        masked_preview=_mask_api_key(cleaned),
-                        source="keyring",
-                        label=clean_label,
+            with self._lock:
+                sess_entries = list(self._session.get(provider, ()))
+                for src_name, pool in (("session", sess_entries), ("keyring", kr_entries)):
+                    for existing in pool:
+                        if existing.secret.get_secret_value() == cleaned:
+                            return MaskedKeyInfo(
+                                id=existing.id,
+                                masked_preview=_mask_api_key(cleaned),
+                                source=src_name,  # type: ignore[arg-type]
+                                label=existing.label or clean_label,
+                            )
+                total_stored = len(sess_entries) + len(kr_entries)
+                if total_stored >= MAX_KEYS_PER_PROVIDER:
+                    raise ValueError(
+                        f"Maksimal {MAX_KEYS_PER_PROVIDER} API key per provider ({provider})."
                     )
-            sess_entries.append(new_entry)
-            self._session[provider] = sess_entries
+                new_entry = _StoredKeyEntry(
+                    id=f"k-{secrets.token_hex(4)}",
+                    secret=SecretStr(cleaned),
+                    label=clean_label,
+                )
+                try_keyring = mode == "keyring" and self.keyring_available
+            if try_keyring and self._write_keyring_entries(provider, [*kr_entries, new_entry]):
+                return MaskedKeyInfo(
+                    id=new_entry.id,
+                    masked_preview=_mask_api_key(cleaned),
+                    source="keyring",
+                    label=clean_label,
+                )
+            with self._lock:
+                sess_entries = list(self._session.get(provider, ()))
+                sess_entries.append(new_entry)
+                self._session[provider] = sess_entries
             return MaskedKeyInfo(
                 id=new_entry.id,
                 masked_preview=_mask_api_key(cleaned),
@@ -416,6 +485,8 @@ class CredentialStore:
                 else:
                     self._session.pop(provider, None)
                 return
+        # Serialize OS keyring read-modify-write outside _lock so readers never stall.
+        with self._keyring_io_lock:
             kr_entries = self._read_keyring_entries(provider)
             new_kr = [e for e in kr_entries if e.id != target_id]
             if len(new_kr) != len(kr_entries):
@@ -431,10 +502,13 @@ class CredentialStore:
             return []
         with self._lock:
             sess_entries = list(self._session.get(provider, ()))
-            kr_entries = self._read_keyring_entries(provider)
-            env_secrets = self._read_env_list(provider)
-            for s in env_secrets:
-                self._known_secrets.add(s.get_secret_value())
+        # Keep keyring IPC outside _lock so iter_active_secrets() never blocks.
+        kr_entries = self._read_keyring_entries(provider)
+        env_secrets = self._read_env_list(provider)
+        if env_secrets:
+            with self._lock:
+                for s in env_secrets:
+                    self._known_secrets.add(s.get_secret_value())
 
         combined: list[tuple[CredentialSource, _StoredKeyEntry]] = []
         seen_vals: set[str] = set()
@@ -474,11 +548,17 @@ class CredentialStore:
         """Remove all provider credentials from session memory and OS keyring."""
         with self._lock:
             self._session.pop(provider, None)
-        if self.keyring_available:
-            try:
-                self._keyring.delete_password(KEYRING_SERVICE_NAME, provider)
-            except (_KeyringError, OSError, RuntimeError, ValueError):
-                pass
+            self._invalidate_keyring_cache(provider)
+            can_delete = self.keyring_available
+            backend = self._keyring
+        if can_delete:
+            with self._keyring_io_lock:
+                try:
+                    backend.delete_password(KEYRING_SERVICE_NAME, provider)
+                except (_KeyringError, OSError, RuntimeError, ValueError):
+                    pass
+                finally:
+                    self._invalidate_keyring_cache(provider)
 
     def get_status(self, provider: AIProviderKind) -> CredentialStatus:
         """Return non-secret credential availability, key count, and masked previews."""
@@ -564,8 +644,10 @@ _WINDOWS_RESERVED_NAMES: frozenset[str] = frozenset(
         "PRN",
         "AUX",
         "NUL",
-        *(f"COM{i}" for i in range(1, 10)),
-        *(f"LPT{i}" for i in range(1, 10)),
+        "CONIN$",
+        "CONOUT$",
+        *(f"COM{i}" for i in range(10)),
+        *(f"LPT{i}" for i in range(10)),
     }
 )
 
@@ -575,15 +657,21 @@ def _validate_zip_member_path(raw_name: str) -> PurePosixPath | None:
         return None
     if "\x00" in raw_name:
         raise UnsafeArchiveError(f"Null byte not allowed in archive path: {raw_name!r}")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_name):
+        raise UnsafeArchiveError(f"Control character not allowed in archive path: {raw_name!r}")
     if "\\" in raw_name or raw_name.startswith("/"):
         raise UnsafeArchiveError(f"Unsafe absolute or backslash path in archive: {raw_name!r}")
-    if re.match(r"^[A-Za-z]:", raw_name):
-        raise UnsafeArchiveError(f"Drive-prefixed path not allowed in archive: {raw_name!r}")
+    if ":" in raw_name:
+        raise UnsafeArchiveError(f"Colon or drive/ADS path not allowed in archive: {raw_name!r}")
     posix = PurePosixPath(raw_name)
     if not posix.parts or any(part in ("..", ".", "") for part in posix.parts):
         raise UnsafeArchiveError(f"Unsafe directory or traversal path in archive: {raw_name!r}")
     for part in posix.parts:
-        stem = part.split(".", 1)[0].rstrip(" ").upper()
+        if part.rstrip(" .") != part:
+            raise UnsafeArchiveError(
+                f"Trailing space or dot not allowed in archive path: {raw_name!r}"
+            )
+        stem = unicodedata.normalize("NFKC", part.split(".", 1)[0].rstrip(" ")).upper()
         if stem in _WINDOWS_RESERVED_NAMES:
             raise UnsafeArchiveError(
                 f"Windows reserved device name not allowed in archive: {raw_name!r}"
@@ -624,8 +712,8 @@ def safe_extract_zip(
 
     try:
         zf_cm = zipfile.ZipFile(source, "r")
-    except zipfile.BadZipFile as exc:
-        raise UnsafeArchiveError(f"Invalid ZIP archive: {exc}") from exc
+    except (zipfile.BadZipFile, RuntimeError, NotImplementedError, zlib.error, EOFError) as exc:
+        raise UnsafeArchiveError(f"Invalid or unsupported ZIP archive: {exc}") from exc
 
     with zf_cm as zf:
         infos = zf.infolist()
@@ -688,14 +776,29 @@ def safe_extract_zip(
             if not out_path.is_relative_to(dest_resolved):
                 raise UnsafeArchiveError(f"Archive member escapes target dir: {info.filename!r}")
             out_path.parent.mkdir(parents=True, exist_ok=True)
-            with zf.open(info, "r") as src_stream, out_path.open("wb") as dst_stream:
-                while chunk := src_stream.read(65536):
-                    running_bytes += len(chunk)
-                    if running_bytes > max_uncompressed_bytes:
-                        raise UnsafeArchiveError(
-                            f"Decompressed bytes exceed limit ({max_uncompressed_bytes})"
-                        )
-                    dst_stream.write(chunk)
+            try:
+                with zf.open(info, "r") as src_stream, out_path.open("wb") as dst_stream:
+                    while chunk := src_stream.read(65536):
+                        running_bytes += len(chunk)
+                        if running_bytes > max_uncompressed_bytes:
+                            raise UnsafeArchiveError(
+                                f"Decompressed bytes exceed limit ({max_uncompressed_bytes})"
+                            )
+                        dst_stream.write(chunk)
+            except UnsafeArchiveError:
+                out_path.unlink(missing_ok=True)
+                raise
+            except (
+                zipfile.BadZipFile,
+                RuntimeError,
+                NotImplementedError,
+                zlib.error,
+                EOFError,
+            ) as exc:
+                out_path.unlink(missing_ok=True)
+                raise UnsafeArchiveError(
+                    f"Encrypted or unsupported ZIP entry {info.filename!r}: {exc}"
+                ) from exc
 
     return dest_resolved
 
@@ -723,8 +826,8 @@ class LocalSecurityMiddleware:
             return
 
         headers = Headers(scope=scope)
-        origin = headers.get("origin")
-        if origin is not None and origin not in self.allowed_origins:
+        origins = headers.getlist("origin")
+        if any(origin not in self.allowed_origins for origin in origins):
             resp = JSONResponse(
                 {"detail": "Forbidden Origin"},
                 status_code=403,
@@ -745,7 +848,10 @@ class LocalSecurityMiddleware:
             ):
                 query = QueryParams(scope.get("query_string", b""))
                 provided = query.get("token", "")
-            if not provided or not hmac.compare_digest(provided, self.session_token):
+            if not provided or not hmac.compare_digest(
+                provided.encode("utf-8"),
+                self.session_token.encode("utf-8"),
+            ):
                 resp = JSONResponse(
                     {"detail": "Invalid or missing X-Local-Token"},
                     status_code=403,

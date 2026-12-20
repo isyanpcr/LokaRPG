@@ -6,7 +6,7 @@ import argparse
 import os
 import re
 import sys
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -57,13 +57,25 @@ def build_cli_header(version: str | None = None, *, ascii_only: bool = False) ->
     """Return a clean single-line LokaRPG header safe for 80-column terminals."""
     ver = version or __version__
     sep = "-" if ascii_only else "\u00b7"
-    return f"LokaRPG v{ver} {sep} Penerjemah Game RPG Maker MV & MZ (EN -> ID)"
+    arrow = "->" if ascii_only else "\u2192"
+    if not ascii_only:
+        enc = getattr(sys.stdout, "encoding", None)
+        if isinstance(enc, str) and enc:
+            try:
+                sep.encode(enc)
+            except (UnicodeEncodeError, LookupError):
+                sep = "-"
+            try:
+                arrow.encode(enc)
+            except (UnicodeEncodeError, LookupError):
+                arrow = "->"
+    return f"LokaRPG v{ver} {sep} Penerjemah Game RPG Maker MV & MZ (EN/JP {arrow} ID)"
 
 
 def build_ascii_banner(version: str | None = None) -> str:
     """Compatibility helper returning a pure 7-bit ASCII banner (<= 72 columns)."""
     ver = version or __version__
-    tagline = f"  LokaRPG v{ver} - RPG Maker MV/MZ (EN -> ID) Localizer"
+    tagline = f"  LokaRPG v{ver} - RPG Maker MV/MZ (EN/JP -> ID) Localizer"
     return f"{_ASCII_BANNER_ART}\n{tagline}\n"
 
 
@@ -126,20 +138,70 @@ def _load_style_profile(profile_path: Path | None) -> GameStyleProfile | None:
     return None
 
 
+def _resolve_project_source_lang(
+    parsed: Any,
+    requested: str | None = "auto",
+    *,
+    items: Sequence[TranslationItem] | None = None,
+) -> str:
+    req = str(requested or "auto")
+    if req == "auto":
+        from lokarpg.core.script_detect import detect_project_source_lang
+        from lokarpg.translators.ai_translator import translation_items_from_parsed
+
+        source_items = translation_items_from_parsed(parsed) if items is None else items
+        return detect_project_source_lang(it.source_text for it in source_items)[0]
+    return req if req in ("en", "ja") else "en"
+
+
+def _format_source_lang_mismatch_warning(mismatch: Mapping[str, Any]) -> str | None:
+    level = str(mismatch.get("level", "ok"))
+    if level == "unsupported_script":
+        det = str(mismatch.get("detected_lang", "")).upper()
+        sel = str(mismatch.get("selected_lang", "en")).upper()
+        return (
+            f"Peringatan bahasa sumber: skrip dominan '{det}' belum didukung penuh "
+            f"(dipakai: {sel})."
+        )
+    if level == "strong_mismatch":
+        sel = str(mismatch.get("selected_lang", "en")).upper()
+        suggested = str(mismatch.get("suggested_lang") or mismatch.get("detected_lang", "")).upper()
+        return (
+            f"Peringatan bahasa sumber: pilihan --source {sel.lower()} tidak cocok "
+            f"dengan teks dominan {suggested} (saran: --source {suggested.lower()})."
+        )
+    return None
+
+
 def _cmd_scan(args: argparse.Namespace) -> int:
     import json
 
+    from lokarpg.core.script_detect import (
+        detect_project_source_lang,
+        evaluate_source_lang_mismatch,
+    )
     from lokarpg.engines.rm_json.inspector import inspect_project
     from lokarpg.engines.rm_json.parser import extract_project
     from lokarpg.translators.ai_client import DEFAULT_MODEL_BY_PROVIDER, estimate_translation_cost
     from lokarpg.translators.ai_translator import translation_items_from_parsed
 
-    profile = inspect_project(Path(args.game_dir))
-    parsed = extract_project(profile)
+    req_source_lang = str(getattr(args, "source", "auto") or "auto")
+    profile = inspect_project(Path(args.game_dir), source_lang=req_source_lang)
+    parsed = extract_project(profile, source_lang="auto")
     provider: AIProviderKind = args.provider
     model_id = args.model or DEFAULT_MODEL_BY_PROVIDER[provider]
     items = translation_items_from_parsed(parsed)
-    cost = estimate_translation_cost(items, provider=provider, model_id=model_id)
+    det_lang, det_counts = detect_project_source_lang(it.source_text for it in items)
+    scan_source_lang = (
+        ("ja" if det_lang == "ja" else "en")
+        if req_source_lang == "auto"
+        else (req_source_lang if req_source_lang in ("en", "ja") else "en")
+    )
+    mismatch = evaluate_source_lang_mismatch(scan_source_lang, det_lang, det_counts)
+    mismatch_warning = _format_source_lang_mismatch_warning(mismatch)
+    cost = estimate_translation_cost(
+        items, provider=provider, model_id=model_id, source_lang=scan_source_lang
+    )
 
     summary = {
         "engine": profile.engine,
@@ -155,16 +217,24 @@ def _cmd_scan(args: argparse.Namespace) -> int:
         "model_id": model_id,
         "estimated_cost_usd": {"min": cost.min_usd, "max": cost.max_usd},
         "input_tokens": cost.input_tokens,
+        "source_lang_mismatch": mismatch,
     }
+    console = CliConsole(
+        no_color=bool(getattr(args, "no_color", False)),
+        quiet=bool(getattr(args, "quiet", False)),
+        verbose=bool(getattr(args, "verbose", False)),
+        no_progress=bool(getattr(args, "no_progress", False)),
+    )
     if args.json:
-        print(json.dumps(summary, ensure_ascii=False, indent=2))
-    else:
-        console = CliConsole(
-            no_color=bool(getattr(args, "no_color", False)),
-            quiet=bool(getattr(args, "quiet", False)),
-            verbose=bool(getattr(args, "verbose", False)),
-            no_progress=bool(getattr(args, "no_progress", False)),
+        stdout_enc = (
+            (getattr(sys.stdout, "encoding", None) or "").lower().replace("-", "").replace("_", "")
         )
+        print(json.dumps(summary, ensure_ascii=(stdout_enc != "utf8"), indent=2))
+        if mismatch_warning:
+            console.status("warn", mismatch_warning, to_stderr=True)
+    else:
+        if mismatch_warning:
+            console.status("warn", mismatch_warning, to_stderr=True)
         console.rule("Hasil Pindai Game")
         console.kv_grid(
             [
@@ -234,6 +304,7 @@ def _sync_cli_partial_progress(
     key_for_item: dict[str, str],
     *,
     custom_tags: Iterable[str] = (),
+    source_lang: str = "en",
 ) -> tuple[int, int]:
     """Sync any cached translations from `active_items` into `job_unit_progress`."""
     from lokarpg.core.models import UnitProgressRecord
@@ -256,6 +327,7 @@ def _sync_cli_partial_progress(
             it.source_text,
             bucket=it.bucket,
             custom_tags=custom_tags,
+            source_lang=source_lang,
         ).skip_translation:
             updates.append(
                 UnitProgressRecord(
@@ -291,8 +363,10 @@ async def _run_translate_async(
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> int:
     import asyncio
+    import contextlib
     import inspect
     import json
+    import sqlite3
     import time
     import uuid
     from typing import get_args
@@ -311,6 +385,7 @@ async def _run_translate_async(
         TranslatedItemResult,
         TranslationMode,
         UnitProgressRecord,
+        is_exempt_keep_category,
     )
     from lokarpg.core.shield import is_common_english_term, normalize_for_translation
     from lokarpg.engines.rm_json.inspector import inspect_project
@@ -366,8 +441,9 @@ async def _run_translate_async(
 
     with CliProgress(console) as progress:
         progress.start_stage(1, "Pindai Game")
-        project_profile = inspect_project(game_dir)
-        parsed = extract_project(project_profile)
+        req_source_lang = str(getattr(args, "source", "auto") or "auto")
+        project_profile = inspect_project(game_dir, source_lang=req_source_lang)
+        parsed = extract_project(project_profile, source_lang="auto")
         items = translation_items_from_parsed(parsed)
         resume_job_id: str | None = getattr(args, "resume", None)
 
@@ -396,6 +472,8 @@ async def _run_translate_async(
             eff_extra_params: dict[str, Any] = (
                 dict(parsed_extra_params) if parsed_extra_params is not None else {}
             )
+            prev_cfg: dict[str, Any] = {}
+            resume_missing_units = False
             if resume_job_id:
                 existing_job = cache.get_job(resume_job_id)
                 if existing_job is None:
@@ -407,7 +485,9 @@ async def _run_translate_async(
                     )
                 job_id = resume_job_id
                 created_job = True
-                prev_cfg: dict[str, Any] = {}
+                resume_missing_units = (
+                    existing_job.total_units > 0 and len(cache.list_job_progress(job_id)) == 0
+                )
                 if existing_job.config_json:
                     with_cfg = json.loads(existing_job.config_json)
                     if isinstance(with_cfg, dict):
@@ -468,14 +548,12 @@ async def _run_translate_async(
                 register: RegisterKind | None = args.register
                 if register is None:
                     prev_reg = (
-                        prev_cfg.get("free_register")
+                        prev_cfg.get("register") or prev_cfg.get("free_register")
                         if mode == "free"
                         else prev_cfg.get("register")
                     )
                     if prev_reg in ("santai", "netral", "formal"):
                         register = prev_reg
-                resumable_ids = {r.unit_id for r in cache.get_resumable_units(job_id)}
-                active_items = [it for it in items if it.unit_id in resumable_ids]
             else:
                 if args.mode is None:
                     raise ValueError(
@@ -487,8 +565,88 @@ async def _run_translate_async(
                 billing_tier = req_billing_tier if req_billing_tier in ("free", "paid") else "free"
                 register = args.register
                 job_id = f"job-{uuid.uuid4().hex[:12]}"
-                active_items = list(items)
 
+            from lokarpg.core.script_detect import (
+                detect_project_source_lang,
+                evaluate_source_lang_mismatch,
+            )
+
+            det_lang, det_counts = detect_project_source_lang(it.source_text for it in items)
+            source_explicit = bool(
+                getattr(args, "_source_explicit", req_source_lang in ("en", "ja"))
+            )
+            prev_source_lang = prev_cfg.get("source_lang")
+            if source_explicit and req_source_lang in ("en", "ja"):
+                resolved_source_lang = req_source_lang
+            elif resume_job_id and prev_source_lang in ("en", "ja"):
+                resolved_source_lang = str(prev_source_lang)
+            elif req_source_lang == "auto":
+                resolved_source_lang = "ja" if det_lang == "ja" else "en"
+            else:
+                resolved_source_lang = req_source_lang if req_source_lang in ("en", "ja") else "en"
+            if resolved_source_lang != "en":
+                items = translation_items_from_parsed(parsed, source_lang=resolved_source_lang)
+
+            mismatch = evaluate_source_lang_mismatch(resolved_source_lang, det_lang, det_counts)
+            mismatch_level = str(mismatch.get("level", "ok"))
+            mismatch_warning = _format_source_lang_mismatch_warning(mismatch)
+            if mismatch_warning:
+                force_source = bool(
+                    getattr(args, "yes", False) or getattr(args, "force_source", False)
+                )
+                try:
+                    is_tty = bool(sys.stdin.isatty())
+                except Exception:  # noqa: BLE001
+                    is_tty = False
+                progress.clear_bar()
+                console.status("warn", mismatch_warning, to_stderr=True)
+                if mismatch_level == "strong_mismatch" and is_tty and not force_source:
+                    suggested = str(mismatch.get("suggested_lang") or det_lang).lower()
+                    try:
+                        reply = input(
+                            f"Tetap lanjut dengan --source {resolved_source_lang}? "
+                            f"(Saran: --source {suggested}) [y/N]: "
+                        )
+                    except (EOFError, KeyboardInterrupt):
+                        reply = ""
+                    if reply.strip().lower() not in ("y", "yes", "ya"):
+                        console.status(
+                            "info",
+                            "Dibatalkan oleh pengguna. Tidak ada perubahan pada proyek.",
+                            to_stderr=True,
+                        )
+                        return 0
+
+            source_lang_flipped = bool(
+                resume_job_id
+                and prev_source_lang in ("en", "ja")
+                and resolved_source_lang != prev_source_lang
+            )
+            if resume_job_id:
+                if source_lang_flipped:
+                    cache.reset_job_progress(job_id)
+                if source_lang_flipped or resume_missing_units:
+                    if resume_missing_units:
+                        # Recover jobs interrupted before initial unit registration completed.
+                        cache.register_job_units(
+                            job_id,
+                            [
+                                UnitProgressRecord(
+                                    job_id=job_id,
+                                    unit_id=it.unit_id,
+                                    file_name=it.file_name,
+                                    cache_key=f"pending:{it.unit_id}",
+                                    status="pending",
+                                )
+                                for it in items
+                            ],
+                        )
+                    active_items = list(items)
+                else:
+                    resumable_ids = {r.unit_id for r in cache.get_resumable_units(job_id)}
+                    active_items = [it for it in items if it.unit_id in resumable_ids]
+            else:
+                active_items = list(items)
             ai_cfg: AIProviderConfig | None = None
             fallback_cfgs: list[AIProviderConfig] = []
             if mode in ("ai", "hybrid"):
@@ -497,19 +655,21 @@ async def _run_translate_async(
                 if provider != "ollama" and eff_base_url is None and api_key is None:
                     expected = ", ".join(ENV_KEY_BY_PROVIDER.get(provider, ()))
                     raise _MissingApiKeyError(provider, expected)
+                eff_temp_value = 0.2 if eff_temperature is None else eff_temperature
                 ai_cfg = AIProviderConfig(
                     provider=provider,
                     model_id=model_id,
                     api_key=api_key,
                     base_url=eff_base_url,
                     billing_tier=billing_tier,
-                    temperature=0.2 if eff_temperature is None else eff_temperature,
+                    temperature=eff_temp_value,
                     extra_params=eff_extra_params,
                 )
                 for fb_raw in getattr(args, "fallback", ()) or ():
                     fb_prov, fb_model = _parse_fallback_spec(fb_raw)
                     fb_key = _resolve_api_key(fb_prov)
-                    if fb_prov != "ollama" and fb_key is None:
+                    fb_base_url = eff_base_url if fb_prov == provider else None
+                    if fb_prov != "ollama" and fb_base_url is None and fb_key is None:
                         expected = ", ".join(ENV_KEY_BY_PROVIDER.get(fb_prov, ()))
                         raise _MissingApiKeyError(fb_prov, expected)
                     fallback_cfgs.append(
@@ -517,6 +677,10 @@ async def _run_translate_async(
                             provider=fb_prov,
                             model_id=fb_model or DEFAULT_MODEL_BY_PROVIDER[fb_prov],
                             api_key=fb_key,
+                            base_url=fb_base_url,
+                            billing_tier=billing_tier,
+                            temperature=eff_temp_value,
+                            extra_params=dict(eff_extra_params),
                         )
                     )
 
@@ -555,6 +719,55 @@ async def _run_translate_async(
                     kw["on_cooldown_wait"] = _on_ai_cooldown
                 return ai_tr.translate_batch(sub, **kw)
 
+            def _create_job_with_units(
+                *,
+                job_mode: str,
+                job_provider: str,
+                job_model_id: str,
+                job_config: dict[str, Any],
+                job_status: str = "running",
+                unit_keys: dict[str, str] | None = None,
+            ) -> None:
+                cache.create_job(
+                    job_id,
+                    project_profile.project_root,
+                    mode=job_mode,
+                    provider=job_provider,
+                    model_id=job_model_id,
+                    config=job_config,
+                    status=job_status,
+                    total_units=len(items),
+                )
+                try:
+                    cache.register_job_units(
+                        job_id,
+                        [
+                            UnitProgressRecord(
+                                job_id=job_id,
+                                unit_id=it.unit_id,
+                                file_name=it.file_name,
+                                cache_key=(
+                                    unit_keys[it.unit_id]
+                                    if unit_keys is not None
+                                    else f"pending:{it.unit_id}"
+                                ),
+                                status="pending",
+                            )
+                            for it in items
+                        ],
+                    )
+                except BaseException as reg_exc:
+                    # Mark partial jobs paused/failed so resume does not skip them.
+                    fallback_status = (
+                        "paused"
+                        if job_status == "paused"
+                        or isinstance(reg_exc, (KeyboardInterrupt, asyncio.CancelledError))
+                        else "failed"
+                    )
+                    with contextlib.suppress(sqlite3.Error):
+                        cache.update_job_status(job_id, fallback_status)
+                    raise
+
             key_for_item: dict[str, str] = {}
             try:
                 if resume_job_id and not active_items:
@@ -566,7 +779,9 @@ async def _run_translate_async(
                     return 0
 
                 if mode == "free":
-                    free_profile = _load_style_profile(profile_path)
+                    free_profile = (
+                        None if source_lang_flipped else _load_style_profile(profile_path)
+                    )
                     if custom_glossary:
                         free_profile = merge_custom_glossary(free_profile, custom_glossary)
                     free_register: RegisterKind = derive_free_register(register, free_profile)
@@ -575,7 +790,12 @@ async def _run_translate_async(
                         tuple(
                             term
                             for term, entry in free_profile.glossary.items()
-                            if entry.mode == "keep" and not is_common_english_term(term)
+                            if entry.mode == "keep"
+                            and (
+                                is_exempt_keep_category(entry.category)
+                                or resolved_source_lang == "ja"
+                                or not is_common_english_term(term)
+                            )
                         )
                         if free_profile
                         else ()
@@ -583,6 +803,7 @@ async def _run_translate_async(
                     post_editor = PostEditor(
                         default_register=free_register,
                         extra_replacements=custom_qa_rules.replacements if custom_qa_rules else (),
+                        source_lang=resolved_source_lang,
                     )
                     async with FreeGoogleTranslator(
                         cache=cache,
@@ -593,36 +814,26 @@ async def _run_translate_async(
                         style_profile=free_profile,
                         style_guide_hash=build_free_style_guide_hash(free_register, free_profile),
                         custom_tags=project_profile.plugins.custom_text_macros,
+                        source_lang=resolved_source_lang,
                     ) as free_tr:
-                        cfg_meta: dict[str, Any] = {"mode": "free", "register": free_register}
+                        cfg_meta: dict[str, Any] = {
+                            "mode": "free",
+                            "register": free_register,
+                            "source_lang": resolved_source_lang,
+                        }
                         key_for_item = {
                             item.unit_id: free_tr._build_key(item, "free_html")
                             for item in active_items
                         }
                         if not resume_job_id:
-                            cache.create_job(
-                                job_id,
-                                project_profile.project_root,
-                                mode="free_html",
-                                provider=free_tr.provider_name,
-                                model_id=free_tr.model_id,
-                                config=cfg_meta,
-                                total_units=len(items),
+                            _create_job_with_units(
+                                job_mode="free_html",
+                                job_provider=free_tr.provider_name,
+                                job_model_id=free_tr.model_id,
+                                job_config=cfg_meta,
+                                unit_keys=key_for_item,
                             )
                             created_job = True
-                            cache.register_job_units(
-                                job_id,
-                                [
-                                    UnitProgressRecord(
-                                        job_id=job_id,
-                                        unit_id=it.unit_id,
-                                        file_name=it.file_name,
-                                        cache_key=key_for_item[it.unit_id],
-                                        status="pending",
-                                    )
-                                    for it in items
-                                ],
-                            )
                         else:
                             cache.update_job_config(
                                 job_id,
@@ -640,7 +851,9 @@ async def _run_translate_async(
                 else:
                     assert ai_cfg is not None
                     cfg_chain = [ai_cfg, *fallback_cfgs]
-                    style_profile = _load_style_profile(profile_path)
+                    style_profile = (
+                        None if source_lang_flipped else _load_style_profile(profile_path)
+                    )
                     results_by_unit = {}
 
                     for chain_idx, active_cfg in enumerate(cfg_chain):
@@ -662,7 +875,10 @@ async def _run_translate_async(
                                 if style_profile is None:
                                     progress.start_stage(2, "Profil & Glosarium")
                                     profiler = GameStyleProfiler(
-                                        active_cfg, transport=transport, pacer=shared_pacer
+                                        active_cfg,
+                                        transport=transport,
+                                        pacer=shared_pacer,
+                                        source_lang=resolved_source_lang,
                                     )
                                     style_profile = await profiler.profile_project(parsed)
                                     profile_path.parent.mkdir(parents=True, exist_ok=True)
@@ -698,36 +914,32 @@ async def _run_translate_async(
                                     custom_qa_rules=custom_qa_rules,
                                     raise_on_breaker_exhausted=has_more,
                                     custom_tags=project_profile.plugins.custom_text_macros,
+                                    source_lang=resolved_source_lang,
+                                    script_leak_exempt_terms=(
+                                        tuple(
+                                            project_profile.database.terms_by_table.get(
+                                                "Actors", ()
+                                            )
+                                        )
+                                        if resolved_source_lang == "ja"
+                                        else None
+                                    ),
                                 ) as ai_tr:
                                     safe_cfg: dict[str, Any] = active_cfg.to_safe_config()
                                     safe_cfg["mode"] = "ai"
                                     safe_cfg["register"] = register or "profile"
+                                    safe_cfg["source_lang"] = resolved_source_lang
                                     for it in active_items:
                                         key_for_item[it.unit_id] = ai_tr._build_key(it)
                                     if not created_job:
-                                        cache.create_job(
-                                            job_id,
-                                            project_profile.project_root,
-                                            mode="ai_cerdas",
-                                            provider=active_cfg.provider,
-                                            model_id=active_cfg.model_id,
-                                            config=safe_cfg,
-                                            total_units=len(items),
+                                        _create_job_with_units(
+                                            job_mode="ai_cerdas",
+                                            job_provider=active_cfg.provider,
+                                            job_model_id=active_cfg.model_id,
+                                            job_config=safe_cfg,
+                                            unit_keys=key_for_item,
                                         )
                                         created_job = True
-                                        cache.register_job_units(
-                                            job_id,
-                                            [
-                                                UnitProgressRecord(
-                                                    job_id=job_id,
-                                                    unit_id=it.unit_id,
-                                                    file_name=it.file_name,
-                                                    cache_key=key_for_item[it.unit_id],
-                                                    status="pending",
-                                                )
-                                                for it in items
-                                            ],
-                                        )
                                     else:
                                         cache.update_job_config(
                                             job_id,
@@ -751,14 +963,19 @@ async def _run_translate_async(
                                         it.source_text,
                                         bucket=it.bucket,
                                         custom_tags=project_profile.plugins.custom_text_macros,
+                                        source_lang=resolved_source_lang,
                                     ).skip_translation
-                                    and classify_hybrid_route(it) == "ai"
+                                    and classify_hybrid_route(it, source_lang=resolved_source_lang)
+                                    == "ai"
                                     for it in active_items
                                 )
                                 if style_profile is None and ai_needed:
                                     progress.start_stage(2, "Profil & Glosarium")
                                     profiler = GameStyleProfiler(
-                                        active_cfg, transport=transport, pacer=shared_pacer
+                                        active_cfg,
+                                        transport=transport,
+                                        pacer=shared_pacer,
+                                        source_lang=resolved_source_lang,
                                     )
                                     style_profile = await profiler.profile_project(parsed)
                                     profile_path.parent.mkdir(parents=True, exist_ok=True)
@@ -792,7 +1009,12 @@ async def _run_translate_async(
                                     tuple(
                                         term
                                         for term, entry in style_profile.glossary.items()
-                                        if entry.mode == "keep" and not is_common_english_term(term)
+                                        if entry.mode == "keep"
+                                        and (
+                                            is_exempt_keep_category(entry.category)
+                                            or resolved_source_lang == "ja"
+                                            or not is_common_english_term(term)
+                                        )
                                     )
                                     if style_profile
                                     else ()
@@ -802,6 +1024,7 @@ async def _run_translate_async(
                                     extra_replacements=(
                                         custom_qa_rules.replacements if custom_qa_rules else ()
                                     ),
+                                    source_lang=resolved_source_lang,
                                 )
                                 async with (
                                     FreeGoogleTranslator(
@@ -815,6 +1038,7 @@ async def _run_translate_async(
                                             free_register, style_profile
                                         ),
                                         custom_tags=project_profile.plugins.custom_text_macros,
+                                        source_lang=resolved_source_lang,
                                     ) as free_tr,
                                     AITranslator(
                                         active_cfg,
@@ -830,12 +1054,23 @@ async def _run_translate_async(
                                         custom_qa_rules=custom_qa_rules,
                                         raise_on_breaker_exhausted=has_more,
                                         custom_tags=project_profile.plugins.custom_text_macros,
+                                        source_lang=resolved_source_lang,
+                                        script_leak_exempt_terms=(
+                                            tuple(
+                                                project_profile.database.terms_by_table.get(
+                                                    "Actors", ()
+                                                )
+                                            )
+                                            if resolved_source_lang == "ja"
+                                            else None
+                                        ),
                                     ) as ai_tr,
                                 ):
                                     safe_cfg = active_cfg.to_safe_config()
                                     safe_cfg["mode"] = "hybrid"
                                     safe_cfg["register"] = register or "profile"
                                     safe_cfg["free_register"] = free_register
+                                    safe_cfg["source_lang"] = resolved_source_lang
 
                                     free_sub: list[Any] = []
                                     ai_sub: list[Any] = []
@@ -844,6 +1079,7 @@ async def _run_translate_async(
                                             it.source_text,
                                             bucket=it.bucket,
                                             custom_tags=project_profile.plugins.custom_text_macros,
+                                            source_lang=resolved_source_lang,
                                         ).skip_translation:
                                             key_for_item[it.unit_id] = free_tr._build_key(
                                                 it, "free_html"
@@ -854,7 +1090,12 @@ async def _run_translate_async(
                                                 translated_text=it.source_text,
                                                 origin="draft_mt",
                                             )
-                                        elif classify_hybrid_route(it) == "free":
+                                        elif (
+                                            classify_hybrid_route(
+                                                it, source_lang=resolved_source_lang
+                                            )
+                                            == "free"
+                                        ):
                                             key_for_item[it.unit_id] = free_tr._build_key(
                                                 it, "free_html"
                                             )
@@ -864,29 +1105,14 @@ async def _run_translate_async(
                                             ai_sub.append(it)
 
                                     if not created_job:
-                                        cache.create_job(
-                                            job_id,
-                                            project_profile.project_root,
-                                            mode="hybrid",
-                                            provider=active_cfg.provider,
-                                            model_id=active_cfg.model_id,
-                                            config=safe_cfg,
-                                            total_units=len(items),
+                                        _create_job_with_units(
+                                            job_mode="hybrid",
+                                            job_provider=active_cfg.provider,
+                                            job_model_id=active_cfg.model_id,
+                                            job_config=safe_cfg,
+                                            unit_keys=key_for_item,
                                         )
                                         created_job = True
-                                        cache.register_job_units(
-                                            job_id,
-                                            [
-                                                UnitProgressRecord(
-                                                    job_id=job_id,
-                                                    unit_id=it.unit_id,
-                                                    file_name=it.file_name,
-                                                    cache_key=key_for_item[it.unit_id],
-                                                    status="pending",
-                                                )
-                                                for it in items
-                                            ],
-                                        )
                                     else:
                                         cache.update_job_config(
                                             job_id,
@@ -930,6 +1156,7 @@ async def _run_translate_async(
                                     active_items,
                                     key_for_item,
                                     custom_tags=project_profile.plugins.custom_text_macros,
+                                    source_lang=resolved_source_lang,
                                 )
                                 resumable_ids = {
                                     r.unit_id for r in cache.get_resumable_units(job_id)
@@ -962,6 +1189,7 @@ async def _run_translate_async(
                         it.source_text,
                         bucket=it.bucket,
                         custom_tags=project_profile.plugins.custom_text_macros,
+                        source_lang=resolved_source_lang,
                     ).skip_translation
                     if res.quarantined:
                         status: JobUnitStatus = "quarantined"
@@ -1000,7 +1228,7 @@ async def _run_translate_async(
                     )
                     return 1
                 cache.update_job_status(job_id, "completed")
-            except (PauseableBackendError, TranslationBackendError) as exc:
+            except (PauseableBackendError, TranslationBackendError, CircuitBreakerOpenError) as exc:
                 if not _is_pauseable_cli_error(exc):
                     if created_job:
                         cache.update_job_status(job_id, "failed")
@@ -1009,38 +1237,24 @@ async def _run_translate_async(
                     pause_cfg: dict[str, Any] = ai_cfg.to_safe_config()
                     pause_cfg["mode"] = mode
                     pause_cfg["register"] = register or "profile"
+                    pause_cfg["source_lang"] = resolved_source_lang
                     if mode == "hybrid":
                         pause_cfg["free_register"] = register or "santai"
-                    cache.create_job(
-                        job_id,
-                        project_profile.project_root,
-                        mode="hybrid" if mode == "hybrid" else "ai_cerdas",
-                        provider=ai_cfg.provider,
-                        model_id=ai_cfg.model_id,
-                        config=pause_cfg,
-                        status="paused",
-                        total_units=len(items),
+                    _create_job_with_units(
+                        job_mode="hybrid" if mode == "hybrid" else "ai_cerdas",
+                        job_provider=ai_cfg.provider,
+                        job_model_id=ai_cfg.model_id,
+                        job_config=pause_cfg,
+                        job_status="paused",
                     )
                     created_job = True
-                    cache.register_job_units(
-                        job_id,
-                        [
-                            UnitProgressRecord(
-                                job_id=job_id,
-                                unit_id=it.unit_id,
-                                file_name=it.file_name,
-                                cache_key=f"pending:{it.unit_id}",
-                                status="pending",
-                            )
-                            for it in items
-                        ],
-                    )
                 done_count, total_count = _sync_cli_partial_progress(
                     cache,
                     job_id,
                     active_items,
                     key_for_item,
                     custom_tags=project_profile.plugins.custom_text_macros,
+                    source_lang=resolved_source_lang,
                 )
                 cache.update_job_status(job_id, "paused")
                 progress.clear_bar()
@@ -1062,6 +1276,7 @@ async def _run_translate_async(
                         active_items,
                         key_for_item,
                         custom_tags=project_profile.plugins.custom_text_macros,
+                        source_lang=resolved_source_lang,
                     )
                     cache.update_job_status(job_id, "paused")
                     console.status(
@@ -1137,12 +1352,16 @@ def _cmd_export(args: argparse.Namespace) -> int:
 
     with CliProgress(console) as progress:
         progress.start_stage(1, "Pindai Game")
-        project_profile = inspect_project(game_dir)
-        parsed = extract_project(project_profile)
+        req_source_lang = str(getattr(args, "source", "auto") or "auto")
+        project_profile = inspect_project(game_dir, source_lang=req_source_lang)
+        parsed = extract_project(project_profile, source_lang="auto")
+        export_source_lang = _resolve_project_source_lang(parsed, req_source_lang)
         style_profile = _load_style_profile(profile_path)
 
         with TranslationCache(db_path) as cache:
-            raw_translations, quarantined_items = _resolve_cached_translations(parsed, cache)
+            raw_translations, quarantined_items = _resolve_cached_translations(
+                parsed, cache, source_lang=export_source_lang
+            )
 
         progress.start_stage(4, "Cek Kualitas")
         font_override = Path(args.font) if args.font else None
@@ -1158,6 +1377,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
             plan.translations,
             style_profile=style_profile,
             extra_forbidden_words=custom_qa_rules.qa_forbidden_words if custom_qa_rules else (),
+            source_lang=export_source_lang,
         )
         quarantined_ids = {q.unit_id for q in quarantined_items}
 
@@ -1184,6 +1404,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
                 layout_plan=plan,
                 font_path_override=font_override,
                 force_fallback_font=force_fallback,
+                source_lang=export_source_lang,
             )
             sys_data = manifest.get("system_report")
             if isinstance(sys_data, dict):
@@ -1225,6 +1446,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
                     output_path=Path(tmp_dir_str) / "System.json",
                     protected_commands=protected_commands,
                     skip_all_commands=skip_all_commands,
+                    source_lang=export_source_lang,
                 )
 
         cov = build_coverage_report(
@@ -1237,10 +1459,22 @@ def _cmd_export(args: argparse.Namespace) -> int:
         )
         if report_out is not None:
             report_out.parent.mkdir(parents=True, exist_ok=True)
-            report_out.write_text(
-                json.dumps(cov.model_dump(mode="json"), ensure_ascii=False, indent=2),
-                encoding="utf-8",
+            payload = json.dumps(cov.model_dump(mode="json"), ensure_ascii=False, indent=2)
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f".{report_out.name}.",
+                suffix=".tmp",
+                dir=str(report_out.parent),
             )
+            tmp_path = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                    fh.write(payload)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp_path, report_out)
+            except BaseException:
+                tmp_path.unlink(missing_ok=True)
+                raise
             written_files.append(("Laporan JSON", str(report_out)))
 
     unit_by_id = {u.unit_id: u for u in parsed.units}
@@ -1308,14 +1542,17 @@ def _cmd_import_xlsx(args: argparse.Namespace) -> int:
     game_dir = Path(args.game_dir)
     work_dir = _default_work_dir(game_dir)
     db_path = Path(args.db) if args.db else work_dir / "cache.db"
-    profile = inspect_project(game_dir)
-    parsed = extract_project(profile)
+    req_source_lang = str(getattr(args, "source", "auto") or "auto")
+    profile = inspect_project(game_dir, source_lang=req_source_lang)
+    parsed = extract_project(profile, source_lang="auto")
+    resolved_lang = _resolve_project_source_lang(parsed, req_source_lang)
     with TranslationCache(db_path) as cache:
         count = import_review_xlsx(
             Path(args.xlsx_path),
             cache,
             parsed=parsed,
             allow_overwrite_human=True,
+            source_lang=resolved_lang,
         )
     console.status(
         "ok", f"{count} suntingan manual dari Excel disimpan ke memori lokal ({db_path})."
@@ -1338,14 +1575,17 @@ def _cmd_import_mtool(args: argparse.Namespace) -> int:
     game_dir = Path(args.game_dir)
     work_dir = _default_work_dir(game_dir)
     db_path = Path(args.db) if args.db else work_dir / "cache.db"
-    profile = inspect_project(game_dir)
-    parsed = extract_project(profile)
+    req_source_lang = str(getattr(args, "source", "auto") or "auto")
+    profile = inspect_project(game_dir, source_lang=req_source_lang)
+    parsed = extract_project(profile, source_lang="auto")
+    resolved_lang = _resolve_project_source_lang(parsed, req_source_lang)
     with TranslationCache(db_path) as cache:
         mapped = import_mtool_json(
             Path(args.mtool_path),
             parsed,
             cache=cache,
             allow_overwrite_human=True,
+            source_lang=resolved_lang,
         )
     console.status("ok", f"{len(mapped)} entri MTool disimpan ke memori lokal ({db_path}).")
     return 0
@@ -1353,6 +1593,8 @@ def _cmd_import_mtool(args: argparse.Namespace) -> int:
 
 def _cmd_apply_delta(args: argparse.Namespace) -> int:
     from lokarpg.core.builder import apply_delta_patch
+    from lokarpg.engines.rm_json.inspector import inspect_project
+    from lokarpg.engines.rm_json.parser import extract_project
 
     console = CliConsole(
         no_color=bool(getattr(args, "no_color", False)),
@@ -1360,12 +1602,21 @@ def _cmd_apply_delta(args: argparse.Namespace) -> int:
         verbose=bool(getattr(args, "verbose", False)),
         no_progress=bool(getattr(args, "no_progress", False)),
     )
+    game_dir = Path(args.game_dir)
+    req_source_lang = str(getattr(args, "source", "auto") or "auto")
+    if req_source_lang == "auto":
+        profile = inspect_project(game_dir, source_lang=req_source_lang)
+        parsed = extract_project(profile, source_lang="auto")
+        resolved_lang = _resolve_project_source_lang(parsed, req_source_lang)
+    else:
+        resolved_lang = _resolve_project_source_lang(None, req_source_lang)
     out_zip, _, matched = apply_delta_patch(
-        Path(args.game_dir),
+        game_dir,
         Path(args.delta_path),
         Path(args.out),
         font_path_override=Path(args.font) if args.font else None,
         force_fallback_font=bool(args.force_fallback_font),
+        source_lang=resolved_lang,
     )
     console.status("ok", f"Berhasil memasang {matched} entri patch komunitas -> {out_zip}")
     return 0
@@ -1379,6 +1630,9 @@ def _cmd_web(
     import copy
     import logging
     import secrets
+    import socket
+    import threading
+    import time
     import webbrowser
 
     import uvicorn
@@ -1457,13 +1711,28 @@ def _cmd_web(
                 ("Berhenti", "Tekan Ctrl+C atau tutup jendela ini"),
             ]
         )
+    stop_browser_wait = threading.Event()
     if not args.no_browser:
-        webbrowser.open(url)
+
+        def _open_when_ready() -> None:
+            deadline = time.monotonic() + 15.0
+            while not stop_browser_wait.is_set() and time.monotonic() < deadline:
+                try:
+                    with socket.create_connection((host, chosen_port), timeout=0.2):
+                        if not stop_browser_wait.is_set():
+                            webbrowser.open(url)
+                        return
+                except OSError:
+                    stop_browser_wait.wait(0.1)
+
+        threading.Thread(target=_open_when_ready, name="lokarpg-open-browser", daemon=True).start()
     try:
         uvicorn.run(app, host=host, port=chosen_port, log_config=log_cfg)
     except KeyboardInterrupt:
         console.status("ok", "Server LokaRPG ditutup dengan aman. Sampai jumpa!")
         return 0
+    finally:
+        stop_browser_wait.set()
     return 0
 
 
@@ -1506,6 +1775,12 @@ def _add_global_flags(target: argparse.ArgumentParser, *, suppress_defaults: boo
         default=default_val,
         help="Matikan animasi baris progres",
     )
+    target.add_argument(
+        "--source",
+        choices=("auto", "en", "ja"),
+        default=argparse.SUPPRESS if suppress_defaults else "auto",
+        help="Bahasa sumber game (auto, en, ja)",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1526,7 +1801,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser = argparse.ArgumentParser(
         prog="lokarpg",
-        description="Penerjemah game RPG Maker MV & MZ ke Bahasa Indonesia (EN -> ID)",
+        description="Penerjemah game RPG Maker MV & MZ ke Bahasa Indonesia (EN/JP -> ID)",
         epilog=root_epilog,
         formatter_class=LokaHelpFormatter,
         parents=[root_flags],
@@ -1681,6 +1956,16 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Lokasi simpan berkas progres lokal (bawaan: .rpgmv_id/cache.db)",
     )
+    tr_adv.add_argument(
+        "--yes",
+        action="store_true",
+        help="Lanjutkan otomatis tanpa konfirmasi interaktif saat bahasa sumber tidak cocok",
+    )
+    tr_adv.add_argument(
+        "--force-source",
+        action="store_true",
+        help="Paksa pakai pilihan --source tanpa konfirmasi meski skrip teks berbeda",
+    )
     _add_global_flags(tr_adv, suppress_defaults=True)
 
     exp_epilog = (
@@ -1831,6 +2116,7 @@ def _format_cli_error(exc: BaseException) -> tuple[str, str, str]:
         "PauseableBackendError",
         "DailyQuotaExhaustedError",
         "PaymentRequiredError",
+        "CircuitBreakerOpenError",
     ):
         return (
             "Layanan AI mengalami kendala",
@@ -1900,6 +2186,9 @@ def main(
 
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
+    args._source_explicit = any(
+        tok == "--source" or tok.startswith("--source=") for tok in raw_args
+    )
     console = CliConsole(
         no_color=bool(getattr(args, "no_color", False)),
         quiet=bool(getattr(args, "quiet", False)),

@@ -9,18 +9,26 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: true
+
 jobs:
   test-and-lint:
-    name: Python ${{ matrix.python-version }}
-    runs-on: ubuntu-latest
+    name: Python ${{ matrix.python-version }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest, windows-latest]
         python-version: ["3.11", "3.12", "3.13"]
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v7
@@ -41,10 +49,11 @@ jobs:
       - name: Run pytest suite
         run: pytest -v
 
-      - name: Run Ruff lint checks
+      - name: Run Ruff lint and format checks
         run: |
           ruff check src tests scripts/spike_roundtrip.py benchmarks/
           ruff check --select E501 src tests scripts/spike_roundtrip.py benchmarks/
+          ruff format --check .
 
       - name: Verify Web UI script syntax
         run: |

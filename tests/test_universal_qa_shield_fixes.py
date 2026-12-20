@@ -288,8 +288,8 @@ def test_deity_nya_whitelist_and_ai_output_fixes_misused_nya() -> None:
     assert "Hero-Nya" not in out
     assert "Tuhan-Nya" in out
     assert "Allah-Nya" in out
-    assert "HPku" in out
-    assert "HPmu" in out
+    assert "HP ku" in out
+    assert "HP mu" in out
     assert "HP-ku" not in out
     assert "HP-mu" not in out
     assert r"\C[2]Lunar Crest\C[0]" in out
@@ -387,11 +387,11 @@ def test_qa_lost_number_still_flags_wrong_hour_or_dropped_or_extra_numbers() -> 
 def test_eyd_v_hyphenated_acronyms_allowed_by_postedit_and_qa() -> None:
     editor = PostEditor()
     assert editor.postedit("Cek HP-ku, HP-mu, dan HP-nya!", bucket="DIALOGUE") == (
-        "Cek HPku, HPmu, dan HPnya!"
+        "Cek HP ku, HP mu, dan HP nya!"
     )
 
     u_clean = _make_unit("eyd_ok", "Check your HP, my MP, and his EXP!")
-    assert check_unit_qa(u_clean, "Cek HPmu, MPku, dan EXPnya!") == []
+    assert check_unit_qa(u_clean, "Cek HP mu, MPku, dan EXPnya!") == []
 
     for bad_hyphen in ("Cek HP-mu!", "Lihat vibes-nya!"):
         u_bad = _make_unit("eyd_bad", "Check your HP now!")

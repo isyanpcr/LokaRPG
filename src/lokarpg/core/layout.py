@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import unicodedata
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -21,7 +22,12 @@ from lokarpg.core.models import (
     ProjectProfile,
     TextUnit,
 )
-from lokarpg.core.shield import _LEADING_NAMEBOX_RE, tokenize_mv_escapes
+from lokarpg.core.shield import (
+    _LEADING_NAMEBOX_RE,
+    _STANDALONE_NAMEBOX_RE,
+    _split_ruby_top_level,
+    tokenize_mv_escapes,
+)
 from lokarpg.engines.base import get_engine_spec
 from lokarpg.engines.rm_json.inspector import (
     _check_json_nesting_depth,
@@ -57,15 +63,16 @@ _TYPO_DETECT_RE = re.compile(r"[\u201c\u201d\u2018\u2019\u2014\u2013\u00a0\u200b
 _ORPHAN_PUNCT_RE = re.compile(r"^[.,!?;:…)\]”’\"']+$")
 _WS_CHUNK_RE = re.compile(r"(\s+)")
 _EXPR_TOKEN_RE = re.compile(r"\s*([+-]|[A-Za-z_][A-Za-z0-9_.]*|\d+(?:\.\d+)?)\s*")
-_STANDALONE_NAMEBOX_RE = re.compile(
-    r"^\s*\\n(?:c|r|b|bl|br|[1-5])?<([^<>]+)>\s*$",
-    re.IGNORECASE,
-)
-_POP_CODE_RE = re.compile(r"(?<!\\)\\pop\[", re.IGNORECASE)
+_POP_CODE_RE = re.compile(r"(?<!\\)(?:\\\\)*\\pop\[", re.IGNORECASE)
 _MV_ALIGN_CODE_RE = re.compile(
-    r"(?<!\\)(?:\\TA\[(\d+)\]|\\ALIGN\[([^\]]+)\])",
+    r"(?<!\\)(?:\\\\)*(\\TA\[(\d+)\]|\\ALIGN\[([^\]]+)\])",
     re.IGNORECASE,
 )
+_EAW_AMBIGUOUS_FULLWIDTH: frozenset[str] = frozenset("…—★♪※○")
+_KINSOKU_HEAD_FORBID: frozenset[str] = frozenset(
+    "。、！？」』）】〉》〕｝.,!?;:…ー～・ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮ"
+)
+_KINSOKU_TAIL_FORBID: frozenset[str] = frozenset("「『（【〈《〔｛")
 
 
 def _apply_ascii_typography(span: str) -> str:
@@ -370,12 +377,14 @@ def resolve_layout_config(
             (
                 "UIAreaWidth:num",
                 "UIAreaWidth",
+                "uiAreaWidth:num",
+                "uiAreaWidth",
                 "UI Area Width",
                 "BoxWidth:num",
                 "BoxWidth",
                 "Box Width",
             ),
-            screen_w,
+            box_width,
             symbols={"Graphics.width": screen_w, "Graphics.boxWidth": screen_w},
             min_positive=1,
         )
@@ -616,7 +625,9 @@ def _step_font_size(tok: EscapeToken, active_size: int, box_base_size: int) -> i
             return _clamp_font_size(box_base_size)
         if tok.code_key.startswith("\\fs[") and tok.code_key.endswith("]"):
             arg = tok.code_key[4:-1]
-            if arg.lstrip("+-").isdigit():
+            if arg.startswith(("+", "-")) and arg[1:].isdigit():
+                return _clamp_font_size(active_size + int(arg))
+            if arg.isdigit():
                 return _clamp_font_size(int(arg))
     return active_size
 
@@ -629,9 +640,12 @@ def _fallback_char_width(ch: str, font_size: int) -> float:
         return 0.30 * font_size
     if ch in "ilI1!|.,:;'\"`":
         return 0.34 * font_size
+    # Middle dot has East Asian Width 'W' in Unicode but renders narrower than fullwidth kana/kanji.
+    if ch == "\u30fb":
+        return 0.50 * font_size
     if ch in "MW@#%&":
         return 0.82 * font_size
-    if ord(ch) > 0x2E7F:
+    if ch in _EAW_AMBIGUOUS_FULLWIDTH or unicodedata.east_asian_width(ch) in ("W", "F"):
         return 1.0 * font_size
     if ch.isupper():
         return 0.66 * font_size
@@ -658,6 +672,7 @@ class TextWidthMeasurer:
         self._fallback = force_fallback or self._font_path is None
         self._actor_names_by_id = profile.database.actor_names_by_id
         self._currency_unit = profile.currency_unit or "G"
+        self._custom_tags: tuple[str, ...] = tuple(profile.plugins.custom_text_macros)
 
         if (
             not self._fallback
@@ -793,13 +808,33 @@ class TextWidthMeasurer:
                 total += self.measure_text("9999", font_size=active_size)
             elif lower == "\\g":
                 total += self.measure_text(self._currency_unit, font_size=active_size)
+            elif lower.startswith(("\\r[", "\\rb[", "\\ruby[")) and tok.raw.endswith("]"):
+                bracket_idx = tok.raw.find("[")
+                parts = _split_ruby_top_level(tok.raw[bracket_idx + 1 : -1])
+                if parts is not None and parts[0]:
+                    base_w, active_size = self.measure_tokens(
+                        tokenize_mv_escapes(parts[0], custom_tags=self._custom_tags),
+                        base_font_size=active_size,
+                    )
+                    total += base_w
+            elif lower.startswith("{") and lower.endswith("}") and "|" in tok.raw:
+                base_text, _, _ = tok.raw[1:-1].partition("|")
+                if base_text:
+                    base_w, active_size = self.measure_tokens(
+                        tokenize_mv_escapes(base_text, custom_tags=self._custom_tags),
+                        base_font_size=active_size,
+                    )
+                    total += base_w
 
         flush_plain()
         return total, active_size
 
     def measure_line(self, line: str, *, base_font_size: int | None = None) -> float:
         """Measure the visual pixel width of a single formatted MV line."""
-        width, _ = self.measure_tokens(tokenize_mv_escapes(line), base_font_size=base_font_size)
+        width, _ = self.measure_tokens(
+            tokenize_mv_escapes(line, custom_tags=self._custom_tags),
+            base_font_size=base_font_size,
+        )
         return width
 
 
@@ -864,9 +899,15 @@ def _split_tokens_into_clusters(tokens: Sequence[EscapeToken]) -> list[tuple[boo
     return [(is_ws, chunk) for is_ws, chunk, _ in _split_tokens_into_token_clusters(tokens)]
 
 
-def _advance_font_size(text: str, active_size: int, box_base_size: int) -> int:
+def _advance_font_size(
+    text: str,
+    active_size: int,
+    box_base_size: int,
+    *,
+    custom_tags: Sequence[str] = (),
+) -> int:
     size = active_size
-    for tok in tokenize_mv_escapes(text):
+    for tok in tokenize_mv_escapes(text, custom_tags=custom_tags):
         size = _step_font_size(tok, size, box_base_size)
     return size
 
@@ -877,22 +918,99 @@ def _split_plain_oversized_word(
     max_width: float,
     measurer: TextWidthMeasurer,
     font_size: int,
+    custom_tags: Sequence[str] | None = None,
 ) -> list[str]:
-    """Break a single oversized plain-text cluster without splitting MV escape codes."""
-    tokens = tokenize_mv_escapes(chunk)
-    if any(t.kind != "TEXT" for t in tokens):
+    """Break a single oversized cluster while keeping MV escape tokens atomic."""
+    tags = measurer._custom_tags if custom_tags is None else custom_tags
+    tokens = tokenize_mv_escapes(chunk, custom_tags=tags)
+    if not tokens:
         return [chunk]
+    # Keep pixel-positioned clusters intact so hard-wrapping does not break cursor coordinates.
+    if any(
+        tok.kind in ("ESCAPE_YANFLY", "ESCAPE_NESTED")
+        and tok.code_key.startswith(("\\px[", "\\py[", "\\pop["))
+        for tok in tokens
+    ):
+        return [chunk]
+    base_size = _clamp_font_size(measurer.config.font_size)
+    line_size = _clamp_font_size(font_size)
     out: list[str] = []
-    buf = ""
-    for ch in chunk:
-        candidate = f"{buf}{ch}"
-        if buf and measurer.measure_line(candidate, base_font_size=font_size) > max_width:
-            out.append(buf)
-            buf = ch
+    buf: list[str] = []
+    buf_toks: list[EscapeToken] = []
+    buf_has_visible = False
+
+    def flush() -> None:
+        nonlocal line_size, buf_has_visible
+        if buf:
+            piece = "".join(buf)
+            out.append(piece)
+            line_size = _advance_font_size(piece, line_size, base_size, custom_tags=tags)
+            buf.clear()
+            buf_toks.clear()
+            buf_has_visible = False
+
+    for tok in tokens:
+        if tok.kind == "TEXT":
+            atoms = [(ch, EscapeToken(kind="TEXT", raw=ch)) for ch in tok.raw]
         else:
-            buf = candidate
+            atoms = [(tok.raw, tok)]
+        for atom_raw, atom_tok in atoms:
+            cand_toks = [*buf_toks, atom_tok]
+            cand_width, _ = measurer.measure_tokens(cand_toks, base_font_size=line_size)
+            atom_width, _ = measurer.measure_tokens((atom_tok,), base_font_size=line_size)
+            if buf and buf_has_visible and cand_width > max_width:
+                carry_raw: list[str] = []
+                carry_toks: list[EscapeToken] = []
+                if atom_tok.kind == "TEXT" and atom_raw in _KINSOKU_HEAD_FORBID:
+                    if len(buf) >= 2:
+                        while (
+                            len(buf) > 1
+                            and buf_toks[-1].kind == "TEXT"
+                            and buf[-1] in _KINSOKU_TAIL_FORBID
+                        ):
+                            carry_raw.append(buf.pop())
+                            carry_toks.append(buf_toks.pop())
+                        if len(buf) >= 2 or not carry_raw:
+                            carry_raw.append(buf.pop())
+                            carry_toks.append(buf_toks.pop())
+                            while (
+                                len(buf) > 1
+                                and buf_toks[-1].kind == "TEXT"
+                                and buf[-1] in _KINSOKU_TAIL_FORBID
+                            ):
+                                carry_raw.append(buf.pop())
+                                carry_toks.append(buf_toks.pop())
+                    else:
+                        buf.append(atom_raw)
+                        buf_toks.append(atom_tok)
+                        buf_has_visible = True
+                        continue
+                else:
+                    while (
+                        len(buf) > 1
+                        and buf_toks[-1].kind == "TEXT"
+                        and buf[-1] in _KINSOKU_TAIL_FORBID
+                    ):
+                        carry_raw.append(buf.pop())
+                        carry_toks.append(buf_toks.pop())
+                flush()
+                if carry_raw:
+                    carry_raw.reverse()
+                    carry_toks.reverse()
+                    buf.extend(carry_raw)
+                    buf_toks.extend(carry_toks)
+                    buf_has_visible = True
+                buf.append(atom_raw)
+                buf_toks.append(atom_tok)
+                if atom_width > 0:
+                    buf_has_visible = True
+            else:
+                buf.append(atom_raw)
+                buf_toks.append(atom_tok)
+                if atom_width > 0:
+                    buf_has_visible = True
     if buf:
-        out.append(buf)
+        out.append("".join(buf))
     return out or [chunk]
 
 
@@ -902,9 +1020,11 @@ def _hard_wrap_text(
     max_width: float,
     measurer: TextWidthMeasurer,
     initial_font_size: int,
+    custom_tags: Sequence[str] | None = None,
 ) -> tuple[list[str], int]:
+    tags = measurer._custom_tags if custom_tags is None else custom_tags
     base_size = _clamp_font_size(measurer.config.font_size)
-    tokens = tokenize_mv_escapes(text)
+    tokens = tokenize_mv_escapes(text, custom_tags=tags)
     line_base_size = _clamp_font_size(initial_font_size)
     if text and not text[-1].isspace():
         full_width, end_size = measurer.measure_tokens(tokens, base_font_size=line_base_size)
@@ -969,12 +1089,18 @@ def _hard_wrap_text(
                 max_width=max_width,
                 measurer=measurer,
                 font_size=line_base_size,
+                custom_tags=tags,
             )
             for piece in pieces[:-1]:
                 lines.append(piece)
-                line_base_size = _advance_font_size(piece, line_base_size, base_size)
+                line_base_size = _advance_font_size(
+                    piece,
+                    line_base_size,
+                    base_size,
+                    custom_tags=tags,
+                )
             current_line = pieces[-1]
-            current_tokens = list(tokenize_mv_escapes(current_line))
+            current_tokens = list(tokenize_mv_escapes(current_line, custom_tags=tags))
             _, current_end_size = measurer.measure_tokens(
                 current_tokens,
                 base_font_size=line_base_size,
@@ -1002,8 +1128,29 @@ def wrap_text_to_lines(
     if not text:
         return [], cur_size
 
-    if disable_hard_wrap or word_wrap_mode or "<wordwrap>" in text.lower():
-        end_size = _advance_font_size(text, cur_size, base_size)
+    text_lower = text.lower()
+    if "<nowordwrap>" in text_lower:
+        if disable_hard_wrap:
+            end_size = _advance_font_size(
+                text,
+                cur_size,
+                base_size,
+                custom_tags=measurer._custom_tags,
+            )
+            return [text], end_size
+        return _hard_wrap_text(
+            text,
+            max_width=max_width,
+            measurer=measurer,
+            initial_font_size=cur_size,
+        )
+    if disable_hard_wrap or word_wrap_mode or "<wordwrap>" in text_lower:
+        end_size = _advance_font_size(
+            text,
+            cur_size,
+            base_size,
+            custom_tags=measurer._custom_tags,
+        )
         return [text], end_size
 
     return _hard_wrap_text(
@@ -1014,12 +1161,24 @@ def wrap_text_to_lines(
     )
 
 
-def _split_by_br_tokens_with_seps(text: str) -> tuple[list[str], list[str]]:
+_BR_CODE_KEY_RE = re.compile(r"(?:<br\s*/?>|<line\s+break>)", re.IGNORECASE)
+_TRAILING_BR_SEP_RE = re.compile(r"(?:<br\s*/?>|<line\s+break>)\Z", re.IGNORECASE)
+
+
+def _is_br_code_key(code_key: str) -> bool:
+    return _BR_CODE_KEY_RE.fullmatch(code_key) is not None
+
+
+def _split_by_br_tokens_with_seps(
+    text: str,
+    *,
+    custom_tags: Sequence[str] = (),
+) -> tuple[list[str], list[str]]:
     """Split a paragraph at `<br>` or `<line break>` tokens, returning `(chunks, seps)`."""
     segments: list[list[str]] = [[]]
     seps: list[str] = []
-    for tok in tokenize_mv_escapes(text):
-        if tok.kind == "ESCAPE_YANFLY" and tok.code_key in ("<br>", "<line break>"):
+    for tok in tokenize_mv_escapes(text, custom_tags=custom_tags):
+        if tok.kind == "ESCAPE_YANFLY" and _is_br_code_key(tok.code_key):
             segments.append([])
             seps.append(tok.raw)
         else:
@@ -1039,12 +1198,14 @@ def _simulate_wordwrap_visual_lines(
     max_width: float,
     measurer: TextWidthMeasurer,
     font_size: int,
+    custom_tags: Sequence[str] | None = None,
 ) -> tuple[list[str], int]:
     """Simulate visual rows of a Path A line (splitting `<br>`/`<line break>` then soft-wrap)."""
     if line == "":
         return [""], font_size
 
-    br_chunks, seps = _split_by_br_tokens_with_seps(line)
+    tags = measurer._custom_tags if custom_tags is None else custom_tags
+    br_chunks, seps = _split_by_br_tokens_with_seps(line, custom_tags=tags)
     out_rows: list[str] = []
     cur_size = font_size
     for idx, chunk in enumerate(br_chunks):
@@ -1053,6 +1214,7 @@ def _simulate_wordwrap_visual_lines(
             max_width=max_width,
             measurer=measurer,
             initial_font_size=cur_size,
+            custom_tags=tags,
         )
         if not wrapped:
             wrapped = [""]
@@ -1082,18 +1244,14 @@ def _estimate_wordwrap_rows(
 
 
 def _strip_trailing_line_break_sep(text: str) -> str:
-    low = text.lower()
-    for suffix in ("<br>", "<line break>"):
-        if low.endswith(suffix):
-            return text[: -len(suffix)]
-    return text
+    return _TRAILING_BR_SEP_RE.sub("", text)
 
 
 def _join_wordwrap_page_rows(rows: Sequence[str], *, prepend_wordwrap: bool) -> str:
     """Reassemble simulated visual rows belonging to the same paragraph onto one 401 line."""
     parts: list[str] = []
     for idx, row in enumerate(rows):
-        if idx == 0 or parts[-1].lower().endswith(("<br>", "<line break>")):
+        if idx == 0 or _TRAILING_BR_SEP_RE.search(parts[-1]) is not None:
             parts.append(row)
         elif row:
             parts.append(f" {row}")
@@ -1197,26 +1355,35 @@ def _build_wordwrap_raw_pages(
     max_rows: int,
     max_width: float,
     measurer: TextWidthMeasurer,
+    custom_tags: Sequence[str] | None = None,
 ) -> list[list[str]]:
-    """Pack Path A lines into pages respecting visual row count after `<br>` and soft-wrap."""
+    """Pack Path A lines into pages respecting visual row count after `\\n`, `<br>`, soft-wrap."""
+    tags = measurer._custom_tags if custom_tags is None else custom_tags
+    expanded_lines: list[str] = []
     para_streams: list[tuple[bool, list[str]]] = []
     cur_size = measurer.config.font_size
     for line in lines:
-        if line == "":
-            para_streams.append((False, [""]))
-            continue
-        has_ww = "<wordwrap>" in line.lower()
-        vis_rows, cur_size = _simulate_wordwrap_visual_lines(
-            line,
-            max_width=max_width,
-            measurer=measurer,
-            font_size=cur_size,
-        )
-        para_streams.append((has_ww, vis_rows))
+        sub_lines = line.split("\n")
+        line_lower = line.lower()
+        line_has_ww = "<wordwrap>" in line_lower and "<nowordwrap>" not in line_lower
+        for sub_line in sub_lines:
+            expanded_lines.append(sub_line)
+            if sub_line == "":
+                para_streams.append((False, [""]))
+                continue
+            has_ww = line_has_ww and "<nowordwrap>" not in sub_line.lower()
+            vis_rows, cur_size = _simulate_wordwrap_visual_lines(
+                sub_line,
+                max_width=max_width,
+                measurer=measurer,
+                font_size=cur_size,
+                custom_tags=tags,
+            )
+            para_streams.append((has_ww, vis_rows))
 
     total_vis = sum(len(rows) for _, rows in para_streams)
     if total_vis <= max_rows:
-        return [list(lines)]
+        return [expanded_lines]
 
     pages: list[list[str]] = []
     cur_page: list[str] = []
@@ -1303,6 +1470,16 @@ def paginate_dialogue_lines(
                 measurer=measurer,
             )
     else:
+        if any("\n" in line for line in lines):
+            expanded_raw: list[str] = []
+            for line in lines:
+                expanded_raw.extend(line.split("\n"))
+            lines = expanded_raw
+            standalone_namebox = (
+                lines[0] if lines and _STANDALONE_NAMEBOX_RE.match(lines[0]) is not None else ""
+            )
+            leading_namebox = "" if standalone_namebox else _extract_leading_namebox(lines)
+            stripped_lines, had_caret = _strip_caret_tokens(lines)
         if len(lines) <= max_rows:
             return (tuple(lines),)
         raw_pages = []
@@ -1396,11 +1573,15 @@ def paginate_dialogue_lines(
                     elif tok.code_key in ("</left>", "</center>", "</right>"):
                         active_align = None
             for align_m in _MV_ALIGN_CODE_RE.finditer(raw_line):
-                ta_arg, align_arg = align_m.group(1), align_m.group(2)
+                raw_tag, ta_arg, align_arg = (
+                    align_m.group(1),
+                    align_m.group(2),
+                    align_m.group(3),
+                )
                 if ta_arg is not None:
-                    active_align = None if ta_arg == "0" else align_m.group(0)
+                    active_align = None if ta_arg == "0" else raw_tag
                 elif align_arg is not None:
-                    active_align = None if align_arg.strip().lower() == "left" else align_m.group(0)
+                    active_align = None if align_arg.strip().lower() == "left" else raw_tag
 
         final_pages.append(tuple(work_lines))
 
@@ -1428,7 +1609,7 @@ def _check_lines_overflow(
         if line == "":
             continue
         width, cur_size = measurer.measure_tokens(
-            tokenize_mv_escapes(line),
+            tokenize_mv_escapes(line, custom_tags=measurer._custom_tags),
             base_font_size=cur_size,
         )
         if width > max_width + _WIDTH_EPSILON:
@@ -1540,11 +1721,14 @@ def apply_layout(
         eff_word_wrap = (
             block.layout_word_wrap if block.layout_word_wrap is not None else config.auto_word_wrap
         )
+        full_lower = full_text.lower()
         inline_box_width = _extract_inline_box_width(full_text)
         if inline_box_width is not None:
             eff_box_width = inline_box_width
             eff_word_wrap = False
-        elif "<wordwrap>" in full_text.lower():
+        if "<nowordwrap>" in full_lower:
+            eff_word_wrap = False
+        elif "<wordwrap>" in full_lower:
             eff_word_wrap = True
 
         block_config = config.model_copy(
@@ -1614,17 +1798,23 @@ def apply_layout(
         )
 
         if word_wrap_active:
-            sim_rows = sum(
-                1
-                if line == ""
-                else _estimate_wordwrap_rows(
-                    line,
-                    max_width=max_w,
-                    measurer=measurer,
-                    font_size=block_config.font_size,
-                )
-                for line in combined_lines
-            )
+            sim_rows = 0
+            sim_font_size = block_config.font_size
+            for line in combined_lines:
+                if line == "":
+                    sim_rows += 1
+                    continue
+                for sub_line in line.split("\n"):
+                    if sub_line == "":
+                        sim_rows += 1
+                        continue
+                    vis_rows, sim_font_size = _simulate_wordwrap_visual_lines(
+                        sub_line,
+                        max_width=max_w,
+                        measurer=measurer,
+                        font_size=sim_font_size,
+                    )
+                    sim_rows += len(vis_rows)
         else:
             sim_rows = len(combined_lines)
             _check_lines_overflow(

@@ -8,14 +8,26 @@ from pathlib import Path
 from typing import Any
 
 from lokarpg.core.models import (
+    EncryptedOrCorruptDataError,
     LogicLiteralHit,
     LogicScanReport,
     LogicSourceKind,
     ProjectProfile,
 )
-from lokarpg.engines.rm_json.inspector import DATABASE_TABLES, read_mv_json
+from lokarpg.engines.rm_json.inspector import (
+    DATABASE_TABLES,
+    _can_start_js_regex,
+    _check_json_nesting_depth,
+    _ensure_within_base,
+    _skip_js_regex,
+    read_mv_json,
+)
 
-_MAP_FILE_RE = re.compile(r"^Map\d{3}\.json$")
+MAX_PLUGIN_JS_BYTES = 10 * 1024 * 1024
+_MAX_JS_TEMPLATE_DEPTH = 32
+_JP_SCRIPT_RE = re.compile(r"[\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF]")
+
+_MAP_FILE_RE = re.compile(r"^Map\d{3,}\.json$")
 _NOTE_TABLES: tuple[str, ...] = (*DATABASE_TABLES, "Tilesets")
 _TRIVIAL_LITERAL_RE = re.compile(
     r"^(?:[+-]?\d+(?:\.\d+)?|true|false|null|undefined)$",
@@ -101,6 +113,78 @@ _PLUGIN_PARAM_COMMON_UI_WORDS: frozenset[str] = frozenset(
         "exit game",
         "close game",
         "to title",
+        "normal",
+        "center",
+        "middle",
+        "top",
+        "bottom",
+        "auto",
+        "manual",
+        "small",
+        "medium",
+        "large",
+        "high",
+        "low",
+        "enabled",
+        "disabled",
+        "show",
+        "hide",
+        "fast",
+        "slow",
+        "はい",
+        "いいえ",
+        "確認",
+        "キャンセル",
+        "戻る",
+        "次へ",
+        "前へ",
+        "閉じる",
+        "終了",
+        "続ける",
+        "設定",
+        "セーブ",
+        "ロード",
+        "削除",
+        "リセット",
+        "デフォルト",
+        "ヘルプ",
+        "なし",
+        "オン",
+        "オフ",
+        "買う",
+        "売る",
+        "装備",
+        "外す",
+        "アイテム",
+        "スキル",
+        "ステータス",
+        "攻撃",
+        "防御",
+        "逃げる",
+        "戦う",
+        "開く",
+        "入る",
+        "出る",
+        "使う",
+        "調べる",
+        "話す",
+        "見る",
+        "聞く",
+        "左",
+        "右",
+        "上",
+        "下",
+        "中央",
+        "すべて",
+        "通常",
+        "標準",
+        "自動",
+        "手動",
+        "有効",
+        "無効",
+        "大",
+        "中",
+        "小",
     }
 )
 
@@ -116,6 +200,17 @@ def _is_english_like(text: str) -> bool:
     return bool(_WORD_RE.search(stripped))
 
 
+def _is_jp_like(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped or _TRIVIAL_LITERAL_RE.fullmatch(stripped):
+        return False
+    if _HEX_COLOR_RE.fullmatch(stripped):
+        return False
+    if "/" in stripped or "\\" in stripped or _ASSET_EXT_RE.search(stripped):
+        return False
+    return bool(_JP_SCRIPT_RE.search(stripped))
+
+
 def _decode_js_string(raw: str) -> str:
     escape_map = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", "'": "'", '"': '"', "`": "`"}
     out: list[str] = []
@@ -129,13 +224,46 @@ def _decode_js_string(raw: str) -> str:
                 out.append(escape_map[nxt])
                 idx += 2
                 continue
+            if nxt == "u" and idx + 5 < length:
+                hex_part = raw[idx + 2 : idx + 6]
+                try:
+                    code_pt = int(hex_part, 16)
+                except ValueError:
+                    pass
+                else:
+                    if 0xD800 <= code_pt <= 0xDBFF and raw[idx + 6 : idx + 8] == "\\u":
+                        low_hex = raw[idx + 8 : idx + 12]
+                        if len(low_hex) == 4:
+                            try:
+                                low_pt = int(low_hex, 16)
+                            except ValueError:
+                                low_pt = 0
+                            if 0xDC00 <= low_pt <= 0xDFFF:
+                                combined = 0x10000 + ((code_pt - 0xD800) << 10) + (low_pt - 0xDC00)
+                                out.append(chr(combined))
+                                idx += 12
+                                continue
+                    if not (0xD800 <= code_pt <= 0xDFFF):
+                        out.append(chr(code_pt))
+                        idx += 6
+                        continue
+            if nxt == "x" and idx + 3 < length:
+                hex_part = raw[idx + 2 : idx + 4]
+                try:
+                    out.append(chr(int(hex_part, 16)))
+                    idx += 4
+                    continue
+                except ValueError:
+                    pass
         out.append(ch)
         idx += 1
     return "".join(out)
 
 
-def extract_js_string_literals(code: str) -> list[str]:
-    """Extract string literals from JS snippets while ignoring comments and word apostrophes."""
+def extract_js_string_literals(code: str, *, _depth: int = 0) -> list[str]:
+    """Extract string literals from JS snippets while ignoring comments and regex literals."""
+    if _depth >= _MAX_JS_TEMPLATE_DEPTH:
+        return []
     literals: list[str] = []
     pos = 0
     length = len(code)
@@ -148,6 +276,9 @@ def extract_js_string_literals(code: str) -> list[str]:
         if code.startswith("/*", pos):
             end = code.find("*/", pos + 2)
             pos = length if end == -1 else end + 2
+            continue
+        if code[pos] == "/" and _can_start_js_regex(code, pos):
+            pos = _skip_js_regex(code, pos)
             continue
 
         quote = code[pos]
@@ -178,6 +309,17 @@ def extract_js_string_literals(code: str) -> list[str]:
                 depth = 1
                 pos = expr_start
                 while pos < length and depth > 0:
+                    if code.startswith("//", pos):
+                        nl = code.find("\n", pos + 2)
+                        pos = length if nl == -1 else nl + 1
+                        continue
+                    if code.startswith("/*", pos):
+                        end = code.find("*/", pos + 2)
+                        pos = length if end == -1 else end + 2
+                        continue
+                    if code[pos] == "/" and _can_start_js_regex(code, pos):
+                        pos = _skip_js_regex(code, pos)
+                        continue
                     if code[pos] == "{":
                         depth += 1
                     elif code[pos] == "}":
@@ -189,7 +331,7 @@ def extract_js_string_literals(code: str) -> list[str]:
                         pos = _find_quote_end(code, pos)
                         continue
                     pos += 1
-                literals.extend(extract_js_string_literals(code[expr_start:pos]))
+                literals.extend(extract_js_string_literals(code[expr_start:pos], _depth=_depth + 1))
                 pos += 1
                 start = pos
                 continue
@@ -264,6 +406,11 @@ def _strip_js_comments(code: str) -> str:
         if code.startswith("/*", pos):
             end = code.find("*/", pos + 2)
             pos = length if end == -1 else end + 2
+            continue
+        if code[pos] == "/" and _can_start_js_regex(code, pos):
+            end_pos = _skip_js_regex(code, pos)
+            out.append(code[pos:end_pos])
+            pos = end_pos
             continue
         ch = code[pos]
         if ch in ("'", '"', "`"):
@@ -361,6 +508,58 @@ def _scan_command_list(
                     counts,
                 )
             idx = end
+            continue
+
+        if code == 122:
+            if (
+                len(params) >= 5
+                and type(params[3]) is int
+                and params[3] == 4
+                and isinstance(params[4], str)
+            ):
+                script_text = params[4]
+                if _THIS_INDEX_RE.search(_strip_js_comments(script_text)):
+                    index_sensitive.add(scene_key)
+                for lit in extract_js_string_literals(script_text):
+                    _record_literal(
+                        lit,
+                        file_name,
+                        "script_call",
+                        f"{prefix_loc}.list[{idx}]",
+                        protected,
+                        hits,
+                        counts,
+                    )
+            idx += 1
+            continue
+
+        if code == 205:
+            if len(params) >= 2 and isinstance(params[1], dict):
+                move_list = params[1].get("list")
+                if isinstance(move_list, list):
+                    for move_cmd in move_list:
+                        if not isinstance(move_cmd, dict) or move_cmd.get("code") != 45:
+                            continue
+                        move_params = move_cmd.get("parameters")
+                        if (
+                            isinstance(move_params, list)
+                            and move_params
+                            and isinstance(move_params[0], str)
+                        ):
+                            script_str = move_params[0]
+                            if _THIS_INDEX_RE.search(_strip_js_comments(script_str)):
+                                index_sensitive.add(scene_key)
+                            for lit in extract_js_string_literals(script_str):
+                                _record_literal(
+                                    lit,
+                                    file_name,
+                                    "script_call",
+                                    f"{prefix_loc}.list[{idx}]",
+                                    protected,
+                                    hits,
+                                    counts,
+                                )
+            idx += 1
             continue
 
         if code == 356:
@@ -487,8 +686,9 @@ def _scan_plugin_value(
 
     if stripped.startswith(("{", "[")):
         try:
+            _check_json_nesting_depth(stripped, path=param_path)
             decoded = json.loads(stripped)
-        except (json.JSONDecodeError, ValueError, RecursionError):
+        except (json.JSONDecodeError, ValueError, RecursionError, EncryptedOrCorruptDataError):
             decoded = None
         if isinstance(decoded, (dict, list)):
             _scan_plugin_value(
@@ -508,13 +708,16 @@ def _scan_plugin_value(
     if quoted:
         for lit in quoted:
             if (
-                source_kind == "plugin_param"
+                source_kind in ("plugin_param", "plugin_command")
                 and lit.strip().casefold() in _PLUGIN_PARAM_COMMON_UI_WORDS
             ):
                 continue
             _record_literal(lit, file_name, source_kind, param_path, protected, hits, counts)
-    elif _is_english_like(stripped):
-        if source_kind == "plugin_param" and stripped.casefold() in _PLUGIN_PARAM_COMMON_UI_WORDS:
+    elif _is_english_like(stripped) or _is_jp_like(stripped):
+        if (
+            source_kind in ("plugin_param", "plugin_command")
+            and stripped.casefold() in _PLUGIN_PARAM_COMMON_UI_WORDS
+        ):
             return
         _record_literal(stripped, file_name, source_kind, param_path, protected, hits, counts)
 
@@ -526,8 +729,11 @@ def _scan_map_file(
     counts: dict[str, int],
     index_sensitive: set[str],
     mz_plugin_counts: list[int] | None = None,
+    *,
+    map_data: Any | None = None,
 ) -> None:
-    map_data = read_mv_json(map_path)
+    if map_data is None:
+        map_data = read_mv_json(map_path)
     if not isinstance(map_data, dict):
         return
 
@@ -562,19 +768,44 @@ def _scan_map_file(
                 )
 
 
-def scan_project_logic(profile: ProjectProfile) -> LogicScanReport:
+def _read_cached_json(
+    path: Path,
+    json_cache: dict[str, Any] | None,
+    read_fn: Any,
+    *,
+    store: bool = True,
+) -> Any:
+    if json_cache is not None and path.name in json_cache:
+        return json_cache[path.name]
+    data = read_fn(path)
+    if store and json_cache is not None:
+        json_cache[path.name] = data
+    return data
+
+
+def scan_project_logic(
+    profile: ProjectProfile,
+    *,
+    json_cache: dict[str, Any] | None = None,
+    _read_json: Any = None,
+) -> LogicScanReport:
     """Collect string literals from 111, 355/655, 357, notes, and active js/plugins.js."""
+    read_fn = _read_json if _read_json is not None else read_mv_json
     protected: set[str] = set()
     hits: list[LogicLiteralHit] = []
     counts: dict[str, int] = {}
     index_sensitive: set[str] = set()
     mz_plugin_counts = [0]
     data_dir = profile.data_dir
+    resolved_data_dir = data_dir.resolve()
 
     for path in sorted(data_dir.glob("*.json")):
+        if path.is_symlink() or path.exists():
+            _ensure_within_base(path, resolved_data_dir, path.name)
         if not path.is_file():
             continue
         if _MAP_FILE_RE.fullmatch(path.name):
+            map_data = _read_cached_json(path, json_cache, read_fn)
             _scan_map_file(
                 path,
                 protected,
@@ -582,11 +813,14 @@ def scan_project_logic(profile: ProjectProfile) -> LogicScanReport:
                 counts,
                 index_sensitive,
                 mz_plugin_counts=mz_plugin_counts,
+                map_data=map_data,
             )
 
     common_path = data_dir / "CommonEvents.json"
+    if common_path.is_symlink() or common_path.exists():
+        _ensure_within_base(common_path, resolved_data_dir, common_path.name)
     if common_path.is_file():
-        common_events = read_mv_json(common_path)
+        common_events = _read_cached_json(common_path, json_cache, read_fn)
         if isinstance(common_events, list):
             for idx, entry in enumerate(common_events):
                 if isinstance(entry, dict) and isinstance(entry.get("list"), list):
@@ -604,8 +838,10 @@ def scan_project_logic(profile: ProjectProfile) -> LogicScanReport:
                     )
 
     troops_path = data_dir / "Troops.json"
+    if troops_path.is_symlink() or troops_path.exists():
+        _ensure_within_base(troops_path, resolved_data_dir, troops_path.name)
     if troops_path.is_file():
-        troops = read_mv_json(troops_path)
+        troops = _read_cached_json(troops_path, json_cache, read_fn)
         if isinstance(troops, list):
             for idx, troop in enumerate(troops):
                 if not isinstance(troop, dict) or not isinstance(troop.get("pages"), list):
@@ -627,9 +863,16 @@ def scan_project_logic(profile: ProjectProfile) -> LogicScanReport:
 
     for table in _NOTE_TABLES:
         table_path = data_dir / f"{table}.json"
+        if table_path.is_symlink() or table_path.exists():
+            _ensure_within_base(table_path, resolved_data_dir, table_path.name)
         if not table_path.is_file():
             continue
-        rows = read_mv_json(table_path)
+        rows = _read_cached_json(
+            table_path,
+            json_cache,
+            read_fn,
+            store=table in ("Skills", "States"),
+        )
         if not isinstance(rows, list):
             continue
         for idx, row in enumerate(rows):
@@ -661,6 +904,8 @@ def scan_project_logic(profile: ProjectProfile) -> LogicScanReport:
         for plugin_name in profile.plugins.active_plugins:
             plugin_js = (plugins_dir / f"{plugin_name}.js").resolve()
             if not plugin_js.is_relative_to(resolved_plugins_dir) or not plugin_js.is_file():
+                continue
+            if plugin_js.stat().st_size > MAX_PLUGIN_JS_BYTES:
                 continue
             try:
                 js_text = plugin_js.read_bytes().decode("utf-8-sig", errors="strict")

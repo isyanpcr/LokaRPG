@@ -19,10 +19,11 @@ Closes #
 - [ ] `ruff check --select E501 src tests scripts/spike_roundtrip.py benchmarks/`
 - [ ] `ruff format --check .`
 - [ ] `node --check src/lokarpg/web/static/app.js`
+- [ ] `node --check src/lokarpg/web/static/editor.js`
 - [ ] Added or updated unit tests in `tests/` for the bug fix or feature
 
 ## Safety & Repository Rules
-- [ ] RPG Maker MV escape codes, nameboxes, choices, `MapInfos`, and 4-line dialogue wrapping remain intact
+- [ ] RPG Maker MV/MZ escape codes, Japanese ruby tags/escape codes, nameboxes, choices, `MapInfos`, and 4-line dialogue wrapping remain intact
 - [ ] No copyrighted game assets, commercial game names, or non-synthetic excerpts included
 - [ ] 100% SFW examples and fixtures only
 - [ ] No API keys, credentials, or session tokens exposed in code, logs, or tests

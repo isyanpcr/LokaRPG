@@ -1,0 +1,70 @@
+{
+  "by_bucket": {
+    "UI_MENU": {
+      "はい": "Ya",
+      "いいえ": "Tidak",
+      "戻る": "Kembali",
+      "次へ": "Berikutnya",
+      "閉じる": "Tutup",
+      "キャンセル": "Batal",
+      "決定": "Konfirmasi",
+      "やめる": "Batal",
+      "終了": "Keluar",
+      "ゲーム終了": "Akhiri Game",
+      "タイトルへ": "Ke Layar Judul",
+      "ニューゲーム": "Permainan Baru",
+      "コンティニュー": "Lanjutkan",
+      "セーブ": "Simpan",
+      "ロード": "Muat",
+      "オプション": "Pengaturan",
+      "戦う": "Bertarung",
+      "逃げる": "Kabur",
+      "攻撃": "Serang",
+      "防御": "Bertahan",
+      "アイテム": "Barang",
+      "スキル": "Keahlian",
+      "装備": "Perlengkapan",
+      "ステータス": "Status",
+      "並び替え": "Formasi",
+      "買う": "Beli",
+      "売る": "Jual",
+      "調べる": "Periksa",
+      "話す": "Bicara",
+      "休む": "Istirahat",
+      "出発": "Berangkat"
+    },
+    "CHOICE": {
+      "はい": "Ya",
+      "いいえ": "Tidak",
+      "戻る": "Kembali",
+      "次へ": "Berikutnya",
+      "キャンセル": "Batal",
+      "やめる": "Batal",
+      "買う": "Beli",
+      "売る": "Jual",
+      "調べる": "Periksa",
+      "話す": "Bicara",
+      "休む": "Istirahat",
+      "出発": "Berangkat",
+      "戦う": "Bertarung",
+      "逃げる": "Kabur"
+    },
+    "BATTLE_LOG": {
+      "防御": "Bertahan",
+      "攻撃": "Serang",
+      "逃げる": "Kabur"
+    },
+    "DIALOGUE": {}
+  },
+  "shared": {
+    "了解": "Mengerti",
+    "了解！": "Mengerti!",
+    "ありがとう": "Terima kasih",
+    "ありがとうございます": "Terima kasih banyak",
+    "ごめんなさい": "Maafkan aku",
+    "待って": "Tunggu",
+    "助けて": "Tolong",
+    "わかった": "Aku mengerti",
+    "お願いします": "Tolong ya"
+  }
+}

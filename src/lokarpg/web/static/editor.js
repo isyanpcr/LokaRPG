@@ -70,10 +70,20 @@
     lastRebuiltSummary: null,
     searchTimer: null,
     replacePreviewReady: false,
+    replacePreviewSnapshot: null,
+    isBatchBusy: false,
+    isPreviewingReplace: false,
+    isComposing: false,
   };
 
   let activeLoadController = null;
   let activeLoadSeq = 0;
+  let summaryRefreshSeq = 0;
+  let saveSeq = 0;
+  let replacePreviewSeq = 0;
+  let replacePreviewController = null;
+  let replaceApplySeq = 0;
+  let resetConfirmReturnFocus = null;
 
   const byId = (id) =>
     typeof document !== "undefined" && typeof document.getElementById === "function"
@@ -164,14 +174,36 @@
   }
 
   function updateToolbarControls() {
+    const busy = editorState.isLoading || editorState.isBatchBusy || editorState.isSaving;
     const undoBtn = byId("btn-editor-undo");
     if (undoBtn) {
-      undoBtn.disabled = !editorState.canUndoBatch || editorState.isLoading;
+      undoBtn.disabled = !editorState.canUndoBatch || busy;
     }
     const resetBtn = byId("btn-editor-reset-scope");
     if (resetBtn) {
       resetBtn.textContent = editorState.file ? "Reset File" : "Reset Semua";
-      resetBtn.disabled = editorState.isLoading;
+      resetBtn.disabled = busy;
+    }
+    const resetYes = byId("btn-editor-reset-confirm-yes");
+    if (resetYes) {
+      resetYes.disabled = editorState.isBatchBusy || editorState.isSaving;
+    }
+    const resetNo = byId("btn-editor-reset-confirm-no");
+    if (resetNo) {
+      resetNo.disabled = editorState.isBatchBusy || editorState.isSaving;
+    }
+    const repPreviewBtn = byId("btn-editor-replace-preview");
+    if (repPreviewBtn) {
+      repPreviewBtn.disabled =
+        editorState.isBatchBusy || editorState.isSaving || editorState.isPreviewingReplace;
+    }
+    const repApplyBtn = byId("btn-editor-replace-apply");
+    if (repApplyBtn) {
+      repApplyBtn.disabled =
+        !editorState.replacePreviewReady ||
+        editorState.isBatchBusy ||
+        editorState.isSaving ||
+        editorState.isPreviewingReplace;
     }
     document.querySelectorAll(".editor-status-pill").forEach((btn) => {
       const st = btn.dataset ? btn.dataset.status : "";
@@ -209,6 +241,7 @@
       btn.setAttribute("role", "option");
       const isSelected = opts.fileName === editorState.file;
       btn.setAttribute("aria-selected", isSelected ? "true" : "false");
+      btn.setAttribute("tabindex", isSelected ? "0" : "-1");
       if (isSelected) {
         btn.classList.add("is-active");
       }
@@ -259,6 +292,10 @@
         if (editorState.file === opts.fileName) {
           return;
         }
+        if (!confirmDiscardDraftIfNeeded()) {
+          return;
+        }
+        clearSearchTimer();
         editorState.file = opts.fileName;
         editorState.offset = 0;
         editorState.activeUnitId = null;
@@ -267,6 +304,7 @@
           scopeSel.value = opts.fileName ? "file" : "all";
           syncCustomSelectEl(scopeSel);
         }
+        clearReplacePreview();
         hideResetConfirm();
         renderFileSidebar();
         loadUnits();
@@ -316,6 +354,10 @@
       empty.textContent = "File tidak ditemukan.";
       listEl.replaceChildren(empty);
       return;
+    }
+    const hasTabStop = nodes.some((n) => n.getAttribute("tabindex") === "0");
+    if (!hasTabStop) {
+      nodes[0].setAttribute("tabindex", "0");
     }
     listEl.replaceChildren(...nodes);
   }
@@ -419,10 +461,62 @@
     }
   }
 
+  function hasDirtyTextareaDraft() {
+    if (!editorState.isOpen || !editorState.activeUnitId) {
+      return false;
+    }
+    const listEl = byId("editor-unit-list");
+    if (!listEl || typeof listEl.querySelector !== "function") {
+      return false;
+    }
+    const ta = listEl.querySelector("textarea.editor-textarea");
+    if (!ta) {
+      return false;
+    }
+    const unit = editorState.units.find((u) => u.unit_id === editorState.activeUnitId);
+    if (!unit) {
+      return false;
+    }
+    const saved = unit.translated_text || unit.machine_text || "";
+    return ta.value !== saved;
+  }
+
+  function hasUnsavedChanges() {
+    if (!editorState.isOpen) {
+      return false;
+    }
+    const edView = byId("result-editor-view");
+    if (edView && edView.classList && edView.classList.contains("hidden")) {
+      return false;
+    }
+    return Boolean(editorState.isSaving || editorState.artifactsDirty || hasDirtyTextareaDraft());
+  }
+
+  function confirmDiscardDraftIfNeeded() {
+    if (!hasDirtyTextareaDraft()) {
+      return true;
+    }
+    if (typeof window === "undefined" || typeof window.confirm !== "function") {
+      return true;
+    }
+    return window.confirm("Ada perubahan teks yang belum disimpan. Buang draft ini?");
+  }
+
+  function setRowActionButtonsDisabled(buttons, disabled) {
+    if (!Array.isArray(buttons)) {
+      return;
+    }
+    buttons.forEach((btn) => {
+      if (btn) {
+        btn.disabled = disabled;
+      }
+    });
+  }
+
   async function saveUnitEdit(unit, textarea, errorEl, options = {}) {
     const bridge = getBridge();
     const jobId = editorState.jobId || (bridge && bridge.getJobId());
-    if (!bridge || !jobId || editorState.isSaving) {
+    if (!bridge || !jobId || editorState.isSaving || editorState.isBatchBusy) {
       return;
     }
     const newText = textarea.value;
@@ -430,10 +524,15 @@
       errorEl.textContent = "";
       errorEl.classList.add("hidden");
     }
+    const seq = ++saveSeq;
+    const savedJobId = jobId;
+    const rowButtons = options.rowButtons || [];
     editorState.isSaving = true;
+    setRowActionButtonsDisabled(rowButtons, true);
+    updateToolbarControls();
     try {
       const resp = await bridge.apiFetch(
-        `/api/jobs/${encodeURIComponent(jobId)}/units/${encodeURIComponent(unit.unit_id)}`,
+        `/api/jobs/${encodeURIComponent(savedJobId)}/units/${encodeURIComponent(unit.unit_id)}`,
         {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
@@ -441,12 +540,18 @@
         }
       );
       const data = await resp.json();
+      if (seq !== saveSeq || editorState.jobId !== savedJobId) {
+        return;
+      }
+      const unitStillPresent = editorState.units.some((u) => u.unit_id === unit.unit_id);
       editorState.artifactsDirty = Boolean(data.artifacts_dirty);
       editorState.canUndoBatch = Boolean(data.can_undo_batch);
       editorState.lastRebuiltSummary = null;
-      replaceUnitInState(data.unit);
+      if (unitStillPresent && data.unit) {
+        replaceUnitInState(data.unit);
+      }
 
-      if (options.advanceNext) {
+      if (options.advanceNext && unitStillPresent) {
         editorState.activeUnitId = findAdjacentUnitId(unit.unit_id, 1);
       } else {
         editorState.activeUnitId = null;
@@ -459,13 +564,21 @@
       } else {
         showFeedback("Perubahan baris disimpan.", "info");
       }
+      const shouldRestorePreview = !options.advanceNext && unitStillPresent;
       renderUnitList();
       updateToolbarControls();
       await refreshSidebarSummaryOnly();
-      if (editorState.activeUnitId) {
-        focusActiveTextarea();
+      if (seq === saveSeq && editorState.jobId === savedJobId) {
+        if (editorState.activeUnitId) {
+          focusActiveTextarea();
+        } else if (shouldRestorePreview) {
+          focusUnitPreview(unit.unit_id);
+        }
       }
     } catch (err) {
+      if (seq !== saveSeq || editorState.jobId !== savedJobId) {
+        return;
+      }
       const msgList =
         Array.isArray(err && err.errors) && err.errors.length > 0
           ? err.errors
@@ -475,39 +588,61 @@
         errorEl.classList.remove("hidden");
       }
     } finally {
-      editorState.isSaving = false;
+      if (seq === saveSeq && editorState.jobId === savedJobId) {
+        editorState.isSaving = false;
+        setRowActionButtonsDisabled(rowButtons, false);
+        updateToolbarControls();
+      }
     }
   }
 
-  async function resetSingleUnit(unit, errorEl) {
+  async function resetSingleUnit(unit, errorEl, options = {}) {
     const bridge = getBridge();
     const jobId = editorState.jobId || (bridge && bridge.getJobId());
-    if (!bridge || !jobId || editorState.isSaving) {
+    if (!bridge || !jobId || editorState.isSaving || editorState.isBatchBusy) {
       return;
     }
+    const seq = ++saveSeq;
+    const savedJobId = jobId;
+    const rowButtons = options.rowButtons || [];
     editorState.isSaving = true;
+    setRowActionButtonsDisabled(rowButtons, true);
+    updateToolbarControls();
     try {
       const resp = await bridge.apiFetch(
-        `/api/jobs/${encodeURIComponent(jobId)}/units/${encodeURIComponent(unit.unit_id)}/reset`,
+        `/api/jobs/${encodeURIComponent(savedJobId)}/units/${encodeURIComponent(unit.unit_id)}/reset`,
         { method: "POST" }
       );
       const data = await resp.json();
+      if (seq !== saveSeq || editorState.jobId !== savedJobId) {
+        return;
+      }
+      const unitStillPresent = editorState.units.some((u) => u.unit_id === unit.unit_id);
       editorState.artifactsDirty = Boolean(data.artifacts_dirty);
       editorState.canUndoBatch = Boolean(data.can_undo_batch);
       editorState.lastRebuiltSummary = null;
-      replaceUnitInState(data.unit);
+      if (unitStillPresent && data.unit) {
+        replaceUnitInState(data.unit);
+      }
       editorState.activeUnitId = null;
       showFeedback("Baris dikembalikan ke hasil terjemahan mesin.", "info");
       renderUnitList();
       updateToolbarControls();
       await refreshSidebarSummaryOnly();
     } catch (err) {
+      if (seq !== saveSeq || editorState.jobId !== savedJobId) {
+        return;
+      }
       if (errorEl) {
         errorEl.textContent = (err && err.message) || "Gagal mereset baris.";
         errorEl.classList.remove("hidden");
       }
     } finally {
-      editorState.isSaving = false;
+      if (seq === saveSeq && editorState.jobId === savedJobId) {
+        editorState.isSaving = false;
+        setRowActionButtonsDisabled(rowButtons, false);
+        updateToolbarControls();
+      }
     }
   }
 
@@ -522,6 +657,30 @@
     const activeTa = listEl.querySelector("textarea.editor-textarea");
     if (activeTa && typeof activeTa.focus === "function") {
       activeTa.focus();
+    }
+  }
+
+  function focusUnitPreview(unitId) {
+    if (!unitId) {
+      return;
+    }
+    const listEl = byId("editor-unit-list");
+    if (!listEl || typeof listEl.querySelectorAll !== "function") {
+      return;
+    }
+    const rows = listEl.querySelectorAll("[data-unit-id]");
+    for (let i = 0; i < rows.length; i += 1) {
+      const row = rows[i];
+      if (row && row.dataset && row.dataset.unitId === unitId) {
+        const previewBtn =
+          typeof row.querySelector === "function"
+            ? row.querySelector(".editor-target-preview")
+            : null;
+        if (previewBtn && typeof previewBtn.focus === "function") {
+          previewBtn.focus();
+        }
+        return;
+      }
     }
   }
 
@@ -593,7 +752,10 @@
     srcCol.className = "editor-unit-source";
     const srcLabel = document.createElement("span");
     srcLabel.className = "editor-col-label";
-    srcLabel.textContent = "Asli (EN)";
+    const srcLang =
+      (getBridge() && typeof getBridge().getSourceLang === "function" && getBridge().getSourceLang()) ||
+      "en";
+    srcLabel.textContent = srcLang === "ja" ? "Asli (JP)" : "Asli (EN)";
     const srcPre = document.createElement("div");
     srcPre.className = "editor-source-text";
     srcPre.textContent = unit.source_text;
@@ -609,11 +771,13 @@
     if (isEditing) {
       const textarea = document.createElement("textarea");
       textarea.className = "editor-textarea";
+      textarea.rows = 3;
       textarea.value = unit.translated_text || unit.machine_text || "";
       textarea.setAttribute("aria-label", `Terjemahan unit ${unit.index + 1}`);
 
       const errEl = document.createElement("div");
       errEl.className = "field-error hidden";
+      errEl.setAttribute("role", "alert");
 
       if (Array.isArray(unit.tags) && unit.tags.length > 0) {
         const chipBar = document.createElement("div");
@@ -640,27 +804,35 @@
       btnSave.type = "button";
       btnSave.className = "btn btn-primary btn-compact";
       btnSave.textContent = "Simpan";
-      btnSave.addEventListener("click", () => saveUnitEdit(unit, textarea, errEl));
 
       const btnCancel = document.createElement("button");
       btnCancel.type = "button";
       btnCancel.className = "btn btn-soft btn-compact";
       btnCancel.textContent = "Batal";
       btnCancel.addEventListener("click", () => {
+        if (!confirmDiscardDraftIfNeeded()) {
+          return;
+        }
         editorState.activeUnitId = null;
         renderUnitList();
+        focusUnitPreview(unit.unit_id);
       });
 
+      const rowButtons = [btnSave, btnCancel];
       actions.append(btnSave, btnCancel);
 
+      let btnReset = null;
       if (unit.origin === "human_edit") {
-        const btnReset = document.createElement("button");
+        btnReset = document.createElement("button");
         btnReset.type = "button";
         btnReset.className = "btn btn-text-danger btn-compact";
         btnReset.textContent = "Reset ke Mesin";
-        btnReset.addEventListener("click", () => resetSingleUnit(unit, errEl));
+        rowButtons.push(btnReset);
+        btnReset.addEventListener("click", () => resetSingleUnit(unit, errEl, { rowButtons }));
         actions.appendChild(btnReset);
       }
+
+      btnSave.addEventListener("click", () => saveUnitEdit(unit, textarea, errEl, { rowButtons }));
 
       const shortcutHint = document.createElement("span");
       shortcutHint.className = "editor-shortcut-hint";
@@ -673,19 +845,27 @@
         }
         if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
           e.preventDefault();
-          saveUnitEdit(unit, textarea, errEl, { advanceNext: true });
+          saveUnitEdit(unit, textarea, errEl, { advanceNext: true, rowButtons });
           return;
         }
         if (e.key === "Escape") {
           e.preventDefault();
+          e.stopPropagation();
+          if (!confirmDiscardDraftIfNeeded()) {
+            return;
+          }
           editorState.activeUnitId = null;
           renderUnitList();
+          focusUnitPreview(unit.unit_id);
           return;
         }
         if (e.altKey && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
           e.preventDefault();
           const nextId = findAdjacentUnitId(unit.unit_id, e.key === "ArrowDown" ? 1 : -1);
           if (nextId) {
+            if (!confirmDiscardDraftIfNeeded()) {
+              return;
+            }
             editorState.activeUnitId = nextId;
             renderUnitList();
             focusActiveTextarea();
@@ -708,6 +888,9 @@
         displayBtn.textContent = unit.translated_text;
       }
       displayBtn.addEventListener("click", () => {
+        if (unit.unit_id !== editorState.activeUnitId && !confirmDiscardDraftIfNeeded()) {
+          return;
+        }
         editorState.activeUnitId = unit.unit_id;
         renderUnitList();
         focusActiveTextarea();
@@ -763,10 +946,15 @@
     if (!bridge || !jobId) {
       return;
     }
+    const seq = ++summaryRefreshSeq;
+    const savedJobId = jobId;
     try {
       const qs = new URLSearchParams({ limit: "1", offset: "0" }).toString();
-      const resp = await bridge.apiFetch(`/api/jobs/${encodeURIComponent(jobId)}/units?${qs}`);
+      const resp = await bridge.apiFetch(`/api/jobs/${encodeURIComponent(savedJobId)}/units?${qs}`);
       const data = await resp.json();
+      if (seq !== summaryRefreshSeq || editorState.jobId !== savedJobId) {
+        return;
+      }
       editorState.files = Array.isArray(data.files) ? data.files : [];
       editorState.summary = data.summary || null;
       editorState.qaFlagCounts = data.qa_flag_counts || {};
@@ -839,11 +1027,81 @@
     }
   }
 
+  function getReplaceParams() {
+    const findInput = byId("editor-replace-find");
+    const withInput = byId("editor-replace-with");
+    const scopeSel = byId("editor-replace-scope");
+    const caseChk = byId("editor-replace-case");
+    const wordChk = byId("editor-replace-word");
+    const scope = scopeSel && scopeSel.value === "file" && editorState.file ? "file" : "all";
+    return {
+      scope,
+      file_name: scope === "file" ? editorState.file : null,
+      find: findInput ? findInput.value : "",
+      replace: withInput ? withInput.value : "",
+      case_sensitive: Boolean(caseChk && caseChk.checked),
+      whole_word: Boolean(wordChk && wordChk.checked),
+    };
+  }
+
+  function replaceParamsMatch(a, b) {
+    return Boolean(
+      a &&
+        b &&
+        a.scope === b.scope &&
+        a.file_name === b.file_name &&
+        a.find === b.find &&
+        a.replace === b.replace &&
+        a.case_sensitive === b.case_sensitive &&
+        a.whole_word === b.whole_word
+    );
+  }
+
+  function abortReplacePreview() {
+    if (replacePreviewController) {
+      replacePreviewController.abort();
+      replacePreviewController = null;
+    }
+    replacePreviewSeq += 1;
+    editorState.isPreviewingReplace = false;
+  }
+
+  function clearSearchTimer() {
+    if (
+      editorState.searchTimer !== null &&
+      typeof window !== "undefined" &&
+      typeof window.clearTimeout === "function"
+    ) {
+      window.clearTimeout(editorState.searchTimer);
+      editorState.searchTimer = null;
+    }
+  }
+
+  function cleanupPendingEditorWork() {
+    clearSearchTimer();
+    if (activeLoadController) {
+      activeLoadController.abort();
+      activeLoadController = null;
+    }
+    activeLoadSeq += 1;
+    saveSeq += 1;
+    replaceApplySeq += 1;
+    editorState.isLoading = false;
+    setLoadingIndicator(false);
+    abortReplacePreview();
+  }
+
   function clearReplacePreview() {
+    abortReplacePreview();
     editorState.replacePreviewReady = false;
+    editorState.replacePreviewSnapshot = null;
     const applyBtn = byId("btn-editor-replace-apply");
     if (applyBtn) {
       applyBtn.disabled = true;
+    }
+    const previewBtn = byId("btn-editor-replace-preview");
+    if (previewBtn) {
+      previewBtn.disabled = editorState.isBatchBusy || editorState.isSaving;
     }
     const box = byId("editor-replace-preview-box");
     if (box) {
@@ -851,11 +1109,45 @@
     }
   }
 
-  function hideResetConfirm() {
+  function openResetConfirm() {
+    if (!confirmDiscardDraftIfNeeded()) {
+      return;
+    }
+    const resetBox = byId("editor-reset-confirm");
+    const resetMsg = byId("editor-reset-confirm-msg");
+    if (!resetBox) {
+      return;
+    }
+    resetConfirmReturnFocus =
+      (typeof document !== "undefined" && document.activeElement) ||
+      byId("btn-editor-reset-scope");
+    if (resetMsg) {
+      resetMsg.textContent = editorState.file
+        ? `Hapus semua edit manual di ${editorState.file}?`
+        : "Hapus semua edit manual di seluruh file proyek?";
+    }
+    resetBox.classList.remove("hidden");
+    const resetNo = byId("btn-editor-reset-confirm-no");
+    if (resetNo && typeof resetNo.focus === "function") {
+      resetNo.focus();
+    }
+  }
+
+  function hideResetConfirm(restoreFocus = false) {
     const box = byId("editor-reset-confirm");
     if (box) {
       box.classList.add("hidden");
     }
+    if (restoreFocus) {
+      const target =
+        resetConfirmReturnFocus && typeof resetConfirmReturnFocus.focus === "function"
+          ? resetConfirmReturnFocus
+          : byId("btn-editor-reset-scope");
+      if (target && typeof target.focus === "function") {
+        target.focus();
+      }
+    }
+    resetConfirmReturnFocus = null;
   }
 
   function openEditor() {
@@ -864,6 +1156,7 @@
     if (!bridge || !jobId) {
       return;
     }
+    cleanupPendingEditorWork();
     const sumView = byId("result-summary-view");
     const edView = byId("result-editor-view");
     if (sumView) {
@@ -886,7 +1179,10 @@
     const fileSearch = byId("editor-file-search");
     if (fileSearch) fileSearch.value = "";
     const textSearch = byId("editor-text-search");
-    if (textSearch) textSearch.value = "";
+    if (textSearch) {
+      textSearch.value = "";
+      editorState.isComposing = false;
+    }
     const scopeSel = byId("editor-replace-scope");
     if (scopeSel) {
       scopeSel.value = "all";
@@ -906,6 +1202,14 @@
     const bridge = getBridge();
     const jobId = editorState.jobId || (bridge && bridge.getJobId());
     if (!bridge || !jobId) {
+      return;
+    }
+    if (editorState.isSaving || editorState.isBatchBusy || editorState.isLoading) {
+      showFeedback("Tunggu proses editor selesai sebelum mengunduh patch.", "warn");
+      return;
+    }
+    if (hasDirtyTextareaDraft() && !confirmDiscardDraftIfNeeded()) {
+      showFeedback("Simpan draft terlebih dahulu sebelum membangun ulang & mengunduh patch.", "warn");
       return;
     }
     const btn = byId("btn-editor-rebuild-download");
@@ -936,40 +1240,45 @@
     const bridge = getBridge();
     const jobId = editorState.jobId || (bridge && bridge.getJobId());
     const findInput = byId("editor-replace-find");
-    const withInput = byId("editor-replace-with");
     const scopeSel = byId("editor-replace-scope");
-    const caseChk = byId("editor-replace-case");
-    const wordChk = byId("editor-replace-word");
-    if (!bridge || !jobId || !findInput) {
+    if (!bridge || !jobId || !findInput || editorState.isBatchBusy || editorState.isSaving) {
       return;
     }
-    const find = findInput.value;
-    if (!find) {
+    const params = getReplaceParams();
+    if (!params.find) {
       showFeedback("Masukkan teks yang ingin dicari.", "warn");
       return;
     }
-    const scope = scopeSel && scopeSel.value === "file" && editorState.file ? "file" : "all";
     if (scopeSel && scopeSel.value === "file" && !editorState.file) {
       showFeedback("Pilih file di panel kiri terlebih dahulu atau gunakan cakupan Semua file.", "warn");
       return;
     }
+    abortReplacePreview();
+    const seq = ++replacePreviewSeq;
+    const savedJobId = jobId;
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    replacePreviewController = controller;
+    editorState.isPreviewingReplace = true;
+    editorState.replacePreviewReady = false;
+    editorState.replacePreviewSnapshot = null;
+    updateToolbarControls();
     try {
+      const fetchOpts = {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(params),
+      };
+      if (controller) {
+        fetchOpts.signal = controller.signal;
+      }
       const resp = await bridge.apiFetch(
-        `/api/jobs/${encodeURIComponent(jobId)}/units/replace-preview`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            find,
-            replace: withInput ? withInput.value : "",
-            scope,
-            file_name: scope === "file" ? editorState.file : null,
-            case_sensitive: Boolean(caseChk && caseChk.checked),
-            whole_word: Boolean(wordChk && wordChk.checked),
-          }),
-        }
+        `/api/jobs/${encodeURIComponent(savedJobId)}/units/replace-preview`,
+        fetchOpts
       );
       const data = await resp.json();
+      if (seq !== replacePreviewSeq || editorState.jobId !== savedJobId) {
+        return;
+      }
       const box = byId("editor-replace-preview-box");
       const sumEl = byId("editor-replace-preview-summary");
       const listEl = byId("editor-replace-samples");
@@ -998,12 +1307,22 @@
         box.classList.remove("hidden");
       }
       editorState.replacePreviewReady = Number(data.unit_count || 0) > 0;
-      const applyBtn = byId("btn-editor-replace-apply");
-      if (applyBtn) {
-        applyBtn.disabled = !editorState.replacePreviewReady;
-      }
+      editorState.replacePreviewSnapshot = editorState.replacePreviewReady ? params : null;
     } catch (err) {
+      if (
+        (err && err.name === "AbortError") ||
+        seq !== replacePreviewSeq ||
+        editorState.jobId !== savedJobId
+      ) {
+        return;
+      }
       showFeedback((err && err.message) || "Gagal membuat pratinjau ganti massal.", "error");
+    } finally {
+      if (seq === replacePreviewSeq) {
+        replacePreviewController = null;
+        editorState.isPreviewingReplace = false;
+        updateToolbarControls();
+      }
     }
   }
 
@@ -1011,31 +1330,42 @@
     const bridge = getBridge();
     const jobId = editorState.jobId || (bridge && bridge.getJobId());
     const findInput = byId("editor-replace-find");
-    const withInput = byId("editor-replace-with");
-    const scopeSel = byId("editor-replace-scope");
-    const caseChk = byId("editor-replace-case");
-    const wordChk = byId("editor-replace-word");
-    if (!bridge || !jobId || !findInput || !editorState.replacePreviewReady) {
+    if (
+      !bridge ||
+      !jobId ||
+      !findInput ||
+      !editorState.replacePreviewReady ||
+      editorState.isBatchBusy ||
+      editorState.isSaving
+    ) {
       return;
     }
-    const scope = scopeSel && scopeSel.value === "file" && editorState.file ? "file" : "all";
+    if (!confirmDiscardDraftIfNeeded()) {
+      return;
+    }
+    const params = getReplaceParams();
+    if (!replaceParamsMatch(params, editorState.replacePreviewSnapshot)) {
+      clearReplacePreview();
+      showFeedback("Parameter ganti massal berubah. Klik Pratinjau ulang sebelum menerapkan.", "warn");
+      return;
+    }
+    const seq = ++replaceApplySeq;
+    const savedJobId = jobId;
+    editorState.isBatchBusy = true;
+    updateToolbarControls();
     try {
       const resp = await bridge.apiFetch(
-        `/api/jobs/${encodeURIComponent(jobId)}/units/replace-apply`,
+        `/api/jobs/${encodeURIComponent(savedJobId)}/units/replace-apply`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            find: findInput.value,
-            replace: withInput ? withInput.value : "",
-            scope,
-            file_name: scope === "file" ? editorState.file : null,
-            case_sensitive: Boolean(caseChk && caseChk.checked),
-            whole_word: Boolean(wordChk && wordChk.checked),
-          }),
+          body: JSON.stringify(params),
         }
       );
       const data = await resp.json();
+      if (seq !== replaceApplySeq || editorState.jobId !== savedJobId) {
+        return;
+      }
       editorState.artifactsDirty = Boolean(data.artifacts_dirty);
       editorState.canUndoBatch = Boolean(data.can_undo_batch);
       editorState.lastRebuiltSummary = null;
@@ -1045,42 +1375,70 @@
       showFeedback(`Ganti massal selesai: ${data.updated_count} baris diperbarui${skippedMsg}.`, "info");
       await loadUnits();
     } catch (err) {
+      if (seq !== replaceApplySeq || editorState.jobId !== savedJobId) {
+        return;
+      }
       showFeedback((err && err.message) || "Gagal menerapkan ganti massal.", "error");
+    } finally {
+      if (seq === replaceApplySeq && editorState.jobId === savedJobId) {
+        editorState.isBatchBusy = false;
+        updateToolbarControls();
+      }
     }
   }
 
   async function handleUndoBatch() {
     const bridge = getBridge();
     const jobId = editorState.jobId || (bridge && bridge.getJobId());
-    if (!bridge || !jobId) {
+    if (!bridge || !jobId || editorState.isBatchBusy || editorState.isSaving) {
       return;
     }
+    if (!confirmDiscardDraftIfNeeded()) {
+      return;
+    }
+    const savedJobId = jobId;
+    editorState.isBatchBusy = true;
+    updateToolbarControls();
     try {
       const resp = await bridge.apiFetch(
-        `/api/jobs/${encodeURIComponent(jobId)}/units/undo-batch`,
+        `/api/jobs/${encodeURIComponent(savedJobId)}/units/undo-batch`,
         { method: "POST" }
       );
       const data = await resp.json();
+      if (editorState.jobId !== savedJobId) {
+        return;
+      }
       editorState.artifactsDirty = Boolean(data.artifacts_dirty);
       editorState.canUndoBatch = Boolean(data.can_undo_batch);
       editorState.lastRebuiltSummary = null;
       showFeedback(`Undo berhasil: ${data.affected_count} baris dikembalikan.`, "info");
       await loadUnits();
     } catch (err) {
+      if (editorState.jobId !== savedJobId) {
+        return;
+      }
       showFeedback((err && err.message) || "Gagal membatalkan batch.", "error");
+    } finally {
+      if (editorState.jobId === savedJobId) {
+        editorState.isBatchBusy = false;
+        updateToolbarControls();
+      }
     }
   }
 
   async function handleResetScopeConfirmed() {
     const bridge = getBridge();
     const jobId = editorState.jobId || (bridge && bridge.getJobId());
-    if (!bridge || !jobId) {
+    if (!bridge || !jobId || editorState.isBatchBusy || editorState.isSaving) {
       return;
     }
+    const savedJobId = jobId;
     const scope = editorState.file ? "file" : "all";
+    editorState.isBatchBusy = true;
+    updateToolbarControls();
     try {
       const resp = await bridge.apiFetch(
-        `/api/jobs/${encodeURIComponent(jobId)}/units/reset-all`,
+        `/api/jobs/${encodeURIComponent(savedJobId)}/units/reset-all`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -1088,14 +1446,25 @@
         }
       );
       const data = await resp.json();
+      if (editorState.jobId !== savedJobId) {
+        return;
+      }
       editorState.artifactsDirty = Boolean(data.artifacts_dirty);
       editorState.canUndoBatch = Boolean(data.can_undo_batch);
       editorState.lastRebuiltSummary = null;
-      hideResetConfirm();
+      hideResetConfirm(true);
       showFeedback(`Reset selesai: ${data.affected_count} edit manual dihapus.`, "info");
       await loadUnits();
     } catch (err) {
+      if (editorState.jobId !== savedJobId) {
+        return;
+      }
       showFeedback((err && err.message) || "Gagal mereset edit manual.", "error");
+    } finally {
+      if (editorState.jobId === savedJobId) {
+        editorState.isBatchBusy = false;
+        updateToolbarControls();
+      }
     }
   }
 
@@ -1108,6 +1477,11 @@
     const backBtn = byId("btn-editor-back");
     if (backBtn) {
       backBtn.addEventListener("click", () => {
+        if (!confirmDiscardDraftIfNeeded()) {
+          return;
+        }
+        cleanupPendingEditorWork();
+        hideResetConfirm();
         editorState.isOpen = false;
         const bridge = getBridge();
         if (bridge && typeof bridge.onClose === "function") {
@@ -1119,6 +1493,41 @@
     const rebuildBtn = byId("btn-editor-rebuild-download");
     if (rebuildBtn) {
       rebuildBtn.addEventListener("click", handleRebuildAndDownload);
+    }
+
+    const fileListEl = byId("editor-file-list");
+    if (fileListEl) {
+      fileListEl.addEventListener("keydown", (e) => {
+        if (typeof fileListEl.querySelectorAll !== "function") {
+          return;
+        }
+        const items = Array.from(fileListEl.querySelectorAll(".editor-file-item"));
+        if (items.length === 0) {
+          return;
+        }
+        const currentIdx = Math.max(
+          0,
+          items.findIndex((el) => el === (typeof document !== "undefined" ? document.activeElement : null))
+        );
+        let targetIdx = -1;
+        if (e.key === "ArrowDown") {
+          targetIdx = Math.min(items.length - 1, currentIdx + 1);
+        } else if (e.key === "ArrowUp") {
+          targetIdx = Math.max(0, currentIdx - 1);
+        } else if (e.key === "Home") {
+          targetIdx = 0;
+        } else if (e.key === "End") {
+          targetIdx = items.length - 1;
+        }
+        if (targetIdx < 0) {
+          return;
+        }
+        e.preventDefault();
+        items.forEach((el, idx) => el.setAttribute("tabindex", idx === targetIdx ? "0" : "-1"));
+        if (typeof items[targetIdx].focus === "function") {
+          items[targetIdx].focus();
+        }
+      });
     }
 
     const fileSearch = byId("editor-file-search");
@@ -1135,9 +1544,14 @@
         if (editorState.status === nextStatus) {
           return;
         }
+        if (!confirmDiscardDraftIfNeeded()) {
+          return;
+        }
+        clearSearchTimer();
         editorState.status = nextStatus;
         editorState.offset = 0;
         editorState.activeUnitId = null;
+        clearReplacePreview();
         updateToolbarControls();
         loadUnits();
       });
@@ -1146,32 +1560,67 @@
     const flagSel = byId("editor-flag-filter");
     if (flagSel) {
       flagSel.addEventListener("change", () => {
+        if (!confirmDiscardDraftIfNeeded()) {
+          flagSel.value = editorState.flag || "";
+          syncCustomSelectEl(flagSel);
+          return;
+        }
+        clearSearchTimer();
         editorState.flag = flagSel.value || "";
         editorState.offset = 0;
         editorState.activeUnitId = null;
+        clearReplacePreview();
         loadUnits();
       });
     }
 
     const textSearch = byId("editor-text-search");
     if (textSearch) {
-      textSearch.addEventListener("input", () => {
-        if (editorState.searchTimer !== null && typeof window !== "undefined") {
-          window.clearTimeout(editorState.searchTimer);
-        }
-        const val = textSearch.value || "";
+      const scheduleTextSearch = (val) => {
+        clearReplacePreview();
+        clearSearchTimer();
         if (typeof window !== "undefined" && typeof window.setTimeout === "function") {
           editorState.searchTimer = window.setTimeout(() => {
+            editorState.searchTimer = null;
+            if (editorState.isComposing) {
+              return;
+            }
+            if (!confirmDiscardDraftIfNeeded()) {
+              textSearch.value = editorState.q || "";
+              return;
+            }
             editorState.q = val;
             editorState.offset = 0;
             editorState.activeUnitId = null;
             loadUnits();
           }, 250);
         } else {
+          if (editorState.isComposing) {
+            return;
+          }
+          if (!confirmDiscardDraftIfNeeded()) {
+            textSearch.value = editorState.q || "";
+            return;
+          }
           editorState.q = val;
           editorState.offset = 0;
           loadUnits();
         }
+      };
+      textSearch.addEventListener("compositionstart", () => {
+        editorState.isComposing = true;
+        clearSearchTimer();
+      });
+      textSearch.addEventListener("compositionend", () => {
+        editorState.isComposing = false;
+        scheduleTextSearch(textSearch.value || "");
+      });
+      textSearch.addEventListener("input", (ev) => {
+        if ((ev && ev.isComposing) || editorState.isComposing) {
+          clearSearchTimer();
+          return;
+        }
+        scheduleTextSearch(textSearch.value || "");
       });
     }
 
@@ -1195,6 +1644,7 @@
       repClose.addEventListener("click", () => {
         repPanel.classList.add("hidden");
         repToggle.setAttribute("aria-expanded", "false");
+        repToggle.focus();
       });
     }
 
@@ -1229,15 +1679,9 @@
 
     const resetBtn = byId("btn-editor-reset-scope");
     const resetBox = byId("editor-reset-confirm");
-    const resetMsg = byId("editor-reset-confirm-msg");
     if (resetBtn && resetBox) {
       resetBtn.addEventListener("click", () => {
-        if (resetMsg) {
-          resetMsg.textContent = editorState.file
-            ? `Hapus semua edit manual di ${editorState.file}?`
-            : "Hapus semua edit manual di seluruh file proyek?";
-        }
-        resetBox.classList.remove("hidden");
+        openResetConfirm();
       });
     }
 
@@ -1247,7 +1691,50 @@
     }
     const resetNo = byId("btn-editor-reset-confirm-no");
     if (resetNo) {
-      resetNo.addEventListener("click", hideResetConfirm);
+      resetNo.addEventListener("click", () => hideResetConfirm(true));
+    }
+
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      document.addEventListener("keydown", (e) => {
+        if (e.defaultPrevented || e.isComposing || e.keyCode === 229) {
+          return;
+        }
+        if (e.key !== "Escape") {
+          return;
+        }
+        const box = byId("editor-reset-confirm");
+        if (box && box.classList && !box.classList.contains("hidden")) {
+          e.preventDefault();
+          hideResetConfirm(true);
+          return;
+        }
+        const repPanel = byId("editor-replace-panel");
+        if (repPanel && repPanel.classList && !repPanel.classList.contains("hidden")) {
+          e.preventDefault();
+          repPanel.classList.add("hidden");
+          const repToggle = byId("btn-editor-replace-toggle");
+          if (repToggle) {
+            repToggle.setAttribute("aria-expanded", "false");
+            if (typeof repToggle.focus === "function") {
+              repToggle.focus();
+            }
+          }
+        }
+      });
+      document.addEventListener("click", (e) => {
+        const box = byId("editor-reset-confirm");
+        if (!box || !box.classList || box.classList.contains("hidden")) {
+          return;
+        }
+        const target = e && e.target;
+        const trigger = byId("btn-editor-reset-scope");
+        const insideBox = target && typeof box.contains === "function" && box.contains(target);
+        const insideTrigger =
+          target && trigger && typeof trigger.contains === "function" && trigger.contains(target);
+        if (!insideBox && !insideTrigger) {
+          hideResetConfirm(false);
+        }
+      });
     }
 
     const prevBtn = byId("btn-editor-prev");
@@ -1256,6 +1743,10 @@
         if (editorState.offset <= 0 || editorState.isLoading) {
           return;
         }
+        if (!confirmDiscardDraftIfNeeded()) {
+          return;
+        }
+        clearSearchTimer();
         editorState.offset = Math.max(0, editorState.offset - editorState.limit);
         editorState.activeUnitId = null;
         loadUnits();
@@ -1271,11 +1762,22 @@
         ) {
           return;
         }
+        if (!confirmDiscardDraftIfNeeded()) {
+          return;
+        }
+        clearSearchTimer();
         editorState.offset += editorState.limit;
         editorState.activeUnitId = null;
         loadUnits();
       });
     }
+  }
+
+  if (typeof window !== "undefined") {
+    window.LokaEditor = {
+      hasUnsavedChanges,
+      confirmDiscardDraftIfNeeded,
+    };
   }
 
   if (typeof document !== "undefined" && typeof document.addEventListener === "function") {

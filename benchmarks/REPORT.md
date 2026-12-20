@@ -22,8 +22,8 @@ Laporan ini merangkum dua lapis evaluasi:
 |---|---|---:|---:|---|---:|---:|---:|---:|---:|
 | **Mode Gratis (Google Free)** | `google_free` (`clients5+gtx`) | `975 / 975` (`0` karantina) | **100.00%** | Aman (`62.329` dilindungi) | `1` | `46.14s` | `1.158,4 u/m` | `0 / 38` | `0 / 0` |
 | **Mode Gratis (Chrome Built-in On-Device)** | `chrome_builtin` (`chrome-translator-api`) | `971 / 975` (`4` karantina) | `99.59%` | Aman (`62.329` dilindungi) | `5` | **`27.51s`** | **`2.055,7 u/m`** | `0 / 43` | `1 / 0` |
-| **Mode Hybrid** | `gemini` (`gemini-3.5-flash-lite`, Free tier) | `975 / 975` (`0` karantina) | **100.00%** | Aman (`62.329` dilindungi) | `17` | `301.83s` | `160.2 u/m` | `54 / 1` | `18 / 0` |
-| **Mode AI Penuh** | `gemini` (`gemini-3.5-flash-lite`, Free tier) | `975 / 975` (`0` karantina) | **100.00%** | Aman (`62.329` dilindungi) | `11` | `595.51s` | `76.9 u/m` | `75 / 0` | `39 / 0` |
+| **Mode Hybrid** | `gemini` (`gemini-3.5-flash-lite`, Free tier) | `975 / 975` (`0` karantina) | **100.00%** | Aman (`62.329` dilindungi) | `17` | `301.83s` | `160,2 u/m` | `54 / 1` | `18 / 0` |
+| **Mode AI Penuh** | `gemini` (`gemini-3.5-flash-lite`, Free tier) | `975 / 975` (`0` karantina) | **100.00%** | Aman (`62.329` dilindungi) | `11` | `595.51s` | `76,9 u/m` | `75 / 0` | `39 / 0` |
 
 ### Temuan Kunci
 

@@ -737,9 +737,9 @@ def test_postedit_clitic_hyphen_normalization_with_guards() -> None:
     ):
         assert editor.postedit(intact, bucket="DIALOGUE") == intact
 
-    # Non-strip standard attaches ALL-CAPS acronym clitics (HP-ku/HP-mu/HP-nya -> HPku/HPmu/HPnya).
+    # User policy keeps HP clitics spaced (HP-ku/HP-mu/HP-nya -> HP ku/HP mu/HP nya).
     assert editor.postedit("Cek HP-ku, HP-mu, dan HP-nya!", bucket="DIALOGUE") == (
-        "Cek HPku, HPmu, dan HPnya!"
+        "Cek HP ku, HP mu, dan HP nya!"
     )
     assert editor.postedit("Tunjukkan KTP-mu sekarang.", bucket="DIALOGUE") == (
         "Tunjukkan KTPmu sekarang."
@@ -758,7 +758,7 @@ def test_postedit_clitic_hyphen_normalization_with_guards() -> None:
         "Ikuti saran Mentormu sekarang."
     )
     assert editor.postedit("Cek KTP-Nya dan HP-Nya dulu.", bucket="DIALOGUE") == (
-        "Cek KTPnya dan HPnya dulu."
+        "Cek KTPnya dan HP nya dulu."
     )
 
 
@@ -855,7 +855,7 @@ def test_postedit_v032_sp_prefix_interrobang_negation_and_double_clitics() -> No
 
     # 4. Double clitic 2-pass collapse while sparing ID base words ending in ku/mu/nya.
     assert editor.postedit("Cek HP-nya-nya dan tas-ku-ku!", bucket="DIALOGUE") == (
-        "Cek HPnya dan tasku!"
+        "Cek HP nya dan tasku!"
     )
     assert editor.postedit("Beraninya-nya dia bilang begitu!", bucket="DIALOGUE") == (
         "Beraninya dia bilang begitu!"

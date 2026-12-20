@@ -7,16 +7,17 @@ import json
 import logging
 import os
 import tempfile
+import time
 import zipfile
+import zlib
 from collections import Counter, defaultdict, deque
 from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime
-from pathlib import Path
-from typing import Any, get_args
+from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING, Any, get_args
 
-import openpyxl
-from openpyxl.cell import WriteOnlyCell
-from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+if TYPE_CHECKING:
+    from openpyxl.cell import WriteOnlyCell
 
 from lokarpg.core.cache import (
     TranslationCache,
@@ -31,6 +32,7 @@ from lokarpg.core.models import (
     CoverageReport,
     DeltaPatchEntry,
     DeltaPatchFile,
+    EncryptedOrCorruptDataError,
     ExternalLocalizationInfo,
     LayoutPlan,
     LayoutReport,
@@ -51,7 +53,12 @@ from lokarpg.core.validator import (
     validate_translation,
 )
 from lokarpg.engines.base import EngineType, get_engine_spec
-from lokarpg.engines.rm_json.inspector import inspect_project, read_mv_json
+from lokarpg.engines.rm_json import inspector
+from lokarpg.engines.rm_json.inspector import (
+    decode_mv_json_bytes,
+    inspect_project,
+    read_mv_json,
+)
 from lokarpg.engines.rm_json.parser import (
     EventStructureSnapshot,
     InjectedEventFile,
@@ -78,6 +85,16 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _read_bytes_capped(path: Path, max_bytes: int) -> bytes:
+    # Check stat size before reading to avoid loading oversized files into memory.
+    if path.stat().st_size > max_bytes:
+        raise EncryptedOrCorruptDataError(
+            "json_too_large",
+            f"File JSON melebihi batas ukuran aman ({max_bytes} byte): {path.name}",
+        )
+    return path.read_bytes()
+
+
 def _verify_event_data_invariants(orig: Any, patched: Any, file_name: str) -> None:
     if orig is None:
         return
@@ -92,27 +109,29 @@ def _verify_event_data_invariants(orig: Any, patched: Any, file_name: str) -> No
     cmd_checks: list[tuple[str, tuple[int, ...], list[Any]]] = []
     if snapshot.kind == "common_events":
         if not isinstance(patched, list):
-            return
+            raise OutputBuildError(f"{file_name} must remain a JSON array")
         if snapshot.top_len != len(patched):
             raise OutputBuildError(f"Array length changed in {file_name}")
         for idx, p_ev in enumerate(patched):
             key = (idx,)
-            if (
-                key in snapshot.command_skeletons
-                and isinstance(p_ev, dict)
-                and isinstance(p_ev.get("list"), list)
-            ):
+            if key in snapshot.command_skeletons:
+                if not isinstance(p_ev, dict) or not isinstance(p_ev.get("list"), list):
+                    raise OutputBuildError(
+                        f"Corrupted event entry in {file_name} commonEvents[{idx}]"
+                    )
                 cmd_checks.append((f"commonEvents[{idx}]", key, p_ev["list"]))
     else:
         if snapshot.kind == "troops":
             if not isinstance(patched, list):
-                return
+                raise OutputBuildError(f"{file_name} must remain a JSON array")
             patched_items = patched
             array_err = f"Array length changed in {file_name}"
             prefix = "troops"
         else:
             if not isinstance(patched, dict) or not isinstance(patched.get("events"), list):
-                return
+                raise OutputBuildError(
+                    f"{file_name} must remain a JSON object with an 'events' array"
+                )
             patched_items = patched["events"]
             array_err = f"Event array length changed in {file_name}"
             prefix = "events"
@@ -120,20 +139,19 @@ def _verify_event_data_invariants(orig: Any, patched: Any, file_name: str) -> No
         if snapshot.top_len != len(patched_items):
             raise OutputBuildError(array_err)
         for idx, p_item in enumerate(patched_items):
-            if (
-                idx in snapshot.page_counts
-                and isinstance(p_item, dict)
-                and isinstance(p_item.get("pages"), list)
-            ):
+            if idx in snapshot.page_counts:
+                if not isinstance(p_item, dict) or not isinstance(p_item.get("pages"), list):
+                    raise OutputBuildError(f"Corrupted item entry in {file_name} {prefix}[{idx}]")
                 if snapshot.page_counts[idx] != len(p_item["pages"]):
                     raise OutputBuildError(f"Page count changed in {file_name} {prefix}[{idx}]")
                 for p_idx, p_pg in enumerate(p_item["pages"]):
                     key = (idx, p_idx)
-                    if (
-                        key in snapshot.command_skeletons
-                        and isinstance(p_pg, dict)
-                        and isinstance(p_pg.get("list"), list)
-                    ):
+                    if key in snapshot.command_skeletons:
+                        if not isinstance(p_pg, dict) or not isinstance(p_pg.get("list"), list):
+                            raise OutputBuildError(
+                                f"Corrupted page entry in {file_name} "
+                                f"{prefix}[{idx}].pages[{p_idx}]"
+                            )
                         cmd_checks.append((f"{prefix}[{idx}].pages[{p_idx}]", key, p_pg["list"]))
 
     non_fatal_warnings: list[tuple[str, ValidationIssue]] = []
@@ -206,18 +224,18 @@ def _system_message_placeholders(text: str) -> Counter[str]:
 
 
 _DATABASE_MESSAGE_ALLOWED_FIELDS: dict[str, frozenset[str]] = {
+    "Actors.json": frozenset({"name", "nickname"}),
     "Skills.json": frozenset({"message1", "message2"}),
     "States.json": frozenset({"message1", "message2", "message3", "message4"}),
 }
 
 
-def _verify_database_messages_invariants(
-    orig_path: Path,
+def _verify_database_messages_data_invariants(
+    orig: Any,
     patched_data: Any,
     file_name: str,
     allowed_fields: Collection[str],
 ) -> None:
-    orig = read_mv_json(orig_path)
     if not isinstance(orig, list) or not isinstance(patched_data, list):
         raise OutputBuildError(f"{file_name} must remain a JSON array")
     if len(orig) != len(patched_data):
@@ -258,9 +276,18 @@ def _verify_database_messages_invariants(
                 raise OutputBuildError(f"{file_name}[{idx}].{key} changed")
 
 
-def _verify_system_json_invariants(orig_path: Path, patched_path: Path) -> None:
-    orig = read_mv_json(orig_path)
-    patched = read_mv_json(patched_path)
+def _verify_database_messages_invariants(
+    orig_path: Path,
+    patched_data: Any,
+    file_name: str,
+    allowed_fields: Collection[str],
+) -> None:
+    _verify_database_messages_data_invariants(
+        read_mv_json(orig_path), patched_data, file_name, allowed_fields
+    )
+
+
+def _verify_system_data_invariants(orig: Any, patched: Any) -> None:
     if not isinstance(orig, dict) or not isinstance(patched, dict):
         raise OutputBuildError("System.json must remain a JSON object")
 
@@ -347,6 +374,10 @@ def _verify_system_json_invariants(orig_path: Path, patched_path: Path) -> None:
                     raise OutputBuildError(f"System.json 'terms.messages.{msg_key}' changed")
 
 
+def _verify_system_json_invariants(orig_path: Path, patched_path: Path) -> None:
+    _verify_system_data_invariants(read_mv_json(orig_path), read_mv_json(patched_path))
+
+
 def _format_external_plugin_label(ext_info: ExternalLocalizationInfo) -> str:
     """Return a human-readable plugin label for external localization guides."""
     return ext_info.plugin_name.replace("_", " ").strip() or "External Localization"
@@ -394,6 +425,7 @@ def build_patch_zip(
     system_dict_path: Path | None = None,
     font_path_override: Path | None = None,
     force_fallback_font: bool = False,
+    source_lang: str = "en",
 ) -> tuple[Path, dict[str, Any]]:
     """Verify structure invariants and package a strict-allowlist `patch-id.zip`."""
     plan = layout_plan or apply_layout(
@@ -421,8 +453,30 @@ def build_patch_zip(
             from lokarpg.engines.rm_json.external_l10n import inject_hendrix_csv
 
             sys_report = None
-            ext_src_path = parsed.profile.project_root / ext_info.file_rel_path
-            ext_staged_path = staging_dir / Path(ext_info.file_rel_path).name
+            raw_ext_rel = ext_info.file_rel_path.replace("\\", "/")
+            ext_rel_pure = PurePosixPath(raw_ext_rel)
+            if (
+                not raw_ext_rel
+                or raw_ext_rel.startswith("/")
+                or ext_rel_pure.is_absolute()
+                or not ext_rel_pure.parts
+                or ".." in ext_rel_pure.parts
+                or ext_rel_pure.as_posix() == "."
+                or ":" in ext_rel_pure.parts[0]
+            ):
+                raise OutputBuildError(
+                    f"Unsafe external localization path: {ext_info.file_rel_path!r}"
+                )
+            ext_rel_norm = ext_rel_pure.as_posix()
+            project_root_resolved = parsed.profile.project_root.resolve()
+            ext_src_path = (project_root_resolved / ext_rel_norm).resolve()
+            try:
+                ext_src_path.relative_to(project_root_resolved)
+            except ValueError as exc:
+                raise OutputBuildError(
+                    f"External localization path escapes project root: {ext_info.file_rel_path!r}"
+                ) from exc
+            ext_staged_path = staging_dir / ext_rel_pure.name
             ext_layout_cfg = resolve_layout_config(
                 parsed.profile,
                 used_fallback_font=force_fallback_font,
@@ -432,14 +486,16 @@ def build_patch_zip(
                 plan.translations,
                 ext_staged_path,
                 layout_config=ext_layout_cfg,
+                font_path_override=font_path_override,
+                force_fallback=force_fallback_font,
             )
-            orig_bytes = ext_src_path.read_bytes()
-            patched_bytes = ext_staged_path.read_bytes()
-            file_name = Path(ext_info.file_rel_path).name
-            staged_payloads.append((ext_info.file_rel_path, patched_bytes))
+            orig_bytes = _read_bytes_capped(ext_src_path, inspector.MAX_JSON_FILE_BYTES)
+            patched_bytes = _read_bytes_capped(ext_staged_path, inspector.MAX_JSON_FILE_BYTES)
+            file_name = ext_rel_pure.name
+            staged_payloads.append((ext_rel_norm, patched_bytes))
             file_records.append(
                 {
-                    "archive_path": ext_info.file_rel_path,
+                    "archive_path": ext_rel_norm,
                     "file_name": file_name,
                     "orig_sha256": _sha256_bytes(orig_bytes),
                     "patched_sha256": _sha256_bytes(patched_bytes),
@@ -457,6 +513,7 @@ def build_patch_zip(
                 paginated_blocks=plan.paginated_blocks,
                 capture_injected=captured_events,
                 write_event_files=False,
+                source_lang=source_lang,
             )
 
             staged_files = {
@@ -472,12 +529,12 @@ def build_patch_zip(
                 orig_file = src_data_dir / file_name
                 if not orig_file.is_file():
                     continue
-                orig_bytes = orig_file.read_bytes()
+                orig_bytes = _read_bytes_capped(orig_file, inspector.MAX_JSON_FILE_BYTES)
                 captured = captured_events.pop(file_name, None)
                 patched_bytes = (
                     captured.patched_bytes
                     if captured is not None
-                    else staged_files[file_name].read_bytes()
+                    else _read_bytes_capped(staged_files[file_name], inspector.MAX_JSON_FILE_BYTES)
                 )
                 orig_sha = _sha256_bytes(orig_bytes)
                 patched_sha = _sha256_bytes(patched_bytes)
@@ -485,15 +542,18 @@ def build_patch_zip(
                     continue
 
                 if file_name == "System.json":
-                    _verify_system_json_invariants(orig_file, staged_files[file_name])
+                    _verify_system_data_invariants(
+                        decode_mv_json_bytes(orig_bytes, orig_file),
+                        decode_mv_json_bytes(patched_bytes, staged_files[file_name]),
+                    )
                 elif file_name in _DATABASE_MESSAGE_ALLOWED_FIELDS:
                     patched_db_data = (
                         captured.patched_data
                         if captured is not None
-                        else read_mv_json(staged_files[file_name])
+                        else decode_mv_json_bytes(patched_bytes, staged_files[file_name])
                     )
-                    _verify_database_messages_invariants(
-                        orig_file,
+                    _verify_database_messages_data_invariants(
+                        decode_mv_json_bytes(orig_bytes, orig_file),
                         patched_db_data,
                         file_name,
                         _DATABASE_MESSAGE_ALLOWED_FIELDS[file_name],
@@ -505,7 +565,11 @@ def build_patch_zip(
                         file_name,
                     )
                 else:
-                    _verify_event_file_invariants(orig_file, staged_files[file_name], file_name)
+                    _verify_event_data_invariants(
+                        decode_mv_json_bytes(orig_bytes, orig_file),
+                        decode_mv_json_bytes(patched_bytes, staged_files[file_name]),
+                        file_name,
+                    )
 
                 archive_path = f"{rel_prefix}/{file_name}"
                 staged_payloads.append((archive_path, patched_bytes))
@@ -555,7 +619,9 @@ def build_patch_zip(
                 zf.writestr(archive_path, payload_bytes)
             zf.writestr("manifest.json", manifest_bytes)
             zf.writestr("CARA_PASANG.txt", cara_bytes)
-        os.replace(tmp_zip_path, out_path)
+        with tmp_zip_path.open("rb+") as zip_handle:
+            os.fsync(zip_handle.fileno())
+        _replace_with_retry(tmp_zip_path, out_path)
     finally:
         if tmp_zip_path.exists():
             tmp_zip_path.unlink(missing_ok=True)
@@ -563,15 +629,35 @@ def build_patch_zip(
     return out_path, manifest
 
 
+def _replace_with_retry(
+    src: Path,
+    dst: Path,
+    *,
+    attempts: int = 5,
+    base_delay: float = 0.02,
+) -> None:
+    # Retry briefly on Windows AV/indexer transient PermissionError (WinError 5/32).
+    for attempt in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(base_delay * (attempt + 1))
+
+
 def _atomic_write_text(path: Path, text: str) -> Path:
     out = path.resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{out.name}.", suffix=".tmp", dir=out.parent)
+    fd, tmp_name = tempfile.mkstemp(prefix=".lokarpg-", suffix=".tmp", dir=out.parent)
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
             handle.write(text)
-        os.replace(tmp_path, out)
+            handle.flush()
+            os.fsync(handle.fileno())
+        _replace_with_retry(tmp_path, out)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
@@ -613,23 +699,39 @@ def export_delta_patch(
     return delta
 
 
-def _pop_matching_delta_entry(
-    queue: deque[DeltaPatchEntry] | None,
-    unit: TextUnit,
-) -> DeltaPatchEntry | None:
+def _pop_unused_index(queue: deque[int] | None, used_indices: set[int]) -> int | None:
     if not queue:
         return None
-    for idx, entry in enumerate(queue):
-        bucket_ok = not entry.bucket or entry.bucket == unit.bucket
-        speaker_ok = not entry.speaker or entry.speaker == unit.speaker
-        if bucket_ok and speaker_ok:
-            del queue[idx]
-            return entry
-    for idx, entry in enumerate(queue):
-        if not entry.bucket or entry.bucket == unit.bucket:
-            del queue[idx]
-            return entry
+    while queue:
+        idx = queue.popleft()
+        if idx not in used_indices:
+            used_indices.add(idx)
+            return idx
     return None
+
+
+def _pop_tiered_delta_index(
+    by_bs: Mapping[tuple[Any, str, str], deque[int]],
+    by_b: Mapping[tuple[Any, str], deque[int]],
+    by_h: Mapping[Any, deque[int]],
+    prefix: Any,
+    used_indices: set[int],
+    unit: TextUnit,
+) -> int | None:
+    # Prefer exact (bucket, speaker), then wildcard exacts, then same-bucket, then wildcard-bucket.
+    for key in (
+        (prefix, unit.bucket, unit.speaker),
+        (prefix, unit.bucket, ""),
+        (prefix, "", unit.speaker),
+        (prefix, "", ""),
+    ):
+        hit = _pop_unused_index(by_bs.get(key), used_indices)
+        if hit is not None:
+            return hit
+    hit = _pop_unused_index(by_b.get((prefix, unit.bucket)), used_indices)
+    if hit is not None:
+        return hit
+    return _pop_unused_index(by_h.get(prefix), used_indices)
 
 
 def apply_delta_patch(
@@ -639,69 +741,103 @@ def apply_delta_patch(
     *,
     font_path_override: Path | None = None,
     force_fallback_font: bool = False,
+    source_lang: str = "en",
 ) -> tuple[Path, dict[str, Any], int]:
     """Re-apply `patch-delta.json` to a target game dir with source_hash shift fallback."""
-    profile = inspect_project(game_root)
-    delta = DeltaPatchFile.model_validate_json(delta_path.read_text(encoding="utf-8"))
+    profile = inspect_project(game_root, source_lang=source_lang)
+    delta = DeltaPatchFile.model_validate_json(
+        _read_bytes_capped(delta_path, inspector.MAX_JSON_FILE_BYTES).decode("utf-8-sig")
+    )
     if delta.engine != profile.engine:
         raise OutputBuildError(
             f"Delta patch engine ({delta.engine!r}) does not match target project "
             f"engine ({profile.engine!r})"
         )
-    parsed = extract_project(profile)
+    parsed = extract_project(profile, source_lang=source_lang)
 
-    exact_map: dict[tuple[str, str, str], DeltaPatchEntry] = {}
-    file_hash_queues: dict[tuple[str, str], deque[DeltaPatchEntry]] = defaultdict(deque)
-    global_hash_queues: dict[str, deque[DeltaPatchEntry]] = defaultdict(deque)
+    entries = delta.entries
+    exact_map: dict[tuple[str, str, str], int] = {}
+    file_by_bs: dict[tuple[tuple[str, str], str, str], deque[int]] = defaultdict(deque)
+    file_by_b: dict[tuple[tuple[str, str], str], deque[int]] = defaultdict(deque)
+    file_by_h: dict[tuple[str, str], deque[int]] = defaultdict(deque)
+    global_by_bs: dict[tuple[str, str, str], deque[int]] = defaultdict(deque)
+    global_by_b: dict[tuple[str, str], deque[int]] = defaultdict(deque)
+    global_by_h: dict[str, deque[int]] = defaultdict(deque)
 
-    for entry in delta.entries:
-        exact_map[(entry.file_name, entry.unit_id, entry.source_hash)] = entry
-        file_hash_queues[(entry.file_name, entry.source_hash)].append(entry)
-        global_hash_queues[entry.source_hash].append(entry)
+    for idx, entry in enumerate(entries):
+        file_prefix = (entry.file_name, entry.source_hash)
+        exact_key = (entry.file_name, entry.unit_id, entry.source_hash)
+        if exact_key in exact_map:
+            logger.warning(
+                "Duplicate exact delta entry for %s/%s; keeping latest",
+                entry.file_name,
+                entry.unit_id,
+            )
+        exact_map[exact_key] = idx
+        file_by_bs[(file_prefix, entry.bucket, entry.speaker)].append(idx)
+        global_by_bs[(entry.source_hash, entry.bucket, entry.speaker)].append(idx)
+        if entry.bucket:
+            file_by_b[(file_prefix, entry.bucket)].append(idx)
+            global_by_b[(entry.source_hash, entry.bucket)].append(idx)
+        else:
+            file_by_h[file_prefix].append(idx)
+            global_by_h[entry.source_hash].append(idx)
 
     matched_translations: dict[str, str] = {}
     matched_units: set[str] = set()
+    used_indices: set[int] = set()
+    unit_hashes: dict[str, str] = {
+        unit.unit_id: hash_source_text(unit.source_text)
+        for unit in parsed.units
+        if not unit.protected_logic and not unit.unsupported
+    }
 
     # Pass 1: exact (file_name, unit_id, source_hash) matches.
     for unit in parsed.units:
         if unit.protected_logic or unit.unsupported:
             continue
-        src_hash = hash_source_text(unit.source_text)
-        exact_hit = exact_map.get((unit.file_name, unit.unit_id, src_hash))
-        if exact_hit is not None:
-            matched_translations[unit.unit_id] = exact_hit.translation
+        src_hash = unit_hashes[unit.unit_id]
+        exact_idx = exact_map.get((unit.file_name, unit.unit_id, src_hash))
+        if exact_idx is not None and exact_idx not in used_indices:
+            used_indices.add(exact_idx)
+            matched_translations[unit.unit_id] = entries[exact_idx].translation
             matched_units.add(unit.unit_id)
-            q_file = file_hash_queues[(unit.file_name, src_hash)]
-            if exact_hit in q_file:
-                q_file.remove(exact_hit)
-            q_global = global_hash_queues[src_hash]
-            if exact_hit in q_global:
-                q_global.remove(exact_hit)
 
     # Pass 2: same-file (file_name, source_hash) fallback when event indices shifted.
     for unit in parsed.units:
         if unit.protected_logic or unit.unsupported or unit.unit_id in matched_units:
             continue
-        src_hash = hash_source_text(unit.source_text)
-        chosen = _pop_matching_delta_entry(file_hash_queues.get((unit.file_name, src_hash)), unit)
-        if chosen is not None:
-            matched_translations[unit.unit_id] = chosen.translation
+        src_hash = unit_hashes[unit.unit_id]
+        chosen_idx = _pop_tiered_delta_index(
+            file_by_bs,
+            file_by_b,
+            file_by_h,
+            (unit.file_name, src_hash),
+            used_indices,
+            unit,
+        )
+        if chosen_idx is not None:
+            matched_translations[unit.unit_id] = entries[chosen_idx].translation
             matched_units.add(unit.unit_id)
-            q_global = global_hash_queues[src_hash]
-            if chosen in q_global:
-                q_global.remove(chosen)
 
     # Pass 3: global source_hash fallback across refactored files.
     for unit in parsed.units:
         if unit.protected_logic or unit.unsupported or unit.unit_id in matched_units:
             continue
-        src_hash = hash_source_text(unit.source_text)
-        chosen = _pop_matching_delta_entry(global_hash_queues.get(src_hash), unit)
-        if chosen is not None:
-            matched_translations[unit.unit_id] = chosen.translation
+        src_hash = unit_hashes[unit.unit_id]
+        chosen_idx = _pop_tiered_delta_index(
+            global_by_bs,
+            global_by_b,
+            global_by_h,
+            src_hash,
+            used_indices,
+            unit,
+        )
+        if chosen_idx is not None:
+            matched_translations[unit.unit_id] = entries[chosen_idx].translation
             matched_units.add(unit.unit_id)
 
-    val_report = validate_batch(parsed, matched_translations)
+    val_report = validate_batch(parsed, matched_translations, source_lang=source_lang)
     if val_report.quarantined_units:
         logger.warning(
             "Quarantined %d invalid delta entry(s) before patch packaging",
@@ -720,6 +856,7 @@ def apply_delta_patch(
         valid_translations,
         output_zip_path,
         layout_plan=plan,
+        source_lang=source_lang,
     )
     return zip_path, manifest, len(valid_translations)
 
@@ -785,11 +922,95 @@ def build_coverage_report(
     )
 
 
-def _make_str_cell(ws: Any, value: str) -> WriteOnlyCell:
-    cell = WriteOnlyCell(ws, value=ILLEGAL_CHARACTERS_RE.sub("", value))
+def _make_str_cell(
+    ws: Any,
+    value: str,
+    *,
+    _cell_cls: Any = None,
+    _illegal_re: Any = None,
+) -> WriteOnlyCell:
+    if _cell_cls is None or _illegal_re is None:
+        from openpyxl.cell import WriteOnlyCell as _write_only_cell
+        from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE as _illegal_chars_re
+
+        _cell_cls = _write_only_cell
+        _illegal_re = _illegal_chars_re
+    normalized = value.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = _illegal_re.sub("", normalized)
+    if len(cleaned) > 32_767:
+        logger.warning("Truncating Excel cell from %d to 32767 characters", len(cleaned))
+        cleaned = cleaned[:32_767]
+    cell = _cell_cls(ws, value=cleaned)
     cell.data_type = "s"
     cell.number_format = "@"
     return cell
+
+
+_MAX_XLSX_ENTRIES = 2000
+_MAX_XLSX_UNCOMPRESSED_BYTES = 64 * 1024 * 1024
+_MAX_XLSX_RATIO_THRESHOLD_BYTES = 1024 * 1024
+_MAX_XLSX_COMPRESSION_RATIO = 100
+_XLSX_SCAN_CHUNK_BYTES = 64 * 1024
+_XLSX_SCAN_OVERLAP_BYTES = 64
+_FORBIDDEN_XML_MARKERS: tuple[bytes, ...] = (b"<!doctype", b"<!entity")
+
+
+def _validate_xlsx_zip_safety(xlsx_path: Path) -> None:
+    """Reject malformed, zip-bomb, or DTD/entity-bearing XLSX archives before parsing."""
+    try:
+        with zipfile.ZipFile(xlsx_path, "r") as zf:
+            infos = zf.infolist()
+            if len(infos) > _MAX_XLSX_ENTRIES:
+                raise ValueError(
+                    f"XLSX archive entry count exceeds {_MAX_XLSX_ENTRIES}: {xlsx_path}"
+                )
+            total_compress_size = sum(info.compress_size for info in infos if not info.is_dir())
+            total_bytes = 0
+            for info in infos:
+                if info.is_dir():
+                    continue
+                scan_xml = info.filename.lower().endswith((".xml", ".rels", ".vml"))
+                entry_bytes = 0
+                tail = b""
+                with zf.open(info, "r") as stream:
+                    while True:
+                        chunk = stream.read(_XLSX_SCAN_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        entry_bytes += len(chunk)
+                        total_bytes += len(chunk)
+                        if total_bytes > _MAX_XLSX_UNCOMPRESSED_BYTES:
+                            raise ValueError(
+                                f"XLSX uncompressed size exceeds "
+                                f"{_MAX_XLSX_UNCOMPRESSED_BYTES} bytes: {xlsx_path}"
+                            )
+                        if entry_bytes > _MAX_XLSX_RATIO_THRESHOLD_BYTES and (
+                            info.compress_size == 0
+                            or entry_bytes > info.compress_size * _MAX_XLSX_COMPRESSION_RATIO
+                        ):
+                            raise ValueError(
+                                f"XLSX entry compression ratio exceeds "
+                                f"{_MAX_XLSX_COMPRESSION_RATIO}x: {info.filename}"
+                            )
+                        if total_bytes > _MAX_XLSX_RATIO_THRESHOLD_BYTES and (
+                            total_compress_size == 0
+                            or total_bytes > total_compress_size * _MAX_XLSX_COMPRESSION_RATIO
+                        ):
+                            raise ValueError(
+                                f"XLSX total compression ratio exceeds "
+                                f"{_MAX_XLSX_COMPRESSION_RATIO}x: {xlsx_path}"
+                            )
+                        if scan_xml:
+                            combined = tail + chunk
+                            # Strip NULs so UTF-16/UTF-32 encoded DTD/ENTITY markers are detected.
+                            normalized = combined.replace(b"\x00", b"").lower()
+                            if any(marker in normalized for marker in _FORBIDDEN_XML_MARKERS):
+                                raise ValueError(
+                                    f"Unsafe XML declaration in XLSX entry: {info.filename}"
+                                )
+                            tail = combined[-_XLSX_SCAN_OVERLAP_BYTES:]
+    except (zipfile.BadZipFile, RuntimeError, NotImplementedError, zlib.error, EOFError) as exc:
+        raise ValueError(f"Invalid or unsafe XLSX archive: {xlsx_path}") from exc
 
 
 _XLSX_HEADERS: tuple[str, ...] = (
@@ -844,6 +1065,8 @@ def _build_unit_manual_xlsx_key(
     speaker_id: str,
     context_bucket: str,
     source_text: str,
+    *,
+    source_lang: str = "en",
 ) -> str:
     return build_cache_key(
         mode="human",
@@ -856,6 +1079,7 @@ def _build_unit_manual_xlsx_key(
         speaker_id=speaker_id,
         context_bucket=context_bucket,
         normalized_source=source_text,
+        source_lang=source_lang,
     )
 
 
@@ -976,27 +1200,71 @@ def export_review_xlsx(
     review_rows.sort(key=lambda pair: pair[0])
     quarantined_rows.sort(key=lambda pair: pair[0])
 
+    import openpyxl
+    from openpyxl.cell import WriteOnlyCell
+    from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+
     review_headers = _COLLAPSED_REVIEW_XLSX_HEADERS if collapsed else _XLSX_HEADERS
     wb = openpyxl.Workbook(write_only=True)
     try:
         ws_review = wb.create_sheet(title="Review")
-        ws_review.append([_make_str_cell(ws_review, header) for header in review_headers])
+        ws_review.append(
+            [
+                _make_str_cell(
+                    ws_review,
+                    header,
+                    _cell_cls=WriteOnlyCell,
+                    _illegal_re=ILLEGAL_CHARACTERS_RE,
+                )
+                for header in review_headers
+            ]
+        )
         for _, vals in review_rows:
-            ws_review.append([_make_str_cell(ws_review, val) for val in vals])
+            ws_review.append(
+                [
+                    _make_str_cell(
+                        ws_review,
+                        val,
+                        _cell_cls=WriteOnlyCell,
+                        _illegal_re=ILLEGAL_CHARACTERS_RE,
+                    )
+                    for val in vals
+                ]
+            )
 
         ws_quar = wb.create_sheet(title="Quarantined")
-        ws_quar.append([_make_str_cell(ws_quar, header) for header in _QUARANTINED_XLSX_HEADERS])
+        ws_quar.append(
+            [
+                _make_str_cell(
+                    ws_quar,
+                    header,
+                    _cell_cls=WriteOnlyCell,
+                    _illegal_re=ILLEGAL_CHARACTERS_RE,
+                )
+                for header in _QUARANTINED_XLSX_HEADERS
+            ]
+        )
         for _, vals in quarantined_rows:
-            ws_quar.append([_make_str_cell(ws_quar, val) for val in vals])
+            ws_quar.append(
+                [
+                    _make_str_cell(
+                        ws_quar,
+                        val,
+                        _cell_cls=WriteOnlyCell,
+                        _illegal_re=ILLEGAL_CHARACTERS_RE,
+                    )
+                    for val in vals
+                ]
+            )
 
         out = output_path.resolve()
         out.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(prefix=f".{out.name}.", suffix=".tmp", dir=out.parent)
+        fd, tmp_name = tempfile.mkstemp(prefix=".lokarpg-", suffix=".tmp", dir=out.parent)
         os.close(fd)
         tmp_path = Path(tmp_name)
         try:
             wb.save(tmp_path)
-            os.replace(tmp_path, out)
+            _replace_with_retry(tmp_path, out)
         finally:
             tmp_path.unlink(missing_ok=True)
         return out
@@ -1016,6 +1284,7 @@ def _should_skip_existing_import(
     non_human_texts: Mapping[tuple[str, str], set[str]],
     unit_manual_key: str | None = None,
     is_shared_collision: bool = False,
+    is_quarantined: bool = False,
 ) -> bool:
     if unit_manual_key is not None:
         existing_unit_manual = existing_entries.get(unit_manual_key)
@@ -1029,9 +1298,14 @@ def _should_skip_existing_import(
     tm_hit = human_tm.get((src_hash, bucket_str))
     if tm_hit is not None and tm_hit.translated_text == dst_str:
         return True
+    # Do not let non-human matches suppress rescuing quarantined or keyless units.
+    if is_quarantined:
+        return False
     existing_job = existing_entries.get(job_key) if job_key else None
     if existing_job is not None and existing_job.translated_text == dst_str:
         return True
+    if not job_key:
+        return False
     return dst_str in non_human_texts.get((src_hash, bucket_str), set())
 
 
@@ -1042,9 +1316,13 @@ def import_review_xlsx(
     parsed: ParsedProject | None = None,
     job_id: str | None = None,
     allow_overwrite_human: bool = True,
+    source_lang: str = "en",
 ) -> int:
     """Import human translations from `.xlsx` (`Review` + `Quarantined` or v0.3.1 1-sheet)."""
-    wb = openpyxl.load_workbook(xlsx_path, data_only=False)
+    _validate_xlsx_zip_safety(xlsx_path)
+    import openpyxl
+
+    wb = openpyxl.load_workbook(xlsx_path, read_only=True, data_only=False)
     try:
         if "Review" in wb.sheetnames or "Quarantined" in wb.sheetnames:
             sheets = [wb[name] for name in ("Review", "Quarantined") if name in wb.sheetnames]
@@ -1093,16 +1371,22 @@ def import_review_xlsx(
                     else None
                 )
 
-                if not uid or not src_en or dst_id is None:
+                if (
+                    uid is None
+                    or str(uid) == ""
+                    or src_en is None
+                    or str(src_en) == ""
+                    or dst_id is None
+                ):
                     continue
-                dst_str = str(dst_id)
+                dst_str = str(dst_id).replace("\r\n", "\n").replace("\r", "\n")
                 if not dst_str.strip():
                     continue
 
                 uid_str = str(uid)
-                bucket_str = str(bucket or "DIALOGUE")
-                speaker_str = str(speaker or "NARRATOR")
-                src_str = str(src_en)
+                bucket_str = "DIALOGUE" if bucket is None or str(bucket) == "" else str(bucket)
+                speaker_str = "NARRATOR" if speaker is None or str(speaker) == "" else str(speaker)
+                src_str = str(src_en).replace("\r\n", "\n").replace("\r", "\n")
 
                 parsed_unit_ids = (
                     list(
@@ -1143,6 +1427,7 @@ def import_review_xlsx(
                 src_str,
                 dst_str,
                 bucket=_coerce_bucket(bucket_str),
+                source_lang=source_lang,
             )
             if not validation.valid:
                 logger.warning(
@@ -1157,6 +1442,7 @@ def import_review_xlsx(
                 speaker_str,
                 bucket_str,
                 src_str,
+                source_lang=source_lang,
             )
             manual_key = build_cache_key(
                 mode="human",
@@ -1169,6 +1455,7 @@ def import_review_xlsx(
                 speaker_id=speaker_str,
                 context_bucket=bucket_str,
                 normalized_source=src_str,
+                source_lang=source_lang,
             )
             job_key = (
                 prog_map[uid_str].cache_key
@@ -1199,13 +1486,13 @@ def import_review_xlsx(
         return 0
 
     existing_entries = cache.get_translations_batch(lookup_keys)
-    human_tm = cache.get_human_edits_by_source_and_bucket()
-    non_human_texts = cache.get_non_human_texts_by_source_and_bucket()
+    human_tm = cache.get_human_edits_by_source_and_bucket(source_lang=source_lang)
+    non_human_texts = cache.get_non_human_texts_by_source_and_bucket(source_lang=source_lang)
 
     to_upsert: list[CacheEntry] = []
     imported_units = 0
     for (
-        _uid,
+        uid_str,
         bucket_str,
         speaker_str,
         src_str,
@@ -1214,6 +1501,8 @@ def import_review_xlsx(
         manual_key,
         job_key,
     ) in candidates:
+        prog_record = prog_map.get(uid_str)
+        is_quarantined = prog_record is not None and prog_record.status == "quarantined"
         src_hash = hash_source_text(src_str)
         is_shared_collision = len(sig_distinct_dsts[(speaker_str, bucket_str, src_str)]) > 1
         if _should_skip_existing_import(
@@ -1224,9 +1513,18 @@ def import_review_xlsx(
             manual_key=manual_key,
             job_key=job_key,
             is_shared_collision=is_shared_collision,
+            is_quarantined=is_quarantined,
             existing_entries=existing_entries,
             human_tm=human_tm,
             non_human_texts=non_human_texts,
+        ):
+            continue
+
+        existing_unit_manual = existing_entries.get(unit_manual_key)
+        existing_job = existing_entries.get(job_key) if job_key is not None else None
+        if not allow_overwrite_human and (
+            (existing_unit_manual is not None and existing_unit_manual.origin == "human_edit")
+            or (existing_job is not None and existing_job.origin == "human_edit")
         ):
             continue
 
@@ -1236,6 +1534,14 @@ def import_review_xlsx(
                 keys_to_write.append(manual_key)
             if job_key is not None and job_key not in keys_to_write:
                 keys_to_write.append(job_key)
+        if not allow_overwrite_human:
+            keys_to_write = [
+                k
+                for k in keys_to_write
+                if (prev := existing_entries.get(k)) is None or prev.origin != "human_edit"
+            ]
+            if not keys_to_write:
+                continue
 
         for key in keys_to_write:
             to_upsert.append(
@@ -1250,6 +1556,7 @@ def import_review_xlsx(
                     source_text=src_str,
                     translated_text=dst_str,
                     origin="human_edit",
+                    source_lang=source_lang,
                 )
             )
         imported_units += 1
@@ -1283,14 +1590,28 @@ def import_mtool_json(
     cache: TranslationCache | None = None,
     *,
     allow_overwrite_human: bool = True,
+    source_lang: str = "en",
 ) -> dict[str, str]:
     """Import MTool flat key-value JSON back into `unit_id -> translation` mapping."""
-    raw = json.loads(mtool_path.read_text(encoding="utf-8-sig"))
+
+    def _mtool_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in obj:
+                logger.warning("Duplicate key in MTool JSON %s: %r", mtool_path.name, k)
+            obj[k] = v
+        return obj
+
+    raw = json.loads(
+        _read_bytes_capped(mtool_path, inspector.MAX_JSON_FILE_BYTES).decode("utf-8-sig"),
+        object_pairs_hook=_mtool_pairs_hook,
+    )
     if not isinstance(raw, dict):
         raise TypeError(f"Expected JSON object in MTool file: {mtool_path}")
 
+    raw_normalized: dict[str, Any] | None = None
     mapped: dict[str, str] = {}
-    candidates: list[tuple[TextUnit, str, str, str | None]] = []
+    candidates: list[tuple[TextUnit, str, str, str | None, str, bool]] = []
     prog_map = {}
     lookup_keys: list[str] = []
     if cache is not None:
@@ -1305,9 +1626,21 @@ def import_mtool_json(
         if unit.protected_logic or unit.unsupported:
             continue
         val = raw.get(unit.source_text)
+        if val is None:
+            if raw_normalized is None:
+                raw_normalized = {}
+                for k, v in raw.items():
+                    nk = k.replace("\r\n", "\n").replace("\r", "\n")
+                    if nk in raw_normalized:
+                        logger.warning("Duplicate key in MTool JSON %s: %r", mtool_path.name, k)
+                    raw_normalized[nk] = v
+            val = raw_normalized.get(unit.source_text)
         if not isinstance(val, str) or not val.strip():
             continue
-        validation = validate_translation(unit.source_text, val, bucket=unit.bucket)
+        val = val.replace("\r\n", "\n").replace("\r", "\n")
+        validation = validate_translation(
+            unit.source_text, val, bucket=unit.bucket, source_lang=source_lang
+        )
         if not validation.valid:
             logger.warning(
                 "Skipping invalid MTool entry for %s: %s",
@@ -1328,33 +1661,56 @@ def import_mtool_json(
                 speaker_id=unit.speaker,
                 context_bucket=unit.bucket,
                 normalized_source=unit.source_text,
+                source_lang=source_lang,
             )
             prog = prog_map.get(unit.unit_id)
+            is_quarantined = prog is not None and prog.status == "quarantined"
+            unit_manual_key = _build_unit_manual_xlsx_key(
+                unit.unit_id,
+                unit.speaker,
+                unit.bucket,
+                unit.source_text,
+                source_lang=source_lang,
+            )
             job_key = prog.cache_key if prog is not None and prog.cache_key else None
+            lookup_keys.append(unit_manual_key)
             lookup_keys.append(mtool_key)
             if job_key is not None and job_key != mtool_key:
                 lookup_keys.append(job_key)
-            candidates.append((unit, val, mtool_key, job_key))
+            candidates.append((unit, val, mtool_key, job_key, unit_manual_key, is_quarantined))
 
     if cache is not None and candidates:
         existing_entries = cache.get_translations_batch(lookup_keys)
-        human_tm = cache.get_human_edits_by_source_and_bucket()
-        non_human_texts = cache.get_non_human_texts_by_source_and_bucket()
+        human_tm = cache.get_human_edits_by_source_and_bucket(source_lang=source_lang)
+        non_human_texts = cache.get_non_human_texts_by_source_and_bucket(source_lang=source_lang)
         entries: list[CacheEntry] = []
-        for unit, val, mtool_key, job_key in candidates:
+        for unit, val, mtool_key, job_key, unit_manual_key, is_quarantined in candidates:
+            existing_unit_manual = existing_entries.get(unit_manual_key)
+            existing_job = existing_entries.get(job_key) if job_key is not None else None
+            if not allow_overwrite_human and (
+                (existing_unit_manual is not None and existing_unit_manual.origin == "human_edit")
+                or (existing_job is not None and existing_job.origin == "human_edit")
+            ):
+                continue
             src_hash = hash_source_text(unit.source_text)
             if _should_skip_existing_import(
                 val,
                 src_hash=src_hash,
                 bucket_str=unit.bucket,
+                unit_manual_key=unit_manual_key,
                 manual_key=mtool_key,
                 job_key=job_key,
+                is_quarantined=is_quarantined,
                 existing_entries=existing_entries,
                 human_tm=human_tm,
                 non_human_texts=non_human_texts,
             ):
                 continue
-            keys_to_write = [mtool_key]
+            keys_to_write = (
+                [unit_manual_key, mtool_key]
+                if (allow_overwrite_human or is_quarantined)
+                else [mtool_key]
+            )
             if job_key is not None and job_key not in keys_to_write:
                 keys_to_write.append(job_key)
             for key in keys_to_write:
@@ -1370,6 +1726,7 @@ def import_mtool_json(
                         source_text=unit.source_text,
                         translated_text=val,
                         origin="human_edit",
+                        source_lang=source_lang,
                     )
                 )
         if entries:
@@ -1382,6 +1739,7 @@ def resolve_cached_translations(
     cache: TranslationCache,
     *,
     job_id: str | None = None,
+    source_lang: str = "en",
 ) -> tuple[dict[str, str], list[CoverageQuarantinedItem]]:
     """Resolve effective cached translations and quarantined items respecting human edits."""
     if job_id is not None:
@@ -1394,7 +1752,7 @@ def resolve_cached_translations(
         prog_map = cache.get_unit_progress_map(latest_job.job_id) if latest_job else {}
 
     job_entries = cache.get_translations_batch([rec.cache_key for rec in prog_map.values()])
-    human_tm = cache.get_human_edits_by_source_and_bucket()
+    human_tm = cache.get_human_edits_by_source_and_bucket(source_lang=source_lang)
 
     translations: dict[str, str] = {}
     quarantined_items: list[CoverageQuarantinedItem] = []
@@ -1408,6 +1766,7 @@ def resolve_cached_translations(
             unit.speaker,
             unit.bucket,
             unit.source_text,
+            source_lang=source_lang,
         )
         k_xlsx = build_cache_key(
             mode="human",
@@ -1420,6 +1779,7 @@ def resolve_cached_translations(
             speaker_id=unit.speaker,
             context_bucket=unit.bucket,
             normalized_source=unit.source_text,
+            source_lang=source_lang,
         )
         k_mtool = build_cache_key(
             mode="human",
@@ -1432,6 +1792,7 @@ def resolve_cached_translations(
             speaker_id=unit.speaker,
             context_bucket=unit.bucket,
             normalized_source=unit.source_text,
+            source_lang=source_lang,
         )
         manual_keys[unit.unit_id] = (k_unit_xlsx, k_xlsx, k_mtool)
 

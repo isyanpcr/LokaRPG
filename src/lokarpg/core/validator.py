@@ -18,28 +18,32 @@ from lokarpg.core.models import (
     ValidationIssue,
     ValidationResult,
 )
+from lokarpg.core.script_detect import _JP_SCRIPT_RE, has_translatable_script
 from lokarpg.core.shield import (
     _LEADING_NAMEBOX_RE,
     _LEADING_ORNAMENTS_RE,
+    _slice_tokens_range,
     match_choice_directive_at,
     normalize_for_translation,
     strip_inline_speaker_for_check,
+    strip_ruby_tags,
     strip_trailing_ornaments,
     tokenize_mv_escapes,
 )
 
 _VAL_ALPHA_RE = re.compile(r"[A-Za-z]")
 _VAL_ALNUM_RE = re.compile(r"[A-Za-z0-9]")
+_ASCII_LATIN_WORD_RE = re.compile(r"(?<![\\A-Za-z])[A-Za-z]{2,}(?![A-Za-z0-9])")
 _INTERNAL_TAG_RE = re.compile(
     r"</?(?:"
-    r"T(?:\d+|\*|(?=\s*:))[^<>\r\n]*>"
-    r"|[NVCPIGFY](?:\d+|\*)[^<>\r\n]*>"
-    r"|[TNVCPIGFY](?:\d+|\*)(?:\s*[:=][^<>\r\n]*)?"
-    r"|\s*[TNVCPIGFY](?:\d+|\*)(?:\s*[:=][^<>\r\n]*)?\s*>"
-    r"|(?:b|i|strong|x)\s+id\s*=\s*['\"]?\d+['\"]?\s*/?>"
+    r"\s*[TNVCPIGFY]\d{1,6}(?!\d)(?:[^<>\r\n]{0,80}>|\s*[:=][^<>\r\n]{0,80}|(?![0-9A-Za-z]))"
+    r"|\s*[TNVCPIGFY]\*(?:[^<>\r\n]{0,80}>|\s*[:=][^<>\r\n]{0,80})?"
+    r"|\s*T\s*:[^<>\r\n]{0,80}>"
+    r"|(?:b|i|strong|x)\s+id\s*=\s*['\"]?\d{1,6}['\"]?\s*/?>"
     r")",
     re.IGNORECASE,
 )
+_ZXC_LEAK_RE = re.compile(r"\bZXC\s*\d{2,4}\b", re.IGNORECASE)
 _UNEXPECTED_ANGLE_TAG_RE = re.compile(r"</?[A-Za-z][^<>\r\n]{0,60}>")
 _FACE_TAG_RE = re.compile(r"\[face:[^\]\r\n]+\]", re.IGNORECASE)
 _SPACED_MATH_RHS_RE = re.compile(r"\s+(?:\d+(?:[.,]\d+)?|[A-Za-z]\b)")
@@ -54,6 +58,7 @@ _MIDWORD_RAW_UNDELIMITED_RE = re.compile(
 )
 _PAUSE_CODE_KEYS: frozenset[str] = frozenset({r"\.", r"\|", r"\!"})
 _WORD_CHAR_RE = re.compile(r"\w")
+
 logger = logging.getLogger(__name__)
 
 
@@ -106,6 +111,9 @@ def _extract_plain_tags(
         if "[" in text:
             for match in _FACE_TAG_RE.finditer(text):
                 face_tags[match.group(0).lower()] += 1
+        if "zxc" in text.lower():
+            for match in _ZXC_LEAK_RE.finditer(text):
+                internal_tags[match.group(0)] += 1
     return internal_tags, angle_tags, face_tags
 
 
@@ -117,11 +125,13 @@ def find_tag_leak_issues(
     dst_tokens: Sequence[EscapeToken] | None = None,
 ) -> list[ValidationIssue]:
     """Detect leaked internal shield tags, face tags, or invented angle tags in TEXT tokens."""
-    if "<" not in translated_text and "[face:" not in translated_text.lower():
+    dst_lower = translated_text.lower()
+    if "<" not in translated_text and "[face:" not in dst_lower and "zxc" not in dst_lower:
         return []
     resolved_dst = dst_tokens if dst_tokens is not None else tokenize_mv_escapes(translated_text)
     if not any(
-        tok.kind == "TEXT" and ("<" in tok.raw or "[face:" in tok.raw.lower())
+        tok.kind == "TEXT"
+        and ("<" in tok.raw or "[face:" in tok.raw.lower() or "zxc" in tok.raw.lower())
         for tok in resolved_dst
     ):
         return []
@@ -174,21 +184,48 @@ def _extract_unwrapped_body_plain(
     *,
     bucket: UnitBucket,
     expected_speaker_prefix: str = "",
+    tokens: Sequence[EscapeToken] | None = None,
 ) -> str:
+    lead_ws = len(text) - len(text.lstrip())
     work = text.strip()
+    start = lead_ws
+    end = lead_ws + len(work)
     namebox_match = _LEADING_NAMEBOX_RE.match(work)
     if namebox_match is not None:
-        work = work[len(namebox_match.group(0)) :].lstrip(" \t")
+        nb_len = len(namebox_match.group(0))
+        work = work[nb_len:]
+        start += nb_len
+        ws_len = len(work) - len(work.lstrip(" \t"))
+        work = work[ws_len:]
+        start += ws_len
     if bucket == "DIALOGUE":
-        _, work = strip_inline_speaker_for_check(work, expected_prefix=expected_speaker_prefix)
-    tokens = tokenize_mv_escapes(work)
-    if tokens and tokens[-1].kind == "ESCAPE_CARET":
-        work = work[: -len(tokens[-1].raw)].rstrip()
+        _, stripped = strip_inline_speaker_for_check(work, expected_prefix=expected_speaker_prefix)
+        if stripped != work:
+            if work.endswith(stripped):
+                start += len(work) - len(stripped)
+            else:
+                tokens = None
+            work = stripped
+    resolved = (
+        _slice_tokens_range(tokens, start, end) if tokens is not None else tokenize_mv_escapes(work)
+    )
+    if resolved and resolved[-1].kind == "ESCAPE_CARET":
+        trimmed = work[: -len(resolved[-1].raw)].rstrip()
+        end -= len(work) - len(trimmed)
+        work = trimmed
     lead_orn = _LEADING_ORNAMENTS_RE.match(work)
     if lead_orn is not None:
-        work = work[len(lead_orn.group(1)) :]
-    work = strip_trailing_ornaments(work)
-    return "".join(t.raw for t in tokenize_mv_escapes(work) if t.kind == "TEXT")
+        orn_len = len(lead_orn.group(1))
+        work = work[orn_len:]
+        start += orn_len
+    stripped_trail = strip_trailing_ornaments(work)
+    if len(stripped_trail) != len(work):
+        end -= len(work) - len(stripped_trail)
+        work = stripped_trail
+    body_tokens = (
+        _slice_tokens_range(tokens, start, end) if tokens is not None else tokenize_mv_escapes(work)
+    )
+    return "".join(t.raw for t in body_tokens if t.kind == "TEXT")
 
 
 def _is_layer1_token(tok: EscapeToken) -> bool:
@@ -324,18 +361,40 @@ def _is_visible_token_for_pause(tok: EscapeToken) -> bool:
     return False
 
 
-def _classify_pause_zones(text: str, *, bucket: UnitBucket = "DIALOGUE") -> Counter[str]:
-    work = text.lstrip()
+def _classify_pause_zones(
+    text: str,
+    *,
+    bucket: UnitBucket = "DIALOGUE",
+    tokens: Sequence[EscapeToken] | None = None,
+) -> Counter[str]:
+    lead_ws = len(text) - len(text.lstrip())
+    work = text[lead_ws:]
+    start = lead_ws
     nb_match = _LEADING_NAMEBOX_RE.match(work)
     if nb_match is not None:
-        work = work[len(nb_match.group(0)) :].lstrip()
+        nb_len = len(nb_match.group(0))
+        work = work[nb_len:]
+        start += nb_len
+        ws_len = len(work) - len(work.lstrip())
+        work = work[ws_len:]
+        start += ws_len
     if bucket == "DIALOGUE":
-        _, work = strip_inline_speaker_for_check(work)
-        work = work.lstrip()
-    tokens = tokenize_mv_escapes(work)
-    visible = [_is_visible_token_for_pause(tok) for tok in tokens]
+        _, stripped = strip_inline_speaker_for_check(work)
+        if stripped != work:
+            stripped = stripped.lstrip()
+            if work.endswith(stripped):
+                start += len(work) - len(stripped)
+            else:
+                tokens = None
+            work = stripped
+    resolved = (
+        _slice_tokens_range(tokens, start, len(text))
+        if tokens is not None
+        else tokenize_mv_escapes(work)
+    )
+    visible = [_is_visible_token_for_pause(tok) for tok in resolved]
     zones: Counter[str] = Counter()
-    for idx, tok in enumerate(tokens):
+    for idx, tok in enumerate(resolved):
         if tok.kind != "ESCAPE_YANFLY" or tok.raw not in _PAUSE_CODE_KEYS:
             continue
         has_before = any(visible[:idx])
@@ -372,10 +431,62 @@ def validate_translation(
     translated_text: str,
     *,
     bucket: UnitBucket = "DIALOGUE",
+    source_lang: str | None = None,
 ) -> ValidationResult:
     """Validate EN->ID escape token survival, color/style preservation, and placement."""
     issues: list[ValidationIssue] = []
-    src_tokens = tokenize_mv_escapes(source_text)
+    if source_lang == "auto" or source_lang is None:
+        raw_src_tokens = tokenize_mv_escapes(source_text)
+        plain_src = " ".join(tok.raw for tok in raw_src_tokens if tok.kind == "TEXT")
+        has_latin_word = _ASCII_LATIN_WORD_RE.search(plain_src) is not None
+        has_jp_script = _JP_SCRIPT_RE.search(plain_src) is not None
+        has_jp_in_ruby = False
+        ruby_stripped_source: str | None = None
+        stripped_tokens: Sequence[EscapeToken] | None = None
+        if "\\r" in source_text.lower():
+            candidate_stripped = strip_ruby_tags(source_text)
+            if candidate_stripped != source_text:
+                cand_tokens = tokenize_mv_escapes(candidate_stripped)
+                stripped_plain = " ".join(tok.raw for tok in cand_tokens if tok.kind == "TEXT")
+                if len(_JP_SCRIPT_RE.findall(stripped_plain)) > len(
+                    _JP_SCRIPT_RE.findall(plain_src)
+                ):
+                    has_jp_script = True
+                    has_jp_in_ruby = True
+                    ruby_stripped_source = candidate_stripped
+                    stripped_tokens = cand_tokens
+        # Treat JP ruby bases and JP-dominant mixed lines (e.g. BOSSを倒した！) as ja;
+        # keep Latin lines with isolated kana (e.g. Shrug ツ) as en.
+        jp_char_count = len(_JP_SCRIPT_RE.findall(plain_src))
+        latin_word_count = len(_ASCII_LATIN_WORD_RE.findall(plain_src))
+        effective_lang = (
+            "ja"
+            if (
+                has_jp_in_ruby
+                or (has_jp_script and (not has_latin_word or jp_char_count > latin_word_count))
+            )
+            else "en"
+        )
+        # Match normalize_for_translation() so stripped JA ruby tags do not mismatch tokens.
+        if effective_lang == "ja":
+            if stripped_tokens is not None and ruby_stripped_source is not None:
+                src_tokens = stripped_tokens
+            else:
+                ruby_stripped_source = strip_ruby_tags(source_text)
+                src_tokens = (
+                    raw_src_tokens
+                    if ruby_stripped_source == source_text
+                    else tokenize_mv_escapes(ruby_stripped_source)
+                )
+        else:
+            ruby_stripped_source = source_text
+            src_tokens = raw_src_tokens
+    else:
+        effective_lang = source_lang
+        ruby_stripped_source = (
+            strip_ruby_tags(source_text) if effective_lang == "ja" else source_text
+        )
+        src_tokens = tokenize_mv_escapes(ruby_stripped_source)
     dst_tokens = tokenize_mv_escapes(translated_text)
 
     # Layer 1: order-free multiset check for semantic/variable/printf tokens.
@@ -537,8 +648,16 @@ def validate_translation(
             )
         )
 
-    src_pause_zones = _classify_pause_zones(source_text, bucket=bucket)
-    dst_pause_zones = _classify_pause_zones(translated_text, bucket=bucket)
+    src_pause_zones = _classify_pause_zones(
+        ruby_stripped_source,
+        bucket=bucket,
+        tokens=src_tokens,
+    )
+    dst_pause_zones = _classify_pause_zones(
+        translated_text,
+        bucket=bucket,
+        tokens=dst_tokens,
+    )
     if dst_pause_zones["LEADING"] > src_pause_zones["LEADING"]:
         issues.append(
             ValidationIssue(
@@ -566,18 +685,42 @@ def validate_translation(
             )
         )
 
-    src_state = normalize_for_translation(source_text, bucket=bucket)
+    src_state = normalize_for_translation(
+        source_text,
+        bucket=bucket,
+        source_lang=effective_lang,
+        _precomputed_tokens=src_tokens,
+    )
     if not src_state.skip_translation:
-        src_body_plain = "".join(
-            t.raw for t in tokenize_mv_escapes(src_state.normalized_body) if t.kind == "TEXT"
+        src_body_start = (
+            len(src_state.leading_spaces)
+            + len(src_state.leading_namebox)
+            + len(src_state.leading_namebox_space)
+            + len(src_state.leading_speaker_prefix)
+            + len(src_state.leading_ornaments)
         )
-        if _VAL_ALPHA_RE.search(src_body_plain):
+        src_body_end = len(ruby_stripped_source) - (
+            len(src_state.trailing_ornaments)
+            + len(src_state.trailing_caret)
+            + len(src_state.trailing_spaces)
+        )
+        src_body_plain = "".join(
+            t.raw
+            for t in _slice_tokens_range(src_tokens, src_body_start, src_body_end)
+            if t.kind == "TEXT"
+        )
+        if _VAL_ALPHA_RE.search(src_body_plain) or (
+            effective_lang == "ja" and has_translatable_script(src_body_plain, "ja")
+        ):
             dst_body_plain = _extract_unwrapped_body_plain(
                 translated_text,
                 bucket=bucket,
                 expected_speaker_prefix=src_state.leading_speaker_prefix,
+                tokens=dst_tokens,
             )
-            if not _VAL_ALNUM_RE.search(dst_body_plain):
+            if not _VAL_ALNUM_RE.search(dst_body_plain) and not (
+                effective_lang == "ja" and has_translatable_script(dst_body_plain, "ja")
+            ):
                 issues.append(
                     ValidationIssue(
                         layer=1,
@@ -589,11 +732,25 @@ def validate_translation(
     return ValidationResult(valid=not issues, issues=tuple(issues))
 
 
+def _same_indent(actual: Any, expected: Any) -> bool:
+    if isinstance(actual, bool) or isinstance(expected, bool):
+        return type(actual) is type(expected) and actual == expected
+    return actual == expected
+
+
+def _freeze_indent(val: Any) -> Any:
+    return (type(val).__name__, val) if isinstance(val, bool) else val
+
+
 def _freeze_value(val: Any) -> Any:
     if isinstance(val, list):
         return ("list", tuple(_freeze_value(item) for item in val))
     if isinstance(val, dict):
-        return ("dict", tuple((k, _freeze_value(v)) for k, v in val.items()))
+        items = sorted(
+            ((k, _freeze_value(v)) for k, v in val.items()),
+            key=lambda kv: (type(kv[0]).__name__, str(kv[0])),
+        )
+        return ("dict", tuple(items))
     return (type(val).__name__, val)
 
 
@@ -612,7 +769,7 @@ def _validate_continuation_line(
         _freeze_value(cmd.get("indent")),
         _freeze_value(cmd.get("parameters")),
     )
-    if cmd.get("indent") != expected_indent:
+    if not _same_indent(cmd.get("indent"), expected_indent):
         issue = ValidationIssue(
             layer="structure",
             code="continuation_indent_mismatch",
@@ -644,17 +801,21 @@ def collect_command_skeleton(
     pending_102: list[tuple[str, int, int, Any, Any, ValidationIssue]] = []
     idx = 0
     length = len(cmd_list)
+    # Track raw MZ speaker outside skeleton so distinct speakers never collapse.
+    last_raw_speaker: tuple[int, Any] | None = None
 
     while idx < length:
         cmd = cmd_list[idx]
         if not isinstance(cmd, dict):
             cmd_to_skel[idx] = len(skeleton)
             skeleton.append(("RAW", _freeze_value(cmd)))
+            last_raw_speaker = None
             idx += 1
             continue
 
         code = cmd.get("code")
         indent = cmd.get("indent", 0)
+        indent_key = _freeze_indent(indent)
         params = cmd.get("parameters")
         params_list = params if isinstance(params, list) else []
 
@@ -667,6 +828,9 @@ def collect_command_skeleton(
                 scan += 1
 
             has_401 = scan > idx + 1
+            raw_speaker = (
+                (len(params_list), _freeze_value(params_list[4])) if len(params_list) >= 5 else None
+            )
             speaker_shape = (
                 len(params_list),
                 type(params_list[4]).__name__ if len(params_list) >= 5 else None,
@@ -674,11 +838,16 @@ def collect_command_skeleton(
             frozen_params = (_freeze_value(params_list[:4]), speaker_shape)
             token = (
                 "DIALOGUE_BLOCK" if has_401 else "FACE_ONLY_101",
-                indent,
+                indent_key,
                 frozen_params,
             )
-            # Collapse adjacent auto-paginated (101, 401+) boxes sharing identical indent & params.
-            collapsed = has_401 and bool(skeleton) and skeleton[-1] == token
+            # Collapse adjacent paginated (101, 401+) boxes sharing indent, params, and speaker.
+            collapsed = (
+                has_401
+                and bool(skeleton)
+                and skeleton[-1] == token
+                and last_raw_speaker == raw_speaker
+            )
             block_skel_idx = len(skeleton) - 1 if collapsed else len(skeleton)
             for (issue_code, rel_offset, frozen_line_state), issue in block_issues:
                 anomalies.append(
@@ -689,6 +858,7 @@ def collect_command_skeleton(
                 )
             if not collapsed:
                 skeleton.append(token)
+            last_raw_speaker = raw_speaker
             idx = scan
             continue
 
@@ -707,7 +877,8 @@ def collect_command_skeleton(
                         issue=issue,
                     )
                 )
-            skeleton.append(("SCROLL_BLOCK", indent, _freeze_value(params_list)))
+            skeleton.append(("SCROLL_BLOCK", indent_key, _freeze_value(params_list)))
+            last_raw_speaker = None
             idx = scan
             continue
 
@@ -726,19 +897,34 @@ def collect_command_skeleton(
                 frozen_choices,
             )
             cmd_to_skel[idx] = cmd102_skel_idx
-            skeleton.append(("CMD_102", indent, len(choices), _freeze_value(params_list[1:])))
+            skeleton.append(("CMD_102", indent_key, len(choices), _freeze_value(params_list[1:])))
+            last_raw_speaker = None
             idx += 1
             continue
 
         if code == 402:
             cmd_to_skel[idx] = len(skeleton)
             choice_idx = params_list[0] if params_list else None
-            skeleton.append(("CMD_402", indent, _freeze_value(choice_idx)))
+            skeleton.append(("CMD_402", indent_key, _freeze_value(choice_idx)))
+            last_raw_speaker = None
             idx += 1
             continue
 
         cmd_to_skel[idx] = len(skeleton)
-        skeleton.append(("CMD", code, indent, _freeze_value(params_list)))
+        # Keep actor ID and trailing parameters frozen while allowing translated name/nickname.
+        if code in (320, 324) and len(params_list) >= 2 and isinstance(params_list[1], str):
+            frozen_params: Any = (
+                "list",
+                (
+                    _freeze_value(params_list[0]),
+                    ("STR_SLOT",),
+                    *(_freeze_value(item) for item in params_list[2:]),
+                ),
+            )
+        else:
+            frozen_params = _freeze_value(params_list)
+        skeleton.append(("CMD", code, indent_key, frozen_params))
+        last_raw_speaker = None
         idx += 1
 
     # Resolve 402 skeleton indices once the full command list has been mapped.
@@ -767,16 +953,6 @@ def collect_command_skeleton(
     return skeleton, tuple(anomalies)
 
 
-def _normalize_command_skeleton(
-    cmd_list: Sequence[Any],
-    issues: list[ValidationIssue],
-    side_label: str,
-) -> list[tuple[Any, ...]]:
-    skeleton, anomalies = collect_command_skeleton(cmd_list, side_label)
-    issues.extend(anom.issue for anom in anomalies)
-    return skeleton
-
-
 def _verify_102_402_sync(
     cmd_list: Sequence[Any],
     start_idx: int,
@@ -790,7 +966,7 @@ def _verify_102_402_sync(
     scan = start_idx + 1
     while scan < len(cmd_list):
         cand = cmd_list[scan]
-        if isinstance(cand, dict) and cand.get("indent") == indent:
+        if isinstance(cand, dict) and _same_indent(cand.get("indent", 0), indent):
             cand_code = cand.get("code")
             if cand_code in (404, 102):
                 break
@@ -894,6 +1070,8 @@ def verify_structure_invariant(
 def validate_batch(
     parsed: ParsedProject,
     candidate_translations: Mapping[str, str],
+    *,
+    source_lang: str | None = None,
 ) -> ValidationBatchReport:
     """Validate candidate translations unit-by-unit, quarantining only failed lines."""
     accepted: dict[str, str] = {}
@@ -908,7 +1086,12 @@ def validate_batch(
 
         checked += 1
         candidate = candidate_translations[unit.unit_id]
-        result = validate_translation(unit.source_text, candidate, bucket=unit.bucket)
+        result = validate_translation(
+            unit.source_text,
+            candidate,
+            bucket=unit.bucket,
+            source_lang=source_lang,
+        )
         if result.valid:
             accepted[unit.unit_id] = candidate
         else:

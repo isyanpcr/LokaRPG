@@ -85,7 +85,7 @@
     gemini: {
       label: "Google Gemini",
       default_model: "gemini-3.5-flash-lite",
-      hint: "Rekomendasi EN->ID cepat; Free 15 RPM / 250K TPM / 500 RPD.",
+      hint: "Rekomendasi EN/JP->ID cepat; Free 15 RPM / 250K TPM / 500 RPD.",
       notice: "",
       models: [
         { id: "gemini-3.5-flash-lite", label: "gemini-3.5-flash-lite (Default)", note: "Free 15 RPM / 250K TPM / 500 RPD" },
@@ -99,7 +99,7 @@
     deepseek: {
       label: "DeepSeek",
       default_model: "deepseek-flash",
-      hint: "Kualitas naratif EN->ID tinggi untuk dialog RPG panjang.",
+      hint: "Kualitas naratif EN/JP->ID tinggi untuk dialog RPG panjang.",
       notice: "",
       models: [
         { id: "deepseek-flash", label: "deepseek-flash (Non-thinking)", note: "Cepat & ekonomis" },
@@ -188,9 +188,15 @@
     engine: "mv",
     engineDisplayName: "RPG Maker MV",
     gameTitle: "",
+    sourceLang: "auto",
+    sourceLangTouched: false,
+    detectedSourceLang: "en",
+    rawDetectedSourceLang: "en",
+    sourceLangCounts: null,
     freeRegister: "santai",
     freeEngine: "google_free",
     chromeTranslator: null,
+    chromeTranslatorCache: {},
     chromeBridgeController: null,
     chromeBridgeJobId: null,
     chromeAvailability: "unknown",
@@ -200,6 +206,8 @@
     poolDrawerExpanded: false,
     geminiBillingTier: "free",
     sseController: null,
+    sseReconnectTimer: null,
+    sseRetries: 0,
     isScanning: false,
     isHydrating: true,
     isImportingXlsx: false,
@@ -229,6 +237,22 @@
     extraParamsError: false,
     fallbackChain: [],
   };
+
+  let estimateSeq = 0;
+  let estimateAbort = null;
+  let credentialsSeq = 0;
+  let credentialsAbort = null;
+  let resumeCredsSeq = 0;
+  let resumeCredsAbort = null;
+  let testCredSeq = 0;
+  let testCredAbort = null;
+  let modelsSeq = 0;
+  let modelsAbort = null;
+  let chromeSupportSeq = 0;
+  let attachJobSeq = 0;
+  const customRulesSeq = { glossary: 0, qa_rules: 0 };
+  const customRulesAbort = { glossary: null, qa_rules: null };
+  const pendingTelemetry = { live: null, result: null };
 
   function formatNumber(val) {
     const num = Number(val || 0);
@@ -322,6 +346,26 @@
         : Number((snap && snap.elapsed_seconds) || 0);
     summaryEl.textContent = formatTelemetrySummary(prefix, snap, elapsedSec);
 
+    // Skip redundant body DOM rebuilds while the disclosure is collapsed and unchanged.
+    const disc = byId(`${prefix}-telemetry-disclosure`);
+    const isCollapsed = Boolean(disc && !disc.open);
+    const prevPending = pendingTelemetry[prefix];
+    const renderSig = isCollapsed
+      ? JSON.stringify([
+          snap && snap.mode,
+          snap && snap.free_engine,
+          snap && snap.phase_steps,
+          snap && snap.timing_breakdown,
+          snap && snap.recent_events,
+        ])
+      : "";
+    if (isCollapsed && prevPending && prevPending.sig === renderSig) {
+      return;
+    }
+    pendingTelemetry[prefix] = isCollapsed
+      ? { snap, elapsedOverride: elapsedSec, sig: renderSig }
+      : null;
+
     const statusIcons = {
       done: "✓",
       running: "●",
@@ -410,6 +454,7 @@
       bar.className = "breakdown-bar";
       bar.max = 100;
       bar.value = pct;
+      bar.setAttribute("aria-label", item.label);
 
       row.append(head, bar);
       return row;
@@ -497,6 +542,8 @@
         JSON.stringify({
           scanId: state.scanId,
           jobId: state.jobId,
+          sourceLang: state.sourceLang,
+          sourceLangTouched: Boolean(state.sourceLangTouched),
           temperature: tempEl ? tempEl.value : "0.2",
           extraParamsText: extraEl ? extraEl.value : "",
         })
@@ -516,6 +563,8 @@
   }
 
   function clearSessionState() {
+    clearSseReconnectTimer();
+    hideSseReconnectButton();
     try {
       window.sessionStorage.removeItem("rpgmv_id_session");
     } catch (_err) {
@@ -725,6 +774,8 @@
       kind === "error" && !skipLocalize
         ? localizeErrorMessage(message, options)
         : String(message || "");
+    box.setAttribute("role", kind === "info" ? "status" : "alert");
+    box.setAttribute("aria-live", kind === "info" ? "polite" : "assertive");
     box.classList.remove("hidden", "alert-info");
     if (kind === "info") {
       box.classList.add("alert-info");
@@ -1091,6 +1142,7 @@
         }
       } else if (ev.key === "Escape" && isOpen) {
         if (typeof ev.preventDefault === "function") ev.preventDefault();
+        if (typeof ev.stopPropagation === "function") ev.stopPropagation();
         closeOpenCustomSelect(true);
       } else if (ev.key === "Tab" && isOpen) {
         closeOpenCustomSelect(false);
@@ -1134,6 +1186,11 @@
         if (ev && ev.key === "Escape" && openCustomSelectEntry) {
           if (typeof ev.preventDefault === "function") {
             ev.preventDefault();
+          }
+          if (typeof ev.stopImmediatePropagation === "function") {
+            ev.stopImmediatePropagation();
+          } else if (typeof ev.stopPropagation === "function") {
+            ev.stopPropagation();
           }
           closeOpenCustomSelect(true);
         }
@@ -1186,6 +1243,16 @@
       }
       throw err;
     }
+    const connEl = byId("status-connection");
+    if (connEl && connEl.textContent === "Server terputus") {
+      if (state.sseController) {
+        connEl.textContent = "Memantau langsung";
+      } else if (["completed", "cancelled", "failed"].includes(state.jobStatus)) {
+        connEl.textContent = "Selesai";
+      } else {
+        connEl.textContent = "Berjalan Offline (Lokal)";
+      }
+    }
     return resp;
   }
 
@@ -1232,7 +1299,7 @@
     }
     const targetEl = byId("active-config-target");
     if (targetEl) {
-      targetEl.textContent = "EN → ID";
+      targetEl.textContent = getEffectiveSourceLang(snap) === "ja" ? "JP → ID" : "EN → ID";
     }
     const modeEl = byId("active-config-mode");
     if (modeEl) {
@@ -1241,6 +1308,16 @@
   }
 
   function goToStep(stepNum) {
+    if (
+      state.currentStep === 4 &&
+      stepNum !== 4 &&
+      typeof window !== "undefined" &&
+      window.LokaEditor &&
+      typeof window.LokaEditor.confirmDiscardDraftIfNeeded === "function" &&
+      !window.LokaEditor.confirmDiscardDraftIfNeeded()
+    ) {
+      return;
+    }
     state.currentStep = stepNum;
     if (stepNum > state.maxStep) {
       state.maxStep = stepNum;
@@ -1298,6 +1375,8 @@
   function renderScanSummary(summary, options = {}) {
     const opts = options || {};
     if (!opts.preserveJob) {
+      clearSseReconnectTimer();
+      hideSseReconnectButton();
       if (state.sseController) {
         state.sseController.abort();
         state.sseController = null;
@@ -1307,9 +1386,33 @@
       state.maxStep = 2;
       resetJobProgressUi();
     }
+    const isDifferentScan = Boolean(state.scanId && summary.scan_id !== state.scanId);
     state.scanId = summary.scan_id;
     state.engine = summary.engine || "mv";
+    const rawDetected =
+      typeof summary.detected_source_lang === "string" && summary.detected_source_lang
+        ? summary.detected_source_lang.toLowerCase()
+        : "en";
+    const detectedLang = rawDetected === "ja" ? "ja" : "en";
+    state.rawDetectedSourceLang = rawDetected;
+    state.detectedSourceLang = detectedLang;
+    state.sourceLangCounts =
+      summary.source_lang_counts && typeof summary.source_lang_counts === "object"
+        ? summary.source_lang_counts
+        : null;
+    if (!opts.preserveJob) {
+      // Preserve explicit choice made before the first scan finishes; reset on a different game.
+      if (!state.sourceLangTouched || isDifferentScan) {
+        state.sourceLang = "auto";
+        state.sourceLangTouched = false;
+        syncLangSlotButtons(detectedLang);
+      } else {
+        syncLangSlotButtons(getEffectiveSourceLang());
+      }
+      initChromeTranslatorSupport();
+    }
     state.externalLocalizationFile = summary.external_localization_file || null;
+    renderScanLanguageGuard();
     state.gameTitle = summary.game_title || "Proyek RPG Maker MV/MZ";
     state.engineDisplayName =
       summary.engine_display_name || (state.engine === "mz" ? "RPG Maker MZ" : "RPG Maker MV");
@@ -1462,24 +1565,53 @@
     if (!state.scanId) {
       return;
     }
+    if (estimateAbort) {
+      estimateAbort.abort();
+      estimateAbort = null;
+    }
+    const seq = ++estimateSeq;
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    estimateAbort = controller;
     const provider = byId("ai-provider").value;
     const model = byId("ai-model").value.trim() || null;
     const mode = state.mode === "hybrid" ? "hybrid" : "ai";
     const billing_tier = provider === "gemini" ? state.geminiBillingTier : "free";
     try {
-      const resp = await apiFetch("/api/estimate", {
+      const fetchOpts = {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ scan_id: state.scanId, provider, model, mode, billing_tier }),
-      });
-      renderCost(await resp.json());
+        body: JSON.stringify({
+          scan_id: state.scanId,
+          provider,
+          model,
+          mode,
+          billing_tier,
+          source_lang: state.sourceLang || "auto",
+        }),
+      };
+      if (controller) {
+        fetchOpts.signal = controller.signal;
+      }
+      const resp = await apiFetch("/api/estimate", fetchOpts);
+      const data = await resp.json();
+      if (seq !== estimateSeq) {
+        return;
+      }
+      renderCost(data);
     } catch (err) {
+      if ((err && err.name === "AbortError") || seq !== estimateSeq) {
+        return;
+      }
       showAlert(err.message);
+    } finally {
+      if (seq === estimateSeq) {
+        estimateAbort = null;
+      }
     }
   }
 
-  async function fetchCredentialStatuses() {
-    const resp = await apiFetch("/api/credentials");
+  async function fetchCredentialStatuses(signal = null) {
+    const resp = await apiFetch("/api/credentials", signal ? { signal } : undefined);
     const all = await resp.json();
     state.credentialsCache = all || {};
     return state.credentialsCache;
@@ -1546,6 +1678,7 @@
             return;
           }
           hideAlert();
+          setBusy(delBtn, true);
           try {
             await apiFetch(
               `/api/credentials/${encodeURIComponent(provider)}/keys/${encodeURIComponent(item.id)}`,
@@ -1554,6 +1687,8 @@
             await Promise.all([refreshCredentials(), refreshResumeCredentials()]);
           } catch (err) {
             showAlert(err.message);
+          } finally {
+            setBusy(delBtn, false);
           }
         });
         actions.appendChild(delBtn);
@@ -1567,6 +1702,13 @@
   async function testCredentialForProvider(provider, opts = {}) {
     hideAlert();
     const { keyInputEl = null, keyId = null, triggerBtn = null } = opts;
+    if (testCredAbort) {
+      testCredAbort.abort();
+      testCredAbort = null;
+    }
+    const seq = ++testCredSeq;
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    testCredAbort = controller;
     const payload = { provider, base_url: getAiBaseUrl(provider) };
     if (keyId) {
       payload.key_id = keyId;
@@ -1576,12 +1718,19 @@
     setBusy(triggerBtn, true);
     setCredTestBadge("Menguji...", "muted");
     try {
-      const resp = await apiFetch("/api/credentials/test", {
+      const fetchOpts = {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
-      });
+      };
+      if (controller) {
+        fetchOpts.signal = controller.signal;
+      }
+      const resp = await apiFetch("/api/credentials/test", fetchOpts);
       const res = await resp.json();
+      if (seq !== testCredSeq) {
+        return;
+      }
       if (res.status === "valid") {
         const lat = typeof res.latency_ms === "number" ? ` (${res.latency_ms}ms)` : "";
         setCredTestBadge(`Valid${lat}`, "ok");
@@ -1599,20 +1748,27 @@
         }
       }
     } catch (err) {
+      if ((err && err.name === "AbortError") || seq !== testCredSeq) {
+        return;
+      }
       setCredTestBadge("Gagal Tes", "danger");
       showAlert(err.message);
     } finally {
-      setBusy(triggerBtn, false);
+      if (seq === testCredSeq) {
+        setBusy(triggerBtn, false);
+        testCredAbort = null;
+      }
     }
   }
 
-  async function addPoolKeyForProvider(provider, keyInputEl) {
+  async function addPoolKeyForProvider(provider, keyInputEl, triggerBtn = null) {
     hideAlert();
     const key = keyInputEl ? keyInputEl.value.trim() : "";
     if (!key) {
       showAlert("API key tidak boleh kosong.");
       return;
     }
+    setBusy(triggerBtn, true);
     try {
       await apiFetch(`/api/credentials/${encodeURIComponent(provider)}/keys`, {
         method: "POST",
@@ -1626,6 +1782,8 @@
       showAlert("Key cadangan ditambahkan ke pool.", "info");
     } catch (err) {
       showAlert(err.message);
+    } finally {
+      setBusy(triggerBtn, false);
     }
   }
 
@@ -1655,6 +1813,11 @@
   }
 
   async function refreshCredentials() {
+    if (credentialsAbort) {
+      credentialsAbort.abort();
+      credentialsAbort = null;
+    }
+    const seq = ++credentialsSeq;
     const provider = byId("ai-provider").value;
     const isOllama = provider === "ollama";
     byId("credential-panel").classList.toggle("hidden", isOllama);
@@ -1665,8 +1828,13 @@
     if (isOllama) {
       return;
     }
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    credentialsAbort = controller;
     try {
-      const all = await fetchCredentialStatuses();
+      const all = await fetchCredentialStatuses(controller ? controller.signal : null);
+      if (seq !== credentialsSeq) {
+        return;
+      }
       const st = all[provider];
       if (!state.persistTouched && st && typeof st.keyring_available === "boolean") {
         syncPersistPills(st.keyring_available ? "keyring" : "session");
@@ -1694,12 +1862,24 @@
       syncCredPoolDrawer(count);
       renderCredentialPool(provider, st);
       renderFallbackChain();
-    } catch (_err) {
+    } catch (err) {
+      if ((err && err.name === "AbortError") || seq !== credentialsSeq) {
+        return;
+      }
       // Ignore transient startup checks before interaction.
+    } finally {
+      if (seq === credentialsSeq) {
+        credentialsAbort = null;
+      }
     }
   }
 
   async function refreshResumeCredentials() {
+    if (resumeCredsAbort) {
+      resumeCredsAbort.abort();
+      resumeCredsAbort = null;
+    }
+    const seq = ++resumeCredsSeq;
     const provSel = byId("resume-provider");
     const baseGroup = byId("resume-base-url-group");
     const credGroup = byId("resume-cred-group");
@@ -1717,23 +1897,36 @@
       credGroup.classList.add("hidden");
       return;
     }
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    resumeCredsAbort = controller;
     try {
-      const all = await fetchCredentialStatuses();
+      const all = await fetchCredentialStatuses(controller ? controller.signal : null);
+      if (seq !== resumeCredsSeq) {
+        return;
+      }
       const st = all[provider];
       credGroup.classList.toggle("hidden", Boolean(st && st.configured));
-    } catch (_err) {
+    } catch (err) {
+      if ((err && err.name === "AbortError") || seq !== resumeCredsSeq) {
+        return;
+      }
       const cached = state.credentialsCache[provider];
       credGroup.classList.toggle("hidden", Boolean(cached && cached.configured));
+    } finally {
+      if (seq === resumeCredsSeq) {
+        resumeCredsAbort = null;
+      }
     }
   }
 
-  async function saveCredentialForProvider(provider, keyInputEl) {
+  async function saveCredentialForProvider(provider, keyInputEl, triggerBtn = null) {
     hideAlert();
     const key = keyInputEl ? keyInputEl.value.trim() : "";
     if (!key) {
       showAlert("API key tidak boleh kosong.");
       return;
     }
+    setBusy(triggerBtn, true);
     try {
       await apiFetch("/api/credentials", {
         method: "POST",
@@ -1747,6 +1940,8 @@
       showAlert("API key tersimpan aman.", "info");
     } catch (err) {
       showAlert(err.message);
+    } finally {
+      setBusy(triggerBtn, false);
     }
   }
 
@@ -1769,13 +1964,20 @@
     tabs.forEach(({ id, active }) => {
       const el = byId(id);
       if (el) {
-        el.setAttribute("aria-pressed", active ? "true" : "false");
+        if (typeof el.removeAttribute === "function") {
+          el.removeAttribute("aria-pressed");
+        }
         el.setAttribute("aria-selected", active ? "true" : "false");
+        el.setAttribute("tabindex", active ? "0" : "-1");
       }
     });
 
     byId("panel-mode-free").classList.toggle("hidden", !isFree);
-    byId("panel-mode-ai").classList.toggle("hidden", isFree);
+    const panelModeAi = byId("panel-mode-ai");
+    panelModeAi.classList.toggle("hidden", isFree);
+    if (!isFree && typeof panelModeAi.setAttribute === "function") {
+      panelModeAi.setAttribute("aria-labelledby", isHybrid ? "tab-mode-hybrid" : "tab-mode-ai");
+    }
 
     const hybridNote = byId("hybrid-routing-note");
     if (hybridNote) {
@@ -1833,7 +2035,241 @@
     });
   }
 
+  // Mirrors core/script_detect.py ratios without double-counting zh_simplified inside ja_kanji_only.
+  function evaluateSourceLangMismatch(selectedLang, rawDetected, counts) {
+    const c = counts && typeof counts === "object" ? counts : {};
+    const jaKana = Number(c.ja_kana || 0);
+    const jaKanjiOnly = Number(c.ja_kanji_only || 0);
+    const jaTotal = jaKana + jaKanjiOnly;
+    const ko = Number(c.ko_hangul || 0);
+    const en = Number(c.en_latin || 0);
+    const zh = Number(c.zh_simplified || 0);
+    const total = jaTotal + ko + en;
+    const detected = typeof rawDetected === "string" ? rawDetected.toLowerCase() : "";
+    const selected =
+      selectedLang === "ja" || selectedLang === "en"
+        ? selectedLang
+        : detected === "ja"
+          ? "ja"
+          : "en";
+    const jaRatio = total > 0 ? jaTotal / total : 0;
+    const kanaRatio = total > 0 ? jaKana / total : 0;
+    const enRatio = total > 0 ? en / total : 0;
+    const koRatio = total > 0 ? ko / total : 0;
+    const zhRatio = total > 0 ? zh / total : 0;
+    const base = {
+      level: "ok",
+      suggestedLang: null,
+      script: null,
+      total,
+      jaTotal,
+      jaKana,
+      jaKanjiOnly,
+      ko,
+      en,
+      zh,
+      jaRatio,
+      kanaRatio,
+      enRatio,
+      koRatio,
+      zhRatio,
+    };
+    if (total < 10) {
+      return base;
+    }
+    if (detected === "zh" || detected === "ko" || koRatio >= 0.3 || (jaKana === 0 && zhRatio >= 0.2)) {
+      return Object.assign(base, {
+        level: "unsupported_script",
+        script: detected === "ko" || koRatio >= 0.3 ? "ko" : "zh",
+      });
+    }
+    if (selected === "ja" && detected === "en" && jaRatio < 0.05 && enRatio >= 0.85) {
+      return Object.assign(base, { level: "strong_mismatch", suggestedLang: "en" });
+    }
+    if (
+      selected === "en" &&
+      detected === "ja" &&
+      (kanaRatio >= 0.3 || jaRatio >= 0.6) &&
+      enRatio < 0.15
+    ) {
+      return Object.assign(base, { level: "strong_mismatch", suggestedLang: "ja" });
+    }
+    if (jaRatio >= 0.05 && enRatio >= 0.15) {
+      return Object.assign(base, { level: "mixed" });
+    }
+    return base;
+  }
+
+  function renderScanLanguageGuard() {
+    const badge = byId("scan-detected-lang-badge");
+    const banner = byId("scan-lang-mismatch-banner");
+    const bannerText = byId("scan-lang-mismatch-text");
+    const switchBtn = byId("btn-switch-detected-lang");
+    const extHint = byId("step2-lang-hint");
+    if (extHint) {
+      if (state.externalLocalizationFile) {
+        extHint.textContent = `File lokalisasi eksternal aktif: ${state.externalLocalizationFile}`;
+        extHint.classList.remove("hidden");
+      } else {
+        extHint.textContent = "";
+        extHint.classList.add("hidden");
+      }
+    }
+    if (!state.scanId) {
+      if (badge) badge.classList.add("hidden");
+      if (banner) banner.classList.add("hidden");
+      if (switchBtn) switchBtn.classList.add("hidden");
+      return;
+    }
+
+    const selected = getEffectiveSourceLang();
+    const res = evaluateSourceLangMismatch(
+      selected,
+      state.rawDetectedSourceLang,
+      state.sourceLangCounts
+    );
+    const detRaw = String(state.rawDetectedSourceLang || "en").toLowerCase();
+    const enPct = Math.round(res.enRatio * 100);
+    const jaPct = Math.round(res.jaRatio * 100);
+
+    if (badge) {
+      badge.classList.remove("hidden", "status-tag-muted", "status-tag-warn", "status-tag-danger");
+      if (res.total > 0) {
+        badge.setAttribute(
+          "title",
+          `Rincian unit: ${formatNumber(res.en)} EN · ${formatNumber(res.jaTotal)} JP (${formatNumber(res.jaKana)} kana, ${formatNumber(res.jaKanjiOnly)} kanji) · ${formatNumber(res.ko)} KO · ${formatNumber(res.zh)} ZH`
+        );
+      } else {
+        badge.setAttribute("title", "Bahasa terdeteksi dari teks game.");
+      }
+
+      if (res.level === "unsupported_script") {
+        badge.textContent =
+          res.script === "ko" ? "Terdeteksi: KO (Belum didukung)" : "Terdeteksi: ZH (Belum didukung)";
+        badge.classList.add("status-tag-danger");
+      } else if (res.level === "mixed") {
+        badge.textContent = `Campuran: EN ${enPct}% · JP ${jaPct}%`;
+        badge.classList.add("status-tag-warn");
+      } else if (res.total > 0) {
+        const isJaDet = detRaw === "ja";
+        badge.textContent = `Terdeteksi: ${isJaDet ? "JP" : "EN"} (${isJaDet ? jaPct : enPct}%)`;
+        if (res.level === "strong_mismatch") {
+          badge.classList.add("status-tag-warn");
+        }
+      } else {
+        const label =
+          detRaw === "ja" ? "JP" : detRaw === "zh" ? "ZH" : detRaw === "ko" ? "KO" : "EN";
+        badge.textContent = `Terdeteksi: ${label}`;
+        badge.classList.add("status-tag-muted");
+      }
+    }
+
+    if (!banner || !bannerText) {
+      return;
+    }
+    banner.classList.remove("hidden", "is-info", "is-danger");
+    if (switchBtn) {
+      switchBtn.classList.add("hidden");
+    }
+
+    if (res.level === "strong_mismatch" && res.suggestedLang) {
+      const selLabel = selected === "ja" ? "JP" : "EN";
+      const sugLabel = res.suggestedLang === "ja" ? "JP" : "EN";
+      const sugPct = res.suggestedLang === "ja" ? jaPct : enPct;
+      bannerText.textContent = `Bahasa game terdeteksi dominan ${sugLabel} (${sugPct}%), tetapi pilihan saat ini ${selLabel} → ID. Hasil bisa gagal atau tidak diterjemahkan jika bahasa sumber salah.`;
+      if (switchBtn) {
+        switchBtn.textContent = `Pindah ke ${sugLabel} → ID`;
+        switchBtn.dataset.targetLang = res.suggestedLang;
+        switchBtn.classList.remove("hidden");
+      }
+    } else if (res.level === "unsupported_script") {
+      const scriptName = res.script === "ko" ? "Korea (Hangul)" : "Mandarin Sederhana";
+      bannerText.textContent = `Aksara game terdeteksi dominan ${scriptName}, yang belum didukung penuh (saat ini EN/JP → ID).`;
+      banner.classList.add("is-danger");
+    } else if (res.level === "mixed") {
+      bannerText.textContent = `Game campuran terdeteksi (EN ${enPct}% · JP ${jaPct}%). Pilih bahasa sumber utama yang ingin diprioritaskan.`;
+      banner.classList.add("is-info");
+    } else {
+      banner.classList.add("hidden");
+      bannerText.textContent = "";
+    }
+  }
+
+  function getEffectiveSourceLang(snap = null) {
+    const preferSnap = Boolean(
+      snap || (state.lastJobSnap && (state.currentStep === 3 || state.currentStep === 4))
+    );
+    const activeSnap = snap || (preferSnap ? state.lastJobSnap : null);
+    if (activeSnap) {
+      if (activeSnap.resolved_source_lang === "ja" || activeSnap.resolved_source_lang === "en") {
+        return activeSnap.resolved_source_lang;
+      }
+      if (activeSnap.source_lang === "ja" || activeSnap.source_lang === "en") {
+        return activeSnap.source_lang;
+      }
+    }
+    if (state.sourceLang === "ja" || state.sourceLang === "en") {
+      return state.sourceLang;
+    }
+    if (state.lastJobSnap) {
+      if (
+        state.lastJobSnap.resolved_source_lang === "ja" ||
+        state.lastJobSnap.resolved_source_lang === "en"
+      ) {
+        return state.lastJobSnap.resolved_source_lang;
+      }
+      if (state.lastJobSnap.source_lang === "ja" || state.lastJobSnap.source_lang === "en") {
+        return state.lastJobSnap.source_lang;
+      }
+    }
+    return state.detectedSourceLang === "ja" ? "ja" : "en";
+  }
+
+  function syncPreviewSourceLabels(snap = null) {
+    const isJa = getEffectiveSourceLang(snap) === "ja";
+    const headingEl = byId("preview-compare-heading");
+    if (headingEl) {
+      headingEl.textContent = isJa
+        ? "Contoh Sebelum vs Sesudah (JP vs ID)"
+        : "Contoh Sebelum vs Sesudah (EN vs ID)";
+    }
+    const headerEl = byId("preview-src-header");
+    if (headerEl) {
+      headerEl.textContent = isJa ? "Asli (JP)" : "Asli (EN)";
+    }
+  }
+
+  function syncLangSlotButtons(lang) {
+    const activeSlot = lang === "ja" ? "jp-id" : "en-id";
+    const activeLang = lang === "ja" ? "ja" : "en";
+    document.querySelectorAll("[data-lang-slot]").forEach((btn) => {
+      if (btn.getAttribute("aria-disabled") === "true") {
+        return;
+      }
+      btn.setAttribute("aria-pressed", btn.dataset.langSlot === activeSlot ? "true" : "false");
+    });
+    document.querySelectorAll("[data-step2-lang]").forEach((btn) => {
+      btn.setAttribute("aria-pressed", btn.dataset.step2Lang === activeLang ? "true" : "false");
+    });
+    syncPreviewSourceLabels();
+  }
+
+  function setSourceLang(lang) {
+    const normalized = lang === "ja" || lang === "en" ? lang : "auto";
+    state.sourceLang = normalized;
+    state.sourceLangTouched = normalized === "en" || normalized === "ja";
+    persistSessionState();
+    syncLangSlotButtons(getEffectiveSourceLang());
+    renderScanLanguageGuard();
+    updateActiveConfigBar(state.currentStep, state.lastJobSnap);
+    initChromeTranslatorSupport();
+    if (state.scanId && (state.mode === "ai" || state.mode === "hybrid")) {
+      refreshEstimate();
+    }
+  }
+
   async function initChromeTranslatorSupport() {
+    const seq = ++chromeSupportSeq;
     const pills = Array.from(document.querySelectorAll(".free-engine-pill"));
     const chromePills = pills.filter((btn) => btn.dataset.freeEngine === "chrome_builtin");
     if (!supportsChromeTranslator()) {
@@ -1851,44 +2287,71 @@
       btn.removeAttribute("aria-disabled");
       btn.disabled = false;
     });
+    const srcLang = getEffectiveSourceLang();
+    const srcLabel = srcLang === "ja" ? "JP" : "EN";
     if (typeof self.Translator.availability === "function") {
       try {
         const avail = await self.Translator.availability({
-          sourceLanguage: "en",
+          sourceLanguage: srcLang,
           targetLanguage: "id",
         });
+        if (seq !== chromeSupportSeq) {
+          return;
+        }
         state.chromeAvailability = avail || "available";
         if (avail === "unavailable") {
           chromePills.forEach((btn) => {
             btn.setAttribute("aria-disabled", "true");
             btn.disabled = true;
           });
-          setChromeNotice("Pasangan bahasa EN ke ID belum tersedia pada perangkat ini.");
+          setChromeNotice(`Pasangan bahasa ${srcLabel} ke ID belum tersedia pada perangkat ini.`);
           setFreeEngine("google_free");
         } else if (avail === "downloadable") {
-          setChromeNotice("Paket bahasa EN ke ID akan diunduh otomatis saat tombol Mulai diklik.");
+          setChromeNotice(
+            `Paket bahasa ${srcLabel} ke ID akan diunduh otomatis saat tombol Mulai diklik.`
+          );
         } else {
           setChromeNotice("");
         }
       } catch (_err) {
+        if (seq !== chromeSupportSeq) {
+          return;
+        }
         state.chromeAvailability = "unknown";
       }
     }
   }
 
-  function destroyChromeTranslator() {
+  function destroyChromeTranslator(options = {}) {
+    const clearCache = options && options.clearCache !== undefined ? Boolean(options.clearCache) : true;
     if (state.chromeBridgeController) {
       state.chromeBridgeController.abort();
       state.chromeBridgeController = null;
     }
     state.chromeBridgeJobId = null;
-    if (state.chromeTranslator) {
-      try {
-        if (typeof state.chromeTranslator.destroy === "function") {
-          state.chromeTranslator.destroy();
+    if (clearCache) {
+      Object.keys(state.chromeTranslatorCache || {}).forEach((pairKey) => {
+        const inst = state.chromeTranslatorCache[pairKey];
+        try {
+          if (inst && typeof inst.destroy === "function") {
+            inst.destroy();
+          }
+        } catch (_err) {
+          // Ignore cleanup errors on already-closed translator instances.
         }
-      } catch (_err) {
-        // Ignore cleanup errors on already-closed translator instances.
+      });
+      state.chromeTranslatorCache = {};
+      state.chromeTranslator = null;
+    } else if (state.chromeTranslator) {
+      const cachedSet = new Set(Object.values(state.chromeTranslatorCache || {}));
+      if (!cachedSet.has(state.chromeTranslator)) {
+        try {
+          if (typeof state.chromeTranslator.destroy === "function") {
+            state.chromeTranslator.destroy();
+          }
+        } catch (_err) {
+          // Ignore cleanup errors on already-closed translator instances.
+        }
       }
       state.chromeTranslator = null;
     }
@@ -1901,7 +2364,14 @@
         "Chrome Built-in Translator tidak didukung di browser ini. Tersedia di Google Chrome 138+ / Microsoft Edge 148+ desktop."
       );
     }
-    destroyChromeTranslator();
+    const srcLang = getEffectiveSourceLang();
+    const pairKey = `${srcLang}->id`;
+    destroyChromeTranslator({ clearCache: false });
+    if (state.chromeTranslatorCache && state.chromeTranslatorCache[pairKey]) {
+      state.chromeTranslator = state.chromeTranslatorCache[pairKey];
+      setChromeDownloadStatus("");
+      return state.chromeTranslator;
+    }
     const labelId = mode === "free" ? "btn-start-free-label" : "btn-start-ai-label";
     const labelEl = byId(labelId);
     const updateProgress = (pctText) => {
@@ -1914,23 +2384,35 @@
       }
     };
     updateProgress("");
-    const translator = await self.Translator.create({
-      sourceLanguage: "en",
-      targetLanguage: "id",
-      monitor(m) {
-        if (m && typeof m.addEventListener === "function") {
-          m.addEventListener("downloadprogress", (evt) => {
-            const loaded = Number(evt && evt.loaded ? evt.loaded : 0);
-            const total = Number(evt && evt.total ? evt.total : 0);
-            const pct =
-              total > 0
-                ? Math.min(100, Math.round((loaded / total) * 100))
-                : Math.min(100, Math.round(loaded * 100));
-            updateProgress(`${pct}%`);
-          });
-        }
-      },
-    });
+    let translator;
+    try {
+      translator = await self.Translator.create({
+        sourceLanguage: srcLang,
+        targetLanguage: "id",
+        monitor(m) {
+          if (m && typeof m.addEventListener === "function") {
+            m.addEventListener("downloadprogress", (evt) => {
+              const loaded = Number(evt && evt.loaded ? evt.loaded : 0);
+              const total = Number(evt && evt.total ? evt.total : 0);
+              const pct =
+                total > 0
+                  ? Math.min(100, Math.round((loaded / total) * 100))
+                  : Math.min(100, Math.round(loaded * 100));
+              updateProgress(`${pct}%`);
+            });
+          }
+        },
+      });
+    } catch (err) {
+      setChromeDownloadStatus("");
+      if (err && (err.name === "NotAllowedError" || err.name === "NotSupportedError")) {
+        const srcLabel = srcLang === "ja" ? "JP" : "EN";
+        setChromeNotice(`Chrome Translator ${srcLabel} ke ID tidak tersedia; gunakan Google Translate.`);
+        setFreeEngine("google_free");
+      }
+      throw err;
+    }
+    state.chromeTranslatorCache[pairKey] = translator;
     state.chromeTranslator = translator;
     setChromeDownloadStatus("");
     return translator;
@@ -2035,7 +2517,7 @@
       }
     } catch (err) {
       if (!err || err.name !== "AbortError") {
-        // Bridge pause/error state is surfaced through JobSnapshot SSE.
+        showAlert((err && err.message) || String(err || ""), "error");
       }
     } finally {
       if (state.chromeTranslator === translator) {
@@ -2141,6 +2623,8 @@
     }
     if (isTerminal) {
       state.isCancellingJob = false;
+      clearSseReconnectTimer();
+      hideSseReconnectButton();
     }
 
     const buildPhases = ["finalizing", "layout", "qa", "packaging", "exporting"];
@@ -2333,7 +2817,7 @@
     qa_glued_entity: "Kata atau nama tokoh menempel tanpa spasi",
     qa_lowercase_pronoun_boundary: "Huruf kapital kata ganti/awal tidak tepat",
     qa_tag_leak: "Kode atau tag internal game bocor ke teks",
-    qa_script_leak: "Potongan skrip game bocor ke teks",
+    qa_script_leak: "Aksara asing tersisa",
     qa_pronoun_mix: "Kata sapaan/ganti orang tidak konsisten",
     qa_midword_truncation: "Ada kata yang terpotong di tengah",
     qa_cek_kata_warning: "Kata tidak baku terdeteksi",
@@ -2342,7 +2826,6 @@
 
   const QA_STRUCTURAL_FLAGS = new Set([
     "qa_tag_leak",
-    "qa_script_leak",
     "qa_choice_condition_leak",
     "qa_lost_number",
     "qa_empty_translation",
@@ -2401,8 +2884,7 @@
         lower.includes("escape") ||
         lower.includes("placeholder") ||
         lower.includes("quarantine") ||
-        lower.includes("tag_leak") ||
-        lower.includes("script_leak")
+        lower.includes("tag_leak")
       );
     });
   }
@@ -2592,6 +3074,7 @@
 
     const prevBody = byId("tbody-preview");
     prevBody.replaceChildren();
+    syncPreviewSourceLabels();
     const seenPreviewKeys = new Set();
     (data.preview_samples || []).forEach((item) => {
       const srcText = String(item.source_en || "");
@@ -2624,30 +3107,121 @@
     }
   }
 
-  async function connectJobStream(jobId) {
+  function clearSseReconnectTimer() {
+    if (state.sseReconnectTimer !== null) {
+      clearTimeout(state.sseReconnectTimer);
+      state.sseReconnectTimer = null;
+    }
+  }
+
+  function hideSseReconnectButton() {
+    const btn = byId("btn-sse-reconnect");
+    if (btn) {
+      btn.classList.add("hidden");
+    }
+  }
+
+  async function connectJobStream(jobId, options = {}) {
+    clearSseReconnectTimer();
     if (state.sseController) {
       state.sseController.abort();
     }
+    if (!(options && options.isRetry)) {
+      state.sseRetries = 0;
+    }
+    hideSseReconnectButton();
     const ctrl = new AbortController();
     state.sseController = ctrl;
     byId("status-connection").textContent = "Memantau langsung";
 
+    const showReconnectButton = () => {
+      const connEl = byId("status-connection");
+      let btn = byId("btn-sse-reconnect");
+      if (!btn && connEl && connEl.parentNode) {
+        btn = document.createElement("button");
+        btn.id = "btn-sse-reconnect";
+        btn.type = "button";
+        btn.className = "btn btn-soft btn-compact";
+        btn.textContent = "Sambung Ulang";
+        btn.addEventListener("click", () => {
+          const targetId = btn.dataset.jobId || state.jobId;
+          state.sseRetries = 0;
+          hideSseReconnectButton();
+          if (targetId) {
+            connectJobStream(targetId);
+          }
+        });
+        connEl.parentNode.insertBefore(btn, connEl.nextSibling);
+      }
+      if (btn) {
+        btn.dataset.jobId = jobId || state.jobId || "";
+        btn.classList.remove("hidden");
+      }
+    };
+
+    const IDLE_WATCHDOG_MS = 45000;
+    const MAX_RETRIES = 6;
+    let idleTimer = null;
+    let idleTimedOut = false;
+    let badFrameCount = 0;
+
+    const clearIdleWatchdog = () => {
+      if (idleTimer !== null) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+    };
+
     const scheduleReconnect = () => {
+      clearIdleWatchdog();
+      clearSseReconnectTimer();
       if (state.sseController === ctrl) {
         state.sseController = null;
       }
+      const isTerminalNow = ["completed", "cancelled", "failed"].includes(state.jobStatus);
+      if (isTerminalNow || state.jobId !== jobId) {
+        hideSseReconnectButton();
+        return;
+      }
+      if (state.sseRetries >= MAX_RETRIES) {
+        byId("status-connection").textContent = "Terputus";
+        showReconnectButton();
+        return;
+      }
+      const attempt = state.sseRetries;
+      state.sseRetries += 1;
+      const delay = Math.min(15000, 1000 * Math.pow(2, attempt)) + Math.floor(Math.random() * 500);
       byId("status-connection").textContent = "Menyambung ulang...";
-      setTimeout(() => {
+      state.sseReconnectTimer = setTimeout(() => {
+        state.sseReconnectTimer = null;
         const isTerminal = ["completed", "cancelled", "failed"].includes(state.jobStatus);
         if (
-          !ctrl.signal.aborted &&
+          (!ctrl.signal.aborted || idleTimedOut) &&
           state.jobId === jobId &&
           !isTerminal &&
           !state.sseController
         ) {
-          connectJobStream(jobId);
+          connectJobStream(jobId, { isRetry: true });
         }
-      }, 1500);
+      }, delay);
+    };
+
+    const resetIdleWatchdog = () => {
+      clearIdleWatchdog();
+      idleTimer = setTimeout(() => {
+        idleTimer = null;
+        const isTerminal = ["completed", "cancelled", "failed"].includes(state.jobStatus);
+        if (
+          state.sseController === ctrl &&
+          !ctrl.signal.aborted &&
+          state.jobId === jobId &&
+          !isTerminal
+        ) {
+          idleTimedOut = true;
+          ctrl.abort();
+          scheduleReconnect();
+        }
+      }, IDLE_WATCHDOG_MS);
     };
 
     try {
@@ -2668,6 +3242,7 @@
       const decoder = new TextDecoder("utf-8");
       let buffer = "";
       let pendingCR = false;
+      resetIdleWatchdog();
 
       const normalizeChunk = (chunkText) => {
         const combined = (pendingCR ? "\r" : "") + chunkText;
@@ -2698,9 +3273,28 @@
             }
           });
           if (dataLines.length > 0) {
-            const snap = JSON.parse(dataLines.join("\n"));
+            let snap;
+            try {
+              snap = JSON.parse(dataLines.join("\n"));
+            } catch (parseErr) {
+              badFrameCount += 1;
+              console.warn("Skipping malformed SSE frame", badFrameCount, parseErr);
+              if (sepIdx === -1) {
+                break;
+              }
+              sepIdx = buffer.indexOf("\n\n");
+              continue;
+            }
+            if (ctrl.signal.aborted || state.sseController !== ctrl || state.jobId !== jobId) {
+              await reader.cancel().catch(() => {});
+              return true;
+            }
+            state.sseRetries = 0;
+            hideSseReconnectButton();
             applyJobSnapshot(snap);
             if (["completed", "cancelled", "failed"].includes(snap.status)) {
+              clearIdleWatchdog();
+              clearSseReconnectTimer();
               await reader.cancel().catch(() => {});
               if (state.sseController === ctrl) {
                 state.sseController = null;
@@ -2720,6 +3314,7 @@
       while (true) {
         const { value, done } = await reader.read();
         if (done) {
+          clearIdleWatchdog();
           buffer += normalizeChunk(decoder.decode());
           if (pendingCR) {
             buffer += "\n";
@@ -2734,16 +3329,19 @@
           }
           return;
         }
+        resetIdleWatchdog();
         buffer += normalizeChunk(decoder.decode(value, { stream: true }));
         if (await consumeFrames(false)) {
           return;
         }
       }
     } catch (err) {
+      clearIdleWatchdog();
       if (err && err.name === "AbortError") {
         return;
       }
       if (err && err.fatal) {
+        clearSseReconnectTimer();
         if (state.sseController === ctrl) {
           state.sseController = null;
         }
@@ -2875,6 +3473,13 @@
     if (!provSel || provSel.value !== "openai_compat") {
       return;
     }
+    if (modelsAbort) {
+      modelsAbort.abort();
+      modelsAbort = null;
+    }
+    const seq = ++modelsSeq;
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    modelsAbort = controller;
     const btn = byId("btn-refresh-models");
     const presetSel = byId("ai-model-preset");
     const modelInput = byId("ai-model");
@@ -2882,7 +3487,7 @@
     hideAlert();
     setBusy(btn, true);
     try {
-      const resp = await apiFetch("/api/providers/models", {
+      const fetchOpts = {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -2890,8 +3495,15 @@
           base_url: getAiBaseUrl("openai_compat"),
           api_key: apiKeyInput && apiKeyInput.value.trim() ? apiKeyInput.value.trim() : null,
         }),
-      });
+      };
+      if (controller) {
+        fetchOpts.signal = controller.signal;
+      }
+      const resp = await apiFetch("/api/providers/models", fetchOpts);
       const data = await resp.json();
+      if (seq !== modelsSeq) {
+        return;
+      }
       if (!data || !data.ok) {
         showAlert((data && data.detail) || "Gagal memuat daftar model dari server.");
         return;
@@ -2945,9 +3557,15 @@
         showAlert(data.detail, "info");
       }
     } catch (err) {
+      if ((err && err.name === "AbortError") || seq !== modelsSeq) {
+        return;
+      }
       showAlert((err && err.message) || "Gagal memuat daftar model.");
     } finally {
-      setBusy(btn, false);
+      if (seq === modelsSeq) {
+        setBusy(btn, false);
+        modelsAbort = null;
+      }
     }
   }
 
@@ -2960,9 +3578,32 @@
       showAlert("Perbaiki atau hapus file aturan kustom yang tidak valid sebelum memulai.");
       return;
     }
+    const mismatch = evaluateSourceLangMismatch(
+      getEffectiveSourceLang(),
+      state.rawDetectedSourceLang,
+      state.sourceLangCounts
+    );
+    if (
+      mismatch.level === "strong_mismatch" &&
+      typeof window !== "undefined" &&
+      typeof window.confirm === "function"
+    ) {
+      const selLabel = getEffectiveSourceLang() === "ja" ? "JP" : "EN";
+      const sugLabel = mismatch.suggestedLang === "ja" ? "JP" : "EN";
+      const sugPct = Math.round(
+        (mismatch.suggestedLang === "ja" ? mismatch.jaRatio : mismatch.enRatio) * 100
+      );
+      const confirmed = window.confirm(
+        `Teks game terdeteksi dominan ${sugLabel} (${sugPct}%), sedangkan Anda memilih ${selLabel} → ID.\n\nTetap mulai terjemahkan dengan ${selLabel} → ID? Klik Batal untuk mengganti bahasa sumber.`
+      );
+      if (!confirmed) {
+        return;
+      }
+    }
     hideAlert();
 
     const body = { scan_id: state.scanId, mode };
+    body.source_lang = state.sourceLang || "auto";
     const usesFreeLane = mode === "free" || mode === "hybrid";
     const selectedFreeEngine = usesFreeLane ? state.freeEngine || "google_free" : "google_free";
     body.free_engine = selectedFreeEngine;
@@ -3006,9 +3647,25 @@
       if (Object.keys(extraParams).length > 0) {
         body.extra_params = extraParams;
       }
-      const yamlText = byId("profile-yaml").value.trim();
-      if (yamlText) {
-        body.profile_yaml = yamlText;
+      const profileYaml = byId("profile-yaml").value.trim();
+      if (profileYaml) {
+        const profileBytes =
+          typeof TextEncoder !== "undefined"
+            ? new TextEncoder().encode(profileYaml).length
+            : profileYaml.length;
+        if (profileBytes > 524288) {
+          const advDisc = byId("advanced-settings-disclosure");
+          if (advDisc) {
+            advDisc.open = true;
+          }
+          const profDisc = byId("profiler-disclosure");
+          if (profDisc) {
+            profDisc.open = true;
+          }
+          showAlert("Profil gaya YAML melebihi batas ukuran 512 KB.");
+          return;
+        }
+        body.profile_yaml = profileYaml;
       }
       if (Array.isArray(state.fallbackChain) && state.fallbackChain.length > 0) {
         body.fallback_chain = state.fallbackChain.map((entry) => ({
@@ -3055,10 +3712,11 @@
     }
   }
 
-  async function downloadArtifact(kind) {
+  async function downloadArtifact(kind, triggerBtn = null) {
     if (!state.jobId) {
       return;
     }
+    setBusy(triggerBtn, true);
     try {
       const collapsedChk = kind === "xlsx" ? byId("chk-collapsed-review") : null;
       const suffix = collapsedChk && collapsedChk.checked ? "?collapsed=true" : "";
@@ -3083,6 +3741,8 @@
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (err) {
       showAlert(err.message);
+    } finally {
+      setBusy(triggerBtn, false);
     }
   }
 
@@ -3598,6 +4258,18 @@
 
     byId("btn-close-alert").addEventListener("click", hideAlert);
 
+    ["live", "result"].forEach((prefix) => {
+      const disc = byId(`${prefix}-telemetry-disclosure`);
+      if (disc) {
+        disc.addEventListener("toggle", () => {
+          if (disc.open && pendingTelemetry[prefix]) {
+            const pending = pendingTelemetry[prefix];
+            renderTelemetryPanel(prefix, pending.snap, pending.elapsedOverride);
+          }
+        });
+      }
+    });
+
     document.querySelectorAll(".step-pill").forEach((btn) => {
       btn.addEventListener("click", () => {
         const target = Number(btn.dataset.step);
@@ -3649,8 +4321,9 @@
       }
     }
 
-    async function runScanRequest(requestFactory) {
-      if (state.isScanning || isMutationLocked()) {
+    async function runScanRequest(requestFactory, options = {}) {
+      const alreadyScanning = Boolean(options && options.alreadyScanning);
+      if (!alreadyScanning && (state.isScanning || isMutationLocked())) {
         return;
       }
       hideAlert();
@@ -3740,26 +4413,39 @@
       }
       hideAlert();
       const btn = byId("btn-pick-folder");
+      state.isScanning = true;
+      applyUiLockState();
       setBusy(btn, true);
       let chosenPath = null;
+      let handingOffToScan = false;
       try {
         const pick = await apiFetch("/api/pick-folder", { method: "POST" });
         const data = await pick.json();
         chosenPath = data && data.path ? data.path : null;
+        handingOffToScan = Boolean(chosenPath);
       } catch (err) {
         showAlert(err.message);
       } finally {
         setBusy(btn, false);
+        if (!handingOffToScan) {
+          state.isScanning = false;
+          applyUiLockState();
+        }
       }
       if (chosenPath) {
-        byId("input-project-path").value = chosenPath;
-        await runScanRequest((signal) =>
-          apiFetch("/api/scan", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ project_path: chosenPath }),
-            signal,
-          })
+        const pathInput = byId("input-project-path");
+        if (pathInput) {
+          pathInput.value = chosenPath;
+        }
+        await runScanRequest(
+          (signal) =>
+            apiFetch("/api/scan", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ project_path: chosenPath }),
+              signal,
+            }),
+          { alreadyScanning: true }
         );
       }
     });
@@ -3771,7 +4457,7 @@
       hideAlert();
       const pathVal = byId("input-project-path").value.trim();
       if (!pathVal) {
-        showAlert("Masukkan path folder game terlebih dahulu.");
+        showAlert("Masukkan lokasi folder game terlebih dahulu.");
         return;
       }
       await runScanRequest((signal) =>
@@ -3851,6 +4537,44 @@
       }
     });
 
+    const modeTabs = [
+      byId("tab-mode-free"),
+      byId("tab-mode-hybrid"),
+      byId("tab-mode-ai"),
+    ].filter(Boolean);
+    modeTabs.forEach((tabEl, idx) => {
+      tabEl.addEventListener("keydown", (ev) => {
+        if (!ev || isMutationLocked()) {
+          return;
+        }
+        let nextIdx = -1;
+        if (ev.key === "ArrowRight") {
+          nextIdx = (idx + 1) % modeTabs.length;
+        } else if (ev.key === "ArrowLeft") {
+          nextIdx = (idx - 1 + modeTabs.length) % modeTabs.length;
+        } else if (ev.key === "Home") {
+          nextIdx = 0;
+        } else if (ev.key === "End") {
+          nextIdx = modeTabs.length - 1;
+        }
+        if (nextIdx === -1) {
+          return;
+        }
+        if (typeof ev.preventDefault === "function") {
+          ev.preventDefault();
+        }
+        const targetTab = modeTabs[nextIdx];
+        if (targetTab) {
+          if (typeof targetTab.focus === "function") {
+            targetTab.focus();
+          }
+          if (typeof targetTab.click === "function") {
+            targetTab.click();
+          }
+        }
+      });
+    });
+
     document.querySelectorAll(".free-register-pill").forEach((btn) => {
       btn.addEventListener("click", () => {
         if (isMutationLocked()) {
@@ -3874,16 +4598,55 @@
 
     document.querySelectorAll(".slot-option").forEach((btn) => {
       btn.addEventListener("click", () => {
-        if (isMutationLocked() || btn.getAttribute("aria-disabled") === "true") {
+        if (isMutationLocked()) {
+          return;
+        }
+        if (btn.getAttribute("aria-disabled") === "true") {
+          const soonMsg =
+            (typeof btn.getAttribute === "function" && btn.getAttribute("title")) ||
+            "Fitur ini akan hadir gratis di pembaruan mendatang.";
+          showAlert(soonMsg, "info");
           return;
         }
         const isEngine = Boolean(btn.dataset.engineSlot);
-        const sel = isEngine ? "[data-engine-slot]" : "[data-lang-slot]";
-        document.querySelectorAll(sel).forEach((other) => {
-          other.setAttribute("aria-pressed", other === btn ? "true" : "false");
-        });
+        if (isEngine) {
+          document.querySelectorAll("[data-engine-slot]").forEach((other) => {
+            other.setAttribute("aria-pressed", other === btn ? "true" : "false");
+          });
+        } else {
+          const slot = btn.dataset.langSlot || "en-id";
+          document.querySelectorAll("[data-lang-slot]").forEach((other) => {
+            other.setAttribute("aria-pressed", other === btn ? "true" : "false");
+          });
+          setSourceLang(slot === "jp-id" ? "ja" : "en");
+        }
       });
     });
+
+    document.querySelectorAll("[data-step2-lang]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (isMutationLocked()) {
+          return;
+        }
+        const targetLang = btn.dataset.step2Lang;
+        if (targetLang === "en" || targetLang === "ja") {
+          setSourceLang(targetLang);
+        }
+      });
+    });
+
+    const switchDetectedBtn = byId("btn-switch-detected-lang");
+    if (switchDetectedBtn) {
+      switchDetectedBtn.addEventListener("click", () => {
+        if (isMutationLocked()) {
+          return;
+        }
+        const targetLang = switchDetectedBtn.dataset.targetLang;
+        if (targetLang === "en" || targetLang === "ja") {
+          setSourceLang(targetLang);
+        }
+      });
+    }
 
     document.querySelectorAll(".persist-pill").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -4099,11 +4862,12 @@
       });
     }
 
-    byId("btn-save-cred").addEventListener("click", async () => {
+    const saveCredBtn = byId("btn-save-cred");
+    saveCredBtn.addEventListener("click", async () => {
       if (isMutationLocked("credentials")) {
         return;
       }
-      await saveCredentialForProvider(byId("ai-provider").value, byId("ai-api-key"));
+      await saveCredentialForProvider(byId("ai-provider").value, byId("ai-api-key"), saveCredBtn);
     });
 
     const testCredBtn = byId("btn-test-cred");
@@ -4125,16 +4889,18 @@
         if (isMutationLocked("credentials")) {
           return;
         }
-        await addPoolKeyForProvider(byId("ai-provider").value, byId("ai-api-key"));
+        await addPoolKeyForProvider(byId("ai-provider").value, byId("ai-api-key"), addPoolKeyBtn);
       });
     }
 
-    byId("btn-delete-cred").addEventListener("click", async () => {
+    const deleteCredBtn = byId("btn-delete-cred");
+    deleteCredBtn.addEventListener("click", async () => {
       if (isMutationLocked("credentials")) {
         return;
       }
       hideAlert();
       const provider = byId("ai-provider").value;
+      setBusy(deleteCredBtn, true);
       try {
         await apiFetch(`/api/credentials/${encodeURIComponent(provider)}`, {
           method: "DELETE",
@@ -4144,6 +4910,8 @@
         showAlert("Kredensial dihapus.", "info");
       } catch (err) {
         showAlert(err.message);
+      } finally {
+        setBusy(deleteCredBtn, false);
       }
     });
 
@@ -4165,6 +4933,7 @@
             model: byId("ai-model").value.trim() || null,
             base_url: getAiBaseUrl(prov),
             billing_tier: prov === "gemini" ? state.geminiBillingTier : "free",
+            source_lang: state.sourceLang || "auto",
           }),
         });
         const data = await resp.json();
@@ -4272,6 +5041,12 @@
         return;
       }
       const isGlossary = kind === "glossary";
+      const bucket = isGlossary ? "glossary" : "qa_rules";
+      if (customRulesAbort[bucket]) {
+        customRulesAbort[bucket].abort();
+        customRulesAbort[bucket] = null;
+      }
+      const seq = ++customRulesSeq[bucket];
       const file = inputEl.files && inputEl.files[0];
       if (!file) {
         return;
@@ -4292,20 +5067,32 @@
         });
         return;
       }
+      const controller = typeof AbortController === "function" ? new AbortController() : null;
+      customRulesAbort[bucket] = controller;
       let text = "";
       try {
         text = await file.text();
+        if (seq !== customRulesSeq[bucket]) {
+          return;
+        }
         const byteLen =
           typeof TextEncoder !== "undefined" ? new TextEncoder().encode(text).length : text.length;
         if (byteLen > MAX_CUSTOM_RULES_BYTES) {
           throw new Error("Ukuran file melebihi batas 512 KB.");
         }
-        const resp = await apiFetch("/api/custom-rules/validate", {
+        const fetchOpts = {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ kind, content: text }),
-        });
+        };
+        if (controller) {
+          fetchOpts.signal = controller.signal;
+        }
+        const resp = await apiFetch("/api/custom-rules/validate", fetchOpts);
         const data = await resp.json();
+        if (seq !== customRulesSeq[bucket]) {
+          return;
+        }
         const summary = data.summary || {};
         if (isGlossary) {
           state.customGlossaryYaml = text;
@@ -4319,6 +5106,9 @@
           });
         }
       } catch (err) {
+        if ((err && err.name === "AbortError") || seq !== customRulesSeq[bucket]) {
+          return;
+        }
         if (isGlossary) {
           state.customGlossaryError = true;
           state.customGlossaryYaml = null;
@@ -4332,6 +5122,10 @@
           warn: true,
           errorText: (err && err.message) || "Format aturan kustom tidak valid.",
         });
+      } finally {
+        if (seq === customRulesSeq[bucket]) {
+          customRulesAbort[bucket] = null;
+        }
       }
     }
 
@@ -4340,6 +5134,12 @@
         return;
       }
       const isGlossary = kind === "glossary";
+      const bucket = isGlossary ? "glossary" : "qa_rules";
+      if (customRulesAbort[bucket]) {
+        customRulesAbort[bucket].abort();
+        customRulesAbort[bucket] = null;
+      }
+      customRulesSeq[bucket] += 1;
       const inputEl = byId(isGlossary ? "input-custom-glossary" : "input-custom-qa-rules");
       if (inputEl) {
         inputEl.value = "";
@@ -4367,7 +5167,7 @@
         if (link.remove) {
           link.remove();
         }
-        URL.revokeObjectURL(url);
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
       } catch (err) {
         showAlert((err && err.message) || "Gagal mengunduh template.");
       }
@@ -4425,6 +5225,36 @@
         const opts = { method: "POST" };
         if (payload !== null && payload !== undefined) {
           const reqPayload = Object.assign({}, payload);
+          if (
+            reqPayload.source_lang === undefined &&
+            (state.sourceLang === "en" || state.sourceLang === "ja")
+          ) {
+            reqPayload.source_lang = state.sourceLang;
+          }
+          const rawJobLang =
+            state.lastJobSnap &&
+            (state.lastJobSnap.resolved_source_lang || state.lastJobSnap.source_lang);
+          const currentJobLang =
+            rawJobLang === "en" || rawJobLang === "ja"
+              ? rawJobLang
+              : rawJobLang === "auto"
+                ? state.detectedSourceLang
+                : null;
+          if (
+            reqPayload.source_lang &&
+            currentJobLang &&
+            reqPayload.source_lang !== currentJobLang &&
+            typeof window !== "undefined" &&
+            typeof window.confirm === "function"
+          ) {
+            const confirmed = window.confirm(
+              `Mengganti bahasa sumber (${currentJobLang.toUpperCase()} → ${reqPayload.source_lang.toUpperCase()}) akan mereset progres job. Lanjutkan?`
+            );
+            if (!confirmed) {
+              destroyChromeTranslator();
+              return;
+            }
+          }
           if (
             reqPayload.mode &&
             reqPayload.mode !== "free" &&
@@ -4582,7 +5412,7 @@
           return;
         }
         const prov = byId("resume-provider").value;
-        await saveCredentialForProvider(prov, byId("resume-api-key"));
+        await saveCredentialForProvider(prov, byId("resume-api-key"), resumeSaveCredBtn);
       });
     }
 
@@ -4609,7 +5439,7 @@
     }
 
     document.querySelectorAll(".btn-download").forEach((btn) => {
-      btn.addEventListener("click", () => downloadArtifact(btn.dataset.artifact));
+      btn.addEventListener("click", () => downloadArtifact(btn.dataset.artifact, btn));
     });
 
     byId("btn-import-xlsx").addEventListener("click", async () => {
@@ -4649,6 +5479,7 @@
       } catch (err) {
         showAlert(err.message);
       } finally {
+        input.value = "";
         state.isImportingXlsx = false;
         setBusy(btn, false);
         applyUiLockState();
@@ -4656,9 +5487,12 @@
     });
 
     async function attachJob(jobId, options = {}) {
+      const seq = ++attachJobSeq;
       const fromRestore = Boolean(options && options.fromRestore);
       const resp = await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}`);
+      if (seq !== attachJobSeq) return;
       let snap = await resp.json();
+      if (seq !== attachJobSeq) return;
       state.jobId = snap.job_id;
       state.scanId = snap.scan_id;
       state.jobStatus = snap.status;
@@ -4666,13 +5500,24 @@
       persistSessionState();
       try {
         const scanResp = await apiFetch(`/api/scans/${encodeURIComponent(snap.scan_id)}`);
-        renderScanSummary(await scanResp.json(), {
+        if (seq !== attachJobSeq) return;
+        const scanData = await scanResp.json();
+        if (seq !== attachJobSeq) return;
+        renderScanSummary(scanData, {
           preserveJob: true,
           skipStepChange: true,
           silent: true,
         });
       } catch (_err) {
+        if (seq !== attachJobSeq) return;
         // Scan summary may not exist across process boundaries; job UI still renders cleanly.
+      }
+      const snapLang = snap.resolved_source_lang || snap.source_lang;
+      if (snapLang === "ja" || snapLang === "en") {
+        state.sourceLang = snapLang;
+        state.detectedSourceLang = snapLang;
+        state.sourceLangTouched = true;
+        syncLangSlotButtons(snapLang);
       }
       if (snap.mode === "free" || snap.mode === "hybrid" || snap.mode === "ai") {
         setMode(snap.mode);
@@ -4690,12 +5535,15 @@
           const pauseResp = await apiFetch(`/api/jobs/${encodeURIComponent(snap.job_id)}/pause`, {
             method: "POST",
           });
+          if (seq !== attachJobSeq) return;
           snap = await pauseResp.json();
+          if (seq !== attachJobSeq) return;
           showAlert(
             "Halaman dimuat ulang. Klik Lanjutkan untuk mengaktifkan kembali Chrome Built-in Translator.",
             "info"
           );
         } catch (_pauseErr) {
+          if (seq !== attachJobSeq) return;
           // Best-effort pause when restoring a reloaded bridge job.
         }
       }
@@ -4762,6 +5610,16 @@
       try {
         const saved = loadSessionState();
         if (saved) {
+          if (
+            saved.sourceLang === "auto" ||
+            saved.sourceLang === "en" ||
+            saved.sourceLang === "ja"
+          ) {
+            state.sourceLang = saved.sourceLang;
+            state.sourceLangTouched = Boolean(
+              saved.sourceLangTouched && (saved.sourceLang === "en" || saved.sourceLang === "ja")
+            );
+          }
           const tempEl = byId("ai-temperature");
           if (tempEl && typeof saved.temperature === "string" && saved.temperature.trim() !== "") {
             tempEl.value = saved.temperature;
@@ -4786,6 +5644,8 @@
             return;
           } catch (_err) {
             clearSessionState();
+            state.sourceLang = "auto";
+            state.sourceLangTouched = false;
           }
         }
         try {
@@ -4871,7 +5731,12 @@
 
     if (typeof window.addEventListener === "function") {
       window.addEventListener("beforeunload", (event) => {
-        if (state.jobStatus === "running" || state.jobStatus === "queued") {
+        const editorDirty =
+          typeof window !== "undefined" &&
+          window.LokaEditor &&
+          typeof window.LokaEditor.hasUnsavedChanges === "function" &&
+          window.LokaEditor.hasUnsavedChanges();
+        if (state.jobStatus === "running" || state.jobStatus === "queued" || editorDirty) {
           event.preventDefault();
           event.returnValue = "";
         }
@@ -4884,6 +5749,7 @@
     if (typeof window !== "undefined") {
       window.__LOKARPG_EDITOR_BRIDGE__ = {
         getJobId: () => state.jobId,
+        getSourceLang: () => getEffectiveSourceLang(),
         apiFetch,
         onClose: (updatedSummary) => {
           const edView = byId("result-editor-view");

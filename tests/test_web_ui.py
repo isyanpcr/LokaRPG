@@ -94,7 +94,7 @@ async def test_web_ui_html_csp_static_assets_and_zero_external_cdns() -> None:
         html = root.text
         assert "<title>LokaRPG</title>" in html
         assert "<h1>LokaRPG</h1>" in html
-        assert "Lokalisasi RPG Maker MV &amp; MZ (EN &rarr; ID)" in html
+        assert "Lokalisasi RPG Maker MV &amp; MZ (EN/JP &rarr; ID)" in html
         assert f'<span class="version-label">v{lokarpg.__version__}</span>' in html
         assert f'<script nonce="{nonce}">window.__LOCAL_TOKEN__ = "ui-tok-123";</script>' in html
         assert '<link rel="icon"' in html
@@ -1876,11 +1876,13 @@ def test_run_bat_packaging_version_and_indonesian_readme() -> None:
     assert "Copyright (c) 2026 isyanpcr" in license_txt
 
     run_bat = (REPO_ROOT / "run.bat").read_text(encoding="utf-8")
-    assert 'cd /d "%~dp0"' in run_bat
+    assert 'set "PYTHONUTF8=1"' in run_bat
+    assert 'pushd "%~dp0"' in run_bat
+    assert "popd" in run_bat
     assert "sys.version_info >= (3, 11)" in run_bat
     assert "py -3" in run_bat
     assert ".venv\\Scripts\\python.exe" in run_bat
-    assert "import lokarpg, fastapi, uvicorn, multipart, keyring" in run_bat
+    assert "import lokarpg, fastapi, uvicorn, python_multipart, keyring" in run_bat
     assert "-m pip install -e ." in run_bat
     assert "-m lokarpg.cli web" in run_bat
 
@@ -2085,6 +2087,7 @@ global.document = {
 };
 global.BroadcastChannel = undefined;
 
+let scanDetectedLang = "en";
 let jobStatusMode = "running";
 let ssePushResolver = null;
 global.fetch = async (url) => {
@@ -2093,7 +2096,8 @@ global.fetch = async (url) => {
       ok: true, status: 200,
       json: async () => ({
         scan_id: "scan-a", game_title: "Silverbrook", engine: "mv",
-        engine_display_name: "RPG Maker MV", translatable_units: 12,
+        engine_display_name: "RPG Maker MV", detected_source_lang: scanDetectedLang,
+        translatable_units: 12,
         dialogue_blocks: 8, choice_groups: 2, scroll_blocks: 1,
         display_names_count: 1, protected_logic_count: 2, active_plugins: [],
       }),
@@ -2195,6 +2199,16 @@ assert.strictEqual(docEl.dataset.theme, "dark");
   await ids["btn-job-back-settings"].click();
   assert(!ids["step-2"].classList.contains("hidden"));
   assert(ids["active-config-bar"].classList.contains("hidden"));
+
+  // Rescanning a JP game updates #active-config-target to JP -> ID.
+  scanDetectedLang = "ja";
+  await ids["btn-scan-path"].click();
+  await new Promise((r) => setTimeout(r, 15));
+  jobStatusMode = "running";
+  ssePushResolver = "keep_open";
+  await ids["btn-start-free"].click();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.strictEqual(ids["active-config-target"].textContent, "JP → ID");
   process.exit(0);
 })().catch((err) => { console.error(err); process.exit(1); });
 """
@@ -2246,10 +2260,10 @@ async def test_web_ui_v1_placeholders_plain_language_and_advanced_drawer() -> No
         slot_buttons = re.findall(r'<button\b[^>]*class="slot-option"[^>]*>', step1_html)
         assert len(slot_buttons) >= 7
         soon_buttons = [b for b in slot_buttons if 'aria-disabled="true"' in b]
-        assert len(soon_buttons) == 5
+        assert len(soon_buttons) == 4
         for btn_tag in soon_buttons:
             assert not re.search(r"(?<!-)\bdisabled\b", btn_tag)
-        assert step1_html.count(">Segera<") >= 5
+        assert step1_html.count(">Segera<") == 4
         assert "🔒" not in step1_html
 
         # 3. Advanced Settings Drawer sits outside #panel-mode-free and #panel-mode-ai.
@@ -2424,10 +2438,10 @@ const slotLangActive = makeEl("slot-en-id", {
   attrs: { "aria-pressed": "true" },
   dataset: { langSlot: "en-id" },
 });
-const slotLangSoon = makeEl("slot-jp-id", {
+const slotLangSoon = makeEl("slot-cn-id", {
   tagName: "BUTTON",
   attrs: { "aria-disabled": "true", "aria-pressed": "false" },
-  dataset: { langSlot: "jp-id" },
+  dataset: { langSlot: "cn-id" },
 });
 const persistSessionPill = makeEl("p-sess", {
   tagName: "BUTTON",
@@ -3974,3 +3988,198 @@ eval(code);
         check=False,
     )
     assert proc.returncode == 0, f"Probe failed:\n{proc.stderr}"
+
+
+def test_web_ui_source_lang_resets_on_new_scan_and_refreshes_estimate() -> None:
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node not available")
+    app_js_path = (
+        Path(__file__).resolve().parents[1] / "src" / "lokarpg" / "web" / "static" / "app.js"
+    )
+    probe_script = r"""
+const fs = require("fs");
+const assert = require("assert");
+const code = fs.readFileSync(process.argv[1], "utf8");
+
+function makeEl(id, opts = {}) {
+  const listeners = {};
+  const classes = new Set();
+  const attrs = Object.assign({}, opts.attrs || {});
+  return {
+    id,
+    tagName: opts.tagName || "DIV",
+    value: opts.value || "",
+    textContent: "",
+    innerHTML: "",
+    checked: false,
+    disabled: false,
+    dataset: Object.assign({}, opts.dataset || {}),
+    style: {},
+    options: [],
+    classList: {
+      add: (...c) => c.forEach((x) => classes.add(x)),
+      remove: (...c) => c.forEach((x) => classes.delete(x)),
+      toggle: (c, f) => {
+        const shouldAdd = f === undefined ? !classes.has(c) : f;
+        if (shouldAdd) classes.add(c);
+        else classes.delete(c);
+      },
+      contains: (c) => classes.has(c),
+    },
+    setAttribute: (k, v) => { attrs[k] = String(v); },
+    removeAttribute: (k) => { delete attrs[k]; },
+    getAttribute: (k) => (k in attrs ? attrs[k] : null),
+    addEventListener: (ev, fn) => { (listeners[ev] = listeners[ev] || []).push(fn); },
+    click: async () => {
+      for (const fn of (listeners.click || [])) {
+        await fn({ currentTarget: this, target: this });
+      }
+    },
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    appendChild: (ch) => ch,
+    append: () => {},
+    replaceChildren: () => {},
+    focus: () => {},
+    select: () => {},
+    remove: () => {},
+    getBoundingClientRect: () => ({ top: 10 }),
+    closest: () => null,
+  };
+}
+
+const ids = {};
+const getOrCreateEl = (id) => {
+  if (!ids[id]) {
+    ids[id] = makeEl(id, { tagName: id === "ai-provider" ? "SELECT" : "DIV" });
+  }
+  return ids[id];
+};
+[
+  "input-project-path",
+  "btn-scan-path",
+  "ai-provider",
+  "ai-model",
+  "tab-mode-ai",
+  "tab-mode-hybrid",
+  "tab-mode-free",
+].forEach(getOrCreateEl);
+ids["ai-provider"].value = "gemini";
+
+const enBtn = makeEl("slot-en", {
+  dataset: { langSlot: "en-id" },
+  attrs: { "aria-pressed": "true" },
+});
+const jpBtn = makeEl("slot-jp", {
+  dataset: { langSlot: "jp-id" },
+  attrs: { "aria-pressed": "false" },
+});
+const slotButtons = [enBtn, jpBtn];
+
+const docListeners = {};
+global.window = {
+  __LOCAL_TOKEN__: "tok",
+  localStorage: { getItem: () => null, setItem: () => {} },
+  sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  setInterval: () => 1,
+  clearInterval: () => {},
+  matchMedia: () => ({ matches: false }),
+};
+global.document = {
+  documentElement: { dataset: {} },
+  getElementById: (id) => getOrCreateEl(id),
+  querySelectorAll: (sel) => (
+    sel === "[data-lang-slot]" || sel === ".slot-option" ? slotButtons : []
+  ),
+  createElement: (tag) => makeEl("", { tagName: tag.toUpperCase() }),
+  addEventListener: (ev, fn) => { (docListeners[ev] = docListeners[ev] || []).push(fn); },
+  body: { appendChild: () => {} },
+  visibilityState: "visible",
+};
+global.BroadcastChannel = undefined;
+
+let scanLang = "en";
+let scanCounter = 0;
+const estimateBodies = [];
+global.fetch = async (url, init) => {
+  if (url === "/api/scan") {
+    scanCounter += 1;
+    return {
+      ok: true, status: 200,
+      json: async () => ({
+        scan_id: `scan-${scanCounter}`, game_title: `Game ${scanCounter}`, engine: "mv",
+        engine_display_name: "RPG Maker MV", detected_source_lang: scanLang,
+        translatable_units: 10, dialogue_blocks: 8, choice_groups: 2, scroll_blocks: 0,
+        display_names_count: 0, protected_logic_count: 0, active_plugins: [],
+      }),
+    };
+  }
+  if (url === "/api/estimate") {
+    estimateBodies.push(JSON.parse(init.body));
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        min_usd: 0,
+        max_usd: 0,
+        input_tokens: 100,
+        output_tokens: 50,
+        skipped_units: 0,
+      }),
+    };
+  }
+  return { ok: true, status: 200, json: async () => ({}) };
+};
+
+// Override click dispatch so listeners receive currentTarget properly.
+function bindClick(el) {
+  const realListeners = {};
+  el.addEventListener = (ev, fn) => { (realListeners[ev] = realListeners[ev] || []).push(fn); };
+  el.click = async () => {
+    for (const fn of (realListeners.click || [])) {
+      await fn({ currentTarget: el, target: el });
+    }
+  };
+}
+bindClick(enBtn);
+bindClick(jpBtn);
+
+eval(code);
+(async () => {
+  for (const fn of (docListeners.DOMContentLoaded || [])) await fn();
+  await new Promise((r) => setTimeout(r, 15));
+
+  // Scan EN game, switch to AI mode, then click JP slot -> triggers
+  // /api/estimate with source_lang="ja".
+  ids["input-project-path"].value = "D:/GameEN";
+  await ids["btn-scan-path"].click();
+  await new Promise((r) => setTimeout(r, 15));
+  await ids["tab-mode-ai"].click();
+  estimateBodies.length = 0;
+  await jpBtn.click();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.strictEqual(jpBtn.getAttribute("aria-pressed"), "true");
+  assert(estimateBodies.length >= 1, "expected /api/estimate call on slot switch");
+  assert.strictEqual(estimateBodies[estimateBodies.length - 1].source_lang, "ja");
+
+  // Scan a fresh EN game -> resets sticky JP slot back to auto/EN.
+  scanLang = "en";
+  ids["input-project-path"].value = "D:/GameEN2";
+  await ids["btn-scan-path"].click();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.strictEqual(enBtn.getAttribute("aria-pressed"), "true");
+  assert.strictEqual(jpBtn.getAttribute("aria-pressed"), "false");
+  process.exit(0);
+})().catch((err) => { console.error(err); process.exit(1); });
+"""
+    proc = subprocess.run(
+        [node_bin, "-e", probe_script, str(app_js_path)],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Node probe failed:\n{proc.stdout}\n{proc.stderr}"

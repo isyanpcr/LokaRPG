@@ -54,8 +54,8 @@ class ChromeBridgeTranslator(BaseFreeTranslator):
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock: Callable[[], float] = time.monotonic,
         rng: Callable[[], float] = random.random,
-        max_batch_chars: int = 2000,
-        max_batch_items: int = 20,
+        max_batch_chars: int | None = None,
+        max_batch_items: int | None = None,
         batch_timeout_seconds: float = 75.0,
         source_lang: str = "en",
         target_lang: str = "id",
@@ -68,6 +68,10 @@ class ChromeBridgeTranslator(BaseFreeTranslator):
         telemetry: BackendTelemetry | None = None,
         custom_tags: Sequence[str] = (),
     ) -> None:
+        if max_batch_chars is None:
+            max_batch_chars = 650 if source_lang == "ja" else 2000
+        if max_batch_items is None:
+            max_batch_items = 15 if source_lang == "ja" else 20
         super().__init__(
             cache=cache,
             post_editor=post_editor,
@@ -86,6 +90,7 @@ class ChromeBridgeTranslator(BaseFreeTranslator):
             style_profile=style_profile,
             telemetry=telemetry,
             custom_tags=custom_tags,
+            source_lang=source_lang,
         )
         self.batch_timeout_seconds = max(0.01, float(batch_timeout_seconds))
         self.source_lang = source_lang
@@ -187,9 +192,24 @@ class ChromeBridgeTranslator(BaseFreeTranslator):
             )
 
         failed_set = set(failed_indices)
-        resolved: list[str | None] = [
-            None if idx in failed_set else str(translations[idx]) for idx in range(expected)
-        ]
+        resolved: list[str | None] = []
+        for idx in range(expected):
+            if idx in failed_set:
+                resolved.append(None)
+                continue
+            val = translations[idx]
+            if not isinstance(val, str):
+                err_msg = (
+                    f"Hasil Chrome Translator pada indeks {idx} tidak valid "
+                    f"(diharapkan str, diterima {type(val).__name__})."
+                )
+                if not batch.future.done():
+                    batch.future.set_exception(PauseableBackendError(err_msg))
+                raise TypeError(
+                    f"Expected str at translation index {idx} for batch {batch_id}, "
+                    f"got {type(val).__name__}"
+                )
+            resolved.append(val)
         if not batch.future.done():
             batch.future.set_result(resolved)
 
@@ -199,6 +219,7 @@ class ChromeBridgeTranslator(BaseFreeTranslator):
         *,
         fmt: Literal["html", "text"],
         stats: dict[str, int],
+        failed_5xx_indices: set[int] | None = None,
     ) -> list[str | None]:
         if not texts:
             return []

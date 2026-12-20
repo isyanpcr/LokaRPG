@@ -7,7 +7,9 @@ import re
 import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from functools import lru_cache, partial
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Literal
 
 import yaml
@@ -15,9 +17,12 @@ import yaml
 from lokarpg._paths import EN_ID_DATA_DIR
 from lokarpg.core.cache import hash_source_text
 from lokarpg.core.models import EscapeToken, GameStyleProfile, UnitBucket
+from lokarpg.core.script_detect import detect_project_source_lang
 from lokarpg.core.shield import (
+    _LEADING_NAMEBOX_RE,
     COMMON_ENGLISH_TERMS,
     STAT_ACRONYMS,
+    _slice_tokens_range,
     extract_inline_speaker_prefix,
     split_text_with_terms,
     tokenize_mv_escapes,
@@ -26,33 +31,65 @@ from lokarpg.core.shield import (
 DEFAULT_POSTEDIT_RULES_PATH = EN_ID_DATA_DIR / "postedit_rules_id.yaml"
 DEFAULT_FORBIDDEN_WORDS_PATH = EN_ID_DATA_DIR / "forbidden_words_id.yaml"
 _DECADE_PREFIX_EXEMPT_RE = re.compile(
-    r"\b(?:(?:ber)?umur(?:nya)?|(?:ber)?usia(?:nya)?|harga(?:nya)?|level|lv\.?|rp\.?)"
+    r"\b(?:(?:ber)?umur(?:ku|mu|nya)?|(?:ber)?usia(?:ku|mu|nya)?|harga(?:nya)?|level|lv\.?|rp\.?"
+    r"|(?:ada[ \t]+)?sekitar|kurang[ \t]+lebih|kira-kira)"
     r"(?:[ \t]+(?:sekitar|cuma))?[ \t]+$",
     re.IGNORECASE,
 )
 _DECADE_SUFFIX_EXEMPT_RE = re.compile(
-    r"^[ \t]+(?:ribu|rb|juta|jt|orang|tahun|thn)\b",
+    r"^[ \t]+(?:ribu|rb|juta|jt|orang|tahun|thn|hp|mp|sp|tp|exp|koin|emas|gold|poin"
+    r"|menit|detik|jam|hari|minggu|bulan|persen|kali|buah|ekor|meter|km|cm|kg|gram)\b",
     re.IGNORECASE,
 )
 _DECADE_FIX_RE = re.compile(
-    r"(?:(tahun|era)[ \t]+)?\b((?:19|20)?\d0)-an\b",
+    r"(?:(tahun|era)[ \t]+)?(?<!-)\b((?:19|20)?\d0)-an\b",
     re.IGNORECASE,
 )
 _MV_BATTLE_LEADING_LOWER_RE = re.compile(r"^[ \t]+[a-z]")
 _MV_BATTLE_LEADING_WORD_RE = re.compile(r"^([ \t]*)([A-Za-zÀ-ÖØ-öø-ÿ][A-Za-zÀ-ÖØ-öø-ÿ'-]*)")
+_LINE_MARGIN_RE = re.compile(r"^([ \t\u3000]*)(.*?)([ \t\u3000]*)$", re.DOTALL)
+_JP_ELLIPSIS_RUN_RE = re.compile(r"(?:\u2026{2,}|\u30fb{3,}|。{3,})")
+_JP_ASCII_ELLIPSIS_RUN_RE = re.compile(r"\.{4,}")
+_JP_CHOONPU_DASH_RE = re.compile(r"\u30FC{2,}")
+_JP_PUNCT_BEFORE_LATIN_RE = re.compile(r"([。、，．！？])(?=[A-Za-z])")
+_URL_INLINE_RE = re.compile(r"https?://[^\s。、「」『』（）！？，．]+", re.IGNORECASE)
+_JP_FULLWIDTH_ALNUM_MAP: dict[str, str] = {
+    **{chr(0xFF10 + i): str(i) for i in range(10)},
+    **{chr(0xFF21 + i): chr(ord("A") + i) for i in range(26)},
+    **{chr(0xFF41 + i): chr(ord("a") + i) for i in range(26)},
+}
+_JP_FULLWIDTH_PUNCT_MAP: dict[str, str] = {
+    "！": "!",
+    "？": "?",
+    "：": ":",
+    "；": ";",
+    "（": "(",
+    "）": ")",
+    "。": ".",
+    "．": ".",
+    "、": ",",
+    "，": ",",
+    "「": '"',
+    "」": '"',
+    "『": "'",
+    "』": "'",
+    "\u3000": " ",
+}
+_JP_FULLWIDTH_ALNUM_TRANS = str.maketrans(_JP_FULLWIDTH_ALNUM_MAP)
+_JP_FULLWIDTH_PUNCT_TRANS = str.maketrans(_JP_FULLWIDTH_PUNCT_MAP)
+_JP_FULLWIDTH_TRANS = str.maketrans({**_JP_FULLWIDTH_ALNUM_MAP, **_JP_FULLWIDTH_PUNCT_MAP})
+_FULLWIDTH_EXCL_QUEST_TRANS = str.maketrans({"！": "!", "？": "?"})
 
 RegisterKind = Literal["santai", "netral", "formal"]
-_LEADING_NAMEBOX_PREFIX_RE = re.compile(r"^\\(?:nd[cr]?|nt[cr]?|n[cr]?)<[^>]+>", re.IGNORECASE)
-_LEADING_NAMEBOX_RE = re.compile(r"^\\(?:nd[cr]?|nt[cr]?|n[cr]?)<[^>]+>$", re.IGNORECASE)
 _SPACE_BEFORE_PUNCT_RE = re.compile(r"[ \t]+([?!,;]|:(?![)D(\[/PpOo*]|3(?![0-9])))")
-_SPACE_BEFORE_ELLIPSIS_RE = re.compile(r"[ \t\u00a0]+(\.{3}|…)")
+_SPACE_BEFORE_ELLIPSIS_RE = re.compile(r"[ \t\u00a0]+(\.{3}|\.{2}(?=[!?])|…)")
 _COMMA_BEFORE_ELLIPSIS_RE = re.compile(r",[ \t]*(\.{3,}|…)")
-_DASH_BEFORE_ELLIPSIS_RE = re.compile(r"[\u2014\u2013][ \t]*(\.{3,}|…)")
+_DASH_BEFORE_ELLIPSIS_RE = re.compile(r"[\u2014\u2015\u2013][ \t]*(\.{3,}|…)")
 _FACE_TAG_RE = re.compile(r"\[face:[^\]\r\n]+\]", re.IGNORECASE)
 _ZERO_WIDTH_CHARS: tuple[str, ...] = ("\u200b", "\u200c", "\u200d", "\ufeff")
 _ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\ufeff]")
 KAOMOJI_BRACKET_RE = re.compile(
-    r"(?:(?<=^)|(?<=[\s\"'«“]))"
+    r"(?:(?<=^)|(?<=[\s\"'«“「『。、！？!?—–]))"
     r"[(\（]"
     r"(?:"
     r"[^\s()\（\）]{1,16}[▽ω∀・；´｀≧≦ಥ□￣＾][^\s()\（\）]{0,16}"
@@ -60,7 +97,7 @@ KAOMOJI_BRACKET_RE = re.compile(
     r"|(?:QwQ|UwU|OwO|TwT|TvT|ToT|Orz)"
     r")"
     r"[)\）][;']?"
-    r"(?=$|[\s.,!?;:\"'»”])"
+    r"(?=$|[\s.,!?;:\"'»”」』。、！？])"
 )
 KAOMOJI_BARE_RE = re.compile(
     r"(?<![A-Za-z0-9_])"
@@ -146,7 +183,15 @@ _NON_STUTTER_HYPHEN_COMPOUNDS: frozenset[str] = frozenset(
         "t-junction",
         "d-pad",
         "d-pads",
+        "b-day",
         "d-day",
+        "s-mode",
+        "t-pose",
+        "x-mark",
+        "e-bike",
+        "s-size",
+        "m-size",
+        "l-size",
         "u-turn",
         "u-turns",
         "u-boat",
@@ -198,6 +243,7 @@ _NON_STUTTER_HYPHEN_COMPOUNDS: frozenset[str] = frozenset(
         "d-rank",
         "e-rank",
         "f-rank",
+        "g-rank",
         "s-tier",
         "a-tier",
         "b-tier",
@@ -212,6 +258,66 @@ _NON_STUTTER_HYPHEN_COMPOUNDS: frozenset[str] = frozenset(
         "d-class",
         "e-class",
         "f-class",
+        "a-cup",
+        "b-cup",
+        "c-cup",
+        "d-cup",
+        "e-cup",
+        "f-cup",
+        "g-cup",
+        "h-cup",
+        "a-level",
+        "o-level",
+        "t-level",
+        "a-negative",
+        "b-negative",
+        "o-negative",
+        "a-positive",
+        "b-positive",
+        "o-positive",
+        "e-voucher",
+        "e-vouchers",
+        "v-sign",
+        "v-signs",
+        "h-bomb",
+        "a-bomb",
+        "n-bomb",
+        "f-bomb",
+        "a-line",
+        "e-line",
+        "t-line",
+        "u-line",
+        "v-line",
+        "x-line",
+        "h-scene",
+        "h-scenes",
+        "h-game",
+        "h-games",
+        "x-file",
+        "x-files",
+        "a-plus",
+        "b-plus",
+        "c-plus",
+        "s-plus",
+        "s-link",
+        "s-links",
+        "i-phone",
+        "i-phones",
+        "a-rpg",
+        "a-rpgs",
+        "c-rpg",
+        "s-rpg",
+        "t-rpg",
+        "z-index",
+        "a-plan",
+        "b-plan",
+        "c-plan",
+        "x-rated",
+        "r-rated",
+        "e-girl",
+        "e-girls",
+        "h-anime",
+        "d-list",
     }
 )
 _NON_STUTTER_ENGLISH_STEMS: frozenset[str] = frozenset(
@@ -239,6 +345,30 @@ _NON_STUTTER_ENGLISH_STEMS: frozenset[str] = frozenset(
         "drama",
         "sync",
         "ktp",
+        "day",
+        "mode",
+        "pose",
+        "mark",
+        "bike",
+        "size",
+        "cup",
+        "cups",
+        "level",
+        "levels",
+        "negative",
+        "positive",
+        "voucher",
+        "vouchers",
+        "sign",
+        "signs",
+        "bomb",
+        "bombs",
+        "line",
+        "lines",
+        "san",
+        "kun",
+        "chan",
+        "sama",
     }
 )
 _STUTTER_PRONOUN_BUCKETS: frozenset[str] = frozenset({"DIALOGUE", "CHOICE", "SCROLL"})
@@ -283,6 +413,9 @@ DEFAULT_AMBIGUOUS_DEITY_NYA_STEMS: frozenset[str] = frozenset(
         "nama",
         "jalan",
         "sisi",
+        "pada",
+        "kepada",
+        "milik",
     }
 )
 _DEITY_CONTEXT_RE = re.compile(
@@ -291,8 +424,19 @@ _DEITY_CONTEXT_RE = re.compile(
     re.IGNORECASE,
 )
 _MISUSED_DEITY_NYA_RE = re.compile(r"\b([A-Za-z]{2,})-Nya\b")
-_CLITIC_HYPHEN_RE = re.compile(r"(?<!\w)([A-Za-z]{2,})-(ku|mu|nya|KU|MU|NYA)(?!\w)")
+_CLITIC_HYPHEN_RE = re.compile(r"(?<!\w)([A-Za-z]{2,})-(ku|mu|nya|Ku|Mu|Nya|KU|MU|NYA)(?!\w)")
 _CLITIC_HYPHEN_STOP_STEMS: frozenset[str] = frozenset({"ku", "mu", "nya", "di", "ke", "se"})
+_HP_GLUED_CLITIC_RE = re.compile(r"(?<!\w)(HP)(ku|mu|nya)(?!\w)", re.IGNORECASE)
+_HP_PRONOUN_CLITIC_RE = re.compile(
+    r"(?<!\w)(HP)[ \t]+(saya|aku|anda|kamu|dia)(?!\w)", re.IGNORECASE
+)
+_HP_PRONOUN_SUFFIX: dict[str, str] = {
+    "saya": "ku",
+    "aku": "ku",
+    "anda": "mu",
+    "kamu": "mu",
+    "dia": "nya",
+}
 _DUP_NEGATION_RE = re.compile(
     r"(?<![\w-])(jangan|tidak|nggak|bukan)[ \t]+(\1)(?![\w-])",
     re.IGNORECASE,
@@ -339,6 +483,32 @@ _DOUBLE_CLITIC_SAFE_BASES: frozenset[str] = frozenset(
     }
 )
 _DOUBLE_NYA_SAFE_STEMS: tuple[str, ...] = ("tanya", "nanya", "hanya", "punya", "nyonya")
+_DOUBLE_NYA_SAFE_NAMES: frozenset[str] = frozenset(
+    {
+        "anya",
+        "sanya",
+        "vanya",
+        "danya",
+        "enya",
+        "fanya",
+        "kanya",
+        "manya",
+        "panya",
+        "ranya",
+        "yanya",
+        "banya",
+        "genya",
+        "henya",
+        "renya",
+        "zanya",
+        "sonya",
+        "tonya",
+        "monya",
+        "kenya",
+        "lenya",
+        "senya",
+    }
+)
 _DOUBLE_NYA_RE = re.compile(r"\b([A-Za-z]+?)(nya)nya\b", re.IGNORECASE)
 _ACRONYM_TOKENS_SORTED: tuple[str, ...] = tuple(sorted(STAT_ACRONYMS, key=len, reverse=True))
 _ACRONYM_ALT = "|".join(_ACRONYM_TOKENS_SORTED)
@@ -371,6 +541,7 @@ _NON_HYBRID_SUFFIXES: frozenset[str] = frozenset(
         "logy",
     }
 )
+_NON_HYBRID_ENDINGS: tuple[str, ...] = ("ing", "er", "ed", "ly", "or")
 _NON_FANTASY_ENGLISH_WORDS: frozenset[str] = frozenset(
     {
         "action",
@@ -550,6 +721,7 @@ _NON_FANTASY_ENGLISH_WORDS: frozenset[str] = frozenset(
 _COMMON_ID_WORD_GUARDS: frozenset[str] = frozenset(
     {
         "abnormal",
+        "asrama",
         "dokter",
         "dramatik",
         "elektronik",
@@ -557,26 +729,35 @@ _COMMON_ID_WORD_GUARDS: frozenset[str] = frozenset(
         "fantastik",
         "heksagon",
         "hipermarket",
+        "istana",
         "karakter",
         "komentar",
         "komputer",
+        "lemari",
         "maksimal",
+        "master",
         "mekanik",
         "minimal",
         "minimarket",
         "oktagon",
         "optimal",
         "organik",
+        "pelarian",
         "pentagon",
+        "perdana",
         "poligon",
+        "poster",
         "printer",
         "romantik",
+        "selamat",
         "semester",
+        "seniman",
         "senter",
         "statistik",
         "subnormal",
         "supermarket",
         "teori",
+        "terburu",
     }
 )
 _PRINTING_ESCAPE_KINDS: frozenset[str] = frozenset(
@@ -594,7 +775,7 @@ _TRAILING_CONTROL_TOKEN_KINDS: frozenset[str] = frozenset(
 _TRAILING_CLOSER_CHARS = " \t\r\n\"'”’»)]"
 _SRC_ELLIPSIS_PUNCT_END_RE = re.compile(r"(?:\.{2,}|…)([!?]+)$")
 _DST_ELLIPSIS_PUNCT_GARBAGE_RE = re.compile(r"((?:\.{2,}|…)([!?]+))([^\W\d_]{1,8})$")
-_TRAILING_CUTOFF_DASH_RE = re.compile(r"(?<!-)(--?|\u2014)$")
+_TRAILING_CUTOFF_DASH_RE = re.compile(r"(?<!-)(--?|[\u2014\u2015])$")
 _TRAILING_ELLIPSIS_END_RE = re.compile(r"(?:\.{3,}|…)$")
 _ICON_ESCAPE_PREFIX_RE = re.compile(r"^\\(?:i|ii|iw|ia|is|it)\[", re.IGNORECASE)
 _PROSE_OPENERS_STRIP = " \t\"'([{“‘—–-~♪«." + "…"
@@ -625,6 +806,7 @@ class _PossessiveClitics:
     buckets: frozenset[str]
     first_person_re: re.Pattern[str]
     second_person_re: re.Pattern[str]
+    third_person_re: re.Pattern[str] | None = None
 
 
 def _compile_rule(entry: dict[str, Any]) -> _CompiledRule:
@@ -708,15 +890,31 @@ def _is_match_at_sentence_start(span: str, start: int, span_starts_sentence: boo
     return bool(_AFTER_SENTENCE_END_RE.search(normalized_prefix))
 
 
-def _is_source_all_caps(source_text: str | None) -> bool | None:
+def _is_source_all_caps(
+    source_text: str | None,
+    *,
+    source_tokens: Sequence[EscapeToken] | None = None,
+) -> bool | None:
     if source_text is None:
         return None
-    tokens = tokenize_mv_escapes(source_text)
+    if not source_text:
+        return False
+    tokens = source_tokens if source_tokens is not None else tokenize_mv_escapes(source_text)
     plain = "".join(t.raw for t in tokens if t.kind == "TEXT")
+    if not plain:
+        return False
+    upper_count = 0
+    for ch in plain:
+        if ch.islower():
+            return False
+        if ch.isupper():
+            upper_count += 1
+    if upper_count <= 1:
+        return False
     stripped = _ACRONYM_RE.sub("", plain)
-    upper_count = sum(1 for ch in stripped if ch.isupper())
-    lower_count = sum(1 for ch in stripped if ch.islower())
-    return upper_count > 1 and lower_count == 0
+    if stripped == plain:
+        return True
+    return sum(1 for ch in stripped if ch.isupper()) > 1
 
 
 def _local_sentence_window(src: str, start: int, end: int) -> tuple[str, str]:
@@ -764,11 +962,15 @@ def _compile_possessive_clitics(cfg: Any) -> _PossessiveClitics | None:
     return _PossessiveClitics(
         registers=registers,
         buckets=buckets,
-        first_person_re=re.compile(rf"(?<!\w)({noun_alt})[ \t]+(?:saya|aku)(?!\w)", re.IGNORECASE),
-        second_person_re=re.compile(
-            rf"(?<!\w)({noun_alt})[ \t]+(?:anda|kamu)(?!\w)",
+        first_person_re=re.compile(
+            rf"(?<!\w)({noun_alt})[ \t]+(?:saya|aku|ku)(?!\w)",
             re.IGNORECASE,
         ),
+        second_person_re=re.compile(
+            rf"(?<!\w)({noun_alt})[ \t]+(?:anda|kamu|mu)(?!\w)",
+            re.IGNORECASE,
+        ),
+        third_person_re=re.compile(rf"(?<!\w)({noun_alt})[ \t]+nya(?!\w)", re.IGNORECASE),
     )
 
 
@@ -776,6 +978,8 @@ def _apply_possessive_clitics(text: str, clitics: _PossessiveClitics) -> str:
     def _sub(pattern: re.Pattern[str], suffix: str, src: str) -> str:
         def repl(match: re.Match[str]) -> str:
             noun = match.group(1)
+            if noun.isupper() and len(noun) >= 2 and not match.group(0).isupper():
+                return match.group(0)
             if match.group(0).isupper() and len(match.group(0)) > 1:
                 return f"{noun.upper()}{suffix.upper()}"
             return f"{noun}{suffix}"
@@ -783,7 +987,41 @@ def _apply_possessive_clitics(text: str, clitics: _PossessiveClitics) -> str:
         return pattern.sub(repl, src)
 
     out = _sub(clitics.first_person_re, "ku", text)
-    return _sub(clitics.second_person_re, "mu", out)
+    out = _sub(clitics.second_person_re, "mu", out)
+    if clitics.third_person_re is not None:
+        out = _sub(clitics.third_person_re, "nya", out)
+    return out
+
+
+def _normalize_hp_clitic_spacing(text: str) -> str:
+    # Always split glued HP clitics ("HPmu" -> "HP mu") across all buckets and registers.
+    if "hp" not in text.lower():
+        return text
+
+    def repl(match: re.Match[str]) -> str:
+        stem = match.group(1)
+        clitic = match.group(2)
+        if match.group(0).isupper() and len(match.group(0)) > 1:
+            return f"{stem.upper()} {clitic.upper()}"
+        return f"{stem} {clitic.lower()}"
+
+    return _HP_GLUED_CLITIC_RE.sub(repl, text)
+
+
+def _normalize_hp_possessives(text: str) -> str:
+    # Convert pronouns ("HP kamu" -> "HP mu") only when possessive clitics apply.
+    if "hp" not in text.lower():
+        return text
+
+    def repl(match: re.Match[str]) -> str:
+        stem = match.group(1)
+        pronoun = match.group(2)
+        suffix = _HP_PRONOUN_SUFFIX[pronoun.lower()]
+        if match.group(0).isupper() and len(match.group(0)) > 1:
+            return f"{stem.upper()} {suffix.upper()}"
+        return f"{stem} {suffix}"
+
+    return _HP_PRONOUN_CLITIC_RE.sub(repl, text)
 
 
 def _apply_stutter_pronouns(
@@ -813,6 +1051,8 @@ def _apply_stutter_pronouns(
 
 def _normalize_cross_letter_stutters(text: str) -> str:
     """Align mismatched 1-letter stutter prefixes (e.g. A-Senang -> S-Senang) safely."""
+    if "-" not in text:
+        return text
 
     def repl(match: re.Match[str]) -> str:
         full = match.group(0)
@@ -835,6 +1075,8 @@ def _fix_source_tag_kanan(
     register: RegisterKind,
     source_all_caps: bool | None,
 ) -> str:
+    if "kanan?" not in text.lower():
+        return text
     rep = ", bukan?" if register == "formal" else ", kan?"
 
     def repl(match: re.Match[str]) -> str:
@@ -866,11 +1108,16 @@ def _fix_misused_deity_nya(
     ambiguous_stems: frozenset[str] = DEFAULT_AMBIGUOUS_DEITY_NYA_STEMS,
     has_deity_context: bool = False,
 ) -> str:
+    if "-Nya" not in text:
+        return text
+
     def repl(match: re.Match[str]) -> str:
         stem = match.group(1)
         lowered = stem.lower()
         if lowered in whitelist or (has_deity_context and lowered in ambiguous_stems):
             return match.group(0)
+        if lowered == "hp":
+            return f"{stem} nya"
         return f"{stem}nya"
 
     return _MISUSED_DEITY_NYA_RE.sub(repl, text)
@@ -878,6 +1125,11 @@ def _fix_misused_deity_nya(
 
 def _fix_duplicate_negations(text: str) -> str:
     """Collapse cross-case and non-idiomatic duplicate negations while sparing idioms/stutters."""
+    if " " not in text and "\t" not in text:
+        return text
+    low = text.lower()
+    if "jangan" not in low and "tidak" not in low and "nggak" not in low and "bukan" not in low:
+        return text
 
     def repl(match: re.Match[str]) -> str:
         first, second = match.group(1), match.group(2)
@@ -894,6 +1146,8 @@ def _fix_duplicate_negations(text: str) -> str:
 
 def _fix_duplicate_clitics(text: str) -> str:
     """Collapse doubled -ku/-mu/-nya clitics in 2 passes while protecting ID base words."""
+    if "-" not in text:
+        return text
     out = _DUP_CLITIC_HYPHEN_RE.sub(r"\1-\2", text)
 
     def repl_attached(match: re.Match[str]) -> str:
@@ -908,11 +1162,16 @@ def _fix_duplicate_clitics(text: str) -> str:
 
 def _fix_clitic_hyphens(text: str) -> str:
     """Attach -ku/-mu/-nya clitics while sparing prefixes, stutters, and reduplication."""
+    if "-" not in text:
+        return text
 
     def repl(match: re.Match[str]) -> str:
         stem, clitic = match.group(1), match.group(2)
         if stem.lower() in _CLITIC_HYPHEN_STOP_STEMS:
             return match.group(0)
+        if stem.upper() == "HP":
+            out_clitic = clitic if (stem.isupper() and clitic.isupper()) else clitic.lower()
+            return f"{stem} {out_clitic}"
         if stem.isupper() and (clitic.isupper() or clitic.islower()):
             return f"{stem}{clitic}"
         if clitic.islower() and (stem.islower() or (stem[0].isupper() and stem[1:].islower())):
@@ -923,9 +1182,18 @@ def _fix_clitic_hyphens(text: str) -> str:
 
 
 def _fix_double_nya(text: str) -> str:
+    if "nyanya" not in text.lower():
+        return text
+
     def repl(match: re.Match[str]) -> str:
-        base = f"{match.group(1)}{match.group(2)}"
-        if base.lower().endswith(_DOUBLE_NYA_SAFE_STEMS):
+        prefix, nya = match.group(1), match.group(2)
+        base = f"{prefix}{nya}"
+        low_base = base.lower()
+        if (
+            len(prefix) == 1
+            or low_base in _DOUBLE_NYA_SAFE_NAMES
+            or low_base.endswith(_DOUBLE_NYA_SAFE_STEMS)
+        ):
             return match.group(0)
         return base
 
@@ -933,11 +1201,51 @@ def _fix_double_nya(text: str) -> str:
 
 
 def _preserve_replacement_case(matched: str, rep: str) -> str:
+    if not rep:
+        return ""
     if matched.isupper() and len(matched) > 1:
         return rep.upper()
     if matched and matched[0].isupper():
         return rep[0].upper() + rep[1:]
     return rep[0].lower() + rep[1:]
+
+
+def _rule_group_repl(rep: str, grp: int, preserve: bool, match: re.Match[str]) -> str:
+    g_start, g_end = match.span(grp)
+    target_tok = match.group(grp)
+    if g_start < 0 or target_tok is None:
+        return match.group(0)
+    m_start = match.start()
+    rel_start = g_start - m_start
+    rel_end = g_end - m_start
+    full = match.group(0)
+    rep_val = _preserve_replacement_case(target_tok, rep) if preserve else rep
+    return f"{full[:rel_start]}{rep_val}{full[rel_end:]}"
+
+
+def _rule_sent_repl(
+    rep: str,
+    src: str,
+    span_starts_sentence: bool,
+    source_all_caps: bool | None,
+    match: re.Match[str],
+) -> str:
+    matched = match.group(0)
+    if _keep_upper_sentence_pronoun(
+        src,
+        match.start(),
+        match.end(),
+        matched,
+        source_all_caps,
+    ):
+        return rep.upper()
+    if _is_match_at_sentence_start(src, match.start(), span_starts_sentence):
+        return rep[0].upper() + rep[1:]
+    return rep[0].lower() + rep[1:]
+
+
+def _rule_case_repl(rep: str, match: re.Match[str]) -> str:
+    return _preserve_replacement_case(match.group(0), rep)
 
 
 def _apply_compiled_rules(
@@ -960,81 +1268,131 @@ def _apply_compiled_rules(
         ):
             continue
         if rule.replace_group is not None:
-
-            def group_repl(
-                match: re.Match[str],
-                rep: str = rule.replacement,
-                grp: int = rule.replace_group,
-                preserve: bool = rule.preserve_initial_case,
-            ) -> str:
-                g_start, g_end = match.span(grp)
-                m_start = match.start()
-                rel_start = g_start - m_start
-                rel_end = g_end - m_start
-                full = match.group(0)
-                target_tok = match.group(grp)
-                rep_val = _preserve_replacement_case(target_tok, rep) if preserve else rep
-                return f"{full[:rel_start]}{rep_val}{full[rel_end:]}"
-
-            out = rule.regex.sub(group_repl, out)
+            out = rule.regex.sub(
+                partial(
+                    _rule_group_repl,
+                    rule.replacement,
+                    rule.replace_group,
+                    rule.preserve_initial_case,
+                ),
+                out,
+            )
         elif rule.sentence_start_case:
-
-            def sent_repl(
-                match: re.Match[str],
-                rep: str = rule.replacement,
-                src: str = out,
-            ) -> str:
-                matched = match.group(0)
-                if _keep_upper_sentence_pronoun(
-                    src,
-                    match.start(),
-                    match.end(),
-                    matched,
-                    source_all_caps,
-                ):
-                    return rep.upper()
-                if _is_match_at_sentence_start(src, match.start(), span_starts_sentence):
-                    return rep[0].upper() + rep[1:]
-                return rep[0].lower() + rep[1:]
-
-            out = rule.regex.sub(sent_repl, out)
+            out = rule.regex.sub(
+                partial(
+                    _rule_sent_repl, rule.replacement, out, span_starts_sentence, source_all_caps
+                ),
+                out,
+            )
         elif rule.preserve_initial_case:
-
-            def repl(match: re.Match[str], rep: str = rule.replacement) -> str:
-                return _preserve_replacement_case(match.group(0), rep)
-
-            out = rule.regex.sub(repl, out)
+            out = rule.regex.sub(partial(_rule_case_repl, rule.replacement), out)
         else:
             out = rule.regex.sub(rule.replacement, out)
     return out
 
 
-def _source_ends_with_three_dots(source_text: str | None) -> bool:
+def _source_ends_with_three_dots(
+    source_text: str | None,
+    *,
+    source_lang: str = "en",
+    source_tokens: Sequence[EscapeToken] | None = None,
+) -> bool:
     """Return True when source ends with exact three dots, ignoring trailing escapes and closers."""
     if not source_text:
         return False
-    for tok in reversed(tokenize_mv_escapes(source_text)):
+    closers = " \t\r\n\"'”’»)]「」『』" if source_lang == "ja" else " \t\r\n\"'”’»)]"
+    resolved = source_tokens if source_tokens is not None else tokenize_mv_escapes(source_text)
+    for tok in reversed(resolved):
         if tok.kind != "TEXT":
             if tok.kind in _PRINTING_ESCAPE_KINDS and not _ICON_ESCAPE_PREFIX_RE.match(tok.raw):
                 return False
             continue
-        rem = tok.raw.rstrip(" \t\r\n\"'”’»)]")
+        rem = tok.raw.rstrip(closers)
         if not rem:
             continue
+        if source_lang == "ja" and re.search(r"(?:\u2026+|\u30fb{3,}|。{3,})$", rem) is not None:
+            return True
         return re.search(r"(?<!\.)\.{3}$", rem) is not None
     return False
 
 
-def _split_trailing_control_and_closers(text: str) -> tuple[str | None, str]:
+def _normalize_jp_segment(seg: str) -> str:
+    # Keep single choonpu intact so lone katakana leaks still trigger QA.
+    work = _JP_CHOONPU_DASH_RE.sub("\u2014", seg)
+    work = _JP_ELLIPSIS_RUN_RE.sub("...", work)
+    work = _JP_ASCII_ELLIPSIS_RUN_RE.sub("...", work).translate(_JP_FULLWIDTH_ALNUM_TRANS)
+    return _JP_PUNCT_BEFORE_LATIN_RE.sub(r"\1 ", work).translate(_JP_FULLWIDTH_PUNCT_TRANS)
+
+
+def _normalize_jp_span_preserving_urls(span: str) -> str:
+    if not span:
+        return span
+    if "http" not in span.lower():
+        return _normalize_jp_segment(span)
+    parts: list[str] = []
+    cursor = 0
+    for match in _URL_INLINE_RE.finditer(span):
+        if match.start() > cursor:
+            parts.append(_normalize_jp_segment(span[cursor : match.start()]))
+        parts.append(match.group(0))
+        cursor = match.end()
+    if cursor < len(span):
+        parts.append(_normalize_jp_segment(span[cursor:]))
+    return "".join(parts)
+
+
+def _normalize_jp_text_preserving_margins(
+    text: str,
+    sorted_terms: Sequence[str],
+) -> str:
+    """Normalize fullwidth JP chars/punctuation inside each line core without touching margins."""
+    out_lines: list[str] = []
+    for raw_line in text.splitlines(keepends=True):
+        if raw_line.endswith("\r\n"):
+            line_body, line_end = raw_line[:-2], "\r\n"
+        elif raw_line.endswith(("\n", "\r")):
+            line_body, line_end = raw_line[:-1], raw_line[-1]
+        else:
+            line_body, line_end = raw_line, ""
+        margin_match = _LINE_MARGIN_RE.match(line_body)
+        if margin_match is None:
+            out_lines.append(raw_line)
+            continue
+        leading_ws, core, trailing_ws = margin_match.groups()
+        if not core:
+            out_lines.append(raw_line)
+            continue
+        items = split_text_with_terms(tokenize_mv_escapes(core), sorted_terms)
+        pieces: list[str] = []
+        for is_term, payload in items:
+            if is_term:
+                assert isinstance(payload, str)
+                pieces.append(payload)
+            else:
+                assert isinstance(payload, EscapeToken)
+                pieces.append(
+                    _normalize_jp_span_preserving_urls(payload.raw)
+                    if payload.kind == "TEXT"
+                    else payload.raw
+                )
+        out_lines.append(f"{leading_ws}{''.join(pieces)}{trailing_ws}{line_end}")
+    return "".join(out_lines)
+
+
+def _split_trailing_control_and_closers(
+    text: str,
+    *,
+    tokens: Sequence[EscapeToken] | None = None,
+) -> tuple[str | None, str]:
     """Peel trailing non-printing MV escapes, whitespace, and closing punctuation/brackets."""
-    tokens = list(tokenize_mv_escapes(text))
+    tok_list = list(tokens if tokens is not None else tokenize_mv_escapes(text))
     trailing_parts: list[str] = []
-    while tokens:
-        tok = tokens[-1]
+    while tok_list:
+        tok = tok_list[-1]
         if tok.kind != "TEXT":
             if tok.kind in _TRAILING_CONTROL_TOKEN_KINDS or _ICON_ESCAPE_PREFIX_RE.match(tok.raw):
                 trailing_parts.append(tok.raw)
-                tokens.pop()
+                tok_list.pop()
                 continue
             return None, ""
         core = tok.raw.rstrip(_TRAILING_CLOSER_CHARS)
@@ -1042,26 +1400,36 @@ def _split_trailing_control_and_closers(text: str) -> tuple[str | None, str]:
         if closer:
             trailing_parts.append(closer)
         if not core:
-            tokens.pop()
+            tok_list.pop()
             continue
-        prefix = "".join(t.raw for t in tokens[:-1]) + core
+        prefix = "".join(t.raw for t in tok_list[:-1]) + core
         return prefix, "".join(reversed(trailing_parts))
     return None, ""
 
 
-def strip_trailing_ellipsis_punct_garbage(text: str, source_text: str | None) -> str:
+def strip_trailing_ellipsis_punct_garbage(
+    text: str,
+    source_text: str | None,
+    *,
+    source_tokens: Sequence[EscapeToken] | None = None,
+    text_tokens: Sequence[EscapeToken] | None = None,
+) -> str:
     """Strip stray lowercase letter suffix after ..!/...!/..?/...? when source matches."""
     if not text or not source_text:
         return text
-    src_core, _ = _split_trailing_control_and_closers(source_text)
+    if not any(ch in source_text for ch in ("!", "?", "！", "？")) or (
+        ".." not in source_text and "…" not in source_text
+    ):
+        return text
+    src_core, _ = _split_trailing_control_and_closers(source_text, tokens=source_tokens)
     if not src_core:
         return text
-    src_match = _SRC_ELLIPSIS_PUNCT_END_RE.search(src_core)
+    src_match = _SRC_ELLIPSIS_PUNCT_END_RE.search(src_core.translate(_FULLWIDTH_EXCL_QUEST_TRANS))
     if src_match is None:
         return text
     src_punct = src_match.group(1)
 
-    dst_core, dst_trailing = _split_trailing_control_and_closers(text)
+    dst_core, dst_trailing = _split_trailing_control_and_closers(text, tokens=text_tokens)
     if not dst_core:
         return text
     dst_match = _DST_ELLIPSIS_PUNCT_GARBAGE_RE.search(dst_core)
@@ -1071,22 +1439,28 @@ def strip_trailing_ellipsis_punct_garbage(text: str, source_text: str | None) ->
     return f"{cleaned_core}{dst_trailing}"
 
 
-def restore_trailing_cutoff_dash(text: str, source_text: str | None) -> str:
+def restore_trailing_cutoff_dash(
+    text: str,
+    source_text: str | None,
+    *,
+    source_tokens: Sequence[EscapeToken] | None = None,
+    text_tokens: Sequence[EscapeToken] | None = None,
+) -> str:
     """Restore trailing cutoff dash (-/--/em-dash) when ellipsis replaced it."""
     if not text or not source_text:
         return text
-    if ("-" not in source_text and "\u2014" not in source_text) or (
+    if ("-" not in source_text and "\u2014" not in source_text and "\u2015" not in source_text) or (
         "..." not in text and "…" not in text
     ):
         return text
-    src_core, _ = _split_trailing_control_and_closers(source_text)
+    src_core, _ = _split_trailing_control_and_closers(source_text, tokens=source_tokens)
     if not src_core:
         return text
     src_match = _TRAILING_CUTOFF_DASH_RE.search(src_core)
     if src_match is None or src_match.start() == 0:
         return text
 
-    dst_core, dst_trailing = _split_trailing_control_and_closers(text)
+    dst_core, dst_trailing = _split_trailing_control_and_closers(text, tokens=text_tokens)
     if not dst_core:
         return text
     dst_match = _TRAILING_ELLIPSIS_END_RE.search(dst_core)
@@ -1214,7 +1588,28 @@ def _kaomoji_spans(span: str) -> list[tuple[int, int]]:
     return merged
 
 
-def _filter_non_latin_segment(segment: str, allowed_chars: set[str]) -> tuple[str, bool]:
+def _is_japanese_script_char(ch: str) -> bool:
+    cp = ord(ch)
+    return (
+        cp in (0x3000, 0x3001, 0x3002, 0x3005, 0x3006, 0x3007, 0x3010, 0x3011, 0x30A0, 0xFF01)
+        or 0x3040 <= cp <= 0x309F
+        or 0x30A1 <= cp <= 0x30FA
+        or 0x30FC <= cp <= 0x30FF
+        or 0x31F0 <= cp <= 0x31FF
+        or 0x3400 <= cp <= 0x4DBF
+        or 0x4E00 <= cp <= 0x9FFF
+        or 0xF900 <= cp <= 0xFAFF
+        or 0xFF66 <= cp <= 0xFF9F
+        or 0x20000 <= cp <= 0x2A6DF
+    )
+
+
+def _filter_non_latin_segment(
+    segment: str,
+    allowed_chars: set[str],
+    *,
+    preserve_ja: bool = False,
+) -> tuple[str, bool]:
     if segment.isascii():
         return segment, False
     out: list[str] = []
@@ -1226,7 +1621,7 @@ def _filter_non_latin_segment(segment: str, allowed_chars: set[str]) -> tuple[st
             out.append(ch)
             prev_stripped = False
             continue
-        if ch in allowed_chars:
+        if ch in allowed_chars or (preserve_ja and _is_japanese_script_char(ch)):
             out.append(ch)
             prev_stripped = False
             continue
@@ -1243,18 +1638,27 @@ def _filter_non_latin_segment(segment: str, allowed_chars: set[str]) -> tuple[st
     return ("".join(out) if changed else segment), changed
 
 
-def strip_unexpected_non_latin_chars(text: str, source_text: str | None = None) -> str:
+def strip_unexpected_non_latin_chars(
+    text: str,
+    source_text: str | None = None,
+    *,
+    source_lang: str = "en",
+) -> str:
     """Strip stray non-Latin letters/marks absent from source while sparing kaomoji and symbols."""
     if not text or text.isascii():
         return text
     allowed_chars = _collect_allowed_non_ascii_chars(source_text)
+    # Keep leaked JP script chars intact in JA mode so qa_script_leak can flag them.
+    preserve_ja = source_lang == "ja"
 
     def _clean_text_span(span: str, *, preserve_leading_indent: bool) -> str:
         if not span or span.isascii():
             return span
         protected = _kaomoji_spans(span)
         if not protected:
-            cleaned, changed = _filter_non_latin_segment(span, allowed_chars)
+            cleaned, changed = _filter_non_latin_segment(
+                span, allowed_chars, preserve_ja=preserve_ja
+            )
         else:
             pieces: list[str] = []
             changed = False
@@ -1262,14 +1666,16 @@ def strip_unexpected_non_latin_chars(text: str, source_text: str | None = None) 
             for start, end in protected:
                 if start > cursor:
                     part, part_changed = _filter_non_latin_segment(
-                        span[cursor:start], allowed_chars
+                        span[cursor:start], allowed_chars, preserve_ja=preserve_ja
                     )
                     pieces.append(part)
                     changed = changed or part_changed
                 pieces.append(span[start:end])
                 cursor = end
             if cursor < len(span):
-                part, part_changed = _filter_non_latin_segment(span[cursor:], allowed_chars)
+                part, part_changed = _filter_non_latin_segment(
+                    span[cursor:], allowed_chars, preserve_ja=preserve_ja
+                )
                 pieces.append(part)
                 changed = changed or part_changed
             cleaned = "".join(pieces) if changed else span
@@ -1295,11 +1701,15 @@ def _sub_text_spans(
     pattern: re.Pattern[str],
     repl: str,
     protected_terms: Sequence[str] = (),
+    *,
+    sorted_terms: tuple[str, ...] | None = None,
+    text_tokens: Sequence[EscapeToken] | None = None,
 ) -> str:
-    items = split_text_with_terms(
-        tokenize_mv_escapes(text),
-        _sorted_non_stat_terms(protected_terms),
+    resolved_terms = (
+        sorted_terms if sorted_terms is not None else _sorted_non_stat_terms(protected_terms)
     )
+    resolved_tokens = text_tokens if text_tokens is not None else tokenize_mv_escapes(text)
+    items = split_text_with_terms(resolved_tokens, resolved_terms)
     out: list[str] = []
     for is_term, payload in items:
         if is_term:
@@ -1316,16 +1726,27 @@ def strip_comma_before_ellipsis(
     source_text: str | None,
     *,
     protected_terms: Sequence[str] = (),
+    source_tokens: Sequence[EscapeToken] | None = None,
+    sorted_terms: tuple[str, ...] | None = None,
+    text_tokens: Sequence[EscapeToken] | None = None,
 ) -> str:
     """Remove stray comma before ellipsis on TEXT spans unless source already has it."""
     if not text or source_text is None:
         return text
     if "," not in text or ("..." not in text and "…" not in text):
         return text
-    for tok in tokenize_mv_escapes(source_text):
+    resolved_src = source_tokens if source_tokens is not None else tokenize_mv_escapes(source_text)
+    for tok in resolved_src:
         if tok.kind == "TEXT" and _COMMA_BEFORE_ELLIPSIS_RE.search(tok.raw) is not None:
             return text
-    return _sub_text_spans(text, _COMMA_BEFORE_ELLIPSIS_RE, r"\1", protected_terms)
+    return _sub_text_spans(
+        text,
+        _COMMA_BEFORE_ELLIPSIS_RE,
+        r"\1",
+        protected_terms,
+        sorted_terms=sorted_terms,
+        text_tokens=text_tokens,
+    )
 
 
 def strip_dash_before_ellipsis(
@@ -1333,23 +1754,36 @@ def strip_dash_before_ellipsis(
     source_text: str | None,
     *,
     protected_terms: Sequence[str] = (),
+    source_tokens: Sequence[EscapeToken] | None = None,
+    sorted_terms: tuple[str, ...] | None = None,
+    text_tokens: Sequence[EscapeToken] | None = None,
 ) -> str:
     """Normalize em/en-dash before ellipsis on TEXT spans when source ends with ellipsis."""
     if not text or source_text is None:
         return text
-    if ("\u2014" not in text and "\u2013" not in text) or ("..." not in text and "…" not in text):
+    if ("\u2014" not in text and "\u2015" not in text and "\u2013" not in text) or (
+        "..." not in text and "…" not in text
+    ):
         return text
-    src_core, _ = _split_trailing_control_and_closers(source_text)
+    src_core, _ = _split_trailing_control_and_closers(source_text, tokens=source_tokens)
     if (
         not src_core
         or _TRAILING_CUTOFF_DASH_RE.search(src_core) is not None
         or _TRAILING_ELLIPSIS_END_RE.search(src_core) is None
     ):
         return text
-    for tok in tokenize_mv_escapes(source_text):
+    resolved_src = source_tokens if source_tokens is not None else tokenize_mv_escapes(source_text)
+    for tok in resolved_src:
         if tok.kind == "TEXT" and _DASH_BEFORE_ELLIPSIS_RE.search(tok.raw) is not None:
             return text
-    return _sub_text_spans(text, _DASH_BEFORE_ELLIPSIS_RE, r"\1", protected_terms)
+    return _sub_text_spans(
+        text,
+        _DASH_BEFORE_ELLIPSIS_RE,
+        r"\1",
+        protected_terms,
+        sorted_terms=sorted_terms,
+        text_tokens=text_tokens,
+    )
 
 
 def _cleanup_punctuation(
@@ -1415,21 +1849,36 @@ def _is_non_capitalizable_prose_start(rem: str) -> bool:
     return bool(_URL_START_RE.match(rem) or _QUANTITY_PREFIX_RE.match(rem))
 
 
-def _source_body_starts_upper(source_text: str | None, *, bucket: UnitBucket) -> bool:
+def _source_body_starts_upper(
+    source_text: str | None,
+    *,
+    bucket: UnitBucket,
+    source_tokens: Sequence[EscapeToken] | None = None,
+) -> bool:
     if not source_text:
         return False
-    work = source_text.lstrip(" \t")
-    namebox_match = _LEADING_NAMEBOX_PREFIX_RE.match(work)
+    lead_ws = len(source_text) - len(source_text.lstrip(" \t"))
+    work = source_text[lead_ws:]
+    start = lead_ws
+    namebox_match = _LEADING_NAMEBOX_RE.match(work)
     if namebox_match is not None:
-        work = work[len(namebox_match.group(0)) :]
+        nb_len = len(namebox_match.group(0))
+        work = work[nb_len:]
+        start += nb_len
     if bucket == "DIALOGUE":
         sp_prefix, _ = extract_inline_speaker_prefix(work)
         if sp_prefix:
+            start += len(sp_prefix)
             work = work[len(sp_prefix) :]
-    for tok in tokenize_mv_escapes(work):
+    resolved = (
+        _slice_tokens_range(source_tokens, start, len(source_text))
+        if source_tokens is not None
+        else tokenize_mv_escapes(work)
+    )
+    for tok in resolved:
         if tok.kind != "TEXT":
             if (
-                (tok.kind == "ESCAPE_YANFLY" and _LEADING_NAMEBOX_RE.match(tok.raw))
+                (tok.kind == "ESCAPE_YANFLY" and _LEADING_NAMEBOX_RE.fullmatch(tok.raw))
                 or _ICON_ESCAPE_PREFIX_RE.match(tok.raw)
                 or tok.kind not in _PRINTING_ESCAPE_KINDS
             ):
@@ -1454,6 +1903,28 @@ def _capitalize_leading_prose_alpha(text: str) -> tuple[str, bool]:
     if rem[0].islower():
         return f"{text[:lead_len]}{rem[0].upper()}{rem[1:]}", True
     return text, True
+
+
+def _capitalize_leading_prose_body(text: str) -> str:
+    """Capitalize first prose letter in a body, skipping leading non-printing escapes."""
+    if not text:
+        return text
+    if "\\" not in text[:1]:
+        return _capitalize_leading_prose_alpha(text)[0]
+    tokens = tokenize_mv_escapes(text)
+    for idx, tok in enumerate(tokens):
+        if tok.kind != "TEXT":
+            if tok.kind not in _PRINTING_ESCAPE_KINDS:
+                continue
+            return text
+        updated, resolved = _capitalize_leading_prose_alpha(tok.raw)
+        if resolved:
+            if updated == tok.raw:
+                return text
+            prefix = "".join(t.raw for t in tokens[:idx])
+            suffix = "".join(t.raw for t in tokens[idx + 1 :])
+            return f"{prefix}{updated}{suffix}"
+    return text
 
 
 def _resolve_narrator_tier(style_profile: Any | None) -> str | None:
@@ -1514,6 +1985,8 @@ def _should_fix_medal_medan(source_text: str | None) -> bool:
 
 
 def _fix_medal_medan_span(span: str) -> str:
+    if "medan" not in span.lower():
+        return span
     return _MEDAN_TARGET_RE.sub(lambda m: _preserve_replacement_case(m.group(0), "medali"), span)
 
 
@@ -1542,11 +2015,16 @@ def _fix_party_context_span(
     return out
 
 
-def _extract_spaced_stat_pairs(source_text: str | None) -> frozenset[tuple[str, str]]:
+def _extract_spaced_stat_pairs(
+    source_text: str | None,
+    *,
+    source_tokens: Sequence[EscapeToken] | None = None,
+) -> frozenset[tuple[str, str]]:
     if not source_text:
         return frozenset()
+    resolved = source_tokens if source_tokens is not None else tokenize_mv_escapes(source_text)
     pairs: set[tuple[str, str]] = set()
-    for tok in tokenize_mv_escapes(source_text):
+    for tok in resolved:
         if tok.kind != "TEXT":
             continue
         matches = list(_ACRONYM_RE.finditer(tok.raw))
@@ -1600,13 +2078,16 @@ def _split_glued_stat_acronyms_span(
 
 def _extract_hybrid_fantasy_candidates(
     source_text: str | None,
+    *,
+    source_tokens: Sequence[EscapeToken] | None = None,
 ) -> tuple[tuple[str, str, str], ...]:
     """Return `(suffix_lower, src_prefix_lower, original_word)` ordered longest-suffix first."""
     if not source_text:
         return ()
+    resolved = source_tokens if source_tokens is not None else tokenize_mv_escapes(source_text)
     words: list[str] = []
     seen_words: set[str] = set()
-    for tok in tokenize_mv_escapes(source_text):
+    for tok in resolved:
         if tok.kind != "TEXT":
             continue
         for match in _CAP_FANTASY_CANDIDATE_RE.finditer(tok.raw):
@@ -1626,7 +2107,7 @@ def _extract_hybrid_fantasy_candidates(
         lower = word.lower()
         for prefix_len in range(2, len(lower) - 3):
             suf = lower[prefix_len:]
-            if len(suf) < 4 or suf in _NON_HYBRID_SUFFIXES:
+            if len(suf) < 4 or suf in _NON_HYBRID_SUFFIXES or suf.endswith(_NON_HYBRID_ENDINGS):
                 continue
             entries.append((suf, lower[:prefix_len], word))
     entries.sort(key=lambda item: (-len(item[0]), -len(item[2]), item[2]))
@@ -1642,7 +2123,7 @@ def _recover_hybrid_fantasy_span(
 
     def _repl(match: re.Match[str]) -> str:
         tok = match.group(1)
-        if tok in _COMMON_ID_WORD_GUARDS:
+        if tok in _COMMON_ID_WORD_GUARDS or tok.endswith(_NON_HYBRID_ENDINGS):
             return tok
         for bad_suf in _NON_HYBRID_SUFFIXES:
             if tok.endswith(bad_suf):
@@ -1770,6 +2251,133 @@ def fix_medal_medan_in_text(
     return "".join(out)
 
 
+@dataclass(frozen=True, slots=True)
+class _CachedPostEditBaseRules:
+    base_rules_hash: str
+    forbidden_words_hash: str
+    rules_hash: str
+    forbidden_replacements: tuple[_CompiledRule, ...]
+    leetspeak_stems: tuple[_LeetspeakStemRule, ...]
+    decade_fix_enabled: bool
+    default_register: RegisterKind
+    formal_speakers: frozenset[str]
+    formal_face_names: frozenset[str]
+    capitalize_after_color: bool
+    cleanup_narrator_slang: bool
+    deity_nya_whitelist: frozenset[str]
+    ambiguous_deity_nya_stems: frozenset[str]
+    possessive_clitics: _PossessiveClitics | None
+    register_rules: Mapping[str, tuple[_CompiledRule, ...]]
+    global_calques: tuple[_CompiledRule, ...]
+    bucket_calques: Mapping[str, tuple[_CompiledRule, ...]]
+    interjections: tuple[_CompiledRule, ...]
+
+
+@lru_cache(maxsize=16)
+def _load_postedit_base_rules(
+    resolved_path: str,
+    mtime_ns: int,
+    size: int,
+    fw_resolved_path: str,
+    fw_mtime_ns: int,
+    fw_size: int,
+    cleanup_narrator_slang: bool | None,
+) -> _CachedPostEditBaseRules:
+    del mtime_ns, size, fw_mtime_ns, fw_size
+    path = Path(resolved_path)
+    raw_bytes = path.read_bytes()
+    base_rules_hash = hashlib.sha256(raw_bytes).hexdigest()
+    raw = yaml.safe_load(raw_bytes.decode("utf-8"))
+    if not isinstance(raw, dict):
+        raise TypeError(f"Expected mapping in post-edit rules: {path}")
+
+    fw_path = Path(fw_resolved_path)
+    fw_bytes = fw_path.read_bytes()
+    forbidden_words_hash = hashlib.sha256(fw_bytes).hexdigest()
+    fw_raw = yaml.safe_load(fw_bytes.decode("utf-8")) or {}
+    if not isinstance(fw_raw, dict):
+        raise TypeError(f"Expected mapping in forbidden words rules: {fw_path}")
+
+    rules_hash = hashlib.sha256(f"{base_rules_hash}:{forbidden_words_hash}".encode()).hexdigest()
+    forbidden_replacements = tuple(
+        _compile_rule(item) for item in fw_raw.get("replacements", []) or []
+    )
+    leetspeak_stems = tuple(
+        _compile_leetspeak_stem(item) for item in fw_raw.get("mt_leetspeak_stems", []) or []
+    )
+    decade_fix_enabled = bool(fw_raw.get("decade_fix", False))
+
+    default_register: RegisterKind = raw.get("default_register", "santai")
+    formal_speakers = frozenset(str(s).strip().lower() for s in raw.get("formal_speakers", []))
+    formal_face_names = frozenset(str(f).strip().lower() for f in raw.get("formal_face_names", []))
+    capitalize_after_color = bool(raw.get("capitalize_after_color_at_sentence_start", True))
+    resolved_cleanup = (
+        bool(raw.get("cleanup_narrator_slang", True))
+        if cleanup_narrator_slang is None
+        else cleanup_narrator_slang
+    )
+    raw_deity = raw.get("deity_nya_whitelist")
+    raw_ambiguous = raw.get("ambiguous_deity_nya_stems")
+    if raw_deity is not None:
+        deity_nya_whitelist = frozenset(str(w).strip().lower() for w in raw_deity if str(w).strip())
+        ambiguous_deity_nya_stems = (
+            frozenset(str(w).strip().lower() for w in raw_ambiguous if str(w).strip())
+            if raw_ambiguous is not None
+            else frozenset()
+        )
+    else:
+        deity_nya_whitelist = DEFAULT_DEITY_NYA_WHITELIST
+        ambiguous_deity_nya_stems = (
+            frozenset(str(w).strip().lower() for w in raw_ambiguous if str(w).strip())
+            if raw_ambiguous is not None
+            else DEFAULT_AMBIGUOUS_DEITY_NYA_STEMS
+        )
+
+    possessive_clitics = _compile_possessive_clitics(raw.get("possessive_clitics"))
+    casual_dialogue = tuple(
+        _compile_rule(item) for item in raw.get("casual_dialogue_rules", []) or []
+    )
+    raw_registers = raw.get("registers", {})
+    register_rules: dict[str, tuple[_CompiledRule, ...]] = {}
+    for reg_name in ("santai", "netral", "formal", *raw_registers.keys()):
+        if reg_name in register_rules:
+            continue
+        reg_items = tuple(_compile_rule(item) for item in raw_registers.get(reg_name) or [])
+        if reg_name in ("santai", "netral"):
+            register_rules[reg_name] = casual_dialogue + reg_items
+        else:
+            register_rules[reg_name] = reg_items
+    calques = raw.get("calques", {})
+    global_calques = tuple(_compile_rule(item) for item in calques.get("global", []))
+    bucket_calques = {
+        bucket_name: tuple(_compile_rule(item) for item in items or [])
+        for bucket_name, items in calques.get("by_bucket", {}).items()
+    }
+    interjections = tuple(
+        _compile_rule(item) for item in raw.get("interjections_and_honorifics", [])
+    )
+    return _CachedPostEditBaseRules(
+        base_rules_hash=base_rules_hash,
+        forbidden_words_hash=forbidden_words_hash,
+        rules_hash=rules_hash,
+        forbidden_replacements=forbidden_replacements,
+        leetspeak_stems=leetspeak_stems,
+        decade_fix_enabled=decade_fix_enabled,
+        default_register=default_register,
+        formal_speakers=formal_speakers,
+        formal_face_names=formal_face_names,
+        capitalize_after_color=capitalize_after_color,
+        cleanup_narrator_slang=resolved_cleanup,
+        deity_nya_whitelist=deity_nya_whitelist,
+        ambiguous_deity_nya_stems=ambiguous_deity_nya_stems,
+        possessive_clitics=possessive_clitics,
+        register_rules=MappingProxyType(register_rules),
+        global_calques=global_calques,
+        bucket_calques=MappingProxyType(bucket_calques),
+        interjections=interjections,
+    )
+
+
 class PostEditor:
     """Applies register pronouns, RPG calque fixes, and punctuation polish safely."""
 
@@ -1781,102 +2389,53 @@ class PostEditor:
         default_register: RegisterKind | None = None,
         extra_replacements: Sequence[Mapping[str, Any]] = (),
         cleanup_narrator_slang: bool | None = None,
+        source_lang: str = "en",
     ) -> None:
-        path = rules_path or DEFAULT_POSTEDIT_RULES_PATH
-        raw_bytes = path.read_bytes()
-        base_rules_hash = hashlib.sha256(raw_bytes).hexdigest()
-        raw = yaml.safe_load(raw_bytes.decode("utf-8"))
-        if not isinstance(raw, dict):
-            raise TypeError(f"Expected mapping in post-edit rules: {path}")
-
-        fw_path = forbidden_words_path or DEFAULT_FORBIDDEN_WORDS_PATH
-        fw_bytes = fw_path.read_bytes()
-        self.forbidden_words_hash: str = hashlib.sha256(fw_bytes).hexdigest()
-        fw_raw = yaml.safe_load(fw_bytes.decode("utf-8")) or {}
-        if not isinstance(fw_raw, dict):
-            raise TypeError(f"Expected mapping in forbidden words rules: {fw_path}")
+        self.source_lang = source_lang
+        path = (rules_path or DEFAULT_POSTEDIT_RULES_PATH).resolve()
+        path_stat = path.stat()
+        fw_path = (forbidden_words_path or DEFAULT_FORBIDDEN_WORDS_PATH).resolve()
+        fw_stat = fw_path.stat()
+        base = _load_postedit_base_rules(
+            str(path),
+            path_stat.st_mtime_ns,
+            path_stat.st_size,
+            str(fw_path),
+            fw_stat.st_mtime_ns,
+            fw_stat.st_size,
+            cleanup_narrator_slang,
+        )
+        self.forbidden_words_hash: str = base.forbidden_words_hash
         extra_repl_list = list(extra_replacements)
         if extra_repl_list:
             extra_hash = hashlib.sha256(
                 yaml.safe_dump(extra_repl_list, sort_keys=True, allow_unicode=True).encode("utf-8")
             ).hexdigest()
             self.rules_hash = hashlib.sha256(
-                f"{base_rules_hash}:{self.forbidden_words_hash}:{extra_hash}".encode()
+                f"{base.base_rules_hash}:{base.forbidden_words_hash}:{extra_hash}".encode()
             ).hexdigest()
-        else:
-            self.rules_hash = hashlib.sha256(
-                f"{base_rules_hash}:{self.forbidden_words_hash}".encode()
-            ).hexdigest()
-        self._forbidden_replacements: tuple[_CompiledRule, ...] = tuple(
-            _compile_rule(item)
-            for item in (*(fw_raw.get("replacements", []) or []), *extra_repl_list)
-        )
-        self._leetspeak_stems: tuple[_LeetspeakStemRule, ...] = tuple(
-            _compile_leetspeak_stem(item) for item in fw_raw.get("mt_leetspeak_stems", []) or []
-        )
-        self._decade_fix_enabled: bool = bool(fw_raw.get("decade_fix", False))
-
-        self.default_register: RegisterKind = default_register or raw.get(
-            "default_register", "santai"
-        )
-        self.formal_speakers: frozenset[str] = frozenset(
-            str(s).strip().lower() for s in raw.get("formal_speakers", [])
-        )
-        self.formal_face_names: frozenset[str] = frozenset(
-            str(f).strip().lower() for f in raw.get("formal_face_names", [])
-        )
-        self.capitalize_after_color: bool = bool(
-            raw.get("capitalize_after_color_at_sentence_start", True)
-        )
-        self.cleanup_narrator_slang: bool = (
-            bool(raw.get("cleanup_narrator_slang", True))
-            if cleanup_narrator_slang is None
-            else cleanup_narrator_slang
-        )
-        raw_deity = raw.get("deity_nya_whitelist")
-        raw_ambiguous = raw.get("ambiguous_deity_nya_stems")
-        if raw_deity is not None:
-            self.deity_nya_whitelist: frozenset[str] = frozenset(
-                str(w).strip().lower() for w in raw_deity if str(w).strip()
-            )
-            self.ambiguous_deity_nya_stems: frozenset[str] = (
-                frozenset(str(w).strip().lower() for w in raw_ambiguous if str(w).strip())
-                if raw_ambiguous is not None
-                else frozenset()
+            self._forbidden_replacements: tuple[_CompiledRule, ...] = (
+                base.forbidden_replacements
+                + (tuple(_compile_rule(item) for item in extra_repl_list))
             )
         else:
-            self.deity_nya_whitelist = DEFAULT_DEITY_NYA_WHITELIST
-            self.ambiguous_deity_nya_stems = (
-                frozenset(str(w).strip().lower() for w in raw_ambiguous if str(w).strip())
-                if raw_ambiguous is not None
-                else DEFAULT_AMBIGUOUS_DEITY_NYA_STEMS
-            )
+            self.rules_hash = base.rules_hash
+            self._forbidden_replacements = base.forbidden_replacements
 
-        self._possessive_clitics = _compile_possessive_clitics(raw.get("possessive_clitics"))
-        casual_dialogue = tuple(
-            _compile_rule(item) for item in raw.get("casual_dialogue_rules", []) or []
-        )
-        raw_registers = raw.get("registers", {})
-        self._register_rules: dict[str, tuple[_CompiledRule, ...]] = {}
-        for reg_name in ("santai", "netral", "formal", *raw_registers.keys()):
-            if reg_name in self._register_rules:
-                continue
-            reg_items = tuple(_compile_rule(item) for item in raw_registers.get(reg_name) or [])
-            if reg_name in ("santai", "netral"):
-                self._register_rules[reg_name] = casual_dialogue + reg_items
-            else:
-                self._register_rules[reg_name] = reg_items
-        calques = raw.get("calques", {})
-        self._global_calques: tuple[_CompiledRule, ...] = tuple(
-            _compile_rule(item) for item in calques.get("global", [])
-        )
-        self._bucket_calques: dict[str, tuple[_CompiledRule, ...]] = {
-            bucket_name: tuple(_compile_rule(item) for item in items or [])
-            for bucket_name, items in calques.get("by_bucket", {}).items()
-        }
-        self._interjections: tuple[_CompiledRule, ...] = tuple(
-            _compile_rule(item) for item in raw.get("interjections_and_honorifics", [])
-        )
+        self._leetspeak_stems: tuple[_LeetspeakStemRule, ...] = base.leetspeak_stems
+        self._decade_fix_enabled: bool = base.decade_fix_enabled
+        self.default_register: RegisterKind = default_register or base.default_register
+        self.formal_speakers: frozenset[str] = base.formal_speakers
+        self.formal_face_names: frozenset[str] = base.formal_face_names
+        self.capitalize_after_color: bool = base.capitalize_after_color
+        self.cleanup_narrator_slang: bool = base.cleanup_narrator_slang
+        self.deity_nya_whitelist: frozenset[str] = base.deity_nya_whitelist
+        self.ambiguous_deity_nya_stems: frozenset[str] = base.ambiguous_deity_nya_stems
+        self._possessive_clitics = base.possessive_clitics
+        self._register_rules: Mapping[str, tuple[_CompiledRule, ...]] = base.register_rules
+        self._global_calques: tuple[_CompiledRule, ...] = base.global_calques
+        self._bucket_calques: Mapping[str, tuple[_CompiledRule, ...]] = base.bucket_calques
+        self._interjections: tuple[_CompiledRule, ...] = base.interjections
 
     def resolve_register(
         self,
@@ -1924,12 +2483,22 @@ class PostEditor:
         protected_terms: Sequence[str] = (),
         source_text: str | None = None,
         style_profile: Any | None = None,
+        source_lang: str | None = None,
     ) -> str:
         """Post-edit unprotected text spans without altering MV escape codes or DB terms."""
         if not text:
             return text
 
-        source_all_caps = _is_source_all_caps(source_text)
+        eff_source_lang = self.source_lang if source_lang is None else source_lang
+        if eff_source_lang == "auto":
+            eff_source_lang, _ = detect_project_source_lang(
+                (source_text,) if source_text is not None else (text,)
+            )
+        is_en_source = eff_source_lang == "en"
+        src_tokens = tokenize_mv_escapes(source_text) if source_text is not None else None
+        source_all_caps = (
+            _is_source_all_caps(source_text, source_tokens=src_tokens) if is_en_source else None
+        )
         bucket_key = bucket.strip().upper()
         register = self.resolve_register(
             speaker,
@@ -1949,7 +2518,8 @@ class PostEditor:
         reg_rules = self._register_rules.get(register, ())
         bucket_rules = self._bucket_calques.get(bucket, ())
         fix_tag_kanan = (
-            bucket_key in _SOURCE_TAG_KANAN_BUCKETS
+            is_en_source
+            and bucket_key in _SOURCE_TAG_KANAN_BUCKETS
             and source_text is not None
             and bool(_SRC_TAG_RIGHT_RE.search(source_text))
             and not bool(_SRC_LEFT_RIGHT_RE.search(source_text))
@@ -1958,8 +2528,14 @@ class PostEditor:
         sorted_terms = _sorted_non_stat_terms(protected_terms)
         out: list[str] = []
         work_text = strip_unexpected_zero_width_chars(text, source_text)
-        work_text = strip_unexpected_non_latin_chars(work_text, source_text)
-        nb_match = _LEADING_NAMEBOX_PREFIX_RE.match(work_text)
+        if eff_source_lang == "ja":
+            work_text = _normalize_jp_text_preserving_margins(work_text, sorted_terms)
+        work_text = strip_unexpected_non_latin_chars(
+            work_text,
+            source_text,
+            source_lang=eff_source_lang,
+        )
+        nb_match = _LEADING_NAMEBOX_RE.match(work_text)
         if nb_match is not None:
             out.append(nb_match.group(0))
             work_text = work_text[len(nb_match.group(0)) :]
@@ -1969,8 +2545,11 @@ class PostEditor:
                 out.append(re.sub(r"[ \t]{2,}", " ", sp_prefix))
                 work_text = work_text[len(sp_prefix) :].lstrip(" \t")
 
-        has_deity_context = has_deity_context_in_text(work_text)
         tokens = tokenize_mv_escapes(work_text)
+        has_deity_context = bool(work_text) and (
+            _DEITY_CONTEXT_RE.search(" ".join(tok.raw for tok in tokens if tok.kind == "TEXT"))
+            is not None
+        )
         items = split_text_with_terms(tokens, sorted_terms)
 
         speaker_lower = speaker.strip().lower()
@@ -1986,20 +2565,37 @@ class PostEditor:
         if narrator_cleanup_active and not _has_even_double_quotes(items):
             narrator_cleanup_active = False
         in_quote = False
-        fix_medal_medan = _should_fix_medal_medan(source_text)
-        active_party_rules = _active_party_context_rules(source_text)
-        spaced_stat_pairs = _extract_spaced_stat_pairs(source_text)
-        hybrid_fantasy_candidates = _extract_hybrid_fantasy_candidates(source_text)
+        fix_medal_medan = is_en_source and _should_fix_medal_medan(source_text)
+        active_party_rules = _active_party_context_rules(source_text) if is_en_source else ()
+        spaced_stat_pairs = (
+            _extract_spaced_stat_pairs(source_text, source_tokens=src_tokens)
+            if is_en_source
+            else frozenset()
+        )
+        hybrid_fantasy_candidates = (
+            _extract_hybrid_fantasy_candidates(source_text, source_tokens=src_tokens)
+            if is_en_source
+            else ()
+        )
 
         at_sentence_start = True
         cap_next_text = False
-        cap_unit_start = _source_body_starts_upper(source_text, bucket=bucket)
+        cap_unit_start = (
+            _source_body_starts_upper(source_text, bucket=bucket, source_tokens=src_tokens)
+            if is_en_source
+            else False
+        )
         lower_mv_battle_start = (
-            bucket_key == "BATTLE_LOG"
+            is_en_source
+            and bucket_key == "BATTLE_LOG"
             and source_text is not None
             and bool(_MV_BATTLE_LEADING_LOWER_RE.match(source_text))
         )
-        collapse_trailing_ellipsis = _source_ends_with_three_dots(source_text)
+        collapse_trailing_ellipsis = _source_ends_with_three_dots(
+            source_text,
+            source_lang=eff_source_lang,
+            source_tokens=src_tokens,
+        )
         for is_term, payload in items:
             if is_term:
                 assert isinstance(payload, str)
@@ -2025,7 +2621,7 @@ class PostEditor:
                 ):
                     out.append(" ")
                 out.append(payload.raw)
-                if payload.kind == "ESCAPE_YANFLY" and _LEADING_NAMEBOX_RE.match(payload.raw):
+                if payload.kind == "ESCAPE_YANFLY" and _LEADING_NAMEBOX_RE.fullmatch(payload.raw):
                     continue
                 if _ICON_ESCAPE_PREFIX_RE.match(payload.raw):
                     continue
@@ -2044,7 +2640,11 @@ class PostEditor:
                     lower_mv_battle_start = False
                 continue
 
-            span = _ELLIPSIS_BEFORE_WORD_RE.sub(r"\1 ", payload.raw)
+            span = (
+                _ELLIPSIS_BEFORE_WORD_RE.sub(r"\1 ", payload.raw)
+                if ("..." in payload.raw or "…" in payload.raw)
+                else payload.raw
+            )
             if self._leetspeak_stems:
                 span = _apply_leetspeak_stems(span, self._leetspeak_stems)
             if register == "santai" and bucket_key in _STUTTER_PRONOUN_BUCKETS:
@@ -2107,6 +2707,8 @@ class PostEditor:
                 and bucket_key in self._possessive_clitics.buckets
             ):
                 span = _apply_possessive_clitics(span, self._possessive_clitics)
+                span = _normalize_hp_possessives(span)
+            span = _normalize_hp_clitic_spacing(span)
             span = _fix_duplicate_negations(span)
             if narrator_cleanup_active:
                 span, in_quote = _cleanup_narrator_nggak_with_quotes(span, in_quote)
@@ -2127,7 +2729,7 @@ class PostEditor:
             )
             span = _fix_clitic_hyphens(span)
             span = _fix_double_nya(span)
-            if self._decade_fix_enabled:
+            if self._decade_fix_enabled and "-an" in span.lower():
 
                 def _replace_decade(match: re.Match[str], src: str = span) -> str:
                     prefix_word = match.group(1)
@@ -2201,13 +2803,69 @@ class PostEditor:
                 and _is_zero_width_prefix_code(out[-1])
                 and out[-2].endswith((" ", "\t"))
             ):
-                span = span.lstrip(" ")
+                stripped_span = span.lstrip(" ")
+                if (
+                    out[-1].lower() in ("\\fi", "\\fb")
+                    and stripped_span
+                    and stripped_span[0].isascii()
+                    and stripped_span[0].isalpha()
+                ):
+                    # Shift space right so MV/MZ obtainEscapeCode does not swallow \fi/\fb + word.
+                    line_prefix = "".join(out[:-1]).rsplit("\n", 1)[-1]
+                    if out[-2].endswith(" ") and line_prefix.strip(" \t"):
+                        out[-2] = out[-2][:-1]
+                else:
+                    span = stripped_span
             out.append(span)
 
-        edited = strip_trailing_ellipsis_punct_garbage("".join(out), source_text)
-        edited = restore_trailing_cutoff_dash(edited, source_text)
-        edited = strip_comma_before_ellipsis(edited, source_text, protected_terms=protected_terms)
-        return strip_dash_before_ellipsis(edited, source_text, protected_terms=protected_terms)
+        edited = "".join(out)
+        edited_tokens: tuple[EscapeToken, ...] | None = None
+        if source_text is not None and (
+            any(ch in source_text for ch in ("!", "?", "！", "？"))
+            and (".." in source_text or "…" in source_text)
+            or any(ch in source_text for ch in ("-", "\u2014", "\u2015"))
+            and ("..." in edited or "…" in edited)
+            or any(ch in edited for ch in (",", "\u2014", "\u2015", "\u2013"))
+            and ("..." in edited or "…" in edited)
+        ):
+            edited_tokens = tokenize_mv_escapes(edited)
+        next_edited = strip_trailing_ellipsis_punct_garbage(
+            edited,
+            source_text,
+            source_tokens=src_tokens,
+            text_tokens=edited_tokens,
+        )
+        if next_edited != edited:
+            edited = next_edited
+            edited_tokens = None
+        next_edited = restore_trailing_cutoff_dash(
+            edited,
+            source_text,
+            source_tokens=src_tokens,
+            text_tokens=edited_tokens,
+        )
+        if next_edited != edited:
+            edited = next_edited
+            edited_tokens = None
+        next_edited = strip_comma_before_ellipsis(
+            edited,
+            source_text,
+            protected_terms=protected_terms,
+            source_tokens=src_tokens,
+            sorted_terms=sorted_terms,
+            text_tokens=edited_tokens,
+        )
+        if next_edited != edited:
+            edited = next_edited
+            edited_tokens = None
+        return strip_dash_before_ellipsis(
+            edited,
+            source_text,
+            protected_terms=protected_terms,
+            source_tokens=src_tokens,
+            sorted_terms=sorted_terms,
+            text_tokens=edited_tokens,
+        )
 
 
 def derive_free_register(
@@ -2245,13 +2903,15 @@ def postedit_indonesian(
     protected_terms: Sequence[str] = (),
     rules_path: Path | None = None,
     source_text: str | None = None,
+    source_lang: str = "en",
 ) -> str:
     """Convenience wrapper for single-call deterministic Indonesian post-editing."""
-    return PostEditor(rules_path=rules_path).postedit(
+    return PostEditor(rules_path=rules_path, source_lang=source_lang).postedit(
         text,
         bucket=bucket,
         speaker=speaker,
         speaker_style=speaker_style,
         protected_terms=protected_terms,
         source_text=source_text,
+        source_lang=source_lang,
     )

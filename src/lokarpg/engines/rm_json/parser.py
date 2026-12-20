@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from lokarpg._paths import EN_ID_DATA_DIR
+from lokarpg._paths import EN_ID_DATA_DIR, JA_ID_DATA_DIR
 from lokarpg.core.models import (
     ChoiceGroup,
     ChoiceItem,
@@ -27,8 +27,11 @@ from lokarpg.core.models import (
     TextSegment,
     TextUnit,
 )
+from lokarpg.core.script_detect import _JP_SCRIPT_RE, has_translatable_script
 from lokarpg.core.shield import (
     _JS_COND_STRONG_RE,
+    _SPEAKER_TAG_RE,
+    _STANDALONE_NAMEBOX_RE,
     _scan_balanced_paren,
     _skip_js_quote,
     extract_inline_speaker_prefix,
@@ -41,6 +44,7 @@ from lokarpg.core.validator import (
     validate_translation,
 )
 from lokarpg.engines.rm_json.inspector import (
+    _ensure_within_base,
     has_image_menu_plugin,
     is_asset_bound_command,
     read_mv_json,
@@ -50,12 +54,7 @@ from lokarpg.engines.rm_json.logic_scanner import scan_project_logic
 
 DEFAULT_SYSTEM_DICT_PATH = EN_ID_DATA_DIR / "system_messages_id.json"
 
-_MAP_FILE_RE = re.compile(r"^Map\d{3}\.json$")
-_SPEAKER_TAG_RE = re.compile(r"\\n[cr]?<([^>]+)>", re.IGNORECASE)
-_STANDALONE_NAMEBOX_RE = re.compile(
-    r"^\s*\\n(?:c|r|b|bl|br|[1-5])?<([^<>]+)>\s*$",
-    re.IGNORECASE,
-)
+_MAP_FILE_RE = re.compile(r"^Map\d{3,}\.json$")
 _SYMMETRIC_BULLET_RE = re.compile(r"^-\s+.+\s+-$")
 _BULLET_OR_NUM_RE = re.compile(r"^(?:[-•*▪◦]\s+\S|\d+[.)]\s+\S)")
 _EMOTE_DASH_RE = re.compile(r"^-[a-z]+-$")
@@ -68,7 +67,7 @@ _HEADER_DATE_OR_SECTION_RE = re.compile(
     r"|\bDAY\s+\d+\b"
     r"|\bCHAPTER\b)"
 )
-_TERMINAL_PUNCT_RE = re.compile(r"[.!?…][\"')\]”’]*$")
+_TERMINAL_PUNCT_RE = re.compile(r"[.!?。！？…][\"')\]”’」』）]*$")
 _BLOCK_BOUNDARY_TAG_RE = re.compile(
     r"<(?:/?(?:center|left|right|wordwrap)|nowordwrap|next\s+page"
     r"|(?:position|coordinates|dimensions):[^>\r\n]+|auto[^>\r\n]*)>"
@@ -79,13 +78,14 @@ _LEADING_BOX_POS_OR_DIM_RE = re.compile(
     r"^\s*<(?:position|dimensions):[^>\r\n]+>",
     re.IGNORECASE,
 )
-_INLINE_BR_TAG_RE = re.compile(r"<(?:br|line\s+break)>", re.IGNORECASE)
+_INLINE_BR_TAG_RE = re.compile(r"<(?:br\s*/?|line\s+break)>", re.IGNORECASE)
 _INLINE_POSITION_TAG_RE = re.compile(
     r"<position:\s*([^,>\r\n]+),\s*([^,>\r\n]+),\s*([^,>\r\n]+),\s*([^>\r\n]+)>",
     re.IGNORECASE,
 )
 _NEXT_PAGE_TAG_RE = re.compile(r"<next\s+page>", re.IGNORECASE)
-_TRAILING_BR_TAG_RE = re.compile(r"<(?:br|line\s+break)>\s*$", re.IGNORECASE)
+_TRAILING_BR_TAG_RE = re.compile(r"<(?:br\s*/?|line\s+break)>\s*$", re.IGNORECASE)
+_RUBY_PREFIX_RE = re.compile(r"\\(?:ruby|rb|r)\[", re.IGNORECASE)
 _YEP_MSG_ROWS_CMD_RE = re.compile(r"^MessageRows\s+(\d+)$", re.IGNORECASE)
 _YEP_MSG_WIDTH_CMD_RE = re.compile(r"^MessageWidth\s+(\d+)$", re.IGNORECASE)
 _UNKNOWN_CHOICE_TAG_RE = re.compile(
@@ -99,6 +99,15 @@ _DATABASE_MESSAGE_FIELDS: tuple[
 ] = (
     ("Skills.json", ("message1", "message2")),
     ("States.json", ("message1", "message2", "message3", "message4")),
+)
+_JP_ACTOR_FIELDS: tuple[str, ...] = ("name", "nickname")
+_PURE_ACTOR_REF_RE = re.compile(r"^\s*(?:\\[nN]\[\d+\]\s*)+$")
+_INLINE_PLUGIN_TAG_RE = re.compile(r"<[^>\r\n]+>")
+_ACTOR_LOCATION_RE = re.compile(r"^Actors\[(\d+)\]\.(name|nickname)$")
+_CHANGE_NAME_LOCATION_RE = re.compile(
+    r"^(?:events\[(\d+)\]\.pages\[(\d+)\]"
+    r"|commonEvents\[(\d+)\]"
+    r"|troops\[(\d+)\]\.pages\[(\d+)\])\.list\[(\d+)\]\.parameters\[1\]$"
 )
 
 
@@ -205,9 +214,17 @@ def _is_unknown_choice_directive(text: str) -> bool:
     return bool(rest.strip()) and (not rest[0].isspace() or has_code_syntax)
 
 
+def _has_escape_trigger(text: str) -> bool:
+    return (
+        "\\" in text or "<" in text or "%" in text or "[" in text or "if(" in text or "en(" in text
+    )
+
+
 def _parse_choice_text(
     raw_choice: str,
     mpp_active: bool,
+    *,
+    enable_mz_slug_macros: bool = True,
 ) -> tuple[str, str, str, bool, str | None]:
     prefix, visible, suffix, balanced = parse_mpp_choice_affixes(raw_choice)
     if not balanced:
@@ -222,8 +239,16 @@ def _parse_choice_text(
             return "", raw_choice, "", True, "unknown_choice_plugin_pattern"
         return prefix, visible, suffix, False, None
 
-    if not mpp_active and any(
-        tok.kind == "ESCAPE_CHOICE_COND" for tok in tokenize_mv_escapes(raw_choice)
+    if (
+        not mpp_active
+        and ("if(" in raw_choice or "en(" in raw_choice)
+        and any(
+            tok.kind == "ESCAPE_CHOICE_COND"
+            for tok in tokenize_mv_escapes(
+                raw_choice,
+                enable_mz_slug_macros=enable_mz_slug_macros,
+            )
+        )
     ):
         return "", raw_choice, "", True, "choice_condition_without_mpp_choice_ex"
 
@@ -243,15 +268,196 @@ def _is_protected_text(text: str, protected_literals: frozenset[str]) -> bool:
     return bool(without_tag and without_tag in protected_literals)
 
 
+def _strip_ruby_reading(text: str) -> str:
+    """Replace `\\r[base,yomi]`, `\\rb[base,yomi]`, and `\\ruby[base,yomi]` with `base`."""
+    if "\\" not in text or _RUBY_PREFIX_RE.search(text) is None:
+        return text
+    out: list[str] = []
+    pos = 0
+    length = len(text)
+    while pos < length:
+        if text.startswith("\\\\", pos):
+            out.append("\\\\")
+            pos += 2
+            continue
+        match = _RUBY_PREFIX_RE.match(text, pos)
+        if match is not None:
+            start_inner = match.end()
+            depth = 1
+            cur = start_inner
+            comma_pos = -1
+            while cur < length and depth > 0:
+                ch = text[cur]
+                if ch == "[":
+                    depth += 1
+                elif ch == "]":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                elif ch == "," and depth == 1 and comma_pos == -1:
+                    comma_pos = cur
+                cur += 1
+            if depth == 0 and comma_pos != -1:
+                out.append(text[start_inner:comma_pos])
+                pos = cur + 1
+                continue
+        out.append(text[pos])
+        pos += 1
+    return "".join(out)
+
+
+def _is_cjk_join_char(ch: str) -> bool:
+    cp = ord(ch)
+    return (
+        0x3000 <= cp <= 0x303F
+        or 0x3040 <= cp <= 0x30FF
+        or 0x3400 <= cp <= 0x4DBF
+        or 0x4E00 <= cp <= 0x9FFF
+        or 0xF900 <= cp <= 0xFAFF
+        or 0xFF00 <= cp <= 0xFFEF
+        or cp in (0x2015, 0x2026)
+    )
+
+
+def _join_adjacent_lines(
+    lines: Sequence[str],
+    *,
+    enable_mz_slug_macros: bool = True,
+) -> str:
+    parts = [line.strip() for line in lines if line.strip()]
+    if not parts:
+        return ""
+    out = [parts[0]]
+    prev_plain = (
+        "".join(
+            t.raw
+            for t in tokenize_mv_escapes(parts[0], enable_mz_slug_macros=enable_mz_slug_macros)
+            if t.kind == "TEXT"
+        ).strip()
+        if _has_escape_trigger(parts[0])
+        else parts[0]
+    )
+    for part in parts[1:]:
+        cur_plain = (
+            "".join(
+                t.raw
+                for t in tokenize_mv_escapes(part, enable_mz_slug_macros=enable_mz_slug_macros)
+                if t.kind == "TEXT"
+            ).strip()
+            if _has_escape_trigger(part)
+            else part
+        )
+        if (
+            prev_plain
+            and cur_plain
+            and _is_cjk_join_char(prev_plain[-1])
+            and _is_cjk_join_char(cur_plain[0])
+        ):
+            out.append(part)
+        else:
+            out.append(" ")
+            out.append(part)
+        if cur_plain:
+            prev_plain = cur_plain
+    return "".join(out)
+
+
+def _is_pure_actor_ref(text: str) -> bool:
+    stripped = _INLINE_PLUGIN_TAG_RE.sub("", text)
+    return bool(_PURE_ACTOR_REF_RE.fullmatch(stripped))
+
+
+def _is_extractable_jp_label(
+    raw_text: Any,
+    source_lang: str,
+    *,
+    custom_tags: Iterable[str] = (),
+    enable_mz_slug_macros: bool = True,
+) -> tuple[bool, str]:
+    if (
+        source_lang not in ("ja", "auto")
+        or not isinstance(raw_text, str)
+        or not raw_text.strip()
+        or _is_pure_actor_ref(raw_text)
+    ):
+        return False, ""
+    plain = _INLINE_PLUGIN_TAG_RE.sub(
+        "",
+        _canonicalize_mz_speaker_name(
+            raw_text,
+            {},
+            custom_tags=custom_tags,
+            enable_mz_slug_macros=enable_mz_slug_macros,
+        ),
+    ).strip()
+    if not plain:
+        return False, ""
+    is_jp = source_lang == "ja" or _JP_SCRIPT_RE.search(plain) is not None
+    return is_jp and has_translatable_script(plain, "ja"), plain
+
+
+def _format_change_name_location(loc: CommandLocation, cmd_idx: int) -> str:
+    if loc.container_kind == "map_event":
+        return f"events[{loc.owner_id}].pages[{loc.page_index}].list[{cmd_idx}].parameters[1]"
+    if loc.container_kind == "common_event":
+        return f"commonEvents[{loc.owner_id}].list[{cmd_idx}].parameters[1]"
+    return f"troops[{loc.owner_id}].pages[{loc.page_index}].list[{cmd_idx}].parameters[1]"
+
+
+def _parse_change_name_location(
+    file_name: str,
+    location: str,
+) -> tuple[CommandLocation, int] | None:
+    match = _CHANGE_NAME_LOCATION_RE.fullmatch(location)
+    if match is None:
+        return None
+    ev_id, ev_page, ce_id, tr_id, tr_page, cmd_idx = match.groups()
+    if ev_id is not None and ev_page is not None:
+        return (
+            CommandLocation(
+                file_name=file_name,
+                container_kind="map_event",
+                owner_id=int(ev_id),
+                page_index=int(ev_page),
+            ),
+            int(cmd_idx),
+        )
+    if ce_id is not None:
+        return (
+            CommandLocation(
+                file_name=file_name,
+                container_kind="common_event",
+                owner_id=int(ce_id),
+            ),
+            int(cmd_idx),
+        )
+    assert tr_id is not None and tr_page is not None
+    return (
+        CommandLocation(
+            file_name=file_name,
+            container_kind="troop_page",
+            owner_id=int(tr_id),
+            page_index=int(tr_page),
+        ),
+        int(cmd_idx),
+    )
+
+
 def _canonicalize_mz_speaker_name(
     raw_speaker: str,
     actor_names_by_id: Mapping[int, str],
     *,
     custom_tags: Iterable[str] = (),
+    enable_mz_slug_macros: bool = True,
 ) -> str:
     """Resolve `\\N[id]` references and strip visual escapes from MZ 101[4] speakerName."""
+    speaker_no_ruby = _strip_ruby_reading(raw_speaker)
     parts: list[str] = []
-    for tok in tokenize_mv_escapes(raw_speaker, custom_tags=custom_tags):
+    for tok in tokenize_mv_escapes(
+        speaker_no_ruby,
+        custom_tags=custom_tags,
+        enable_mz_slug_macros=enable_mz_slug_macros,
+    ):
         if tok.kind == "TEXT":
             parts.append(tok.raw)
         elif tok.kind == "ESCAPE_LITERAL":
@@ -270,6 +476,7 @@ def _resolve_speaker(
     raw_lines: Sequence[str],
     profile: ProjectProfile,
 ) -> str:
+    enable_mz_slug = profile.engine != "mv"
     if (
         profile.engine == "mz"
         and len(header_params) >= 5
@@ -280,6 +487,7 @@ def _resolve_speaker(
             header_params[4],
             profile.database.actor_names_by_id,
             custom_tags=profile.plugins.custom_text_macros,
+            enable_mz_slug_macros=enable_mz_slug,
         )
         if cleaned:
             return cleaned
@@ -288,6 +496,7 @@ def _resolve_speaker(
             for tok in tokenize_mv_escapes(
                 header_params[4],
                 custom_tags=profile.plugins.custom_text_macros,
+                enable_mz_slug_macros=enable_mz_slug,
             )
         ):
             return header_params[4].strip()
@@ -321,6 +530,7 @@ def _resolve_speaker(
                 inline_speaker,
                 profile.database.actor_names_by_id,
                 custom_tags=profile.plugins.custom_text_macros,
+                enable_mz_slug_macros=enable_mz_slug,
             )
             return resolved_inline or inline_speaker
 
@@ -330,8 +540,18 @@ def _resolve_speaker(
     return "NARRATOR"
 
 
-def _strip_inline_escapes_for_structure(line: str) -> str:
-    return "".join(tok.raw for tok in tokenize_mv_escapes(line) if tok.kind == "TEXT").strip()
+def _strip_inline_escapes_for_structure(
+    line: str,
+    *,
+    enable_mz_slug_macros: bool = True,
+) -> str:
+    if not _has_escape_trigger(line):
+        return line.strip()
+    return "".join(
+        tok.raw
+        for tok in tokenize_mv_escapes(line, enable_mz_slug_macros=enable_mz_slug_macros)
+        if tok.kind == "TEXT"
+    ).strip()
 
 
 def _is_bullet_or_numbered(vis: str) -> bool:
@@ -348,8 +568,17 @@ def _is_short_all_caps_header(vis: str) -> bool:
     return sum(1 for ch in vis if ch.isupper()) >= 2
 
 
-def _is_structured_dialogue_line(line: str, raw_lines: Sequence[str], idx: int) -> bool:
-    vis = _strip_inline_escapes_for_structure(line)
+def _is_structured_dialogue_line(
+    line: str,
+    raw_lines: Sequence[str],
+    idx: int,
+    *,
+    enable_mz_slug_macros: bool = True,
+) -> bool:
+    vis = _strip_inline_escapes_for_structure(
+        line,
+        enable_mz_slug_macros=enable_mz_slug_macros,
+    )
     if not vis:
         return False
     if _SYMMETRIC_BULLET_RE.match(vis):
@@ -357,7 +586,10 @@ def _is_structured_dialogue_line(line: str, raw_lines: Sequence[str], idx: int) 
     if _is_bullet_or_numbered(vis):
         for n_idx in (idx - 1, idx + 1):
             if 0 <= n_idx < len(raw_lines):
-                n_vis = _strip_inline_escapes_for_structure(raw_lines[n_idx])
+                n_vis = _strip_inline_escapes_for_structure(
+                    raw_lines[n_idx],
+                    enable_mz_slug_macros=enable_mz_slug_macros,
+                )
                 if n_vis and _is_bullet_or_numbered(n_vis):
                     return True
     if _VERSE_REF_RE.match(vis):
@@ -371,7 +603,10 @@ def _is_structured_dialogue_line(line: str, raw_lines: Sequence[str], idx: int) 
             return True
         for n_idx in (idx - 1, idx + 1):
             if 0 <= n_idx < len(raw_lines):
-                n_vis = _strip_inline_escapes_for_structure(raw_lines[n_idx])
+                n_vis = _strip_inline_escapes_for_structure(
+                    raw_lines[n_idx],
+                    enable_mz_slug_macros=enable_mz_slug_macros,
+                )
                 if n_vis and _is_short_all_caps_header(n_vis):
                     return True
     return False
@@ -385,6 +620,8 @@ def _group_dialogue_lines(
     speaker: str,
     has_choices_after: bool,
     protected_literals: frozenset[str],
+    *,
+    enable_mz_slug_macros: bool = True,
 ) -> tuple[list[TextSegment], list[TextUnit]]:
     segments: list[TextSegment] = []
     units: list[TextUnit] = []
@@ -394,7 +631,10 @@ def _group_dialogue_lines(
     def flush_buffer() -> None:
         if not buffer:
             return
-        joined = " ".join(line.strip() for line in buffer if line.strip())
+        joined = _join_adjacent_lines(
+            buffer,
+            enable_mz_slug_macros=enable_mz_slug_macros,
+        )
         if not joined:
             segments.append(
                 TextSegment(is_spacer=True, text="", original_lines=tuple(buffer), unit_id=None)
@@ -449,7 +689,12 @@ def _group_dialogue_lines(
                 rest.strip()
                 and _BLOCK_BOUNDARY_TAG_RE.search(rest) is None
                 and _INLINE_BR_TAG_RE.search(rest) is None
-                and not _is_structured_dialogue_line(line, raw_lines, idx)
+                and not _is_structured_dialogue_line(
+                    line,
+                    raw_lines,
+                    idx,
+                    enable_mz_slug_macros=enable_mz_slug_macros,
+                )
             ):
                 flush_buffer()
                 buffer.append(line)
@@ -459,7 +704,12 @@ def _group_dialogue_lines(
             buffer.append(line)
             flush_buffer()
             continue
-        if _is_structured_dialogue_line(line, raw_lines, idx):
+        if _is_structured_dialogue_line(
+            line,
+            raw_lines,
+            idx,
+            enable_mz_slug_macros=enable_mz_slug_macros,
+        ):
             flush_buffer()
             buffer.append(line)
             flush_buffer()
@@ -483,6 +733,8 @@ def _group_scroll_lines(
     location_str: str,
     file_name: str,
     protected_literals: frozenset[str],
+    *,
+    enable_mz_slug_macros: bool = True,
 ) -> tuple[list[TextSegment], list[TextUnit]]:
     segments: list[TextSegment] = []
     units: list[TextUnit] = []
@@ -491,7 +743,10 @@ def _group_scroll_lines(
     def flush_lines(lines_to_emit: list[str]) -> None:
         if not lines_to_emit:
             return
-        joined = " ".join(part.strip() for part in lines_to_emit if part.strip())
+        joined = _join_adjacent_lines(
+            lines_to_emit,
+            enable_mz_slug_macros=enable_mz_slug_macros,
+        )
         if not joined:
             segments.append(
                 TextSegment(
@@ -580,7 +835,12 @@ def _update_page_layout_state(
             if parsed_width is not None:
                 layout_width = parsed_width
 
-            raw_ww = props.get("WordWrap:str") if "WordWrap:str" in props else props.get("WordWrap")
+            if "WordWrap:str" in props:
+                raw_ww = props.get("WordWrap:str")
+            elif "WordWrap:eval" in props:
+                raw_ww = props.get("WordWrap:eval")
+            else:
+                raw_ww = props.get("WordWrap")
             if isinstance(raw_ww, bool):
                 layout_word_wrap = raw_ww
             elif isinstance(raw_ww, str):
@@ -642,14 +902,22 @@ def _extract_command_list(
     dialogue_out: list[DialogueBlock],
     choices_out: list[ChoiceGroup],
     scroll_out: list[ScrollBlock],
+    *,
+    source_lang: str = "en",
 ) -> None:
     idx = 0
     length = len(cmd_list)
     layout_rows: int | None = None
     layout_width: int | None = None
     layout_word_wrap: bool | None = None
+    layout_stack: dict[int, tuple[int | None, int | None, bool | None]] = {}
     pos_inherit_width: int | None = None
     pos_inherit_rows_used: int = 0
+    enable_mz_slug = profile.engine != "mv"
+    protected_terms_cf = frozenset(t.strip().casefold() for t in profile.database.protected_terms)
+    actor_names_cf = frozenset(
+        n.strip().casefold() for n in profile.database.actor_names_by_id.values() if n.strip()
+    )
 
     while idx < length:
         cmd = cmd_list[idx]
@@ -711,22 +979,33 @@ def _extract_command_list(
                     raw_sp,
                     {},
                     custom_tags=profile.plugins.custom_text_macros,
+                    enable_mz_slug_macros=enable_mz_slug,
                 )
-                has_alpha = bool(re.search(r"[A-Za-z]", plain_sp))
-                protected_terms_cf = {
-                    t.strip().casefold() for t in profile.database.protected_terms
-                }
-                actor_names_cf = {
-                    n.strip().casefold()
-                    for n in profile.database.actor_names_by_id.values()
-                    if n.strip()
-                }
-                is_protected_db = (
-                    raw_sp.strip().casefold() in protected_terms_cf
-                    or plain_sp.casefold() in protected_terms_cf
-                    or raw_sp.strip().casefold() in actor_names_cf
-                    or plain_sp.casefold() in actor_names_cf
+                if source_lang == "auto":
+                    has_alpha = has_translatable_script(plain_sp, "en") or has_translatable_script(
+                        plain_sp, "ja"
+                    )
+                else:
+                    has_alpha = has_translatable_script(plain_sp, source_lang)
+                is_jp_speaker = source_lang == "ja" or (
+                    source_lang == "auto" and _JP_SCRIPT_RE.search(plain_sp) is not None
                 )
+                if is_jp_speaker:
+                    # Allow JP actor names in nameboxes so latinization stays consistent.
+                    plain_no_tags = _INLINE_PLUGIN_TAG_RE.sub("", plain_sp).strip()
+                    has_alpha = (
+                        not _is_pure_actor_ref(raw_sp)
+                        and bool(plain_no_tags)
+                        and has_translatable_script(plain_no_tags, "ja")
+                    )
+                    is_protected_db = False
+                else:
+                    is_protected_db = (
+                        raw_sp.strip().casefold() in protected_terms_cf
+                        or plain_sp.casefold() in protected_terms_cf
+                        or raw_sp.strip().casefold() in actor_names_cf
+                        or plain_sp.casefold() in actor_names_cf
+                    )
                 is_protected_logic = _is_protected_text(raw_sp, protected_literals) or (
                     bool(plain_sp) and _is_protected_text(plain_sp, protected_literals)
                 )
@@ -763,6 +1042,7 @@ def _extract_command_list(
                 speaker=speaker,
                 has_choices_after=has_choices_after,
                 protected_literals=protected_literals,
+                enable_mz_slug_macros=enable_mz_slug,
             )
             dialogue_out.append(
                 DialogueBlock(
@@ -809,6 +1089,14 @@ def _extract_command_list(
         pos_inherit_width = None
         pos_inherit_rows_used = 0
 
+        if code in (111, 102):
+            layout_stack[indent] = (layout_rows, layout_width, layout_word_wrap)
+        elif code in (411, 402, 403):
+            if indent in layout_stack:
+                layout_rows, layout_width, layout_word_wrap = layout_stack[indent]
+        elif code in (412, 404) and indent in layout_stack:
+            layout_rows, layout_width, layout_word_wrap = layout_stack.pop(indent)
+
         if code == 102:
             raw_choices = params[0] if params and isinstance(params[0], list) else []
             branches_by_choice: dict[int, list[int]] = {}
@@ -840,6 +1128,7 @@ def _extract_command_list(
                 prefix, visible, suffix, unsupported, reason = _parse_choice_text(
                     raw_str,
                     mpp_active=profile.plugins.mpp_choice_ex,
+                    enable_mz_slug_macros=enable_mz_slug,
                 )
                 unit_id = f"{group_id}:c{c_idx}"
                 protected = _is_protected_text(visible, protected_literals)
@@ -915,6 +1204,7 @@ def _extract_command_list(
                 location_str=f"{loc_prefix}.list[{idx}]",
                 file_name=loc.file_name,
                 protected_literals=protected_literals,
+                enable_mz_slug_macros=enable_mz_slug,
             )
             scroll_out.append(
                 ScrollBlock(
@@ -929,6 +1219,37 @@ def _extract_command_list(
             )
             units_out.extend(new_units)
             idx = end_idx
+            continue
+
+        if code in (320, 324) and source_lang in ("ja", "auto") and len(params) >= 2:
+            raw_name = params[1]
+            extractable, plain_name = _is_extractable_jp_label(
+                raw_name,
+                source_lang,
+                custom_tags=profile.plugins.custom_text_macros,
+                enable_mz_slug_macros=enable_mz_slug,
+            )
+            if extractable:
+                actor_speaker = (
+                    profile.database.actor_names_by_id.get(params[0], "NARRATOR")
+                    if type(params[0]) is int
+                    else "NARRATOR"
+                )
+                protected = _is_protected_text(raw_name, protected_literals) or (
+                    bool(plain_name) and _is_protected_text(plain_name, protected_literals)
+                )
+                units_out.append(
+                    TextUnit(
+                        unit_id=f"{loc_prefix}:cmd{idx}:{code}",
+                        file_name=loc.file_name,
+                        bucket="UI_MENU",
+                        source_text=raw_name,
+                        speaker=actor_speaker,
+                        protected_logic=protected,
+                        location=_format_change_name_location(loc, idx),
+                    )
+                )
+            idx += 1
             continue
 
         if code in (356, 357):
@@ -948,27 +1269,36 @@ def _extract_database_messages(
     protected_literals: frozenset[str],
     units_out: list[TextUnit],
     db_messages_out: list[DatabaseMessageEntry],
+    *,
+    _read_json: Any = None,
 ) -> None:
     """Extract translatable battle messages from Skills.json and States.json."""
+    read_fn = _read_json if _read_json is not None else read_mv_json
+    resolved_data_dir = data_dir.resolve()
     for file_name, fields in _DATABASE_MESSAGE_FIELDS:
         db_path = data_dir / file_name
+        if db_path.is_symlink() or db_path.exists():
+            _ensure_within_base(db_path, resolved_data_dir, db_path.name)
         if not db_path.is_file():
             continue
-        rows = read_mv_json(db_path)
+        rows = read_fn(db_path)
         if not isinstance(rows, list):
             continue
         stem = db_path.stem
+        seen_row_ids: set[Any] = set()
         for row_index, row in enumerate(rows):
             if not isinstance(row, dict):
                 continue
             raw_id = row.get("id")
             row_id = raw_id if raw_id is not None else row_index
+            row_key = f"{row_id}_i{row_index}" if row_id in seen_row_ids else row_id
+            seen_row_ids.add(row_id)
             for field in fields:
                 val = row.get(field)
                 if not isinstance(val, str) or not val.strip():
                     continue
-                unit_id = f"{stem}:{row_id}:{field}"
-                location = f"{stem}[{row_id}].{field}"
+                unit_id = f"{stem}:{row_key}:{field}"
+                location = f"{stem}[{row_key}].{field}"
                 db_messages_out.append(
                     DatabaseMessageEntry(
                         unit_id=unit_id,
@@ -991,15 +1321,79 @@ def _extract_database_messages(
                 )
 
 
+def _extract_jp_actor_units(
+    data_dir: Path,
+    profile: ProjectProfile,
+    protected_literals: frozenset[str],
+    units_out: list[TextUnit],
+    *,
+    source_lang: str,
+    _read_json: Any = None,
+) -> None:
+    """Extract JP Actors.json name and nickname fields without altering array indices."""
+    if source_lang not in ("ja", "auto"):
+        return
+    actor_path = data_dir / "Actors.json"
+    resolved_data_dir = data_dir.resolve()
+    if actor_path.is_symlink() or actor_path.exists():
+        _ensure_within_base(actor_path, resolved_data_dir, actor_path.name)
+    if not actor_path.is_file():
+        return
+    read_fn = _read_json if _read_json is not None else read_mv_json
+    rows = read_fn(actor_path)
+    if not isinstance(rows, list):
+        return
+    enable_mz_slug = profile.engine != "mv"
+    seen_row_ids: set[Any] = set()
+    for row_index, row in enumerate(rows):
+        if not isinstance(row, dict):
+            continue
+        raw_id = row.get("id")
+        row_id = raw_id if raw_id is not None else row_index
+        row_key = f"{row_id}_i{row_index}" if row_id in seen_row_ids else row_id
+        seen_row_ids.add(row_id)
+        for field in _JP_ACTOR_FIELDS:
+            val = row.get(field)
+            extractable, plain = _is_extractable_jp_label(
+                val,
+                source_lang,
+                custom_tags=profile.plugins.custom_text_macros,
+                enable_mz_slug_macros=enable_mz_slug,
+            )
+            if not extractable:
+                continue
+            protected = _is_protected_text(val, protected_literals) or (
+                bool(plain) and _is_protected_text(plain, protected_literals)
+            )
+            units_out.append(
+                TextUnit(
+                    unit_id=f"Actors:{row_key}:{field}",
+                    file_name="Actors.json",
+                    bucket="UI_MENU",
+                    source_text=val,
+                    speaker="NARRATOR",
+                    location=f"Actors[{row_index}].{field}",
+                    protected_logic=protected,
+                )
+            )
+
+
 def extract_project(
     profile: ProjectProfile,
     *,
     logic_scan: LogicScanReport | None = None,
+    source_lang: str = "en",
 ) -> ParsedProject:
     """Extract translatable units and structural blocks from MV Maps, CommonEvents, and Troops."""
-    scan = logic_scan if logic_scan is not None else scan_project_logic(profile)
     ext_info = profile.external_localization
-    if ext_info is not None and ext_info.selected_source_language:
+    is_external = ext_info is not None and bool(ext_info.selected_source_language)
+    json_cache: dict[str, Any] | None = None if (logic_scan is not None or is_external) else {}
+    scan = (
+        logic_scan
+        if logic_scan is not None
+        else scan_project_logic(profile, json_cache=json_cache, _read_json=read_mv_json)
+    )
+    if is_external:
         from lokarpg.engines.rm_json.external_l10n import extract_hendrix_csv
 
         ext_units, _ = extract_hendrix_csv(profile)
@@ -1014,8 +1408,19 @@ def extract_project(
             database_messages=(),
         )
 
+    def load_json(path: Path) -> Any:
+        if path.is_symlink() or path.exists():
+            _ensure_within_base(path, resolved_data_dir, path.name)
+        if json_cache is not None and path.name in json_cache:
+            return json_cache.pop(path.name)
+        return read_mv_json(path, allowed_base=resolved_data_dir)
+
     protected = scan.protected_literals
     data_dir = profile.data_dir
+    resolved_data_dir = data_dir.resolve()
+    for json_cand in sorted(data_dir.glob("*.json")):
+        if json_cand.is_symlink() or json_cand.exists():
+            _ensure_within_base(json_cand, resolved_data_dir, json_cand.name)
 
     units: list[TextUnit] = []
     display_names: list[MapDisplayNameEntry] = []
@@ -1027,7 +1432,7 @@ def extract_project(
     for path in sorted(data_dir.glob("*.json")):
         if not path.is_file() or not _MAP_FILE_RE.fullmatch(path.name):
             continue
-        map_data = read_mv_json(path)
+        map_data = load_json(path)
         if not isinstance(map_data, dict):
             continue
 
@@ -1064,10 +1469,13 @@ def extract_project(
         events = map_data.get("events")
         if not isinstance(events, list):
             continue
+        seen_ev_ids: set[Any] = set()
         for ev_idx, event in enumerate(events):
             if not isinstance(event, dict):
                 continue
             ev_id = event.get("id", ev_idx)
+            ev_key = f"{ev_id}_i{ev_idx}" if ev_id in seen_ev_ids else ev_id
+            seen_ev_ids.add(ev_id)
             pages = event.get("pages")
             if not isinstance(pages, list):
                 continue
@@ -1083,23 +1491,27 @@ def extract_project(
                 _extract_command_list(
                     cmd_list=page["list"],
                     loc=loc,
-                    loc_prefix=f"{map_stem}:ev{ev_id}:p{page_idx}",
+                    loc_prefix=f"{map_stem}:ev{ev_key}:p{page_idx}",
                     profile=profile,
                     protected_literals=protected,
                     units_out=units,
                     dialogue_out=dialogue_blocks,
                     choices_out=choice_groups,
                     scroll_out=scroll_blocks,
+                    source_lang=source_lang,
                 )
 
     common_path = data_dir / "CommonEvents.json"
     if common_path.is_file():
-        common_events = read_mv_json(common_path)
+        common_events = load_json(common_path)
         if isinstance(common_events, list):
+            seen_ce_ids: set[Any] = set()
             for ce_idx, entry in enumerate(common_events):
                 if not isinstance(entry, dict) or not isinstance(entry.get("list"), list):
                     continue
                 ce_id = entry.get("id", ce_idx)
+                ce_key = f"{ce_id}_i{ce_idx}" if ce_id in seen_ce_ids else ce_id
+                seen_ce_ids.add(ce_id)
                 loc = CommandLocation(
                     file_name="CommonEvents.json",
                     container_kind="common_event",
@@ -1108,23 +1520,27 @@ def extract_project(
                 _extract_command_list(
                     cmd_list=entry["list"],
                     loc=loc,
-                    loc_prefix=f"CommonEvents:ce{ce_id}",
+                    loc_prefix=f"CommonEvents:ce{ce_key}",
                     profile=profile,
                     protected_literals=protected,
                     units_out=units,
                     dialogue_out=dialogue_blocks,
                     choices_out=choice_groups,
                     scroll_out=scroll_blocks,
+                    source_lang=source_lang,
                 )
 
     troops_path = data_dir / "Troops.json"
     if troops_path.is_file():
-        troops = read_mv_json(troops_path)
+        troops = load_json(troops_path)
         if isinstance(troops, list):
+            seen_tr_ids: set[Any] = set()
             for tr_idx, troop in enumerate(troops):
                 if not isinstance(troop, dict) or not isinstance(troop.get("pages"), list):
                     continue
                 tr_id = troop.get("id", tr_idx)
+                tr_key = f"{tr_id}_i{tr_idx}" if tr_id in seen_tr_ids else tr_id
+                seen_tr_ids.add(tr_id)
                 for page_idx, page in enumerate(troop["pages"]):
                     if not isinstance(page, dict) or not isinstance(page.get("list"), list):
                         continue
@@ -1137,16 +1553,31 @@ def extract_project(
                     _extract_command_list(
                         cmd_list=page["list"],
                         loc=loc,
-                        loc_prefix=f"Troops:tr{tr_id}:p{page_idx}",
+                        loc_prefix=f"Troops:tr{tr_key}:p{page_idx}",
                         profile=profile,
                         protected_literals=protected,
                         units_out=units,
                         dialogue_out=dialogue_blocks,
                         choices_out=choice_groups,
                         scroll_out=scroll_blocks,
+                        source_lang=source_lang,
                     )
 
-    _extract_database_messages(data_dir, protected, units, database_messages)
+    _extract_database_messages(
+        data_dir,
+        protected,
+        units,
+        database_messages,
+        _read_json=load_json,
+    )
+    _extract_jp_actor_units(
+        data_dir,
+        profile,
+        protected,
+        units,
+        source_lang=source_lang,
+        _read_json=load_json,
+    )
 
     return ParsedProject(
         profile=profile,
@@ -1172,7 +1603,8 @@ def resolve_system_command_protection(
         return (), skip_all_commands
 
     target_path = system_path or (profile.data_dir / "System.json")
-    system_data = read_mv_json(target_path)
+    allowed_sys_base = profile.data_dir.resolve() if system_path is None else None
+    system_data = read_mv_json(target_path, allowed_base=allowed_sys_base)
     if not isinstance(system_data, dict):
         raise EncryptedOrCorruptDataError(
             "invalid_system_json",
@@ -1197,6 +1629,25 @@ def resolve_system_command_protection(
     return protected_commands, skip_all_commands
 
 
+def _normalize_system_match_text(text: str) -> str:
+    return re.sub(r"[\s\u3000]+", " ", text).strip()
+
+
+def _system_entry_matches(entry: dict[str, Any], val: str, source_lang: str) -> bool:
+    if source_lang == "ja":
+        raw_ja = entry.get("ja")
+        norm_val = _normalize_system_match_text(val)
+        if isinstance(raw_ja, str):
+            return _normalize_system_match_text(raw_ja) == norm_val
+        if isinstance(raw_ja, list):
+            return any(
+                isinstance(cand, str) and _normalize_system_match_text(cand) == norm_val
+                for cand in raw_ja
+            )
+        return False
+    return entry.get("en") == val
+
+
 def translate_system_json(
     system_path: Path,
     *,
@@ -1204,9 +1655,15 @@ def translate_system_json(
     system_dict_path: Path | None = None,
     protected_commands: Collection[str] = (),
     skip_all_commands: bool = False,
+    source_lang: str = "en",
 ) -> SystemTranslationReport:
     """Apply 0-token exact-match Indonesian translations to System.json terms."""
-    dict_file = system_dict_path or DEFAULT_SYSTEM_DICT_PATH
+    default_dict = (
+        JA_ID_DATA_DIR / "system_messages_id.json"
+        if source_lang == "ja"
+        else DEFAULT_SYSTEM_DICT_PATH
+    )
+    dict_file = system_dict_path or default_dict
     dictionary = read_mv_json(dict_file)
     if not isinstance(dictionary, dict):
         raise EncryptedOrCorruptDataError(
@@ -1225,7 +1682,12 @@ def translate_system_json(
         return SystemTranslationReport()
 
     cmd_map: dict[str, str] = dictionary.get("commands", {})
-    msg_map: dict[str, dict[str, str]] = dictionary.get("messages", {})
+    norm_cmd_map: dict[str, str] = (
+        {_normalize_system_match_text(k): v for k, v in cmd_map.items() if isinstance(v, str)}
+        if source_lang == "ja"
+        else {}
+    )
+    msg_map: dict[str, dict[str, Any]] = dictionary.get("messages", {})
     protected_cmd_set = {c.strip().casefold() for c in protected_commands}
 
     messages_translated = 0
@@ -1251,6 +1713,10 @@ def translate_system_json(
                 commands[idx] = cmd_map[val]
                 commands_translated += 1
                 changed = True
+            elif source_lang == "ja" and _normalize_system_match_text(val) in norm_cmd_map:
+                commands[idx] = norm_cmd_map[_normalize_system_match_text(val)]
+                commands_translated += 1
+                changed = True
             else:
                 commands_skipped_custom += 1
 
@@ -1262,7 +1728,7 @@ def translate_system_json(
             entry = msg_map.get(key)
             if (
                 isinstance(entry, dict)
-                and entry.get("en") == val
+                and _system_entry_matches(entry, val, source_lang)
                 and isinstance(entry.get("id"), str)
             ):
                 messages[key] = entry["id"]
@@ -1289,7 +1755,7 @@ def _resolve_line_replacement(
     translation: str | Sequence[str],
 ) -> list[str]:
     if isinstance(translation, str):
-        return translation.split("\n")
+        return translation.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     return [str(line) for line in translation]
 
 
@@ -1394,6 +1860,7 @@ def inject_project(
     paginated_blocks: Mapping[str, Sequence[Sequence[str]]] | None = None,
     capture_injected: dict[str, InjectedEventFile] | None = None,
     write_event_files: bool = True,
+    source_lang: str = "en",
 ) -> SystemTranslationReport | None:
     """Inject eligible translations into Maps, CommonEvents, Troops, and optionally System.json."""
     src_dir = parsed.profile.data_dir
@@ -1411,7 +1878,7 @@ def inject_project(
 
     def ensure_loaded(file_name: str) -> Any:
         if file_name not in loaded_files:
-            data = read_mv_json(src_dir / file_name)
+            data = read_mv_json(src_dir / file_name, allowed_base=src_dir.resolve())
             if capture_injected is not None:
                 orig_snapshots[file_name] = snapshot_event_structure(data, file_name)
             loaded_files[file_name] = data
@@ -1437,7 +1904,35 @@ def inject_project(
         data[db_entry.row_index][db_entry.field_name] = raw
         dirty_files.add(db_entry.file_name)
 
-    # Apply 102/402 edits before slice replacements because slice edits can change command indices.
+    for unit in parsed.units:
+        if unit.file_name != "Actors.json" or unit.unit_id not in eligible_ids:
+            continue
+        actor_match = _ACTOR_LOCATION_RE.fullmatch(unit.location)
+        if actor_match is None:
+            continue
+        row_index = int(actor_match.group(1))
+        field_name = actor_match.group(2)
+        cand = translations[unit.unit_id]
+        if not isinstance(cand, str) or not cand.strip():
+            continue
+        if not validate_translation(
+            unit.source_text,
+            cand,
+            bucket="UI_MENU",
+            source_lang=source_lang,
+        ).valid:
+            continue
+        data = ensure_loaded("Actors.json")
+        if (
+            isinstance(data, list)
+            and 0 <= row_index < len(data)
+            and isinstance(data[row_index], dict)
+            and isinstance(data[row_index].get(field_name), str)
+        ):
+            data[row_index][field_name] = cand
+            dirty_files.add("Actors.json")
+
+    # Apply 102/402 and 320/324 edits before slice replacements change command indices.
     for group in parsed.choice_groups:
         updates = [
             item for item in group.items if not item.unsupported and item.unit_id in eligible_ids
@@ -1457,6 +1952,38 @@ def inject_project(
             for branch_idx in item.branch_indices:
                 cmd_list[branch_idx]["parameters"][1] = final_text
         dirty_files.add(group.location.file_name)
+
+    for unit in parsed.units:
+        if unit.unit_id not in eligible_ids or not unit.location.endswith(".parameters[1]"):
+            continue
+        parsed_loc = _parse_change_name_location(unit.file_name, unit.location)
+        if parsed_loc is None:
+            continue
+        loc, cmd_idx = parsed_loc
+        cand = translations[unit.unit_id]
+        if not isinstance(cand, str) or not cand.strip():
+            continue
+        if not validate_translation(
+            unit.source_text,
+            cand,
+            bucket="UI_MENU",
+            source_lang=source_lang,
+        ).valid:
+            continue
+        data = ensure_loaded(unit.file_name)
+        cmd_list = _get_command_list(data, loc)
+        if 0 <= cmd_idx < len(cmd_list):
+            cmd = cmd_list[cmd_idx]
+            params = cmd.get("parameters") if isinstance(cmd, dict) else None
+            if (
+                isinstance(cmd, dict)
+                and cmd.get("code") in (320, 324)
+                and isinstance(params, list)
+                and len(params) >= 2
+                and isinstance(params[1], str)
+            ):
+                params[1] = cand
+                dirty_files.add(unit.file_name)
 
     slice_blocks: list[tuple[DialogueBlock | ScrollBlock, int]] = [
         *((b, 401) for b in parsed.dialogue_blocks),
@@ -1483,12 +2010,13 @@ def inject_project(
                 isinstance(cand_speaker, str)
                 and cand_speaker.strip()
                 and isinstance(block, DialogueBlock)
-                and len(block.header_parameters) == 5
+                and len(block.header_parameters) >= 5
                 and isinstance(block.header_parameters[4], str)
                 and validate_translation(
                     block.speaker_name_source or block.header_parameters[4],
                     cand_speaker,
                     bucket="UI_MENU",
+                    source_lang=source_lang,
                 ).valid
             ):
                 speaker_translation = cand_speaker
@@ -1513,7 +2041,7 @@ def inject_project(
             orig_params = orig_header.get("parameters") if isinstance(orig_header, dict) else None
             if (
                 isinstance(orig_params, list)
-                and len(orig_params) == 5
+                and len(orig_params) >= 5
                 and isinstance(orig_params[4], str)
             ):
                 orig_params[4] = speaker_translation
@@ -1525,7 +2053,7 @@ def inject_project(
         new_commands: list[dict[str, Any]] = []
         if pages is not None and isinstance(block, DialogueBlock):
             header_params = copy.deepcopy(list(block.header_parameters))
-            if has_speaker_edit and len(header_params) == 5 and isinstance(header_params[4], str):
+            if has_speaker_edit and len(header_params) >= 5 and isinstance(header_params[4], str):
                 header_params[4] = speaker_translation
             for page_idx, page_lines in enumerate(pages):
                 if page_idx > 0:
@@ -1589,6 +2117,7 @@ def inject_project(
             system_dict_path=system_dict_path,
             protected_commands=protected_commands,
             skip_all_commands=skip_all_commands,
+            source_lang=source_lang,
         )
 
     return None

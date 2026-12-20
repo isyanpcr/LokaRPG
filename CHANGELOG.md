@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.4.1] (2026-12-20)
+
+
+### Features
+
+* **l10n:** add Japanese (`JP -> ID`) localization support for RPG Maker MV & MZ with deterministic Unicode script detection (`src/lokarpg/core/script_detect.py`) and global CLI flag `--source auto|en|ja`
+* **web:** enable `Jepang (JP) -> Indonesia (ID)` language slot in the Web UI and update subtitle/CLI labels to `(EN/JP → ID)`
+* **shield:** protect Japanese ruby tags (`strip_ruby_tags`, balanced bracket parsing) and escape codes (`\nd`, `\nt`, `\fn`, etc.) during translation shielding
+* **parser:** extend map filename matching to `Map\d{3,}.json`, support `source_lang` script checks in event extraction, and match Japanese `System.json` entries using bundled `src/lokarpg/data/ja_id/` dictionaries (`short_phrases_id.json`, `system_messages_id.json`)
+* **qa,postedit:** add Japanese script-leak detection, Japanese word-boundary handling, katakana/false-positive guards, ellipsis/fullwidth normalization, and Japanese QA/post-edit rules in `src/lokarpg/core/qa.py` and `src/lokarpg/l10n/en_id/postedit.py`
+* **rules:** add JSON/YAML overlay loading support for `--glossary` and `--qa-rules` in `src/lokarpg/core/custom_rules.py`
+
+
+### Security
+
+* **rules:** reject YAML aliases via `_NoAliasSafeLoader` to prevent alias-bomb expansion, reject non-standard JSON constants, enforce 1 MB file limit in CLI/core (512 KB in Web UI/API), and validate regex AST safety (length, nesting depth, optional branch groups, rule count) to block ReDoS-prone patterns
+
+
+### Documentation
+
+* **release:** bump package version to `0.4.1` and document `EN/JP -> ID` support and scope limits in `README.md`, `pyproject.toml`, `src/lokarpg/__init__.py`, `src/lokarpg/cli.py`, and `src/lokarpg/web/templates/index.html`
+
+
+### Known Scope Limits
+
+* Additional Japanese/database fields (`terms.basic`/`params`/`elements`, `Actors.nickname`/`profile`, 2-line `description`, and event codes `320`/`324`/`325`) are not included in `0.4.1` and are scheduled for a later iteration.
+
 ## [0.4.0](https://github.com/isyanpcr/LokaRPG/compare/v0.3.9...v0.4.0) (2026-12-19)
 
 

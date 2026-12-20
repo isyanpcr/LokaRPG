@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import math
+import os
+import re
+import tempfile
 import threading
 import weakref
 from collections.abc import Callable, Mapping
@@ -15,6 +20,67 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from lokarpg.engines.base import EngineType
+
+
+class _NoAliasSafeLoader(yaml.SafeLoader):
+    """YAML SafeLoader rejecting aliases, YAML 1.1 bools, and non-finite floats."""
+
+    def compose_node(self, parent: yaml.Node | None, index: Any) -> yaml.Node | None:
+        if self.check_event(yaml.AliasEvent):
+            raise yaml.YAMLError("YAML aliases are not allowed")
+        return super().compose_node(parent, index)
+
+    def construct_yaml_float(self, node: yaml.ScalarNode) -> float:
+        value = float(super().construct_yaml_float(node))
+        if not math.isfinite(value):
+            raise yaml.YAMLError(f"Non-finite YAML float is not allowed: {node.value!r}")
+        return value
+
+
+# Copy resolver dict and inner lists so yaml.SafeLoader is never mutated globally.
+_NoAliasSafeLoader.yaml_implicit_resolvers = {
+    first_char: [(tag, regexp) for tag, regexp in resolvers if tag != "tag:yaml.org,2002:bool"]
+    for first_char, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+}
+_NoAliasSafeLoader.add_implicit_resolver(
+    "tag:yaml.org,2002:bool",
+    re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$"),
+    list("tTfF"),
+)
+_NoAliasSafeLoader.add_constructor(
+    "tag:yaml.org,2002:float",
+    _NoAliasSafeLoader.construct_yaml_float,
+)
+
+
+MAX_YAML_NESTING_DEPTH = 32
+
+
+def assert_max_nesting_depth(
+    value: Any,
+    *,
+    max_depth: int = MAX_YAML_NESTING_DEPTH,
+    label: str = "YAML",
+) -> None:
+    """Reject deeply nested containers iteratively to avoid RecursionError downstream."""
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    while stack:
+        current, depth = stack.pop()
+        if isinstance(current, (dict, list, tuple)):
+            if depth >= max_depth:
+                raise ValueError(f"{label} exceeds maximum nesting depth of {max_depth}")
+            children = current.values() if isinstance(current, dict) else current
+            for child in children:
+                if isinstance(child, (dict, list, tuple)):
+                    stack.append((child, depth + 1))
+
+
+EXEMPT_KEEP_CATEGORIES: frozenset[str] = frozenset({"actors", "custom"})
+
+
+def is_exempt_keep_category(category: str | None) -> bool:
+    """Return True when a glossary keep category is exempt from common-English filtering."""
+    return (category or "").strip().casefold() in EXEMPT_KEEP_CATEGORIES
 
 
 def canonical_json_sha256(data: Any) -> str:
@@ -55,6 +121,14 @@ class PluginFlags(BaseModel):
     galv_message_styles: bool = False
     galv_message_busts: bool = False
     mpp_choice_ex: bool = False
+    mpp_choice_ex_op1: bool = False
+    mpp_message_ex: bool = False
+    mpp_message_ex_op1: bool = False
+    darkplasma_name_window: bool = False
+    dtext_picture: bool = False
+    trp_skit: bool = False
+    trp_skit_config: bool = False
+    trp_skit_mz: bool = False
     hime_large_choices: bool = False
     visumz_core_engine: bool = False
     visumz_message_core: bool = False
@@ -354,10 +428,9 @@ class ParsedProject(BaseModel):
     database_messages: tuple[DatabaseMessageEntry, ...] = ()
 
 
-class EscapeToken(BaseModel):
+@dataclass(frozen=True, slots=True)
+class EscapeToken:
     """Single tokenized plain-text span or MV/Yanfly escape control code."""
-
-    model_config = ConfigDict(frozen=True)
 
     kind: EscapeTokenKind
     raw: str
@@ -477,6 +550,7 @@ class CacheEntry(BaseModel):
     origin: TranslationOrigin
     qa_flags: tuple[str, ...] = ()
     updated_at: str = ""
+    source_lang: str = "en"
 
 
 class JobRecord(BaseModel):
@@ -594,8 +668,8 @@ class CostEstimate(BaseModel):
     input_tokens: int = Field(ge=0)
     estimated_output_tokens_min: int = Field(ge=0)
     estimated_output_tokens_max: int = Field(ge=0)
-    min_usd: float = Field(ge=0.0)
-    max_usd: float = Field(ge=0.0)
+    min_usd: float = Field(ge=0.0, allow_inf_nan=False)
+    max_usd: float = Field(ge=0.0, allow_inf_nan=False)
     pricing_table_date: str
     tokenizer_backend: Literal["tiktoken", "heuristic"]
     mode: TranslationMode = "ai"
@@ -857,19 +931,33 @@ class GameStyleProfile(BaseModel):
     @classmethod
     def from_yaml(cls, raw_yaml: str) -> Self:
         """Parse and validate a GameStyleProfile from YAML text."""
-        loaded = yaml.safe_load(raw_yaml)
+        try:
+            loaded = yaml.load(raw_yaml, Loader=_NoAliasSafeLoader)
+        except RecursionError as exc:
+            raise ValueError("Invalid GameStyleProfile YAML: nesting too deep") from exc
+        assert_max_nesting_depth(
+            loaded,
+            max_depth=MAX_YAML_NESTING_DEPTH,
+            label="GameStyleProfile YAML",
+        )
         if not isinstance(loaded, dict):
             raise TypeError("Expected mapping at root of GameStyleProfile YAML")
         profile = cls.model_validate(loaded)
         from lokarpg.core.shield import is_common_english_term
 
+        def _drop_glossary_entry(term: str, entry: GlossaryTerm) -> bool:
+            if is_exempt_keep_category(entry.category):
+                return False
+            if entry.mode == "keep":
+                return is_common_english_term(term)
+            if entry.target.strip().casefold() == term.strip().casefold():
+                return True
+            return entry.category.strip().casefold() == "lore" and is_common_english_term(term)
+
         filtered = {
             term: entry
             for term, entry in profile.glossary.items()
-            if not (
-                entry.category.strip().casefold() not in ("actors", "custom")
-                and is_common_english_term(term)
-            )
+            if not _drop_glossary_entry(term, entry)
         }
         if len(filtered) != len(profile.glossary):
             return profile.model_copy(update={"glossary": filtered})
@@ -885,8 +973,24 @@ class GameStyleProfile(BaseModel):
         return cls.model_validate_json(raw_json)
 
     def save_yaml(self, path: Path) -> None:
-        """Write YAML representation to disk using UTF-8 encoding."""
-        path.write_text(self.to_yaml(), encoding="utf-8")
+        """Write YAML representation to disk atomically using UTF-8 encoding."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = self.to_yaml().encode("utf-8")
+        fd, tmp_name = tempfile.mkstemp(
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+        )
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_name, path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
+            raise
 
     @classmethod
     def load_yaml(cls, path: Path) -> Self:
@@ -1255,6 +1359,8 @@ class WebScanSummary(BaseModel):
     estimated_cost: CostEstimate
     style_profile_yaml: str | None = None
     external_localization_file: str | None = None
+    detected_source_lang: str = "en"
+    source_lang_counts: dict[str, int] = Field(default_factory=dict)
 
 
 PhaseStepStatus = Literal["pending", "running", "done", "paused", "failed", "skipped"]
@@ -1345,6 +1451,10 @@ class JobSnapshot(BaseModel):
     timing_breakdown: TimingBreakdown = Field(default_factory=TimingBreakdown)
     recent_events: list[JobEventEntry] = Field(default_factory=list)
     external_localization_file: str | None = None
+    detected_source_lang: str = "en"
+    source_lang: str = "auto"
+    resolved_source_lang: Literal["en", "ja"] = "en"
+    source_lang_counts: dict[str, int] = Field(default_factory=dict)
 
 
 class WebQAFlaggedItem(BaseModel):

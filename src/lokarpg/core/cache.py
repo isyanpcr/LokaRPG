@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import threading
+import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -15,7 +18,7 @@ from typing import Any, Self
 
 from pydantic import SecretStr
 
-from lokarpg._paths import EN_ID_DATA_DIR
+from lokarpg._paths import EN_ID_DATA_DIR, get_data_dir
 from lokarpg.core.models import (
     CacheEntry,
     CacheSecurityError,
@@ -46,17 +49,30 @@ _SECRET_EXACT_KEYS: frozenset[str] = frozenset(
         "credential",
         "credentials",
         "private_key",
+        "cookie",
+        "set_cookie",
+        "x_auth_token",
     }
 )
 _SECRET_KEY_SUBSTRINGS: tuple[str, ...] = (
     "api_key",
     "apikey",
+    "api_token",
+    "auth_token",
+    "access_token",
+    "refresh_token",
+    "bearer_token",
+    "authorization",
+    "bearer",
     "access_key",
     "secret",
     "password",
     "passwd",
     "private_key",
     "credential",
+    "cookie",
+    "set_cookie",
+    "x_auth_token",
 )
 _SAFE_TOKEN_KEYS: frozenset[str] = frozenset(
     {
@@ -76,7 +92,18 @@ _SAFE_TOKEN_KEYS: frozenset[str] = frozenset(
 _SECRET_VALUE_RE = re.compile(
     r"(?:sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|ghp_[A-Za-z0-9]{20,}"
     r"|gho_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|gsk_[A-Za-z0-9]{20,}"
-    r"|hf_[A-Za-z0-9]{20,}|Bearer\s+[A-Za-z0-9._+/=-]{16,})",
+    r"|hf_[A-Za-z0-9]{20,}|pplx-[A-Za-z0-9._-]{8,}|xai-[A-Za-z0-9._-]{8,}"
+    r"|nvapi-[A-Za-z0-9._-]{6,}|tvly-[A-Za-z0-9._-]{6,}"
+    r"|https?://[^/\s:@]+:(?!\[REDACTED\]@)[^/\s@]+@"
+    r"|Bearer\s+(?!\[REDACTED\](?:[\s\"'&,};]|$))[A-Za-z0-9._+/=-]{6,}"
+    r"|['\"]?(?:x-goog-api-key|x-api-key|x-auth-token|x-local-token"
+    r"|proxy-authorization|authorization|set-cookie|cookie)"
+    r"['\"]?\s*[=:]\s*['\"]?(?:(?:Basic|Token|Bearer)\s+)?"
+    r"(?!\[REDACTED\](?:[\s\"'&,};]|$)|(?:Basic|Token|Bearer)\s+\[REDACTED\](?:[\s\"'&,};]|$))"
+    r"[^\s\"'&,};]{4,}"
+    r"|(?:[?&]|%3[Ff]|%26)(?:key|x[-_]?api[-_]?key|api[-_]?key|api[-_]?token"
+    r"|auth[-_]?token|client[-_]?secret|secret|password|passwd|auth|token|access[-_]?token)"
+    r"(?:=|%3[Dd])(?!\[REDACTED\](?:[&#\"'\s]|%26|$))[^\s&#\"']+)",
     re.IGNORECASE,
 )
 
@@ -94,12 +121,24 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         translated_text TEXT NOT NULL,
         origin TEXT NOT NULL CHECK(origin IN ('draft_mt', 'ai_cerdas', 'human_edit')),
         qa_flags TEXT NOT NULL DEFAULT '[]',
-        updated_at TEXT NOT NULL
+        updated_at TEXT NOT NULL,
+        source_lang TEXT NOT NULL DEFAULT 'en'
     )
     """,
     """
     CREATE INDEX IF NOT EXISTS idx_translations_tm
-        ON translations (source_hash, context_bucket, origin)
+        ON translations (source_hash, context_bucket, origin, source_lang)
+    """,
+    # Leading origin enables SEARCH; rowid-backed index orders updated_at ties by rowid.
+    """
+    CREATE INDEX IF NOT EXISTS idx_translations_human_edits
+        ON translations (origin, updated_at)
+        WHERE origin = 'human_edit'
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_translations_non_human
+        ON translations (origin, source_hash, context_bucket, translated_text, source_lang)
+        WHERE origin != 'human_edit'
     """,
     """
     CREATE TABLE IF NOT EXISTS jobs (
@@ -116,6 +155,7 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         updated_at TEXT NOT NULL
     )
     """,
+    "CREATE INDEX IF NOT EXISTS idx_jobs_project_updated ON jobs (project_root, updated_at);",
     """
     CREATE TABLE IF NOT EXISTS job_unit_progress (
         job_id TEXT NOT NULL,
@@ -133,14 +173,19 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     CREATE INDEX IF NOT EXISTS idx_job_progress_status
         ON job_unit_progress (job_id, status)
     """,
+    # Secondary index on rowid-backed table implicitly orders matching rows by rowid ASC.
+    """
+    CREATE INDEX IF NOT EXISTS idx_job_progress_job_id
+        ON job_unit_progress (job_id)
+    """,
 )
 
 _UPSERT_GUARDED_SQL = """
 INSERT INTO translations (
     cache_key, source_hash, context_bucket, speaker_id,
     mode, provider, model_id, source_text, translated_text,
-    origin, qa_flags, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    origin, qa_flags, updated_at, source_lang
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(cache_key) DO UPDATE SET
     source_hash = excluded.source_hash,
     context_bucket = excluded.context_bucket,
@@ -152,7 +197,8 @@ ON CONFLICT(cache_key) DO UPDATE SET
     translated_text = excluded.translated_text,
     origin = excluded.origin,
     qa_flags = excluded.qa_flags,
-    updated_at = excluded.updated_at
+    updated_at = excluded.updated_at,
+    source_lang = excluded.source_lang
 WHERE translations.origin != 'human_edit';
 """
 
@@ -160,8 +206,8 @@ _UPSERT_UNCONDITIONAL_SQL = """
 INSERT INTO translations (
     cache_key, source_hash, context_bucket, speaker_id,
     mode, provider, model_id, source_text, translated_text,
-    origin, qa_flags, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    origin, qa_flags, updated_at, source_lang
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(cache_key) DO UPDATE SET
     source_hash = excluded.source_hash,
     context_bucket = excluded.context_bucket,
@@ -173,7 +219,8 @@ ON CONFLICT(cache_key) DO UPDATE SET
     translated_text = excluded.translated_text,
     origin = excluded.origin,
     qa_flags = excluded.qa_flags,
-    updated_at = excluded.updated_at;
+    updated_at = excluded.updated_at,
+    source_lang = excluded.source_lang;
 """
 
 
@@ -190,10 +237,12 @@ def compute_free_rules_fingerprint(
     rules_path: Path | None = None,
     phrases_path: Path | None = None,
     forbidden_words_path: Path | None = None,
+    *,
+    source_lang: str = "en",
 ) -> str:
     """Compute deterministic SHA-256 hex digest over Mode Free YAML rule & phrase assets."""
     r_path = rules_path or _DEFAULT_POSTEDIT_RULES_PATH
-    p_path = phrases_path or _DEFAULT_SHORT_PHRASES_PATH
+    p_path = phrases_path or (get_data_dir(source_lang) / "short_phrases_id.json")
     fw_path = forbidden_words_path or _DEFAULT_FORBIDDEN_WORDS_PATH
     rules_digest = hashlib.sha256(r_path.read_bytes()).hexdigest()
     phrases_digest = hashlib.sha256(p_path.read_bytes()).hexdigest()
@@ -217,21 +266,26 @@ def build_cache_key(
     speaker_id: str,
     context_bucket: str,
     normalized_source: str,
+    *,
+    source_lang: str = "en",
 ) -> str:
     """Build a collision-free SHA-256 cache key across all translation dimensions."""
+    key_parts = [
+        mode,
+        provider,
+        model_id,
+        prompt_ver,
+        glossary_hash,
+        pronoun_matrix_hash,
+        style_guide_hash,
+        speaker_id,
+        context_bucket,
+        normalized_source,
+    ]
+    if source_lang != "en":
+        key_parts.append(source_lang)
     payload = json.dumps(
-        [
-            mode,
-            provider,
-            model_id,
-            prompt_ver,
-            glossary_hash,
-            pronoun_matrix_hash,
-            style_guide_hash,
-            speaker_id,
-            context_bucket,
-            normalized_source,
-        ],
+        key_parts,
         ensure_ascii=False,
         separators=(",", ":"),
         allow_nan=False,
@@ -269,6 +323,11 @@ def assert_no_secrets(value: Any, *, field_path: str = "config") -> None:
             assert_no_secrets(item, field_path=f"{field_path}[{idx}]")
         return
 
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        decoded_bytes = bytes(value).decode("utf-8", errors="ignore")
+        assert_no_secrets(decoded_bytes, field_path=field_path)
+        return
+
     if isinstance(value, str):
         stripped = value.strip()
         if stripped.startswith(("{", "[")):
@@ -283,6 +342,12 @@ def assert_no_secrets(value: Any, *, field_path: str = "config") -> None:
             raise CacheSecurityError(
                 f"Refusing to persist credential-like value in SQLite: {field_path}"
             )
+        if "%" in value:
+            unquoted = urllib.parse.unquote(value)
+            if unquoted != value and _SECRET_VALUE_RE.search(unquoted):
+                raise CacheSecurityError(
+                    f"Refusing to persist credential-like value in SQLite: {field_path}"
+                )
 
 
 def _row_to_cache_entry(row: sqlite3.Row) -> CacheEntry:
@@ -301,6 +366,7 @@ def _row_to_cache_entry(row: sqlite3.Row) -> CacheEntry:
         origin=row["origin"],
         qa_flags=flags,
         updated_at=row["updated_at"],
+        source_lang=row["source_lang"] or "en",
     )
 
 
@@ -344,16 +410,69 @@ def _dedup_translation_batch(
     return list(deduped.values())
 
 
+def _execute_write_batch(
+    cache: TranslationCache,
+    batch: list[tuple[str, Any, bool, asyncio.Future[Any] | None]],
+) -> list[Any]:
+    results: list[Any] = [None] * len(batch)
+
+    def run_ops(conn: sqlite3.Connection) -> None:
+        idx = 0
+        while idx < len(batch):
+            op, payload, flag, _ = batch[idx]
+            if op == "upsert_translations":
+                # Execute each caller's batch in the shared tx for exact row counts.
+                results[idx] = cache._upsert_translations_in_tx(
+                    conn,
+                    payload,
+                    allow_overwrite_human=flag,
+                )
+                idx += 1
+                continue
+
+            if op == "mark_unit_progress":
+                merged_updates: list[UnitProgressRecord] = list(payload)
+                end = idx + 1
+                while end < len(batch) and batch[end][0] == "mark_unit_progress":
+                    merged_updates.extend(batch[end][1])
+                    end += 1
+                cache._mark_unit_progress_in_tx(conn, merged_updates)
+                idx = end
+                continue
+
+            if op == "update_job_status":
+                job_id, status = payload
+                cache._update_job_status_in_tx(conn, job_id, status)
+            idx += 1
+
+    cache._run_write_tx(run_ops)
+    return results
+
+
+def _resolve_unfinished_futures(
+    batch: Sequence[tuple[str, Any, bool, asyncio.Future[Any] | None]],
+    exc: BaseException | None = None,
+) -> None:
+    for _, _, _, fut in batch:
+        if fut is None or fut.done():
+            continue
+        if exc is not None:
+            fut.set_exception(exc)
+        else:
+            fut.cancel()
+
+
 class AsyncCacheWriter:
     """Single-writer asyncio.Queue coordinator preventing SQLite lock contention."""
 
     def __init__(self, cache: TranslationCache, *, max_batch_size: int = 64) -> None:
         self._cache = cache
         self._max_batch_size = max(1, max_batch_size)
-        self._queue: asyncio.Queue[tuple[str, Any, bool, asyncio.Future[Any]] | None] = (
+        self._queue: asyncio.Queue[tuple[str, Any, bool, asyncio.Future[Any] | None] | None] = (
             asyncio.Queue()
         )
         self._task: asyncio.Task[None] | None = None
+        self._active_batch: list[tuple[str, Any, bool, asyncio.Future[Any] | None]] | None = None
         self._closed = False
 
     async def __aenter__(self) -> Self:
@@ -363,22 +482,49 @@ class AsyncCacheWriter:
     async def __aexit__(self, *_exc: object) -> None:
         await self.close()
 
+    def _drain_pending_sync(self) -> None:
+        pending: list[tuple[str, Any, bool, asyncio.Future[Any] | None]] = []
+        while True:
+            try:
+                item = self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if item is not None:
+                pending.append(item)
+        if not pending:
+            return
+        if self._cache._closed:
+            _resolve_unfinished_futures(pending, RuntimeError("TranslationCache is closed"))
+            return
+        try:
+            results = _execute_write_batch(self._cache, pending)
+        except BaseException as exc:
+            _resolve_unfinished_futures(pending, exc)
+            raise
+        for idx, (_, _, _, fut) in enumerate(pending):
+            if fut is not None and not fut.done():
+                fut.set_result(results[idx])
+
     async def close(self) -> None:
         if self._closed:
             return
         self._closed = True
         task = self._task
         if task is None:
+            self._drain_pending_sync()
             return
-        self._queue.put_nowait(None)
         try:
+            self._queue.put_nowait(None)
             await task
         except BaseException:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
             raise
         finally:
-            self._task = None
+            try:
+                self._drain_pending_sync()
+            finally:
+                self._task = None
 
     async def _submit(self, op: str, payload: Any, flag: bool = False) -> Any:
         if self._closed or self._task is None or self._task.done():
@@ -406,81 +552,87 @@ class AsyncCacheWriter:
         await self._submit("flush", None)
 
     async def _writer_loop(self) -> None:
-        while True:
-            first = await self._queue.get()
-            if first is None:
-                return
+        try:
+            while True:
+                first = await self._queue.get()
+                if first is None:
+                    return
 
-            batch: list[tuple[str, Any, bool, asyncio.Future[Any]]] = [first]
-            stop_after = False
-            while len(batch) < self._max_batch_size:
+                batch: list[tuple[str, Any, bool, asyncio.Future[Any] | None]] = [first]
+                stop_after = False
+                while len(batch) < self._max_batch_size:
+                    try:
+                        nxt = self._queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+                    if nxt is None:
+                        stop_after = True
+                        break
+                    batch.append(nxt)
+
+                self._active_batch = batch
                 try:
-                    nxt = self._queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    break
-                if nxt is None:
-                    stop_after = True
-                    break
-                batch.append(nxt)
-
-            await self._dispatch_batch(batch)
-            if stop_after:
-                return
+                    await self._dispatch_batch(batch)
+                finally:
+                    self._active_batch = None
+                if stop_after:
+                    return
+        except asyncio.CancelledError:
+            if self._active_batch is not None:
+                _resolve_unfinished_futures(self._active_batch)
+                self._active_batch = None
+            self._drain_pending_sync()
+            raise
 
     async def _dispatch_batch(
         self,
-        batch: list[tuple[str, Any, bool, asyncio.Future[Any]]],
+        batch: list[tuple[str, Any, bool, asyncio.Future[Any] | None]],
     ) -> None:
-        def execute_batch() -> list[Any]:
-            results: list[Any] = [None] * len(batch)
-
-            def run_ops(conn: sqlite3.Connection) -> None:
-                idx = 0
-                while idx < len(batch):
-                    op, payload, flag, _ = batch[idx]
-                    if op == "upsert_translations":
-                        # Execute each caller's batch in the shared tx for exact row counts.
-                        results[idx] = self._cache._upsert_translations_in_tx(
-                            conn,
-                            payload,
-                            allow_overwrite_human=flag,
-                        )
-                        idx += 1
-                        continue
-
-                    if op == "mark_unit_progress":
-                        merged_updates: list[UnitProgressRecord] = list(payload)
-                        end = idx + 1
-                        while end < len(batch) and batch[end][0] == "mark_unit_progress":
-                            merged_updates.extend(batch[end][1])
-                            end += 1
-                        self._cache._mark_unit_progress_in_tx(conn, merged_updates)
-                        idx = end
-                        continue
-
-                    if op == "update_job_status":
-                        job_id, status = payload
-                        self._cache._update_job_status_in_tx(conn, job_id, status)
-                    idx += 1
-
-            self._cache._run_write_tx(run_ops)
-            return results
-
         try:
-            results = await asyncio.to_thread(execute_batch)
+            results = await asyncio.to_thread(_execute_write_batch, self._cache, batch)
         except (sqlite3.Error, OSError, ValueError, TypeError, RuntimeError) as exc:
-            for _, _, _, fut in batch:
-                if not fut.done():
-                    fut.set_exception(exc)
+            _resolve_unfinished_futures(batch, exc)
         except BaseException as exc:
-            for _, _, _, fut in batch:
-                if not fut.done():
-                    fut.set_exception(exc)
+            if isinstance(exc, asyncio.CancelledError):
+                _resolve_unfinished_futures(batch)
+            else:
+                _resolve_unfinished_futures(batch, exc)
             raise
         else:
             for idx, (_, _, _, fut) in enumerate(batch):
-                if not fut.done():
+                if fut is not None and not fut.done():
                     fut.set_result(results[idx])
+
+
+def _is_corrupt_sqlite_error(exc: sqlite3.DatabaseError) -> bool:
+    msg = str(exc).lower()
+    if "locked" in msg or "busy" in msg:
+        return False
+    return any(
+        marker in msg
+        for marker in (
+            "file is not a database",
+            "database disk image is malformed",
+            "malformed",
+            "corrupt",
+            "not a database",
+        )
+    )
+
+
+def _quarantine_corrupt_db(db_path: Path) -> Path:
+    target = db_path.with_name(f"{db_path.name}.corrupt")
+    counter = 1
+    while target.exists():
+        target = db_path.with_name(f"{db_path.name}.corrupt.{counter}")
+        counter += 1
+    db_path.replace(target)
+    for suffix in ("-wal", "-shm"):
+        sidecar = db_path.with_name(f"{db_path.name}{suffix}")
+        if sidecar.exists():
+            with contextlib.suppress(OSError):
+                sidecar.replace(target.with_name(f"{target.name}{suffix}"))
+    return target
 
 
 class TranslationCache:
@@ -494,6 +646,17 @@ class TranslationCache:
         else:
             conn_target = str(db_path)
 
+        self._lock = threading.RLock()
+        self._closed = True
+        try:
+            self._open_and_init(conn_target)
+        except sqlite3.DatabaseError as exc:
+            if not isinstance(self.db_path, Path) or not _is_corrupt_sqlite_error(exc):
+                raise
+            _quarantine_corrupt_db(self.db_path)
+            self._open_and_init(conn_target)
+
+    def _open_and_init(self, conn_target: str) -> None:
         # isolation_level=None avoids implicit SQLite transactions before BEGIN IMMEDIATE.
         self._conn = sqlite3.connect(
             conn_target,
@@ -501,7 +664,6 @@ class TranslationCache:
             check_same_thread=False,
         )
         self._conn.row_factory = sqlite3.Row
-        self._lock = threading.RLock()
         self._closed = False
         try:
             self._init_pragmas_and_schema()
@@ -521,11 +683,13 @@ class TranslationCache:
             if self._closed:
                 return
             try:
-                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-            except sqlite3.Error:
-                pass
-            self._conn.close()
-            self._closed = True
+                try:
+                    self._conn.execute("PRAGMA wal_checkpoint(PASSIVE);")
+                except sqlite3.Error:
+                    pass
+            finally:
+                self._conn.close()
+                self._closed = True
 
     def async_writer(self, *, max_batch_size: int = 64) -> AsyncCacheWriter:
         """Create an async single-writer queue bound to this cache instance."""
@@ -538,8 +702,23 @@ class TranslationCache:
             self._conn.execute("PRAGMA journal_mode=WAL;")
             self._conn.execute("PRAGMA synchronous=NORMAL;")
             self._conn.execute("PRAGMA foreign_keys=ON;")
+            self._conn.execute("PRAGMA cache_size=-16000;")
             self._conn.execute("BEGIN IMMEDIATE;")
             try:
+                table_cols = {
+                    row[1] for row in self._conn.execute("PRAGMA table_info(translations);")
+                }
+                if table_cols and "source_lang" not in table_cols:
+                    self._conn.execute(
+                        "ALTER TABLE translations "
+                        "ADD COLUMN source_lang TEXT NOT NULL DEFAULT 'en';"
+                    )
+                for idx_name in ("idx_translations_tm", "idx_translations_non_human"):
+                    idx_cols = {
+                        row[2] for row in self._conn.execute(f"PRAGMA index_info('{idx_name}');")
+                    }
+                    if idx_cols and "source_lang" not in idx_cols:
+                        self._conn.execute(f"DROP INDEX IF EXISTS {idx_name};")
                 for stmt in _SCHEMA_STATEMENTS:
                     self._conn.execute(stmt)
                 self._conn.execute("COMMIT;")
@@ -596,6 +775,7 @@ class TranslationCache:
                 e.origin,
                 json.dumps(list(e.qa_flags), ensure_ascii=False),
                 e.updated_at or now,
+                e.source_lang,
             )
             for e in deduped
         ]
@@ -671,27 +851,83 @@ class TranslationCache:
             for start in range(0, len(unique_keys), _SQLITE_MAX_PARAMS):
                 chunk = unique_keys[start : start + _SQLITE_MAX_PARAMS]
                 placeholders = ",".join("?" for _ in chunk)
-                rows = self._conn.execute(
+                for row in self._conn.execute(
                     f"SELECT * FROM translations WHERE cache_key IN ({placeholders});",
                     chunk,
-                ).fetchall()
-                for row in rows:
+                ):
                     results[row["cache_key"]] = _row_to_cache_entry(row)
         return results
 
-    def lookup_human_tm(self, source_hash: str, context_bucket: str) -> CacheEntry | None:
+    def lookup_human_tm(
+        self,
+        source_hash: str,
+        context_bucket: str,
+        source_lang: str | None = None,
+    ) -> CacheEntry | None:
         """Look up latest human_edit translation across runs for source_hash + bucket."""
         with self._lock:
-            row = self._conn.execute(
-                """
-                SELECT * FROM translations
-                WHERE source_hash = ? AND context_bucket = ? AND origin = 'human_edit'
-                ORDER BY updated_at DESC, rowid DESC
-                LIMIT 1;
-                """,
-                (source_hash, context_bucket),
-            ).fetchone()
+            if source_lang is None:
+                row = self._conn.execute(
+                    """
+                    SELECT * FROM translations
+                    WHERE source_hash = ? AND context_bucket = ? AND +origin = 'human_edit'
+                    ORDER BY updated_at DESC, rowid DESC
+                    LIMIT 1;
+                    """,
+                    (source_hash, context_bucket),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    """
+                    SELECT * FROM translations
+                    WHERE source_hash = ? AND context_bucket = ? AND +origin = 'human_edit'
+                      AND source_lang = ?
+                    ORDER BY updated_at DESC, rowid DESC
+                    LIMIT 1;
+                    """,
+                    (source_hash, context_bucket, source_lang),
+                ).fetchone()
             return _row_to_cache_entry(row) if row is not None else None
+
+    def lookup_human_tm_batch(
+        self,
+        keys: Sequence[tuple[str, str]],
+        source_lang: str | None = None,
+    ) -> dict[tuple[str, str], CacheEntry]:
+        """Look up latest human_edit translations across runs for `(source_hash, bucket)` pairs."""
+        unique_keys = list(dict.fromkeys(keys))
+        if not unique_keys:
+            return {}
+        wanted = set(unique_keys)
+        unique_hashes = list(dict.fromkeys(source_hash for source_hash, _ in unique_keys))
+        results: dict[tuple[str, str], CacheEntry] = {}
+        best_rank: dict[tuple[str, str], tuple[str, int]] = {}
+        lang_clause = " AND source_lang = ?" if source_lang is not None else ""
+        with self._lock:
+            for start in range(0, len(unique_hashes), _SQLITE_MAX_PARAMS):
+                chunk = unique_hashes[start : start + _SQLITE_MAX_PARAMS]
+                placeholders = ",".join("?" for _ in chunk)
+                params: list[Any] = list(chunk)
+                if source_lang is not None:
+                    params.append(source_lang)
+                cursor = self._conn.execute(
+                    # Unary + avoids scanning all human_edit rows via idx_translations_human_edits.
+                    f"""
+                    SELECT *, rowid AS _rowid FROM translations
+                    WHERE source_hash IN ({placeholders}) AND +origin = 'human_edit'{lang_clause};
+                    """,
+                    params,
+                )
+                for row in cursor:
+                    key = (row["source_hash"], row["context_bucket"])
+                    if key not in wanted:
+                        continue
+                    rank = (row["updated_at"], int(row["_rowid"]))
+                    prev_rank = best_rank.get(key)
+                    if prev_rank is None or rank > prev_rank:
+                        best_rank[key] = rank
+                        results[key] = _row_to_cache_entry(row)
+        return results
 
     @staticmethod
     def _serialize_job_config(config: Mapping[str, Any] | str) -> str:
@@ -779,18 +1015,25 @@ class TranslationCache:
         job_ids: Sequence[str],
         now: str,
     ) -> None:
-        for j_id in dict.fromkeys(job_ids):
+        unique_ids = list(dict.fromkeys(job_ids))
+        if not unique_ids:
+            return
+        chunk_size = _SQLITE_MAX_PARAMS - 1
+        for start in range(0, len(unique_ids), chunk_size):
+            chunk = unique_ids[start : start + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
             conn.execute(
-                """
+                f"""
                 UPDATE jobs
                 SET completed_units = (
                     SELECT COUNT(*) FROM job_unit_progress
-                    WHERE job_id = ? AND status IN ('translated', 'quarantined', 'skipped')
+                    WHERE job_unit_progress.job_id = jobs.job_id
+                      AND status IN ('translated', 'quarantined', 'skipped')
                 ),
                 updated_at = ?
-                WHERE job_id = ?;
+                WHERE job_id IN ({placeholders});
                 """,
-                (j_id, now, j_id),
+                [now, *chunk],
             )
 
     def register_job_units(
@@ -950,6 +1193,24 @@ class TranslationCache:
             ).fetchall()
             return tuple(_row_to_progress_record(r) for r in rows)
 
+    def reset_job_progress(self, job_id: str) -> int:
+        """Reset all unit progress rows for a job to pending and sync completed count."""
+        now = _utc_now_iso()
+
+        def _reset(conn: sqlite3.Connection) -> int:
+            cur = conn.execute(
+                """
+                UPDATE job_unit_progress
+                SET status = 'pending', error_detail = NULL, updated_at = ?
+                WHERE job_id = ?;
+                """,
+                (now, job_id),
+            )
+            self._sync_completed_units(conn, (job_id,), now)
+            return int(cur.rowcount)
+
+        return int(self._run_write_tx(_reset))
+
     def delete_job(self, job_id: str) -> None:
         """Delete a job and cascade-delete its progress rows."""
         self._run_write_tx(
@@ -979,38 +1240,73 @@ class TranslationCache:
                 """,
                 (resolved, str(project_root)),
             ).fetchone()
+            # Windows paths are case-insensitive; use casefold() since SQLite LOWER() is ASCII-only.
+            if row is None and os.name == "nt":
+                resolved_cf = os.path.normcase(resolved).casefold()
+                raw_cf = os.path.normcase(str(project_root)).casefold()
+                for candidate in self._conn.execute(f"SELECT * FROM jobs ORDER BY {order_clause};"):
+                    cand_cf = os.path.normcase(str(candidate["project_root"])).casefold()
+                    if cand_cf == resolved_cf or cand_cf == raw_cf:
+                        row = candidate
+                        break
             return _row_to_job_record(row) if row is not None else None
 
     def get_unit_progress_map(self, job_id: str) -> dict[str, UnitProgressRecord]:
         """Return `{unit_id: UnitProgressRecord}` for a job."""
         return {rec.unit_id: rec for rec in self.list_job_progress(job_id)}
 
-    def get_human_edits_by_source_and_bucket(self) -> dict[tuple[str, str], CacheEntry]:
+    def get_human_edits_by_source_and_bucket(
+        self,
+        source_lang: str | None = None,
+    ) -> dict[tuple[str, str], CacheEntry]:
         """Return latest human_edit CacheEntry per `(source_hash, context_bucket)`."""
         with self._lock:
-            rows = self._conn.execute(
-                """
-                SELECT * FROM translations
-                WHERE origin = 'human_edit'
-                ORDER BY updated_at ASC, rowid ASC;
-                """
-            ).fetchall()
+            if source_lang is None:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM translations
+                    WHERE origin = 'human_edit'
+                    ORDER BY updated_at ASC, rowid ASC;
+                    """
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM translations
+                    WHERE origin = 'human_edit' AND source_lang = ?
+                    ORDER BY updated_at ASC, rowid ASC;
+                    """,
+                    (source_lang,),
+                ).fetchall()
         out: dict[tuple[str, str], CacheEntry] = {}
         for row in rows:
             entry = _row_to_cache_entry(row)
             out[(entry.source_hash, entry.context_bucket)] = entry
         return out
 
-    def get_non_human_texts_by_source_and_bucket(self) -> dict[tuple[str, str], set[str]]:
+    def get_non_human_texts_by_source_and_bucket(
+        self,
+        source_lang: str | None = None,
+    ) -> dict[tuple[str, str], set[str]]:
         """Return existing non-human translated strings indexed by `(source_hash, bucket)`."""
         with self._lock:
-            rows = self._conn.execute(
-                """
-                SELECT source_hash, context_bucket, translated_text
-                FROM translations
-                WHERE origin != 'human_edit';
-                """
-            ).fetchall()
+            if source_lang is None:
+                rows = self._conn.execute(
+                    """
+                    SELECT source_hash, context_bucket, translated_text
+                    FROM translations
+                    WHERE origin != 'human_edit';
+                    """
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT source_hash, context_bucket, translated_text
+                    FROM translations
+                    WHERE origin != 'human_edit' AND source_lang = ?;
+                    """,
+                    (source_lang,),
+                ).fetchall()
         out: dict[tuple[str, str], set[str]] = {}
         for row in rows:
             out.setdefault((row["source_hash"], row["context_bucket"]), set()).add(

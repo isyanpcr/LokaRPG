@@ -168,17 +168,17 @@
       "Critical hit!": "Serangan telak!",
       "Defeated!": "Kalah!",
       "Escaped!": "Berhasil kabur!",
-      "Guard": "Bertahan!",
+      "Guard": "Bertahan",
       "Guard!": "Bertahan!",
       "Lose": "Kalah",
-      "Miss": "Meleset!",
+      "Miss": "Meleset",
       "Miss!": "Meleset!",
       "No effect!": "Tidak mempan!",
       "Not enough HP!": "Tidak cukup HP!",
       "Not enough MP!": "Tidak cukup MP!",
       "Not enough SP!": "Tidak cukup SP!",
       "Not enough TP!": "Tidak cukup TP!",
-      "Run": "Kabur!",
+      "Run": "Kabur",
       "Victory!": "Menang!",
       "attacks!": "menyerang!",
       "casts %1!": "merapalkan %1!",
@@ -207,12 +207,13 @@
       "woke up!": "terbangun!"
     },
     "DIALOGUE": {
+      "Amazing!": "Keren banget!",
       "Back": "Kembali",
       "Guard": "Penjaga",
       "Miss": "Nona",
       "Right": "Benar",
       "Right.": "Benar.",
-      "Run": "Lari!",
+      "Run": "Lari",
       "Save": "Selamatkan"
     }
   },
@@ -241,7 +242,6 @@
     "Agreed.": "Setuju.",
     "All right.": "Baiklah.",
     "Alright.": "Baiklah.",
-    "Amazing!": "Keren banget!",
     "Are you okay?": "Kamu baik-baik saja?",
     "Are you ready?": "Kamu sudah siap?",
     "Are you serious?": "Kamu serius?",
@@ -423,8 +423,6 @@
     "You didn't.": "Kamu tidak melakukannya.",
     "You haven't.": "Kamu belum.",
     "You're right.": "Kamu benar.",
-    "You're welcome.": "Sama-sama.",
-    "lemme go": "Lepaskan aku",
-    "lemme go!": "Lepaskan aku!"
+    "You're welcome.": "Sama-sama."
   }
 }

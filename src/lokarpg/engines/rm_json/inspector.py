@@ -23,6 +23,7 @@ from lokarpg.engines.base import EngineType, get_engine_spec
 
 ENIGMA_EXE_THRESHOLD_BYTES = 50 * 1024 * 1024
 MAX_JSON_FILE_BYTES = 50 * 1024 * 1024
+MAX_CSS_FILE_BYTES = 1 * 1024 * 1024
 MAX_JSON_NESTING_DEPTH = 128
 _JSON_STRING_RE = re.compile(r'"(?:[^"\\]++|\\.)*+"?', re.DOTALL)
 _JSON_NON_BRACKET_RE = re.compile(r"[^\[\]{}]++")
@@ -54,6 +55,14 @@ _KNOWN_PLUGIN_FLAGS: dict[str, str] = {
     "GALV_MessageStyles": "galv_message_styles",
     "GALV_MessageBusts": "galv_message_busts",
     "MPP_ChoiceEX": "mpp_choice_ex",
+    "MPP_ChoiceEX_Op1": "mpp_choice_ex_op1",
+    "MPP_MessageEX": "mpp_message_ex",
+    "MPP_MessageEX_Op1": "mpp_message_ex_op1",
+    "DarkPlasma_NameWindow": "darkplasma_name_window",
+    "DTextPicture": "dtext_picture",
+    "TRP_Skit": "trp_skit",
+    "TRP_SkitConfig": "trp_skit_config",
+    "TRP_SkitMZ": "trp_skit_mz",
     "HIME_LargeChoices": "hime_large_choices",
     "VisuMZ_0_CoreEngine": "visumz_core_engine",
     "VisuMZ_1_MessageCore": "visumz_message_core",
@@ -147,21 +156,14 @@ def _check_json_nesting_depth(
             depth -= 1
 
 
-def read_mv_json(path: Path) -> Any:
-    """Read an MV/MZ JSON file with utf-8-sig decoding, size cap, and strict error mapping."""
-    if not path.is_file():
-        raise EncryptedOrCorruptDataError(
-            "missing_json_file",
-            f"Required JSON file not found: {path}",
-        )
-
-    if path.stat().st_size > MAX_JSON_FILE_BYTES:
+def decode_mv_json_bytes(raw_bytes: bytes, path: Path | str = "<json>") -> Any:
+    """Decode MV/MZ JSON bytes with utf-8-sig, size cap, nesting guard, and strict error mapping."""
+    if len(raw_bytes) > MAX_JSON_FILE_BYTES:
         raise EncryptedOrCorruptDataError(
             "json_too_large",
             f"JSON file exceeds {MAX_JSON_FILE_BYTES} bytes limit: {path}",
         )
 
-    raw_bytes = path.read_bytes()
     try:
         text = raw_bytes.decode("utf-8-sig", errors="strict")
     except UnicodeDecodeError as exc:
@@ -185,6 +187,25 @@ def read_mv_json(path: Path) -> Any:
             "invalid_json",
             f"Malformed JSON in {path}: {msg}",
         ) from exc
+
+
+def read_mv_json(path: Path, *, allowed_base: Path | None = None) -> Any:
+    """Read an MV/MZ JSON file with utf-8-sig decoding, size cap, and strict error mapping."""
+    if allowed_base is not None and (path.is_symlink() or path.exists()):
+        _ensure_within_base(path, allowed_base.resolve(), path.name)
+    if not path.is_file():
+        raise EncryptedOrCorruptDataError(
+            "missing_json_file",
+            f"Required JSON file not found: {path}",
+        )
+
+    if path.stat().st_size > MAX_JSON_FILE_BYTES:
+        raise EncryptedOrCorruptDataError(
+            "json_too_large",
+            f"JSON file exceeds {MAX_JSON_FILE_BYTES} bytes limit: {path}",
+        )
+
+    return decode_mv_json_bytes(path.read_bytes(), path)
 
 
 def write_mv_json(path: Path, data: Any) -> bytes:
@@ -424,6 +445,68 @@ def _skip_js_string(text: str, pos: int) -> int:
     return length
 
 
+_JS_REGEX_PREFIX_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "return",
+        "case",
+        "throw",
+        "typeof",
+        "void",
+        "delete",
+        "in",
+        "of",
+        "instanceof",
+        "new",
+        "yield",
+        "await",
+        "else",
+        "do",
+    }
+)
+
+
+def _can_start_js_regex(text: str, slash_pos: int) -> bool:
+    prev = slash_pos - 1
+    while prev >= 0 and text[prev].isspace():
+        prev -= 1
+    if prev < 0:
+        return True
+    ch = text[prev]
+    if ch in "=(,[!?:;{}&|^~+-%*/<>":
+        return True
+    if _is_js_ident_char(ch):
+        end = prev + 1
+        start = prev
+        while start >= 0 and _is_js_ident_char(text[start]):
+            start -= 1
+        return text[start + 1 : end] in _JS_REGEX_PREFIX_KEYWORDS
+    return False
+
+
+def _skip_js_regex(text: str, pos: int) -> int:
+    length = len(text)
+    pos += 1
+    in_class = False
+    while pos < length:
+        ch = text[pos]
+        if ch == "\\":
+            pos += 2
+            continue
+        if ch == "\n" or ch == "\r":
+            return pos
+        if ch == "[":
+            in_class = True
+        elif ch == "]":
+            in_class = False
+        elif ch == "/" and not in_class:
+            pos += 1
+            while pos < length and text[pos].isalpha():
+                pos += 1
+            return pos
+        pos += 1
+    return length
+
+
 def _find_plugins_array_start(text: str) -> int | None:
     pos = 0
     length = len(text)
@@ -437,6 +520,10 @@ def _find_plugins_array_start(text: str) -> int | None:
 
         if text[pos] in ("'", '"', "`"):
             pos = _skip_js_string(text, pos)
+            continue
+
+        if text[pos] == "/" and _can_start_js_regex(text, pos):
+            pos = _skip_js_regex(text, pos)
             continue
 
         if text.startswith(target, pos):
@@ -516,9 +603,12 @@ def _extract_visumz_custom_text_macros(params: dict[str, Any]) -> tuple[str, ...
     return tuple(macros)
 
 
-def parse_plugins_js(app_root: Path) -> PluginFlags:
+def parse_plugins_js(app_root: Path, *, allowed_base: Path | None = None) -> PluginFlags:
     """Parse active plugin flags (`status === true` only) from `js/plugins.js`."""
+    base_dir = (allowed_base or app_root).resolve()
     plugins_path = app_root / "js" / "plugins.js"
+    if plugins_path.is_symlink() or plugins_path.exists():
+        _ensure_within_base(plugins_path, base_dir, "plugins.js")
     if not plugins_path.is_file():
         return PluginFlags()
 
@@ -568,7 +658,9 @@ def parse_plugins_js(app_root: Path) -> PluginFlags:
 
     bool_flags: dict[str, bool] = {}
     mog_plugins: list[str] = []
+    seen_mog: set[str] = set()
     active_plugins: list[str] = []
+    seen_active: set[str] = set()
     plugin_params: dict[str, dict[str, Any]] = {}
     custom_text_macros: list[str] = []
 
@@ -579,10 +671,13 @@ def parse_plugins_js(app_root: Path) -> PluginFlags:
         if not isinstance(name, str) or not name:
             continue
 
-        active_plugins.append(name)
+        if name not in seen_active:
+            seen_active.add(name)
+            active_plugins.append(name)
         if name in _KNOWN_PLUGIN_FLAGS:
             bool_flags[_KNOWN_PLUGIN_FLAGS[name]] = True
-        if name.startswith("MOG_"):
+        if name.startswith("MOG_") and name not in seen_mog:
+            seen_mog.add(name)
             mog_plugins.append(name)
 
         params = entry.get("parameters")
@@ -608,6 +703,12 @@ def parse_gamefont_css(app_root: Path) -> FontInfo:
     css_path = (app_root / "fonts" / "gamefont.css").resolve()
     if not css_path.is_relative_to(resolved_app_root) or not css_path.is_file():
         return FontInfo()
+
+    if css_path.stat().st_size > MAX_CSS_FILE_BYTES:
+        raise EncryptedOrCorruptDataError(
+            "gamefont_css_too_large",
+            f"Font CSS exceeds {MAX_CSS_FILE_BYTES} bytes limit: {css_path}",
+        )
 
     try:
         raw_css = css_path.read_bytes().decode("utf-8-sig", errors="strict")
@@ -829,6 +930,7 @@ def _record_actor_entry(
 
 def load_database_terms(data_dir: Path) -> DatabaseTerms:
     """Load actor speaker maps and protected database names from existing MV tables."""
+    resolved_data_dir = data_dir.resolve()
     actor_names_by_id: dict[int, str] = {}
     face_candidates: dict[tuple[str, int], set[str]] = {}
     terms_by_table: dict[str, tuple[str, ...]] = {}
@@ -837,10 +939,12 @@ def load_database_terms(data_dir: Path) -> DatabaseTerms:
 
     for table in DATABASE_TABLES:
         table_path = data_dir / f"{table}.json"
+        if table_path.is_symlink() or table_path.exists():
+            _ensure_within_base(table_path, resolved_data_dir, table_path.name)
         if not table_path.is_file():
             continue
 
-        rows = read_mv_json(table_path)
+        rows = read_mv_json(table_path, allowed_base=resolved_data_dir)
         if not isinstance(rows, list):
             raise EncryptedOrCorruptDataError(
                 "invalid_database_table",
@@ -991,7 +1095,7 @@ def has_image_menu_plugin(plugins: PluginFlags) -> bool:
     return _value_refs_img_menus(plugins.plugin_params)
 
 
-def inspect_project(project_root: Path) -> ProjectProfile:
+def inspect_project(project_root: Path, *, source_lang: str | None = None) -> ProjectProfile:
     """Run preflight validation and build a read-only RPG Maker MV/MZ project profile."""
     engine, app_root, data_dir = resolve_project_layout(project_root)
     spec = get_engine_spec(engine)
@@ -1003,7 +1107,12 @@ def inspect_project(project_root: Path) -> ProjectProfile:
             else app_root
         )
 
-    system_data = read_mv_json(data_dir / "System.json")
+    resolved_data_dir = data_dir.resolve()
+    for json_cand in sorted(data_dir.glob("*.json")):
+        if json_cand.is_symlink() or json_cand.exists():
+            _ensure_within_base(json_cand, resolved_data_dir, json_cand.name)
+
+    system_data = read_mv_json(data_dir / "System.json", allowed_base=resolved_data_dir)
     if not isinstance(system_data, dict):
         raise EncryptedOrCorruptDataError(
             "invalid_system_json",
@@ -1018,7 +1127,7 @@ def inspect_project(project_root: Path) -> ProjectProfile:
         engine=engine,
     )
 
-    plugins = parse_plugins_js(app_root)
+    plugins = parse_plugins_js(app_root, allowed_base=effective_root)
 
     system_font_size: int | None = None
     ui_area_width: int | None = None
@@ -1038,7 +1147,30 @@ def inspect_project(project_root: Path) -> ProjectProfile:
     font_info = resolve_opentype_pixel_font(app_root, plugins, font_info)
     from lokarpg.engines.rm_json.external_l10n import detect_hendrix_localization
 
-    ext_l10n = detect_hendrix_localization(effective_root, app_root, plugins)
+    hendrix_params = plugins.plugin_params.get("Hendrix_Localization", {})
+    raw_default_lang = hendrix_params.get("Default Language", "")
+    default_lang_cf = (
+        raw_default_lang.strip().casefold() if isinstance(raw_default_lang, str) else ""
+    )
+    jp_aliases = ("ja", "ja_jp", "ja-jp", "jp")
+    cleaned_source_lang = source_lang.strip().casefold() if isinstance(source_lang, str) else ""
+    if cleaned_source_lang and cleaned_source_lang != "auto":
+        preferred_source_lang = source_lang.strip()  # type: ignore[union-attr]
+    elif default_lang_cf in jp_aliases or (
+        not default_lang_cf
+        and isinstance(raw_locale, str)
+        and raw_locale.casefold().startswith("ja")
+    ):
+        preferred_source_lang = "ja"
+    else:
+        preferred_source_lang = "en"
+
+    ext_l10n = detect_hendrix_localization(
+        effective_root,
+        app_root,
+        plugins,
+        preferred_source_lang=preferred_source_lang,
+    )
 
     return ProjectProfile(
         project_root=effective_root,

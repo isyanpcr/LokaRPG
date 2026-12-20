@@ -52,7 +52,7 @@ QA_FLAG_LABELS: dict[str, str] = {
     "qa_glued_entity": "Kata atau nama tokoh menempel tanpa spasi",
     "qa_lowercase_pronoun_boundary": "Huruf kapital kata ganti/awal tidak tepat",
     "qa_tag_leak": "Kode atau tag internal game bocor ke teks",
-    "qa_script_leak": "Potongan skrip game bocor ke teks",
+    "qa_script_leak": "Aksara asing tersisa",
     "qa_pronoun_mix": "Kata sapaan/ganti orang tidak konsisten",
     "qa_midword_truncation": "Ada kata yang terpotong di tengah",
     "qa_cek_kata_warning": "Kata tidak baku terdeteksi",
@@ -406,7 +406,7 @@ def detect_terminal_capabilities(
 
 
 def safe_configure_stdio(streams: Sequence[Any] | None = None) -> None:
-    """Set `errors='replace'` on real TextIOWrapper stdio streams without breaking StringIO."""
+    """Set UTF-8 and errors='replace' on real TextIOWrapper stdio streams."""
     targets = (sys.stdout, sys.stderr) if streams is None else streams
     for stream in targets:
         if not isinstance(stream, io.TextIOWrapper):
@@ -415,7 +415,7 @@ def safe_configure_stdio(streams: Sequence[Any] | None = None) -> None:
         if not callable(reconf):
             continue
         try:
-            reconf(errors="replace")
+            reconf(encoding="utf-8", errors="replace")
         except (AttributeError, ValueError, OSError, io.UnsupportedOperation):
             continue
 
@@ -505,7 +505,7 @@ class CliConsole:
     def header(
         self,
         version: str,
-        subtitle: str = "Penerjemah Game RPG Maker MV & MZ (EN -> ID)",
+        subtitle: str = "Penerjemah Game RPG Maker MV & MZ (EN/JP -> ID)",
         *,
         to_stderr: bool = False,
     ) -> None:

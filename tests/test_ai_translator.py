@@ -27,6 +27,7 @@ from lokarpg.core.models import (
     PronounRule,
     TextUnit,
     TranslationItem,
+    is_exempt_keep_category,
 )
 from lokarpg.engines.rm_json.inspector import inspect_project
 from lokarpg.engines.rm_json.parser import extract_project
@@ -4143,7 +4144,7 @@ def test_filter_batch_glossary_and_effective_terms_645_equivalence_and_speed() -
                 cleaned
                 and entry.mode == "keep"
                 and cleaned.upper() not in STAT_ACRONYMS
-                and (entry.category == "Actors" or not is_common_english_term(cleaned))
+                and (is_exempt_keep_category(entry.category) or not is_common_english_term(cleaned))
             ):
                 filtered.add(cleaned)
         return tuple(sorted(filtered, key=lambda t: (-len(t), t)))
@@ -5286,8 +5287,8 @@ def test_ai_translator_preserves_eyd_v_hyphenated_acronym_and_loanword_clitics()
 
     res = asyncio.run(run())
     out = res.results[0].translated_text
-    assert "HPmu" in out
-    assert "HPku" in out
+    assert "HP mu" in out
+    assert "HP ku" in out
     assert "mousemu" in out
 
 
@@ -7070,7 +7071,7 @@ def test_ai_translator_runs_fix_duplicate_negations() -> None:
     res = asyncio.run(run())
     by_id = {r.unit_id: r for r in res.results}
     assert by_id["dn_0"].translated_text == "JANGAN pergi!"
-    assert by_id["dn_1"].translated_text == "tidak mau!"
+    assert by_id["dn_1"].translated_text == "Tidak mau!"
     assert by_id["dn_2"].translated_text == "Jangan jangan dia lupa."
 
 

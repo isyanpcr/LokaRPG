@@ -1132,9 +1132,9 @@ def test_qa_rulebook_expanded_forbidden_words_and_hyphen_formats() -> None:
     )
 
     for clean_non_strip in (
-        "Buka HPmu dulu sekarang.",
-        "Lihat HPku di meja.",
-        "Cek HPnya cepat!",
+        "Buka HP mu dulu sekarang.",
+        "Lihat HP ku di meja.",
+        "Cek HP nya cepat!",
     ):
         u_eyd = _make_unit("ff_ok_nonstrip", "Check your phone message right now.")
         eyd_flags = {i.code for i in check_unit_qa(u_eyd, clean_non_strip, style_profile=profile)}
@@ -1247,7 +1247,7 @@ def test_cli_ascii_banner_tty_quiet_json_and_run_bat(
     repo_root = Path(__file__).resolve().parent.parent
     run_bat = (repo_root / "run.bat").read_text(encoding="utf-8")
     assert all(ord(ch) <= 0x7E or ch in "\r\n" for ch in run_bat)
-    assert "LokaRPG - RPG Maker MV ^& MZ (EN -^> ID) Localizer" in run_bat
+    assert "LokaRPG - RPG Maker MV ^& MZ (EN/JP -^> ID) Localizer" in run_bat
     assert "LOKARPG_NO_BANNER=1" in run_bat
 
 
@@ -2190,10 +2190,10 @@ def test_build_patch_zip_reads_each_modified_event_file_once_and_matches_checksu
     read_counts: dict[str, int] = {}
     real_read_mv_json = read_mv_json
 
-    def spy_read_mv_json(path: Path) -> object:
+    def spy_read_mv_json(path: Path, **kwargs: object) -> object:
         name = Path(path).name
         read_counts[name] = read_counts.get(name, 0) + 1
-        return real_read_mv_json(path)
+        return real_read_mv_json(path, **kwargs)
 
     monkeypatch.setattr(parser_mod, "read_mv_json", spy_read_mv_json)
     monkeypatch.setattr(builder_mod, "read_mv_json", spy_read_mv_json)

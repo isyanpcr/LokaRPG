@@ -105,31 +105,37 @@ replacements:
   - pattern: "nggak bakal sudi"
     replacement: "ogah banget"
     preserve_initial_case: true
+    buckets: ["DIALOGUE", "CHOICE"]
+    registers: ["santai"]
   - pattern: "enggak bakal sudi"
     replacement: "ogah banget"
     preserve_initial_case: true
+    buckets: ["DIALOGUE", "CHOICE"]
+    registers: ["santai"]
   - pattern: "gak bakal sudi"
     replacement: "ogah banget"
     preserve_initial_case: true
-  - pattern: '\bkecil\s+sekali\b(?!\s+(?:lagi|pakai)\b)'
+    buckets: ["DIALOGUE", "CHOICE"]
+    registers: ["santai"]
+  - pattern: '\bkecil\s+sekali\b(?!\s+(?:lagi|pakai|jalan|tebas|pukul|serang|tembak|sentuh|klik|coba)\b)'
     replacement: "kecil banget"
     regex: true
     preserve_initial_case: true
     buckets: ["DIALOGUE", "CHOICE"]
     registers: ["santai"]
-  - pattern: '\blama\s+sekali\b(?!\s+(?:lagi|pakai)\b)'
+  - pattern: '\blama\s+sekali\b(?!\s+(?:lagi|pakai|jalan|tebas|pukul|serang|tembak|sentuh|klik|coba)\b)'
     replacement: "lama banget"
     regex: true
     preserve_initial_case: true
     buckets: ["DIALOGUE", "CHOICE"]
     registers: ["santai"]
-  - pattern: '\bcepat\s+sekali\b(?!\s+(?:lagi|pakai)\b)'
+  - pattern: '\bcepat\s+sekali\b(?!\s+(?:lagi|pakai|jalan|tebas|pukul|serang|tembak|sentuh|klik|coba)\b)'
     replacement: "cepat banget"
     regex: true
     preserve_initial_case: true
     buckets: ["DIALOGUE", "CHOICE"]
     registers: ["santai"]
-  - pattern: '\bbodoh\s+sekali\b(?!\s+(?:lagi|pakai)\b)'
+  - pattern: '\bbodoh\s+sekali\b(?!\s+(?:lagi|pakai|jalan|tebas|pukul|serang|tembak|sentuh|klik|coba)\b)'
     replacement: "bodoh banget"
     regex: true
     preserve_initial_case: true
@@ -230,7 +236,6 @@ qa_forbidden_words:
   - '\bbrowsertku\b'
   - '\bdungu\b'
   - '\bkedunguan\b'
-  - '\bnggak\s+bakal\s+sudi\b'
   - '\bbakal\s+sudi\b'
   - '\b(?:ya|oh)\s+tuhanku\b'
   - '\bswafoto\b'
@@ -284,19 +289,19 @@ qa_contextual_warnings:
     pattern: '(?<!\bya\s)(?<!\boh\s)\btuhanku\b'
     require_no_deity_context: true
   - name: hyphen_decade_standalone
-    pattern: '(?<!\btahun\s)(?<!\bera\s)\b\d{2}-an\b'
+    pattern: '(?<!\btahun\s)(?<!\bera\s)(?<!-)\b\d{2}-an\b'
     exclude_if_any:
-      - '\b(?:(?:ber)?umur(?:nya)?|(?:ber)?usia(?:nya)?|harga(?:nya)?|level|lv\.?|rp\.?)\b'
-      - '\b\d{2}-an\s*(?:ribu|rb|juta|jt|orang|tahun|thn)\b'
+      - '\b(?:(?:ber)?umur(?:ku|mu|nya)?|(?:ber)?usia(?:ku|mu|nya)?|harga(?:nya)?|level|lv\.?|rp\.?|(?:ada\s+)?sekitar|kurang\s+lebih|kira-kira)\b'
+      - '\b\d{2}-an\s*(?:ribu|rb|juta|jt|orang|tahun|thn|hp|mp|sp|tp|exp|koin|emas|gold|poin|menit|detik|jam|hari|minggu|bulan|persen|kali|buah|ekor|meter|km|cm|kg|gram)\b'
 
 qa_forbidden_formats:
   plain:
     - name: digit_2_reduplication
       regex: '\b[A-Za-z]{2,}2\b'
     - name: hyphen_decade
-      regex: '\b(?:(?:tahun|era)\s+(?:19|20)?\d0|(?:19|20)\d0)-an\b'
+      regex: '(?<!-)\b(?:(?:tahun|era)\s+(?:19|20)?\d0|(?:19|20)\d0)-an\b'
     - name: hyphen_prefixed_loanword
-      regex: '\b(?:di|nge|ku|me|ke)-[A-Za-z]{2,}\b'
+      regex: '\b(di|nge|ku|me|ke)-(?!\1)[A-Za-z]{2,}\b'
     - name: hyphen_suffixed_loanword
       regex: '\b[A-Za-z]{2,}-(?:[Nn]ya|ku|mu)\b'
     - name: hyphen_an_loanword

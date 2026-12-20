@@ -35,6 +35,7 @@ possessive_clitics:
     - hidup
     - kehidupan
     - rumah
+    - kamar mandi
     - kamar
     - nama
     - teman
@@ -48,6 +49,7 @@ possessive_clitics:
     - pekerjaan
     - tugas
     - rencana
+    - buku harian
     - buku
     - dunia
     - pikiran
@@ -59,7 +61,6 @@ possessive_clitics:
     - rahasia
     - waktu
     - tempat
-    - jalan
     - pelajaran
     - latihan
     - tujuan
@@ -81,16 +82,12 @@ possessive_clitics:
     - hadiah
     - kota
     - desa
-    - HP
     - ponsel
     - maksud
     - kabar
-    - salah
     - urusan
     - masalah
     - giliran
-    - pesan
-    - chat
     - anime
     - browser
     - outfit
@@ -128,8 +125,9 @@ casual_dialogue_rules:
     replacement: "jadi"
     preserve_initial_case: true
     buckets: ["DIALOGUE", "CHOICE"]
-  - pattern: "dapat"
+  - pattern: '(?<![\w-])dapat(?=[ \t]+(?:ada|balik|bangun|bebas|belajar|bekerja|beraksi|berangkat|berbicara|berbuat|berenang|berfungsi|bergerak|berguna|berhenti|berinteraksi|berjalan|berjuang|berkembang|berkomunikasi|berlari|bermain|berpikir|berpisah|bersantai|bertahan|bertanya|bertarung|bertemu|berubah|berusaha|bicara|bikin|bilang|capai|coba|datang|diakses|diambil|diandalkan|diatasi|dibaca|dibalas|dibantu|dibawa|dibatalkan|dibayar|diberikan|dibuka|dibunuh|dibuat|dicapai|dicari|dicoba|didengar|dielakkan|digunakan|dihancurkan|dihapus|dihentikan|dihindari|diikuti|diingat|diisi|dijawab|dijelaskan|dijual|dikalahkan|dikenali|dikonfirmasi|dikontrol|dikuasai|dikurangi|dilakukan|dilanjutkan|dilepas|dilewati|dilihat|dilindungi|dilupakan|dimainkan|dimakan|dimasuki|dimengerti|dimiliki|dimulai|dinikmati|diolah|dipahami|dipakai|dipasang|diperbaiki|dipercaya|dipergunakan|diperkuat|diperoleh|dipilih|dipindahkan|dipulihkan|dirasakan|direbut|diselesaikan|diselamatkan|disimpan|disingkirkan|disukai|ditahan|ditangani|ditangkap|ditembus|ditemui|ditemukan|diterima|diteruskan|ditingkatkan|ditinjau|ditolong|ditukar|ditulis|ditutup|diubah|diuji|duduk|gagal|henti|hidup|hilang|hitung|ikut|istirahat|jadi|jalan|kabur|kalah|kasih|keluar|kembali|kirim|lari|lewat|lolos|lompat|loncat|main|maju|mandi|masuk|mati|melakukan|melanjutkan|melarikan|melompat|memasang|memulai|menang|mundur|minum|mulai|naik|ngomong|paham|pergi|pindah|pulang|punya|sabar|sampai|selesai|selamat|sembuh|tahu|tanya|tenang|terbang|terjadi|terlihat|tersedia|tertutup|terwujud|tiba|tidur|tinggal|turun|yakin|(?:ambil|baca|bantu|bawa|beli|buka|cari|dengar|gunakan|ingat|jual|lawan|lepas|lihat|lupa|melawan|melepaskan|melewati|melihat|melindungi|melupakan|memahami|memainkan|memakan|memandu|memasuki|membaca|membantu|membawa|membayar|membela|membeli|memberi|memberikan|memberitahu|membuka|membunuh|membuat|memecahkan|memegang|memilih|memiliki|memindahkan|memperbaiki|memperoleh|memulihkan|menahan|menangani|menangkap|mencapai|mencari|mencoba|mencegah|mendengar|mendeteksi|menemui|menemukan|menerima|meneruskan|mengakses|mengalahkan|mengambil|mengatasi|mengenali|mengerti|menggunakan|menghadapi|menghancurkan|menghapus|menghentikan|menghindari|mengikuti|mengingat|mengisi|mengubah|menikmati|meninggalkan|meningkatkan|menjaga|menjawab|menjelaskan|menjual|menolong|menukar|menulis|menutup|menyalakan|menyelamatkan|menyelesaikan|menyerang|menyimpan|merasakan|merusak|pakai|percaya|rasakan|serang|simpan|tahan|temukan|tolong|tunggu|tutup)(?:ku|mu|nya)?)(?![\w-]))'
     replacement: "bisa"
+    regex: true
     preserve_initial_case: true
     buckets: ["DIALOGUE", "CHOICE"]
   - pattern: "tetapi"
@@ -221,7 +219,7 @@ registers:
       replacement: "yaitu"
       preserve_initial_case: true
       buckets: ["DIALOGUE", "CHOICE"]
-    - pattern: '(?<![\w-])hendak(?=[ \t]+(?:(?-i:(?:ke|pergi|pulang|datang|kembali|balik|masuk|keluar|naik|turun|tidur|makan|minum|lari|kabur|ikut|lewat|maju|mundur|duduk|bangun|mandi|istirahat|belajar|bekerja|main|coba|tanya|bilang|bicara|ngomong|serang|lawan|bantu|tolong|cari|lihat|ambil|beli|jual|buka|tutup|buat|bikin|kasih|beri|mulai|berhenti|tinggal|pindah|sampai|tiba|tunggu|jalan|me(?:m[bp]|n[cdjt]|ng[ghk]?|ny|[lrwy])[a-z]{2,}|ber[a-z]{3,}|di[a-z]{4,}|memper[a-z]{3,}))|(?-i:(?:KE|PERGI|PULANG|DATANG|KEMBALI|BALIK|MASUK|KELUAR|NAIK|TURUN|TIDUR|MAKAN|MINUM|LARI|KABUR|IKUT|LEWAT|MAJU|MUNDUR|DUDUK|BANGUN|MANDI|ISTIRAHAT|BELAJAR|BEKERJA|MAIN|COBA|TANYA|BILANG|BICARA|NGOMONG|SERANG|LAWAN|BANTU|TOLONG|CARI|LIHAT|AMBIL|BELI|JUAL|BUKA|TUTUP|BUAT|BIKIN|KASIH|BERI|MULAI|BERHENTI|TINGGAL|PINDAH|SAMPAI|TIBA|TUNGGU|JALAN|ME(?:M[BP]|N[CDJT]|NG[GHK]?|NY|[LRWY])[A-Z]{2,}|BER[A-Z]{3,}|DI[A-Z]{4,}|MEMPER[A-Z]{3,})))(?![\w-]))'
+    - pattern: '(?<![\w-])hendak(?=[ \t]+(?:(?-i:(?:ke|pergi|pulang|datang|kembali|balik|masuk|keluar|naik|turun|tidur|makan|minum|lari|kabur|ikut|lewat|maju|mundur|duduk|bangun|mandi|istirahat|belajar|bekerja|main|coba|tanya|bilang|bicara|ngomong|serang|lawan|bantu|tolong|cari|lihat|ambil|beli|jual|buka|tutup|buat|bikin|kasih|beri|mulai|berhenti|tinggal|pindah|punya|sampai|tiba|tunggu|jalan|me(?:m[bpaiueo]|n[cdjtaiueo]|ng[ghk]?|ny|[lrwy])[a-z]{2,}|ber[a-z]{3,}|di[a-z]{4,}|memper[a-z]{3,}))|(?-i:(?:KE|PERGI|PULANG|DATANG|KEMBALI|BALIK|MASUK|KELUAR|NAIK|TURUN|TIDUR|MAKAN|MINUM|LARI|KABUR|IKUT|LEWAT|MAJU|MUNDUR|DUDUK|BANGUN|MANDI|ISTIRAHAT|BELAJAR|BEKERJA|MAIN|COBA|TANYA|BILANG|BICARA|NGOMONG|SERANG|LAWAN|BANTU|TOLONG|CARI|LIHAT|AMBIL|BELI|JUAL|BUKA|TUTUP|BUAT|BIKIN|KASIH|BERI|MULAI|BERHENTI|TINGGAL|PINDAH|PUNYA|SAMPAI|TIBA|TUNGGU|JALAN|ME(?:M[BPAIUEO]|N[CDJTAIUEO]|NG[GHK]?|NY|[LRWY])[A-Z]{2,}|BER[A-Z]{3,}|DI[A-Z]{4,}|MEMPER[A-Z]{3,})))(?![\w-]))'
       replacement: "mau"
       regex: true
       preserve_initial_case: true
@@ -232,15 +230,12 @@ registers:
       replace_group: 1
       preserve_initial_case: true
       buckets: ["DIALOGUE", "CHOICE"]
-    - pattern: '(?<!\bsangat\s)(?<!\bbodo\s)(?<!\bbodoh\s)(?<!\bpeduli\s)(?<![\w-])amat(?![\w-])(?![ \t]+(?:sangat|banget)\b)'
+    - pattern: '(?<!\bsangat\s)(?<!\bbodo\s)(?<!\bbodoh\s)(?<!\bpeduli\s)(?<!\btidak\s)(?<!\btak\s)(?<!\bkurang\s)(?<!\bbelum\s)(?<![\w-])(?-i:amat|AMAT)(?![\w-])(?![ \t]+(?:sangat|banget)\b)'
       replacement: "sangat"
       regex: true
       preserve_initial_case: true
       buckets: ["DIALOGUE", "CHOICE"]
   netral:
-    - pattern: "diri Anda"
-      replacement: "diri Anda"
-      preserve_initial_case: true
     - pattern: ", bukan?"
       replacement: ", kan?"
       buckets: ["DIALOGUE", "CHOICE"]
@@ -341,14 +336,41 @@ calques:
     - pattern: "keterampilan mengunci"
       replacement: "keterampilan membobol kunci"
       preserve_initial_case: true
-    - pattern: '\bdi\s+tempat\s+di\s*mana\b'
+    - pattern: '\bdi\s+tempat\s+di\s*mana\b(?!\s*pun\b)'
       replacement: "di tempat"
       regex: true
       preserve_initial_case: true
-    - pattern: '\btempat\s+di\s*mana\b'
+    - pattern: '\btempat\s+di\s*mana\b(?!\s*pun\b)'
       replacement: "tempat"
       regex: true
       preserve_initial_case: true
+    - pattern: '(?<!\w)kemana(?!\w)'
+      replacement: "ke mana"
+      regex: true
+      preserve_initial_case: true
+    - pattern: '(?<!\w)dimana(?!\w)'
+      replacement: "di mana"
+      regex: true
+      preserve_initial_case: true
+    - pattern: '(?<!\w)darimana(?!\w)'
+      replacement: "dari mana"
+      regex: true
+      preserve_initial_case: true
+    - pattern: '(?<!\w)buku(?:ku|[ \t]+(?:aku|ku))[ \t]+harian(?!\w)'
+      replacement: "buku harianku"
+      regex: true
+      preserve_initial_case: true
+      buckets: ["DIALOGUE", "CHOICE"]
+    - pattern: '(?<!\w)buku(?:mu|[ \t]+(?:kamu|mu))[ \t]+harian(?!\w)'
+      replacement: "buku harianmu"
+      regex: true
+      preserve_initial_case: true
+      buckets: ["DIALOGUE", "CHOICE"]
+    - pattern: '(?<!\w)buku(?:nya|[ \t]+nya)[ \t]+harian(?!\w)'
+      replacement: "buku hariannya"
+      regex: true
+      preserve_initial_case: true
+      buckets: ["DIALOGUE", "CHOICE"]
   by_bucket:
     BATTLE_LOG:
       - pattern: "Tidak ada efek pada"
@@ -365,14 +387,16 @@ interjections_and_honorifics:
   - pattern: "Hey"
     replacement: "Hei"
     preserve_initial_case: true
-  - pattern: "Lord"
+  - pattern: '(?<!\bgood[ \t])(?<![\w-])Lord(?![\w-])(?![ \t]+(?:of|the|in|and|to|for)\b)'
     replacement: "Tuan"
+    regex: true
     preserve_initial_case: true
   - pattern: "Sir"
     replacement: "Tuan"
     preserve_initial_case: true
-  - pattern: "Lady"
+  - pattern: '(?<![\w-])Lady(?![\w-])(?![ \t]+Luck\b)'
     replacement: "Nyonya"
+    regex: true
     preserve_initial_case: true
   - pattern: "Miss"
     replacement: "Nona"

@@ -15,8 +15,11 @@ body:
       label: "Mode / Component"
       description: "Which mode or component were you using when the bug occurred?"
       options:
-        - "Free Mode (Built-in MT)"
+        - "Free Mode (Google Web)"
+        - "Free Mode (Chrome / Edge On-Device)"
+        - "Hybrid Mode (Free / On-Device + AI)"
         - "AI Mode (Gemini / DeepSeek / Groq / OpenRouter / OpenAI / Mistral)"
+        - "OpenAI-Compatible Server (LM Studio / llama-server / KoboldCpp / NanoGPT)"
         - "Local AI (Ollama)"
         - "CLI / Parser / QA / Web UI (non-translation)"
     validations:
@@ -27,7 +30,7 @@ body:
     attributes:
       label: "LokaRPG Version"
       description: "Output of `lokarpg --version`"
-      placeholder: "e.g., 0.2.3"
+      placeholder: "e.g., 0.4.1"
     validations:
       required: true
 
@@ -51,6 +54,16 @@ body:
         - "Other / Loose JSON folder"
     validations:
       required: true
+
+  - type: dropdown
+    id: source-lang
+    attributes:
+      label: "Source Language (Optional)"
+      description: "Which `--source` language setting were you using?"
+      options:
+        - "auto"
+        - "en"
+        - "ja"
 
   - type: input
     id: mv-plugins

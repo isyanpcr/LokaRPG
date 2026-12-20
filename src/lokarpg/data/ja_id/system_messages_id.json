@@ -1,0 +1,245 @@
+{
+  "commands": {
+    "戦う": "Bertarung",
+    "逃げる": "Kabur",
+    "攻撃": "Serang",
+    "防御": "Bertahan",
+    "アイテム": "Barang",
+    "スキル": "Keahlian",
+    "装備": "Perlengkapan",
+    "ステータス": "Status",
+    "並び替え": "Formasi",
+    "セーブ": "Simpan",
+    "ゲーム終了": "Akhiri Game",
+    "オプション": "Pengaturan",
+    "武器": "Senjata",
+    "防具": "Pelindung",
+    "大事なもの": "Barang Penting",
+    "最強装備": "Optimalkan",
+    "全て外す": "Kosongkan",
+    "すべて外す": "Kosongkan",
+    "ニューゲーム": "Permainan Baru",
+    "コンティニュー": "Lanjutkan",
+    "シャットダウン": "Akhiri Game",
+    "タイトルへ": "Ke Layar Judul",
+    "やめる": "Batal",
+    "購入する": "Beli",
+    "売却する": "Jual",
+    "装備する": "Pasang",
+    "戻す": "Kembali"
+  },
+  "messages": {
+    "alwaysDash": {
+      "ja": "常時ダッシュ",
+      "id": "Selalu Lari"
+    },
+    "commandRemember": {
+      "ja": "コマンド記憶",
+      "id": "Ingat Perintah"
+    },
+    "bgmVolume": {
+      "ja": ["BGM 音量", "BGM音量"],
+      "id": "Volume BGM"
+    },
+    "bgsVolume": {
+      "ja": ["BGS 音量", "BGS音量"],
+      "id": "Volume BGS"
+    },
+    "meVolume": {
+      "ja": ["ME 音量", "ME音量"],
+      "id": "Volume ME"
+    },
+    "seVolume": {
+      "ja": ["SE 音量", "SE音量"],
+      "id": "Volume SE"
+    },
+    "possession": {
+      "ja": "持っている数",
+      "id": "Dimiliki"
+    },
+    "expTotal": {
+      "ja": "現在の%1",
+      "id": "%1 Saat Ini"
+    },
+    "expNext": {
+      "ja": "次の%1まで",
+      "id": "Ke %1 Berikutnya"
+    },
+    "saveMessage": {
+      "ja": "どのファイルにセーブしますか？",
+      "id": "Simpan ke berkas mana?"
+    },
+    "loadMessage": {
+      "ja": "どのファイルをロードしますか？",
+      "id": "Muat berkas mana?"
+    },
+    "file": {
+      "ja": "ファイル",
+      "id": "Berkas"
+    },
+    "partyName": {
+      "ja": "%1たち",
+      "id": "Rombongan %1"
+    },
+    "emerge": {
+      "ja": "%1が出現！",
+      "id": "%1 muncul!"
+    },
+    "preemptive": {
+      "ja": "%1は先手を取った！",
+      "id": "%1 mendapat giliran lebih dulu!"
+    },
+    "surprise": {
+      "ja": "%1は不意をつかれた！",
+      "id": "%1 tersergap!"
+    },
+    "escapeStart": {
+      "ja": "%1は逃げ出した！",
+      "id": "%1 mulai melarikan diri!"
+    },
+    "escapeFailure": {
+      "ja": "しかし逃げることはできなかった！",
+      "id": "Namun, gagal melarikan diri!"
+    },
+    "victory": {
+      "ja": "%1の勝利！",
+      "id": "%1 menang!"
+    },
+    "defeat": {
+      "ja": "%1は戦いに敗れた。",
+      "id": "%1 kalah."
+    },
+    "obtainExp": {
+      "ja": "%1 の%2を獲得！",
+      "id": "Memperoleh %1 %2!"
+    },
+    "obtainGold": {
+      "ja": "お金を %1\\G 手に入れた！",
+      "id": "Menemukan %1\\G!"
+    },
+    "obtainItem": {
+      "ja": "%1を手に入れた！",
+      "id": "Menemukan %1!"
+    },
+    "obtainSkill": {
+      "ja": "%1を覚えた！",
+      "id": "Mempelajari %1!"
+    },
+    "useItem": {
+      "ja": "%1は%2を使った！",
+      "id": "%1 menggunakan %2!"
+    },
+    "criticalToEnemy": {
+      "ja": "会心の一撃！！",
+      "id": "Serangan telak!!"
+    },
+    "criticalToActor": {
+      "ja": ["痛恨の一撃！！", "会心の一撃！！"],
+      "id": "Serangan yang menyakitkan!!"
+    },
+    "actorDamage": {
+      "ja": "%1は %2 のダメージを受けた！",
+      "id": "%1 menerima %2 kerusakan!"
+    },
+    "actorRecovery": {
+      "ja": "%1の%2が %3 回復した！",
+      "id": "%1 memulihkan %3 %2!"
+    },
+    "actorGain": {
+      "ja": "%1の%2が %3 増えた！",
+      "id": "%1 bertambah %3 %2!"
+    },
+    "actorLoss": {
+      "ja": "%1の%2が %3 減った！",
+      "id": "%1 kehilangan %3 %2!"
+    },
+    "actorDrain": {
+      "ja": "%1は%2を %3 奪われた！",
+      "id": "%1 terkuras %3 %2!"
+    },
+    "actorNoHit": {
+      "ja": ["ミス！ %1はダメージを受けていない！", "ミス！%1はダメージを受けていない！"],
+      "id": "Meleset! %1 tidak terluka!"
+    },
+    "actorNoDamage": {
+      "ja": "%1はダメージを受けていない！",
+      "id": "%1 tidak terluka!"
+    },
+    "enemyDamage": {
+      "ja": "%1に %2 のダメージを与えた！",
+      "id": "%1 menerima %2 kerusakan!"
+    },
+    "enemyRecovery": {
+      "ja": "%1の%2が %3 回復した！",
+      "id": "%1 memulihkan %3 %2!"
+    },
+    "enemyGain": {
+      "ja": "%1の%2が %3 増えた！",
+      "id": "%1 bertambah %3 %2!"
+    },
+    "enemyLoss": {
+      "ja": "%1の%2が %3 減った！",
+      "id": "%1 kehilangan %3 %2!"
+    },
+    "enemyDrain": {
+      "ja": "%1の%2を %3 奪った！",
+      "id": "%1 terkuras %3 %2!"
+    },
+    "enemyNoHit": {
+      "ja": ["ミス！ %1にダメージを与えられない！", "ミス！%1にダメージを与えられない！"],
+      "id": "Meleset! %1 tidak terluka!"
+    },
+    "enemyNoDamage": {
+      "ja": "%1にダメージを与えられない！",
+      "id": "%1 tidak terluka!"
+    },
+    "evasion": {
+      "ja": "%1は攻撃をかわした！",
+      "id": "%1 menghindari serangan!"
+    },
+    "magicEvasion": {
+      "ja": "%1は魔法を打ち消した！",
+      "id": "%1 menangkal sihir!"
+    },
+    "magicReflection": {
+      "ja": "%1は魔法を跳ね返した！",
+      "id": "%1 memantulkan sihir!"
+    },
+    "counterAttack": {
+      "ja": "%1の反撃！",
+      "id": "%1 membalas serangan!"
+    },
+    "substitute": {
+      "ja": "%1が%2をかばった！",
+      "id": "%1 melindungi %2!"
+    },
+    "buffAdd": {
+      "ja": "%1の%2が上がった！",
+      "id": "%2 %1 meningkat!"
+    },
+    "debuffAdd": {
+      "ja": "%1の%2が下がった！",
+      "id": "%2 %1 menurun!"
+    },
+    "buffRemove": {
+      "ja": "%1の%2が元に戻った！",
+      "id": "%2 %1 kembali normal!"
+    },
+    "actionFailure": {
+      "ja": "%1には効かなかった！",
+      "id": "Tidak mempan pada %1!"
+    },
+    "levelUp": {
+      "ja": "%1は%2 %3 に上がった！",
+      "id": "%1 kini menjadi %2 %3!"
+    },
+    "touchUI": {
+      "ja": "タッチUI",
+      "id": "UI Sentuh"
+    },
+    "autosave": {
+      "ja": "オートセーブ",
+      "id": "Simpan Otomatis"
+    }
+  }
+}

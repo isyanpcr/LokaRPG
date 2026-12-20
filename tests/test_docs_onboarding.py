@@ -42,11 +42,13 @@ def test_run_bat_banner_ascii_and_internet_messages(tmp_path: Path) -> None:
     # Preserve pure ASCII batch encoding and required startup tokens.
     assert all(ord(ch) <= 0x7E or ch in "\r\n" for ch in run_bat)
     for token in (
-        'cd /d "%~dp0"',
+        'set "PYTHONUTF8=1"',
+        'pushd "%~dp0"',
+        "popd",
         "sys.version_info >= (3, 11)",
         "py -3",
         ".venv\\Scripts\\python.exe",
-        "import lokarpg, fastapi, uvicorn, multipart, keyring",
+        "import lokarpg, fastapi, uvicorn, python_multipart, keyring",
         "-m pip install -e .",
         "LOKARPG_NO_BANNER=1",
         "-m lokarpg.cli web",
@@ -54,7 +56,8 @@ def test_run_bat_banner_ascii_and_internet_messages(tmp_path: Path) -> None:
         assert token in run_bat
 
     lines = run_bat.splitlines()
-    assert "echo   LokaRPG - RPG Maker MV ^& MZ (EN -^> ID) Localizer" in lines
+    banner_line = "echo   LokaRPG - RPG Maker MV ^& MZ (EN/JP -^> ID) Localizer"
+    assert banner_line in lines
 
     pip_idx = next(i for i, line in enumerate(lines) if "-m pip install -e ." in line)
     pre_pip_echo = lines[pip_idx - 1].lower()
@@ -85,7 +88,7 @@ def test_run_bat_banner_ascii_and_internet_messages(tmp_path: Path) -> None:
         snippet = "\r\n".join(
             [
                 "@echo off",
-                lines[9],
+                banner_line,
                 "if 1 equ 1 (",
                 f"    {lines[pip_idx - 1].strip()}",
                 "    if 1 equ 1 (",
@@ -103,7 +106,7 @@ def test_run_bat_banner_ascii_and_internet_messages(tmp_path: Path) -> None:
             text=True,
         )
         assert res.returncode == 0, res.stderr
-        assert "LokaRPG - RPG Maker MV & MZ (EN -> ID) Localizer" in res.stdout
+        assert "LokaRPG - RPG Maker MV & MZ (EN/JP -> ID) Localizer" in res.stdout
         assert "membutuhkan koneksi internet" in res.stdout
         assert "Periksa koneksi internet" in res.stdout
 

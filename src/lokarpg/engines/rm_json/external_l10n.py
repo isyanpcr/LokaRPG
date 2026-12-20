@@ -4,37 +4,206 @@ from __future__ import annotations
 
 import csv
 import json
+import os
 import re
-from collections.abc import Mapping
+import tempfile
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from lokarpg.core.models import (
+    EncryptedOrCorruptDataError,
     ExternalLocalizationInfo,
     PluginFlags,
     ProjectProfile,
     TextUnit,
 )
 from lokarpg.core.shield import tokenize_mv_escapes
+from lokarpg.engines.rm_json.inspector import _check_json_nesting_depth
 
 if TYPE_CHECKING:
     from lokarpg.core.layout import LayoutConfig
 
+MAX_CSV_FILE_BYTES = 50 * 1024 * 1024
 _NON_LANG_HEADERS_CF: frozenset[str] = frozenset({"change", "excluded", "original"})
-_SENTENCE_PUNCT_RE = re.compile(r"[.!?…]")
+_LANG_ALIASES_CF: dict[str, tuple[str, ...]] = {
+    "ja": ("ja", "ja_jp", "ja-jp", "jp"),
+    "en": ("en", "en_us", "en-us", "en_gb", "en-gb"),
+}
+_SENTENCE_PUNCT_RE = re.compile(r"[.!?…。！？]")
+_WORDWRAP_TAG_RE = re.compile(r"<wordwrap>", re.IGNORECASE)
 
 
-def _detect_csv_delimiter(csv_path: Path) -> str:
-    """Detect whether the CSV header uses comma or semicolon."""
-    with csv_path.open("r", encoding="utf-8-sig", newline="") as handle:
-        first_line = handle.readline()
-    if first_line.count(";") > first_line.count(","):
+@contextmanager
+def _csv_field_size_limit(min_limit: int = 10 * 1024 * 1024) -> Iterator[None]:
+    """Temporarily raise csv field size limit, restoring the previous value on exit."""
+    prev = csv.field_size_limit()
+    if prev >= min_limit:
+        yield
+        return
+    target = min_limit
+    changed = False
+    while target > prev and target > 128 * 1024:
+        try:
+            csv.field_size_limit(target)
+            changed = True
+            break
+        except OverflowError:
+            target //= 2
+    try:
+        yield
+    finally:
+        if changed:
+            csv.field_size_limit(prev)
+
+
+def _check_csv_file_size(csv_path: Path) -> None:
+    if csv_path.stat().st_size > MAX_CSV_FILE_BYTES:
+        raise ValueError(
+            f"External localization CSV exceeds {MAX_CSV_FILE_BYTES} bytes limit: {csv_path.name}"
+        )
+
+
+def _resolve_contained_csv_path(project_root: Path, file_rel_path: str) -> Path:
+    """Resolve a relative CSV path and reject traversal outside `project_root`."""
+    root_resolved = project_root.resolve()
+    candidate = (root_resolved / file_rel_path).resolve()
+    if not candidate.is_relative_to(root_resolved):
+        raise ValueError(f"External localization path escapes project root: {file_rel_path!r}")
+    return candidate
+
+
+def _detect_csv_encoding(csv_path: Path) -> str:
+    """Return `'utf-8-sig'`, `'utf-8'`, or `'cp932'`, raising `ValueError` otherwise."""
+    with csv_path.open("rb") as handle:
+        head = handle.read(4)
+    if head.startswith(b"\xef\xbb\xbf"):
+        try:
+            with csv_path.open("r", encoding="utf-8-sig", newline="") as handle:
+                while handle.read(65536):
+                    pass
+            return "utf-8-sig"
+        except UnicodeDecodeError as exc:
+            raise ValueError(
+                f"Invalid UTF-8 BOM CSV encoding for {csv_path.name}: expected valid UTF-8"
+            ) from exc
+    for candidate in ("utf-8", "cp932"):
+        try:
+            with csv_path.open("r", encoding=candidate, newline="") as handle:
+                while handle.read(65536):
+                    pass
+            return candidate
+        except UnicodeDecodeError:
+            continue
+    raise ValueError(f"Unsupported CSV encoding for {csv_path.name}: expected UTF-8 or CP932")
+
+
+def _detect_csv_format(csv_path: Path) -> tuple[str, str]:
+    """Return `(encoding, lineterminator)` matching the original CSV file."""
+    encoding = _detect_csv_encoding(csv_path)
+    in_quotes = False
+    prev_cr = False
+    first_chunk = True
+    with csv_path.open("rb") as handle:
+        while True:
+            chunk = handle.read(65536)
+            if not chunk:
+                break
+            if first_chunk:
+                first_chunk = False
+                if chunk.startswith(b"\xef\xbb\xbf"):
+                    chunk = chunk[3:]
+            # Ignore embedded newlines inside quoted fields so multi-KB fields
+            # do not mask the true record terminator.
+            for byte in chunk:
+                if byte == 0x22:  # '"'
+                    in_quotes = not in_quotes
+                    prev_cr = False
+                elif byte == 0x0A:  # '\n'
+                    if not in_quotes:
+                        return encoding, "\r\n" if prev_cr else "\n"
+                    prev_cr = False
+                elif byte == 0x0D:  # '\r'
+                    prev_cr = True
+                else:
+                    prev_cr = False
+    return encoding, "\n"
+
+
+def _detect_csv_delimiter(csv_path: Path, encoding: str | None = None) -> str:
+    """Detect whether the CSV header uses comma or semicolon outside quoted fields."""
+    enc = encoding or _detect_csv_encoding(csv_path)
+    commas = 0
+    semicolons = 0
+    in_quotes = False
+    max_scan = 65536
+    scanned = 0
+    with csv_path.open("r", encoding=enc, newline="") as handle:
+        while scanned < max_scan:
+            chunk = handle.read(4096)
+            if not chunk:
+                break
+            idx = 0
+            length = len(chunk)
+            while idx < length:
+                ch = chunk[idx]
+                if ch == '"':
+                    if in_quotes and idx + 1 < length and chunk[idx + 1] == '"':
+                        idx += 2
+                        continue
+                    in_quotes = not in_quotes
+                elif not in_quotes:
+                    if ch in ("\n", "\r"):
+                        return ";" if semicolons > commas else ","
+                    if ch == ",":
+                        commas += 1
+                    elif ch == ";":
+                        semicolons += 1
+                idx += 1
+            scanned += length
+    if semicolons > commas:
         return ";"
     return ","
 
 
+def _is_hendrix_section_marker(text: str) -> bool:
+    norm = text.replace("\r\n", "\n").replace("\r", "\n")
+    return norm.startswith("\n[") and norm.endswith("]\n") and "\n" not in norm.strip("\n")
+
+
 def _has_non_empty_column_value(rows: list[list[str]], col_idx: int) -> bool:
-    return any(col_idx < len(row) and row[col_idx].strip() != "" for row in rows[1:])
+    return any(
+        col_idx < len(row)
+        and row[col_idx].strip() != ""
+        and not _is_hendrix_section_marker(row[col_idx])
+        for row in rows[1:]
+    )
+
+
+def _find_source_language_col(
+    rows: list[list[str]],
+    headers: list[str],
+    target_cf: str,
+) -> int:
+    """Pick the first non-empty column matching `target_cf`, falling back to first match."""
+    first_match = -1
+    for idx, col in enumerate(headers):
+        if col.casefold() != target_cf:
+            continue
+        if first_match == -1:
+            first_match = idx
+        if _has_non_empty_column_value(rows, idx):
+            return idx
+    return first_match
+
+
+def _sanitize_csv_formula(cell: str) -> str:
+    """Neutralize spreadsheet formula triggers (`=`, `@`) while keeping `+`/`-` prose intact."""
+    stripped_lead = cell.lstrip(" \t\r\n")
+    if stripped_lead.startswith(("=", "@")):
+        return f"'{cell}"
+    return cell
 
 
 def _parse_hendrix_language_font_size(params: Mapping[str, Any], lang_symbol: str) -> int | None:
@@ -45,8 +214,15 @@ def _parse_hendrix_language_font_size(params: Mapping[str, Any], lang_symbol: st
     raw_langs = params.get("Languages")
     if isinstance(raw_langs, str):
         try:
+            _check_json_nesting_depth(raw_langs, path="Hendrix_Localization.Languages")
             raw_langs = json.loads(raw_langs)
-        except (json.JSONDecodeError, TypeError, ValueError):
+        except (
+            json.JSONDecodeError,
+            TypeError,
+            ValueError,
+            RecursionError,
+            EncryptedOrCorruptDataError,
+        ):
             return None
     if not isinstance(raw_langs, list):
         return None
@@ -54,8 +230,15 @@ def _parse_hendrix_language_font_size(params: Mapping[str, Any], lang_symbol: st
     for entry in raw_langs:
         if isinstance(entry, str):
             try:
+                _check_json_nesting_depth(entry, path="Hendrix_Localization.Languages")
                 entry = json.loads(entry)
-            except (json.JSONDecodeError, TypeError, ValueError):
+            except (
+                json.JSONDecodeError,
+                TypeError,
+                ValueError,
+                RecursionError,
+                EncryptedOrCorruptDataError,
+            ):
                 continue
         if not isinstance(entry, Mapping):
             continue
@@ -82,13 +265,17 @@ def detect_hendrix_localization(
     if not plugins.hendrix_localization:
         return None
 
-    csv_path = app_root / "game_messages.csv"
-    if not csv_path.is_file():
+    root_resolved = project_root.resolve()
+    csv_resolved = (app_root / "game_messages.csv").resolve()
+    if not csv_resolved.is_relative_to(root_resolved) or not csv_resolved.is_file():
         return None
 
-    delimiter = _detect_csv_delimiter(csv_path)
-    with csv_path.open("r", encoding="utf-8-sig", newline="") as handle:
-        rows = list(csv.reader(handle, delimiter=delimiter))
+    _check_csv_file_size(csv_resolved)
+    with _csv_field_size_limit():
+        encoding = _detect_csv_encoding(csv_resolved)
+        delimiter = _detect_csv_delimiter(csv_resolved, encoding=encoding)
+        with csv_resolved.open("r", encoding=encoding, newline="") as handle:
+            rows = list(csv.reader(handle, delimiter=delimiter))
     if not rows:
         return None
 
@@ -104,15 +291,19 @@ def detect_hendrix_localization(
     selected_source_language = ""
     pref_cf = preferred_source_lang.strip().casefold()
     if pref_cf:
-        for idx, col in enumerate(headers):
-            if col.casefold() == pref_cf and _has_non_empty_column_value(rows, idx):
-                selected_source_language = col
+        candidates: list[str] = [pref_cf]
+        for alias in _LANG_ALIASES_CF.get(pref_cf, ()):
+            if alias not in candidates:
+                candidates.append(alias)
+        for cand in candidates:
+            for idx, col in enumerate(headers):
+                if col.casefold() == cand and _has_non_empty_column_value(rows, idx):
+                    selected_source_language = col
+                    break
+            if selected_source_language:
                 break
 
-    try:
-        file_rel_path = csv_path.resolve().relative_to(project_root.resolve()).as_posix()
-    except ValueError:
-        file_rel_path = csv_path.name
+    file_rel_path = csv_resolved.relative_to(root_resolved).as_posix()
 
     font_size = _parse_hendrix_language_font_size(params, selected_source_language)
 
@@ -146,15 +337,18 @@ def extract_hendrix_csv(profile: ProjectProfile) -> tuple[list[TextUnit], tuple[
     if info is None or not info.selected_source_language:
         return [], ()
 
-    csv_path = profile.project_root / info.file_rel_path
-    with csv_path.open("r", encoding="utf-8-sig", newline="") as handle:
-        rows = list(csv.reader(handle, delimiter=info.delimiter))
+    csv_path = _resolve_contained_csv_path(profile.project_root, info.file_rel_path)
+    _check_csv_file_size(csv_path)
+    with _csv_field_size_limit():
+        encoding = _detect_csv_encoding(csv_path)
+        with csv_path.open("r", encoding=encoding, newline="") as handle:
+            rows = list(csv.reader(handle, delimiter=info.delimiter))
     if not rows:
         return [], ()
 
     headers = [cell.strip() for cell in rows[0]]
     target_cf = info.selected_source_language.casefold()
-    col_idx = next((i for i, col in enumerate(headers) if col.casefold() == target_cf), -1)
+    col_idx = _find_source_language_col(rows, headers, target_cf)
     if col_idx == -1:
         return [], ()
 
@@ -166,13 +360,7 @@ def extract_hendrix_csv(profile: ProjectProfile) -> tuple[list[TextUnit], tuple[
         if col_idx >= len(row):
             continue
         raw_text = row[col_idx]
-        if not raw_text.strip():
-            continue
-        if (
-            raw_text.startswith("\n[")
-            and raw_text.endswith("]\n")
-            and "\n" not in raw_text.strip("\n")
-        ):
+        if not raw_text.strip() or _is_hendrix_section_marker(raw_text):
             continue
         bucket = _classify_csv_bucket(raw_text)
         units.append(
@@ -233,32 +421,45 @@ def inject_hendrix_csv(
     translations: Mapping[str, str],
     output_path: Path,
     layout_config: LayoutConfig | None = None,
+    *,
+    font_path_override: Path | None = None,
+    force_fallback: bool = False,
 ) -> Path:
     """Inject translations into the target language column of game_messages.csv."""
     info = profile.external_localization
     if info is None or not info.selected_source_language:
         raise ValueError("Project does not have an active external localization source")
 
-    src_path = profile.project_root / info.file_rel_path
-    with src_path.open("r", encoding="utf-8-sig", newline="") as handle:
-        src_rows = list(csv.reader(handle, delimiter=info.delimiter))
+    src_path = _resolve_contained_csv_path(profile.project_root, info.file_rel_path)
+    _check_csv_file_size(src_path)
+    with _csv_field_size_limit():
+        encoding, lineterminator = _detect_csv_format(src_path)
+        with src_path.open("r", encoding=encoding, newline="") as handle:
+            src_rows = list(csv.reader(handle, delimiter=info.delimiter))
     if not src_rows:
         raise ValueError(f"Empty CSV source file: {src_path}")
 
     headers = [cell.strip() for cell in src_rows[0]]
     target_cf = info.selected_source_language.casefold()
-    target_idx = next((i for i, col in enumerate(headers) if col.casefold() == target_cf), -1)
+    target_idx = _find_source_language_col(src_rows, headers, target_cf)
     if target_idx == -1:
         raise ValueError(f"Target column {info.selected_source_language!r} missing in {src_path}")
     orig_idx = next((i for i, col in enumerate(headers) if col.casefold() == "original"), -1)
 
     measurer = None
-    eff_width = 0.0
+    eff_width_no_face = 0.0
+    eff_width_face = 0.0
     if layout_config is not None:
-        from lokarpg.core.layout import TextWidthMeasurer
+        from lokarpg.core.layout import TextWidthMeasurer, has_dynamic_face_code
 
-        measurer = TextWidthMeasurer(profile, config=layout_config)
-        eff_width = layout_config.effective_width(has_face=False)
+        measurer = TextWidthMeasurer(
+            profile,
+            config=layout_config,
+            font_path_override=font_path_override,
+            force_fallback=force_fallback,
+        )
+        eff_width_no_face = layout_config.effective_width(has_face=False)
+        eff_width_face = layout_config.effective_width(has_face=True)
 
     file_name = Path(info.file_rel_path).name
     out_rows: list[list[str]] = [list(src_rows[0])]
@@ -266,20 +467,26 @@ def inject_hendrix_csv(
         new_row = list(row)
         unit_id = f"ext_csv:{file_name}:r{row_idx}"
         if unit_id in translations and target_idx < len(new_row):
-            raw_src = new_row[target_idx]
-            tr_text = translations[unit_id]
+            raw_src = new_row[target_idx].replace("\r\n", "\n").replace("\r", "\n")
+            tr_text = translations[unit_id].replace("\r\n", "\n").replace("\r", "\n")
             lead_len = len(raw_src) - len(raw_src.lstrip("\n"))
             trail_len = len(raw_src) - len(raw_src.rstrip("\n"))
             core = tr_text.strip("\n") if (lead_len > 0 or trail_len > 0) else tr_text
-            if measurer is not None:
+            has_wordwrap = (
+                _WORDWRAP_TAG_RE.search(core) is not None
+                or _WORDWRAP_TAG_RE.search(raw_src) is not None
+            )
+            if measurer is not None and not has_wordwrap:
                 from lokarpg.core.layout import wrap_text_to_lines
 
+                row_has_face = has_dynamic_face_code(raw_src) or has_dynamic_face_code(core)
+                row_eff_width = eff_width_face if row_has_face else eff_width_no_face
                 wrapped_lines: list[str] = []
                 for subline in core.split("\n"):
-                    if subline and measurer.measure_line(subline) > eff_width:
+                    if subline and measurer.measure_line(subline) > row_eff_width:
                         sub_wrapped, _ = wrap_text_to_lines(
                             subline,
-                            max_width=eff_width,
+                            max_width=row_eff_width,
                             measurer=measurer,
                         )
                         wrapped_lines.extend(sub_wrapped)
@@ -291,27 +498,44 @@ def inject_hendrix_csv(
                         layout_config.default_rows,
                     )
                 core = "\n".join(wrapped_lines)
-            new_row[target_idx] = _preserve_edge_newlines(raw_src, core)
+            new_row[target_idx] = _sanitize_csv_formula(_preserve_edge_newlines(raw_src, core))
         out_rows.append(new_row)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    with output_path.open("w", encoding="utf-8-sig", newline="") as handle:
-        writer = csv.writer(handle, delimiter=info.delimiter, lineterminator="\r\n")
-        writer.writerows(out_rows)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{output_path.name}.",
+        suffix=".tmp",
+        dir=output_path.parent,
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding=encoding, newline="") as handle:
+            writer = csv.writer(handle, delimiter=info.delimiter, lineterminator=lineterminator)
+            writer.writerows(out_rows)
+            handle.flush()
+            os.fsync(handle.fileno())
 
-    with output_path.open("r", encoding="utf-8-sig", newline="") as handle:
-        verify_rows = list(csv.reader(handle, delimiter=info.delimiter))
+        with (
+            _csv_field_size_limit(),
+            tmp_path.open("r", encoding=encoding, newline="") as handle,
+        ):
+            verify_rows = list(csv.reader(handle, delimiter=info.delimiter))
 
-    if len(verify_rows) != len(src_rows):
-        raise ValueError(
-            f"Hendrix CSV row count mismatch: expected {len(src_rows)}, got {len(verify_rows)}"
-        )
-    if verify_rows[0] != src_rows[0]:
-        raise ValueError("Hendrix CSV header mismatch after injection")
-    if orig_idx != -1:
-        src_orig = [r[orig_idx] if orig_idx < len(r) else "" for r in src_rows[1:]]
-        out_orig = [r[orig_idx] if orig_idx < len(r) else "" for r in verify_rows[1:]]
-        if out_orig != src_orig:
-            raise ValueError("Hendrix CSV Original column modified during injection")
+        if len(verify_rows) != len(src_rows):
+            raise ValueError(
+                f"Hendrix CSV row count mismatch: expected {len(src_rows)}, got {len(verify_rows)}"
+            )
+        if verify_rows[0] != src_rows[0]:
+            raise ValueError("Hendrix CSV header mismatch after injection")
+        if orig_idx != -1:
+            src_orig = [r[orig_idx] if orig_idx < len(r) else "" for r in src_rows[1:]]
+            out_orig = [r[orig_idx] if orig_idx < len(r) else "" for r in verify_rows[1:]]
+            if out_orig != src_orig:
+                raise ValueError("Hendrix CSV Original column modified during injection")
+
+        os.replace(tmp_path, output_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
     return output_path
