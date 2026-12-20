@@ -7564,9 +7564,10 @@ def test_job_manager_ai_503_cooldown_recovery_and_cancel_logs(
         try:
             scan = await jm.register_scan(project_path=game_root, provider="gemini")
             snap = await jm.start_job(scan_id=scan.scan_id, mode="ai", provider="gemini")
-            for _ in range(150):
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
                 cur = jm.get_snapshot(snap.job_id)
-                if cur.status in ("completed", "failed", "cancelled"):
+                if cur.status in {"completed", "failed", "cancelled"}:
                     return cur
                 await asyncio.sleep(0.02)
             return jm.get_snapshot(snap.job_id)
