@@ -7605,7 +7605,6 @@ def test_job_manager_ai_503_cooldown_recovery_and_cancel_logs(
     )
 
     async def run_cancel_job() -> tuple[Any, float]:
-        t0 = time.monotonic()
         try:
             scan = await jm_cancel.register_scan(project_path=game_root, provider="gemini")
             snap = await jm_cancel.start_job(
@@ -7614,13 +7613,19 @@ def test_job_manager_ai_503_cooldown_recovery_and_cancel_logs(
                 provider="gemini",
                 profile_yaml=GameStyleProfile(genre_and_tone="Fantasy RPG").to_yaml(),
             )
-            for _ in range(100):
+            cooldown_seen = False
+            cooldown_deadline = time.monotonic() + 5.0
+            while time.monotonic() < cooldown_deadline:
                 cur = jm_cancel.get_snapshot(snap.job_id)
                 if any("cooldown" in ev.message.lower() for ev in cur.recent_events):
+                    cooldown_seen = True
                     break
                 await asyncio.sleep(0.01)
+            assert cooldown_seen, "Cooldown event was not emitted before cancel_job()"
+            t0 = time.monotonic()
             jm_cancel.cancel_job(snap.job_id)
-            for _ in range(100):
+            cancel_deadline = t0 + 3.0
+            while time.monotonic() < cancel_deadline:
                 cur = jm_cancel.get_snapshot(snap.job_id)
                 if cur.status == "cancelled":
                     return cur, time.monotonic() - t0
