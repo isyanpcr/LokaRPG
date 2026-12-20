@@ -1312,8 +1312,10 @@ async def test_post_jobs_non_blocking_preparing_phase_and_failure_transition(
 @pytest.mark.anyio
 async def test_sse_generator_and_daemon_worker_close_cleanly_on_shutdown(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import time
+    from collections.abc import AsyncIterator
 
     game_root = _copy_fixture_game(tmp_path / "shutdown_game")
     transport_started = asyncio.Event()
@@ -1328,6 +1330,17 @@ async def test_sse_generator_and_daemon_worker_close_cleanly_on_shutdown(
 
     # Long keepalive_interval proves shutdown event breaks SSE immediately without waiting 30s.
     jm = JobManager(transport=_BlockedTransport(), keepalive_interval=30.0)
+    snapshot_sent = asyncio.Event()
+    orig_subscribe = jm.subscribe
+
+    async def _signaling_subscribe(sub_job_id: str) -> AsyncIterator[tuple[str, str]]:
+        async for event_name, payload in orig_subscribe(sub_job_id):
+            yield event_name, payload
+            if event_name == "snapshot":
+                # Resumes after server.py receives and emits the initial snapshot event.
+                snapshot_sent.set()
+
+    monkeypatch.setattr(jm, "subscribe", _signaling_subscribe)
     app = create_app(port=18470, session_token="shut-tok", job_manager=jm, keepalive_interval=30.0)
     headers = _auth_headers("shut-tok")
 
@@ -1359,10 +1372,7 @@ async def test_sse_generator_and_daemon_worker_close_cleanly_on_shutdown(
         assert managed.worker_thread.daemon is True
 
         sse_task = asyncio.create_task(client.get(f"/api/jobs/{job_id}/events", headers=headers))
-        for _ in range(50):
-            if len(managed.subscribers) == 1:
-                break
-            await asyncio.sleep(0.01)
+        await asyncio.wait_for(snapshot_sent.wait(), timeout=5.0)
         assert len(managed.subscribers) == 1
 
         t0 = time.perf_counter()

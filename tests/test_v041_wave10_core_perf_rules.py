@@ -3,9 +3,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import sqlite3
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import openpyxl
@@ -385,7 +387,9 @@ def test_c2_low6_non_ascii_project_root_casefold(tmp_path: Path) -> None:
             config={"source_lang": "en"},
             total_units=1,
         )
-        with patch("lokarpg.core.cache.os.name", "nt"):
+        # Patch cache's module reference instead of global os.name so pathlib stays POSIX on Linux.
+        fake_os = SimpleNamespace(name="nt", path=os.path)
+        with patch("lokarpg.core.cache.os", fake_os):
             latest = cache.get_latest_job_for_project(query_root)
     assert latest is not None
     assert latest.job_id == "job-cafe"
