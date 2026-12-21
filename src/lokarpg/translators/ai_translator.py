@@ -2383,9 +2383,12 @@ class AITranslator:
             maybe_aw = on_cooldown_wait(wait_seconds, cycle, max_cycles, reason)
             if inspect.isawaitable(maybe_aw):
                 await maybe_aw
-        if wait_seconds > 0.0:
+
+        async def _sleep_cancellable(duration: float) -> None:
+            if duration <= 0.0:
+                return
             if cancel_event is not None:
-                sleep_task = asyncio.create_task(self._sleep_fn(wait_seconds))
+                sleep_task = asyncio.create_task(self._sleep_fn(duration))
                 cancel_task = asyncio.create_task(cancel_event.wait())
                 try:
                     await asyncio.wait(
@@ -2399,8 +2402,29 @@ class AITranslator:
                             with suppress(asyncio.CancelledError):
                                 await task
             else:
-                await self._sleep_fn(wait_seconds)
-        self._client.telemetry.retry_backoff_seconds += max(0.0, wait_seconds)
+                await self._sleep_fn(duration)
+
+        await _sleep_cancellable(wait_seconds)
+        total_wait = max(0.0, wait_seconds)
+        if cancel_event is not None and cancel_event.is_set():
+            self._client.telemetry.retry_backoff_seconds += total_wait
+            self._client.telemetry.retry_count += 1
+            raise asyncio.CancelledError()
+
+        # Absorb coarse-clock early wakeups without burning another cooldown cycle.
+        clock_res = max(0.0, float(getattr(asyncio.get_running_loop(), "_clock_resolution", 0.016)))
+        settle_window = max(clock_res * 2.0, 0.05)
+        for _ in range(8):
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            rem = self._client.remaining_cooldown_seconds()
+            if rem <= 0.0 or rem > settle_window:
+                break
+            step_wait = max(rem, clock_res)
+            await _sleep_cancellable(step_wait)
+            total_wait += step_wait
+
+        self._client.telemetry.retry_backoff_seconds += total_wait
         self._client.telemetry.retry_count += 1
         if cancel_event is not None and cancel_event.is_set():
             raise asyncio.CancelledError()

@@ -7568,7 +7568,7 @@ def test_job_manager_ai_503_cooldown_recovery_and_cancel_logs(
             },
         )
 
-    store = CredentialStore(environ={})
+    store = CredentialStore(keyring_backend=None, environ={})
     store.set_key("gemini", "AIzaTestStage12Recover503", persist="session")
     jm = JobManager(
         credential_store=store,
@@ -7583,7 +7583,7 @@ def test_job_manager_ai_503_cooldown_recovery_and_cancel_logs(
             deadline = time.monotonic() + 10.0
             while time.monotonic() < deadline:
                 cur = jm.get_snapshot(snap.job_id)
-                if cur.status in {"completed", "failed", "cancelled"}:
+                if cur.status in {"completed", "failed", "cancelled", "paused"}:
                     return cur
                 await asyncio.sleep(0.02)
             return jm.get_snapshot(snap.job_id)
@@ -7591,7 +7591,10 @@ def test_job_manager_ai_503_cooldown_recovery_and_cancel_logs(
             await jm.shutdown()
 
     done_snap = asyncio.run(run_recover_job())
-    assert done_snap.status == "completed"
+    assert done_snap.status == "completed", (
+        f"Expected completed, got {done_snap.status!r} "
+        f"(pause_reason={done_snap.pause_reason!r}, error={done_snap.error!r})"
+    )
     assert done_snap.quarantined_units == 0
     assert done_snap.timing_breakdown is not None
     assert done_snap.timing_breakdown.rate_limit_429_count == 0
@@ -10046,3 +10049,113 @@ def test_w22_cooldown_wait_uses_half_open_pool_slot() -> None:
     assert tr._resolve_cooldown_wait_seconds(0, from_open_breaker=True) == pytest.approx(
         _HALF_OPEN_POLL_WAIT_SECONDS
     )
+
+
+def test_ai_cooldown_early_wakeup_settles_without_burning_cycles() -> None:
+    """Coarse-clock early wakeups settle inside the same cooldown cycle without raising."""
+    tick = 0.015625
+    now = 100.0
+    first_cooldown_woken_early = False
+    sleep_calls: list[float] = []
+    cooldown_events: list[tuple[float, int, int, str]] = []
+    calls = 0
+
+    def coarse_clock() -> float:
+        return now
+
+    async def coarse_sleep(seconds: float) -> None:
+        nonlocal now, first_cooldown_woken_early
+        sleep_calls.append(seconds)
+        if not first_cooldown_woken_early and seconds >= 0.04:
+            first_cooldown_woken_early = True
+            now += 3 * tick
+            return
+        if seconds >= tick:
+            steps = max(1, int((seconds + tick - 1e-9) // tick))
+            now += steps * tick
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls <= 2:
+            return httpx.Response(503, headers={"Retry-After": "0.01"}, text="Busy")
+        body = json.loads(request.content.decode("utf-8"))
+        user_text = body["messages"][-1]["content"]
+        replies = []
+        for line in user_text.splitlines():
+            if line.startswith('{"id":'):
+                obj = json.loads(line)
+                replies.append({"id": obj["id"], "text": f"Terjemahan {obj['id']}."})
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": json.dumps({"translations": replies})},
+                    }
+                ]
+            },
+        )
+
+    breaker = CircuitBreaker(
+        failure_threshold=1,
+        cooldown_seconds=0.05,
+        jitter_ratio=0.0,
+        clock=coarse_clock,
+        rng=lambda: 0.0,
+    )
+    cfg = AIProviderConfig(
+        provider="openai_compat",
+        model_id="gpt-4o-mini",
+        api_key=SecretStr("sk-early-wakeup-test-1234"),
+        base_url="https://api.example.invalid/v1",
+        rpm_limit=0,
+        tpm_limit=0,
+    )
+    items = [
+        TranslationItem(
+            unit_id=f"ew_{i}",
+            source_text=f"Hold the gate {i}.",
+            bucket="DIALOGUE",
+            file_name="Map001.json",
+        )
+        for i in range(3)
+    ]
+
+    async def run() -> BatchTranslationResult:
+        loop = asyncio.get_running_loop()
+        orig_res = getattr(loop, "_clock_resolution", 0.016)
+        loop._clock_resolution = tick  # type: ignore[attr-defined]
+        try:
+            client = AIClient(
+                cfg,
+                transport=httpx.MockTransport(handler),
+                circuit_breaker=breaker,
+                sleep_fn=coarse_sleep,
+                clock=coarse_clock,
+                rng=lambda: 0.0,
+                max_retries=1,
+            )
+            async with AITranslator(
+                cfg,
+                style_profile=_make_sample_profile(),
+                client=client,
+                sleep_fn=coarse_sleep,
+                clock=coarse_clock,
+                max_cooldown_cycles=2,
+                raise_on_breaker_exhausted=True,
+                on_cooldown_wait=lambda w, cyc, mx, rsn: cooldown_events.append((w, cyc, mx, rsn)),
+            ) as translator:
+                return await translator.translate_batch(items)
+        finally:
+            loop._clock_resolution = orig_res  # type: ignore[attr-defined]
+
+    res = asyncio.run(run())
+    assert first_cooldown_woken_early is True
+    assert calls == 3
+    assert len(cooldown_events) == 1
+    assert cooldown_events[0][1] == 1
+    assert all(not r.quarantined for r in res.results)
+    assert breaker.state == "closed"
+    assert any(s >= tick for s in sleep_calls[1:])
