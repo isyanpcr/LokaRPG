@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.2](https://github.com/isyanpcr/LokaRPG/compare/v0.4.1...v0.4.2) (2026-12-21)
+
+
+### Bug Fixes
+
+* harden v0.4.2 stability, security, 3-tier QA flags, and CI ([#35](https://github.com/isyanpcr/LokaRPG/issues/35)) ([e19caa6](https://github.com/isyanpcr/LokaRPG/commit/e19caa665cdbaa39f117c82112689f080201e08b))
+
 ## [0.4.1] (2026-12-20)
 
 
