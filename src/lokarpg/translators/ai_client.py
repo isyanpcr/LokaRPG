@@ -417,17 +417,31 @@ _SECRET_TOKEN_RE = re.compile(
     re.IGNORECASE,
 )
 _URL_USERINFO_RE = re.compile(
-    r"(https?://[^/\s:@\"']+:)(?!\[REDACTED\]@)([^/\s\"']+)@",
+    r"((?:https?|socks(?:4|4a|5|5h)?)://)"
+    r"(?:([^/\s:@\"']+:)(?!\[REDACTED\]@)([^/\s\"']+)|(?!\[REDACTED\]@)([^/\s:@\"']+))@",
     re.IGNORECASE,
 )
 _QUERY_TOKEN_RE = re.compile(
-    r"((?:[?&]|%3[Ff]|%26)"
+    r"((?:[?&#]|%3[Ff]|%26|%23)"
     r"(?:x[-_]?api[-_]?key|api[-_]?key|api[-_]?token|access[-_]?token|auth[-_]?token"
     r"|client[-_]?secret|secret|password|passwd|auth|token|key)"
     r"(?:=|%3[Dd]))"
-    r"((?:(?!%26)[^&\s\"')])+)",
+    r"((?:(?!%26|%23)[^&#\s\"')])+)",
     re.IGNORECASE,
 )
+
+
+def _is_auth_key_error(status_code: int, body_text: str) -> bool:
+    if status_code in (401, 403):
+        return True
+    if status_code == 400:
+        upper_body = body_text.upper()
+        return any(
+            tok in upper_body for tok in ("API_KEY_INVALID", "PERMISSION_DENIED", "INVALID_API_KEY")
+        )
+    return False
+
+
 _HEADER_KV_RE = re.compile(
     r"((?<![?&])(?:['\"])?(?:x-goog-api-key|x-api-key|x-auth-token|x-local-token"
     r"|proxy-authorization|authorization|set-cookie|cookie|api-key|api_key|apikey"
@@ -1108,11 +1122,7 @@ async def test_provider_api_key(
             "latency_ms": latency_ms,
         }
 
-    upper_body = body_text.upper()
-    is_bad_key_400 = code == 400 and any(
-        tok in upper_body for tok in ("API_KEY_INVALID", "PERMISSION_DENIED", "INVALID_API_KEY")
-    )
-    if code in (401, 403) or is_bad_key_400:
+    if _is_auth_key_error(code, body_text):
         return {
             "valid": False,
             "status": "invalid",
@@ -1399,7 +1409,7 @@ class AIProviderConfig(BaseModel):
             val = cand.get_secret_value().strip()
             if val and val not in seen:
                 seen.add(val)
-                out.append(cand)
+                out.append(cand if val == cand.get_secret_value() else SecretStr(val))
         return tuple(out)
 
     def to_safe_config(self) -> dict[str, Any]:
@@ -1439,7 +1449,10 @@ class BatchSizingProfile:
     ai_chunk_items: int
 
 
-def recommended_batch_sizing(config: AIProviderConfig) -> BatchSizingProfile:
+def recommended_batch_sizing(
+    config: AIProviderConfig,
+    source_lang: str = "en",
+) -> BatchSizingProfile:
     """Return provider-aware batch sizing defaults balancing RPD efficiency and safety."""
     lower_model = config.model_id.strip().lower()
     bare_model = lower_model.split("/", 1)[-1]
@@ -1452,6 +1465,13 @@ def recommended_batch_sizing(config: AIProviderConfig) -> BatchSizingProfile:
             ai_chunk_items=160,
         )
     if config.provider == "gemini":
+        if source_lang == "ja":
+            return BatchSizingProfile(
+                max_batch_items=50,
+                max_batch_tokens=4000,
+                micro_scene_max_items=50,
+                ai_chunk_items=200,
+            )
         return BatchSizingProfile(
             max_batch_items=35,
             max_batch_tokens=4000,
@@ -1694,7 +1714,10 @@ def sanitize_error_text(
         encoded = urllib.parse.quote(item, safe="")
         if encoded != item:
             cleaned = cleaned.replace(encoded, "[REDACTED]")
-    cleaned = _URL_USERINFO_RE.sub(r"\1[REDACTED]@", cleaned)
+    cleaned = _URL_USERINFO_RE.sub(
+        lambda m: f"{m.group(1)}{m.group(2) or ''}[REDACTED]@",
+        cleaned,
+    )
     cleaned = _SECRET_TOKEN_RE.sub("[REDACTED]", cleaned)
     cleaned = _QUERY_TOKEN_RE.sub(r"\1[REDACTED]", cleaned)
     return _HEADER_KV_RE.sub(r"\1[REDACTED]", cleaned)
@@ -2140,6 +2163,25 @@ class KeyPoolState:
         with self._lock:
             return sum(1 for slot in self.slots if slot.disabled_reason is None)
 
+    def active_circuit_breaker(self) -> CircuitBreaker:
+        with self._lock:
+            if not self.slots:
+                raise RuntimeError("KeyPoolState has no configured key slots")
+            current = self.slots[self.active_index % len(self.slots)]
+            if current.disabled_reason is None:
+                return current.circuit_breaker
+            for slot in self.slots:
+                if slot.disabled_reason is None:
+                    return slot.circuit_breaker
+            return current.circuit_breaker
+
+    def is_any_half_open(self) -> bool:
+        with self._lock:
+            return any(
+                slot.disabled_reason is None and slot.circuit_breaker.state == "half_open"
+                for slot in self.slots
+            )
+
     def select_slot(self) -> _KeySlotState:
         with self._lock:
             enabled = [slot for slot in self.slots if slot.disabled_reason is None]
@@ -2289,6 +2331,19 @@ class AIClient:
 
     def _thinking_model_key(self) -> tuple[str, str]:
         return (self.config.provider, self.config.model_id.strip().lower())
+
+    @property
+    def active_circuit_breaker(self) -> CircuitBreaker:
+        """Return the circuit breaker for the active enabled pool slot, else single breaker."""
+        if self._key_pool is not None:
+            return self._key_pool.active_circuit_breaker()
+        return self.circuit_breaker
+
+    def is_any_half_open(self) -> bool:
+        """Return True when any enabled key slot (or single breaker) is probing half_open."""
+        if self._key_pool is not None:
+            return self._key_pool.is_any_half_open()
+        return self.circuit_breaker.state == "half_open"
 
     def is_circuit_open(self) -> bool:
         """Return True when all enabled key slots (or single circuit breaker) are open."""
@@ -2937,6 +2992,7 @@ class AIClient:
                             attempt,
                         )
                         attempt += 1
+                        skip_pacer_for = active_pacer
                         continue
                     active_breaker.record_failure()
                     raise TranslationBackendError(
@@ -3001,13 +3057,16 @@ class AIClient:
                             extra_secrets=self._all_secret_values(active_secret),
                         )[:200]
                     )
+                    is_auth_err = _is_auth_key_error(resp.status_code, resp.text)
                     http_err = TranslationBackendError(
                         f"AI provider HTTP {resp.status_code}: {snippet}",
                         status_code=resp.status_code,
                         retryable=resp.status_code >= 500,
+                        # Keep 401 pauseable for Web resume; ai_translator already re-raises 401.
+                        fail_fast=is_auth_err and resp.status_code != 401,
                     )
                     if (
-                        resp.status_code == 401
+                        is_auth_err
                         and self._key_pool is not None
                         and slot is not None
                         and self._key_pool.mark_disabled(slot, "auth_error", http_err)

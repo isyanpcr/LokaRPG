@@ -540,6 +540,8 @@ def test_has_unexpected_foreign_script_reuses_qa_ranges() -> None:
 
 
 def test_build_jp_term_replacements_longest_match_first_and_en_empty() -> None:
+    from lokarpg.core.models import build_jp_term_replacements, release_jp_compound_terms
+
     profile = GameStyleProfile(
         game_title="TestJP",
         genre_and_tone="RPG",
@@ -548,20 +550,46 @@ def test_build_jp_term_replacements_longest_match_first_and_en_empty() -> None:
             "デルカ・ヴァイス": GlossaryTerm(
                 target="Deruka Vaisu", mode="translate", category="Actors"
             ),
+            "ミレイ": GlossaryTerm(target="Mirei", mode="translate", category="NPCs"),
+            "村長": GlossaryTerm(target="Kepala Desa", mode="translate", category="Speakers"),
+            "王都ルミナ": GlossaryTerm(target="Lumina", mode="translate", category="Custom"),
             "蒼井海斗": GlossaryTerm(target="蒼井海斗", mode="keep", category="Actors"),
             "カイト": GlossaryTerm(target="カイト", mode="translate", category="Actors"),
             "空ターゲット": GlossaryTerm(target="   ", mode="translate", category="Actors"),
             "鉄鉱石": GlossaryTerm(target="Bijih Besi", mode="translate", category="Items"),
         },
     )
-    for builder in (_ai_build_jp_term_replacements, _free_build_jp_term_replacements):
+    expected = [
+        ("デルカ・ヴァイス", "Deruka Vaisu"),
+        ("王都ルミナ", "Lumina"),
+        ("デルカ", "Deruka"),
+        ("ミレイ", "Mirei"),
+        ("村長", "Kepala Desa"),
+    ]
+    for builder in (
+        build_jp_term_replacements,
+        _ai_build_jp_term_replacements,
+        _free_build_jp_term_replacements,
+    ):
         got_ja = builder(profile, "ja")
-        assert list(got_ja.items()) == [
-            ("デルカ・ヴァイス", "Deruka Vaisu"),
-            ("デルカ", "Deruka"),
-        ]
+        assert list(got_ja.items()) == expected
         assert builder(profile, "en") == {}
         assert builder(None, "ja") == {}
+
+    keep_compound_profile = GameStyleProfile(
+        game_title="TestJP",
+        genre_and_tone="RPG",
+        glossary={
+            "デルカ": GlossaryTerm(target="Deruka", mode="translate", category="Actors"),
+            "蒼井・海斗": GlossaryTerm(target="蒼井・海斗", mode="keep", category="Actors"),
+        },
+    )
+    assert release_jp_compound_terms(
+        ("デルカ・ヴァイス", "蒼井・海斗", "ミレイ・ラン"),
+        keep_compound_profile,
+        source_lang="ja",
+        bucket="DIALOGUE",
+    ) == ("蒼井・海斗", "ミレイ・ラン")
 
 
 def test_ai_translator_is_protected_actor_label_releases_translate_mode_actors() -> None:
@@ -979,3 +1007,24 @@ def test_ai_subbatch_passes_eff_terms_to_postedit_and_qa(monkeypatch) -> None:
     for key, calls in seen_protected.items():
         assert calls, f"Expected calls for {key}"
         assert all(c == ("蒼井海斗",) for c in calls), f"{key} got raw terms: {calls}"
+
+
+def test_free_google_effective_protected_terms_releases_jp_compound_via_shared_helper() -> None:
+    from lokarpg.translators.free_google import FreeGoogleTranslator
+
+    profile = GameStyleProfile(
+        game_title="TestJP",
+        genre_and_tone="RPG",
+        glossary={
+            "デルカ": GlossaryTerm(target="Deruka", mode="translate", category="Actors"),
+            "蒼井・海斗": GlossaryTerm(target="蒼井・海斗", mode="keep", category="Actors"),
+        },
+    )
+    tr = FreeGoogleTranslator(source_lang="ja", style_profile=profile)
+    item = TranslationItem(
+        unit_id="u1",
+        source_text="デルカ・ヴァイスと蒼井・海斗。",
+        bucket="DIALOGUE",
+        protected_terms=("デルカ・ヴァイス", "デルカ", "蒼井・海斗"),
+    )
+    assert tr._effective_protected_terms(item) == ("蒼井・海斗",)

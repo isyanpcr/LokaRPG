@@ -102,6 +102,8 @@ _DATABASE_MESSAGE_FIELDS: tuple[
 )
 _JP_ACTOR_FIELDS: tuple[str, ...] = ("name", "nickname")
 _PURE_ACTOR_REF_RE = re.compile(r"^\s*(?:\\[nN]\[\d+\]\s*)+$")
+_FULLWIDTH_DIGIT_TRANS = str.maketrans("０１２３４５６７８９", "0123456789")
+_JP_CODE_LABEL_RE = re.compile(r"^(?=.*[A-Z])(?=.*\d)[A-Z0-9_]+$")
 _INLINE_PLUGIN_TAG_RE = re.compile(r"<[^>\r\n]+>")
 _ACTOR_LOCATION_RE = re.compile(r"^Actors\[(\d+)\]\.(name|nickname)$")
 _CHANGE_NAME_LOCATION_RE = re.compile(
@@ -391,6 +393,8 @@ def _is_extractable_jp_label(
         ),
     ).strip()
     if not plain:
+        return False, ""
+    if _JP_CODE_LABEL_RE.fullmatch(plain.translate(_FULLWIDTH_DIGIT_TRANS)):
         return False, ""
     is_jp = source_lang == "ja" or _JP_SCRIPT_RE.search(plain) is not None
     return is_jp and has_translatable_script(plain, "ja"), plain

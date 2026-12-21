@@ -12,8 +12,10 @@ import re
 import secrets
 import socket
 import stat
+import sys
 import threading
 import time
+import traceback
 import unicodedata
 import zipfile
 import zlib
@@ -604,12 +606,31 @@ class SecretRedactingFilter(logging.Filter):
         self._secret_getter = secret_getter
 
     def _scrub_text(self, text: str) -> str:
-        out = text
-        if self._secret_getter is not None:
-            for secret_val in self._secret_getter():
-                if secret_val and len(secret_val) >= 4:
-                    out = out.replace(secret_val, "[REDACTED]")
-        return sanitize_error_text(out)
+        extra = self._secret_getter() if self._secret_getter is not None else None
+        return sanitize_error_text(text, extra_secrets=extra)
+
+    def _scrub_record_extras(self, record: logging.LogRecord) -> None:
+        if isinstance(record.exc_text, str):
+            record.exc_text = self._scrub_text(record.exc_text)
+        if isinstance(record.stack_info, str):
+            record.stack_info = self._scrub_text(record.stack_info)
+        if record.exc_info:
+            exc_tuple: tuple[Any, Any, Any] | None = None
+            if isinstance(record.exc_info, tuple) and len(record.exc_info) == 3:
+                exc_tuple = record.exc_info
+            elif isinstance(record.exc_info, BaseException):
+                exc_tuple = (type(record.exc_info), record.exc_info, record.exc_info.__traceback__)
+            elif record.exc_info is True:
+                info = sys.exc_info()
+                if info[0] is not None:
+                    exc_tuple = info
+            if exc_tuple is not None and exc_tuple[0] is not None:
+                exc_text = "".join(traceback.format_exception(*exc_tuple)).rstrip("\n")
+                scrubbed_exc = self._scrub_text(exc_text)
+                if scrubbed_exc != exc_text:
+                    # Drop raw exc_info so formatters render only the redacted exc_text.
+                    record.exc_text = scrubbed_exc
+                    record.exc_info = None
 
     def filter(self, record: logging.LogRecord) -> bool:
         """Redact secrets while keeping `uvicorn.access` tuple args intact for AccessFormatter."""
@@ -619,6 +640,7 @@ class SecretRedactingFilter(logging.Filter):
             record.args = tuple(
                 self._scrub_text(arg) if isinstance(arg, str) else arg for arg in record.args
             )
+            self._scrub_record_extras(record)
             return True
 
         color_message = record.__dict__.get("color_message")
@@ -635,6 +657,7 @@ class SecretRedactingFilter(logging.Filter):
             rendered = str(record.msg)
         record.msg = self._scrub_text(rendered)
         record.args = None
+        self._scrub_record_extras(record)
         return True
 
 

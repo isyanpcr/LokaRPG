@@ -3762,74 +3762,79 @@ async def test_web_exception_handlers_hide_internal_exception_details(
     from lokarpg.web.job_manager import JobConflictError, ScanNotFoundError
 
     jm = JobManager(keepalive_interval=0.05)
+    try:
 
-    async def _raise_scan_not_found(_scan_id: str) -> object:
-        raise ScanNotFoundError("secret-internal-trace-marker missing-scan")
+        async def _raise_scan_not_found(_scan_id: str) -> object:
+            raise ScanNotFoundError("secret-internal-trace-marker missing-scan")
 
-    def _raise_conflict(_job_id: str) -> object:
-        raise JobConflictError("secret-internal-trace-marker job-conflict")
+        def _raise_conflict(_job_id: str) -> object:
+            raise JobConflictError("secret-internal-trace-marker job-conflict")
 
-    async def _raise_profiler_error(**_kwargs: object) -> object:
-        raise AIProfilerError("secret-internal-trace-marker AIzaProfilerSecret999")
+        async def _raise_profiler_error(**_kwargs: object) -> object:
+            raise AIProfilerError("secret-internal-trace-marker AIzaProfilerSecret999")
 
-    monkeypatch.setattr(jm, "get_scan_summary", _raise_scan_not_found)
-    monkeypatch.setattr(jm, "pause_job", _raise_conflict)
-    monkeypatch.setattr(jm, "run_profiler", _raise_profiler_error)
-    monkeypatch.setattr(
-        server_mod,
-        "validate_local_mv_project_path",
-        lambda _p: (_ for _ in ()).throw(OSError("secret-internal-trace-marker C:/secret/path")),
-    )
+        monkeypatch.setattr(jm, "get_scan_summary", _raise_scan_not_found)
+        monkeypatch.setattr(jm, "pause_job", _raise_conflict)
+        monkeypatch.setattr(jm, "run_profiler", _raise_profiler_error)
+        monkeypatch.setattr(
+            server_mod,
+            "validate_local_mv_project_path",
+            lambda _p: (_ for _ in ()).throw(
+                OSError("secret-internal-trace-marker C:/secret/path")
+            ),
+        )
 
-    app = create_app(port=18470, session_token="ui-tok-err-2", job_manager=jm)
-    headers = {"X-Local-Token": "ui-tok-err-2"}
-    transport = httpx.ASGITransport(app=app)
+        app = create_app(port=18470, session_token="ui-tok-err-2", job_manager=jm)
+        headers = {"X-Local-Token": "ui-tok-err-2"}
+        transport = httpx.ASGITransport(app=app)
 
-    with caplog.at_level(logging.WARNING, logger="lokarpg.web.server"):
-        async with httpx.AsyncClient(
-            transport=transport,
-            base_url="http://127.0.0.1:18470",
-        ) as client:
-            r_404 = await client.get("/api/scans/scan-x", headers=headers)
-            assert r_404.status_code == 404
-            assert "secret-internal-trace-marker" not in r_404.text
-            assert r_404.json()["detail"]
+        with caplog.at_level(logging.WARNING, logger="lokarpg.web.server"):
+            async with httpx.AsyncClient(
+                transport=transport,
+                base_url="http://127.0.0.1:18470",
+            ) as client:
+                r_404 = await client.get("/api/scans/scan-x", headers=headers)
+                assert r_404.status_code == 404
+                assert "secret-internal-trace-marker" not in r_404.text
+                assert r_404.json()["detail"]
 
-            r_409 = await client.post("/api/jobs/job-x/pause", headers=headers)
-            assert r_409.status_code == 409
-            assert "secret-internal-trace-marker" not in r_409.text
-            assert r_409.json()["detail"]
+                r_409 = await client.post("/api/jobs/job-x/pause", headers=headers)
+                assert r_409.status_code == 409
+                assert "secret-internal-trace-marker" not in r_409.text
+                assert r_409.json()["detail"]
 
-            r_400 = await client.post(
-                "/api/scan",
-                headers=headers,
-                json={"project_path": "D:/FakeGame"},
-            )
-            assert r_400.status_code == 400
-            assert "secret-internal-trace-marker" not in r_400.text
-            assert "C:/secret/path" not in r_400.text
-            assert r_400.json()["detail"]
+                r_400 = await client.post(
+                    "/api/scan",
+                    headers=headers,
+                    json={"project_path": "D:/FakeGame"},
+                )
+                assert r_400.status_code == 400
+                assert "secret-internal-trace-marker" not in r_400.text
+                assert "C:/secret/path" not in r_400.text
+                assert r_400.json()["detail"]
 
-            r_502 = await client.post(
-                "/api/profile",
-                headers=headers,
-                json={"scan_id": "scan-x", "provider": "gemini"},
-            )
-            assert r_502.status_code == 502
-            assert "secret-internal-trace-marker" not in r_502.text
-            assert "AIzaProfilerSecret999" not in r_502.text
-            assert r_502.json()["detail"]
+                r_502 = await client.post(
+                    "/api/profile",
+                    headers=headers,
+                    json={"scan_id": "scan-x", "provider": "gemini"},
+                )
+                assert r_502.status_code == 502
+                assert "secret-internal-trace-marker" not in r_502.text
+                assert "AIzaProfilerSecret999" not in r_502.text
+                assert r_502.json()["detail"]
 
-            r_cred = await client.post(
-                "/api/credentials/test",
-                headers=headers,
-                json={"provider": "gemini", "key_id": "missing-id"},
-            )
-            assert r_cred.status_code == 400
-            assert r_cred.json()["detail"] == "API key tidak ditemukan di penyimpanan."
+                r_cred = await client.post(
+                    "/api/credentials/test",
+                    headers=headers,
+                    json={"provider": "gemini", "key_id": "missing-id"},
+                )
+                assert r_cred.status_code == 400
+                assert r_cred.json()["detail"] == "API key tidak ditemukan di penyimpanan."
 
-    assert "secret-internal-trace-marker" in caplog.text
-    assert "AIzaProfilerSecret999" not in caplog.text
+        assert "secret-internal-trace-marker" in caplog.text
+        assert "AIzaProfilerSecret999" not in caplog.text
+    finally:
+        await jm.shutdown()
 
 
 @pytest.mark.anyio

@@ -718,6 +718,7 @@
             <div class="stat-cell">
               <span class="stat-label">Catatan Kualitas</span>
               <strong class="stat-value" id="cov-qa-flags">0</strong>
+              <span class="stat-sublabel hidden" id="cov-qa-breakdown"></span>
             </div>
             <div class="stat-cell">
               <span class="stat-label">Perlu Dicek</span>
@@ -881,6 +882,11 @@
                     <button type="button" class="choice-pill editor-status-pill" data-status="edited" aria-pressed="false">Diedit</button>
                     <button type="button" class="choice-pill editor-status-pill" data-status="flagged" aria-pressed="false">Perlu Cek</button>
                     <button type="button" class="choice-pill editor-status-pill" data-status="translated" aria-pressed="false">Hasil Mesin</button>
+                  </div>
+                  <div class="pill-group compact editor-triage-pills" role="group" aria-label="Filter prioritas catatan kualitas">
+                    <button type="button" class="choice-pill editor-flag-pill is-sev-high" id="btn-editor-flag-high" data-flag="__high__" aria-pressed="false">Tinggi</button>
+                    <button type="button" class="choice-pill editor-flag-pill is-sev-medium" id="btn-editor-flag-medium" data-flag="__medium__" aria-pressed="false">Sedang</button>
+                    <button type="button" class="choice-pill editor-flag-pill is-sev-low" id="btn-editor-flag-low" data-flag="__low__" aria-pressed="false">Rendah</button>
                   </div>
                   <select id="editor-flag-filter" aria-label="Filter catatan kualitas">
                     <option value="">Semua baris</option>

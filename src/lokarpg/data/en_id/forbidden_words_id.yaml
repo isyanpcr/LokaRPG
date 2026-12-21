@@ -141,6 +141,12 @@ replacements:
     preserve_initial_case: true
     buckets: ["DIALOGUE", "CHOICE"]
     registers: ["santai"]
+  - pattern: '\bseksi\s+sekali\b(?!\s+(?:lagi|pakai|jalan|tebas|pukul|serang|tembak|sentuh|klik|coba)\b)'
+    replacement: "seksi banget"
+    regex: true
+    preserve_initial_case: true
+    buckets: ["DIALOGUE", "CHOICE"]
+    registers: ["santai"]
   - pattern: "make-up"
     replacement: "makeup"
     preserve_initial_case: true

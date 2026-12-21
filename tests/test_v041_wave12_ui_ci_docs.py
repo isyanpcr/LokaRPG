@@ -139,13 +139,21 @@ def test_c1_h10_m29_m31_low_styles_css_and_index_html() -> None:
 
 
 def test_c2_h9_m17_workflows_hardened() -> None:
+    workflows_dir = ROOT / ".github" / "workflows"
+    autofix_text = (workflows_dir / "autofix.yml").read_text(encoding="utf-8")
+    rp_text = (workflows_dir / "release-please.yml").read_text(encoding="utf-8")
     pub_text = PUBLISH_YML.read_text(encoding="utf-8")
     pub = yaml.safe_load(pub_text)
     assert pub["permissions"] == {"contents": "read"}
-    assert "actions/checkout@v7" in pub_text
-    assert "actions/setup-python@v7" in pub_text
-    assert "actions/upload-artifact@v7" in pub_text
-    assert "actions/download-artifact@v8" in pub_text
+    assert "workflow_call" in pub[True if True in pub else "on"]
+    for action, tag in (
+        ("actions/checkout", "v7"),
+        ("actions/setup-python", "v7"),
+        ("actions/upload-artifact", "v7"),
+        ("actions/download-artifact", "v8"),
+        ("pypa/gh-action-pypi-publish", "v1.14.3"),
+    ):
+        assert re.search(rf"{re.escape(action)}@[0-9a-f]{{40}}\s+#\s+{re.escape(tag)}\b", pub_text)
     assert "refs/tags/v" in str(pub["jobs"]["pypi-publish"].get("if", ""))
     assert "data/ja_id/" in pub_text
     assert "data/en_id/" in pub_text
@@ -158,6 +166,61 @@ def test_c2_h9_m17_workflows_hardened() -> None:
     assert "concurrency" in ci
     assert "timeout-minutes" in ci_text
     assert "persist-credentials: false" in ci_text
+    assert "packaging-and-audit" in ci["jobs"]
+    assert "pip-audit --progress-spinner off" in ci_text
+    assert "python -m build" in ci_text
+    assert "twine check --strict" in ci_text
+
+    required_assets = (
+        "lokarpg/data/en_id/forbidden_words_id.yaml",
+        "lokarpg/data/en_id/postedit_rules_id.yaml",
+        "lokarpg/data/en_id/short_phrases_id.json",
+        "lokarpg/data/en_id/system_messages_id.json",
+        "lokarpg/data/ja_id/short_phrases_id.json",
+        "lokarpg/data/ja_id/system_messages_id.json",
+        "lokarpg/web/static/app.js",
+        "lokarpg/web/static/editor.js",
+        "lokarpg/web/static/styles.css",
+        "lokarpg/web/static/fonts/OFL.txt",
+        "lokarpg/web/static/fonts/fraunces-latin-opsz-normal.woff2",
+        "lokarpg/web/static/fonts/ibm-plex-mono-latin-400-normal.woff2",
+        "lokarpg/web/static/fonts/ibm-plex-mono-latin-500-normal.woff2",
+        "lokarpg/web/static/fonts/plus-jakarta-sans-latin-wght-normal.woff2",
+        "lokarpg/web/static/img/apple-touch-icon.png",
+        "lokarpg/web/static/img/favicon-32x32.png",
+        "lokarpg/web/static/img/favicon.ico",
+        "lokarpg/web/static/img/lokarpg_horizontal_dark.png",
+        "lokarpg/web/static/img/lokarpg_horizontal_light.png",
+        "lokarpg/web/templates/index.html",
+    )
+    for asset in required_assets:
+        assert asset in pub_text, f"Missing {asset} in publish.yml"
+        assert asset in ci_text, f"Missing {asset} in ci.yml"
+
+    # Every external uses: reference across all workflows must be SHA-40 pinned.
+    sha_pin_re = re.compile(r"^[^/\s]+/[^@\s]+@[0-9a-f]{40}$")
+    for wf_name, wf_text in (
+        ("autofix.yml", autofix_text),
+        ("ci.yml", ci_text),
+        ("publish.yml", pub_text),
+        ("release-please.yml", rp_text),
+    ):
+        for match in re.finditer(r"^\s*-?\s*uses:\s*([^\s#]+)", wf_text, re.MULTILINE):
+            ref = match.group(1)
+            if ref.startswith("./"):
+                continue
+            assert sha_pin_re.match(ref), f"Unpinned action in {wf_name}: {ref}"
+
+    rp = yaml.safe_load(rp_text)
+    rp_outputs = rp["jobs"]["release-please"]["outputs"]
+    assert "release_created" in rp_outputs
+    assert "tag_name" in rp_outputs
+    rp_pub = rp["jobs"]["publish"]
+    assert rp_pub["needs"] == "release-please"
+    assert "release_created == 'true'" in str(rp_pub["if"])
+    assert rp_pub["permissions"] == {"contents": "read", "id-token": "write"}
+    assert rp_pub["uses"] == "./.github/workflows/publish.yml"
+    assert "tag_name" in rp_pub["with"]
 
 
 def test_c2_m3_pyproject_pep639_and_version_guard() -> None:

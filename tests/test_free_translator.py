@@ -4030,3 +4030,284 @@ def test_short_phrase_dict_choice_ui_fallback_and_outer_tag_preservation() -> No
         "Muat Permainan<Continue>",
         "Muat Permainan<Continue>",
     ]
+
+
+def test_w22_free_google_keeps_exempt_common_english_actor_and_custom_terms() -> None:
+    from lokarpg.core.models import GameStyleProfile, GlossaryTerm
+
+    profile = GameStyleProfile(
+        game_title="ExemptTest",
+        genre_and_tone="RPG",
+        glossary={
+            "Hope": GlossaryTerm(target="Hope", mode="keep", category="Actors"),
+            "Light": GlossaryTerm(target="Light", mode="keep", category="Custom"),
+            "Apple": GlossaryTerm(target="Apple", mode="keep", category="Items"),
+        },
+    )
+    tr = FreeGoogleTranslator(
+        source_lang="en",
+        style_profile=profile,
+        glossary_keep_terms=("Hope", "Light", "Apple"),
+    )
+    assert tr._glossary_keep_terms == ("Hope", "Light")
+
+
+def test_w22_dummy_names_preserved_allows_indonesian_clitics() -> None:
+    from lokarpg.translators.free_google import _all_dummy_names_preserved
+
+    for clitic_form in (
+        "Pegang tangan Alexnya.",
+        "Pegang tangan Alex-nya!",
+        "Tanya Alexku.",
+        "Bantu Alex-mu.",
+        "Apakah Alexkah itu?",
+        "Hanya Alexlah yang bisa.",
+        "Entah Alextah.",
+        "Bahkan Alexpun diam.",
+        "Itu milik Alex'nya.",
+    ):
+        assert _all_dummy_names_preserved(clitic_form, {"Alex": "Metcalfe"}) is True
+
+    assert _all_dummy_names_preserved("Pegang tangan Alexander.", {"Alex": "Metcalfe"}) is False
+    assert (
+        _all_dummy_names_preserved("Alex menemui dia.", {"Alex": "Metcalfe", "Maya": "Logan"})
+        is False
+    )
+
+
+def test_w22_free_google_fail_fast_raises_only_when_configured() -> None:
+    from lokarpg.translators.base import TranslationBackendError
+
+    def html_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "text/html"}, text="<html>cap</html>")
+
+    items = [TranslationItem(unit_id="u1", source_text="Hello there.", bucket="DIALOGUE")]
+
+    async def _run(raise_flag: bool) -> BatchTranslationResult:
+        _, clock, sleep_fn = _instant_clock_and_sleep()
+        async with FreeGoogleTranslator(
+            transport=httpx.MockTransport(html_handler),
+            sleep_fn=sleep_fn,  # type: ignore[arg-type]
+            clock=clock,  # type: ignore[arg-type]
+            raise_on_breaker_exhausted=raise_flag,
+        ) as tr:
+            return await tr.translate_batch(items)
+
+    swallowed = asyncio.run(_run(False))
+    assert swallowed.results[0].quarantined is True
+
+    with pytest.raises(TranslationBackendError) as exc_info:
+        asyncio.run(_run(True))
+    assert exc_info.value.fail_fast is True
+
+
+def test_w22_gtx_fallback_does_not_clear_5xx_or_steal_half_open_probe() -> None:
+    calls = 0
+
+    def gtx_ok(_request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(200, json=[[["Halo", "Hello"]]])
+
+    async def _run() -> tuple[str, bool, bool]:
+        t = [100.0]
+
+        def clock() -> float:
+            return t[0]
+
+        async def sleep_fn(delay: float) -> None:
+            t[0] += delay
+
+        breaker = CircuitBreaker(failure_threshold=1, cooldown_seconds=5.0, clock=clock)
+        breaker.record_failure()
+        assert breaker.state == "open"
+        t[0] = 106.0
+        assert breaker.state == "half_open"
+
+        tr = FreeGoogleTranslator(
+            transport=httpx.MockTransport(gtx_ok),
+            circuit_breaker=breaker,
+            sleep_fn=sleep_fn,  # type: ignore[arg-type]
+            clock=clock,  # type: ignore[arg-type]
+        )
+        tr._clients5_open_via_5xx = True
+        try:
+            # Consume half-open probe for clients5; gtx must not touch it or clear 5xx flag.
+            assert breaker.try_enter() is True
+            out = await tr._get_gtx_singleton("Hello", fmt="text", stats={})
+            with pytest.raises(CircuitBreakerOpenError):
+                breaker.try_enter()
+            breaker.release_half_open_probe()
+            return out, tr._clients5_open_via_5xx, breaker.try_enter()
+        finally:
+            await tr.aclose()
+
+    out, flag_kept, second_probe_allowed = asyncio.run(_run())
+    assert out == "Halo"
+    assert calls == 1
+    assert flag_kept is True
+    assert second_probe_allowed is True
+
+
+def test_w22_free_google_tier1_jp_passthrough_quarantined_counted_once() -> None:
+    def echo_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=["Attack now"])
+
+    items = [TranslationItem(unit_id="jp1", source_text="Attack now", bucket="DIALOGUE")]
+
+    async def _run() -> BatchTranslationResult:
+        _, clock, sleep_fn = _instant_clock_and_sleep()
+        async with FreeGoogleTranslator(
+            source_lang="ja",
+            transport=httpx.MockTransport(echo_handler),
+            sleep_fn=sleep_fn,  # type: ignore[arg-type]
+            clock=clock,  # type: ignore[arg-type]
+            max_rate_limit_retries=0,
+        ) as tr:
+            return await tr.translate_batch(items)
+
+    res = asyncio.run(_run())
+    assert res.results[0].quarantined is True
+    assert res.stats["quarantined"] == 1
+
+
+def test_w22_free_google_capitalizes_jp_speaker_box_single_and_multiline() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = request.content.decode("utf-8")
+        if "ボス" in body or "%E3%83%9C%E3%82%B9" in body:
+            return httpx.Response(200, json=["bos"])
+        if "ログレス" in body or "%E3%83%AD%E3%82%B0%E3%83%AC%E3%82%B9" in body:
+            return httpx.Response(200, json=["logres"])
+        return httpx.Response(200, json=["bos"])
+
+    items = [
+        TranslationItem(unit_id="ev1:speaker", source_text="ボス", bucket="UI_MENU"),
+        TranslationItem(unit_id="ev2:speaker", source_text="ログレス", bucket="UI_MENU"),
+        TranslationItem(unit_id="ev3:0", source_text="ボス", bucket="DIALOGUE"),
+    ]
+
+    async def _run() -> tuple[list[str], str]:
+        _, clock, sleep_fn = _instant_clock_and_sleep()
+        async with FreeGoogleTranslator(
+            source_lang="ja",
+            transport=httpx.MockTransport(handler),
+            sleep_fn=sleep_fn,  # type: ignore[arg-type]
+            clock=clock,  # type: ignore[arg-type]
+        ) as tr:
+            res = await tr.translate_batch(items)
+            tag_item = TranslationItem(
+                unit_id="ev4:speaker",
+                source_text=r"\c[2]ボス\c[0]",
+                bucket="UI_MENU",
+            )
+            tag_cand = tr._finalize_candidate(tag_item, r"\c[2]bos\c[0]")
+            return [r.translated_text for r in res.results], tag_cand
+
+    got, tag_cand = asyncio.run(_run())
+    assert got == ["Bos", "Logres", "bos"]
+    assert tag_cand == r"\c[2]Bos\c[0]"
+
+
+def test_w22_free_google_multiline_speaker_applies_postedit_fn() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "clients5.google.com":
+            import urllib.parse
+
+            parsed = urllib.parse.parse_qs(request.content.decode("utf-8"))
+            qs = parsed.get("q", [])
+            return httpx.Response(200, json=["bos" if i == 0 else "logres" for i in range(len(qs))])
+        return httpx.Response(500)
+
+    items = [
+        TranslationItem(unit_id="ev1:speaker", source_text="ボス\nログレス", bucket="UI_MENU"),
+    ]
+
+    async def _run() -> BatchTranslationResult:
+        _, clock, sleep_fn = _instant_clock_and_sleep()
+        async with FreeGoogleTranslator(
+            source_lang="ja",
+            transport=httpx.MockTransport(handler),
+            sleep_fn=sleep_fn,  # type: ignore[arg-type]
+            clock=clock,  # type: ignore[arg-type]
+        ) as tr:
+            return await tr.translate_batch(items)
+
+    res = asyncio.run(_run())
+    assert res.results[0].translated_text == "Bos\nLogres"
+
+
+def test_w22_free_google_tier3_and_cache_recheck_pass_custom_tags_and_source_lang(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import lokarpg.translators.free_google as fg_mod
+
+    seen_tokenize_kwargs: list[dict[str, object]] = []
+    orig_tokenize = fg_mod.tokenize_mv_escapes
+
+    def spy_tokenize(text: str, *args, **kwargs):  # type: ignore[no-untyped-def]
+        seen_tokenize_kwargs.append(dict(kwargs))
+        return orig_tokenize(text, *args, **kwargs)
+
+    seen_norm_kwargs: list[dict[str, object]] = []
+    orig_norm = fg_mod.normalize_for_translation
+
+    def spy_norm(text: str, *args, **kwargs):  # type: ignore[no-untyped-def]
+        seen_norm_kwargs.append(dict(kwargs))
+        return orig_norm(text, *args, **kwargs)
+
+    monkeypatch.setattr(fg_mod, "tokenize_mv_escapes", spy_tokenize)
+    monkeypatch.setattr(fg_mod, "normalize_for_translation", spy_norm)
+
+    cache = TranslationCache(tmp_path / "cache.sqlite")
+    item = TranslationItem(
+        unit_id="u_cache",
+        source_text="Hello there",
+        bucket="DIALOGUE",
+    )
+
+    async def _run() -> None:
+        _, clock, sleep_fn = _instant_clock_and_sleep()
+
+        def ok_handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json=["Halo di sana"])
+
+        async with FreeGoogleTranslator(
+            cache=cache,
+            custom_tags=("hl",),
+            source_lang="ja",
+            transport=httpx.MockTransport(ok_handler),
+            sleep_fn=sleep_fn,  # type: ignore[arg-type]
+            clock=clock,  # type: ignore[arg-type]
+        ) as tr:
+            state = orig_norm(item.source_text, bucket=item.bucket, source_lang="ja")
+            await tr._translate_tier3_body(item, state, {})
+            cache.upsert_translations(
+                [
+                    CacheEntry(
+                        cache_key=tr._build_key(item, tr._primary_shield_mode),
+                        source_hash=hash_source_text(item.source_text),
+                        context_bucket=item.bucket,
+                        speaker_id=item.speaker,
+                        mode=tr._primary_shield_mode,
+                        provider=tr.provider_name,
+                        model_id=tr.model_id,
+                        source_text=item.source_text,
+                        translated_text="Halo di sana",
+                        origin="draft_mt",
+                        source_lang="ja",
+                    )
+                ]
+            )
+            await tr.translate_batch([item])
+
+    try:
+        asyncio.run(_run())
+    finally:
+        cache.close()
+
+    assert any(kw.get("custom_tags") == ("hl",) for kw in seen_tokenize_kwargs)
+    assert any(
+        kw.get("custom_tags") == ("hl",) and kw.get("source_lang") == "ja"
+        for kw in seen_norm_kwargs
+    )

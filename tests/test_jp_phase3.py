@@ -109,7 +109,7 @@ def test_qa_jp_length_ratio_thresholds() -> None:
         iss.code for iss in check_unit_qa(mid_unit, "Go.", source_lang="ja")
     }
 
-    long_src = "静かな森の奥で古い遺跡を見つけた。"  # 17 chars >= 12: 0.80..3.5
+    long_src = "静かな森の奥で古い遺跡を見つけた。"  # 17 chars >= 12: 0.75..~4.82
     long_unit = _make_unit(long_src)
     # 2.2x should pass for JP
     ok_dst = "Kami menemukan reruntuhan kuno di dalam hutan."  # 46 chars (~2.7x)
@@ -120,7 +120,7 @@ def test_qa_jp_length_ratio_thresholds() -> None:
         iss.code for iss in check_unit_qa(long_unit, "Reruntuhan.", source_lang="ja")
     }
     assert "qa_length_ratio" in {
-        iss.code for iss in check_unit_qa(long_unit, "A" * 65, source_lang="ja")
+        iss.code for iss in check_unit_qa(long_unit, "A" * 85, source_lang="ja")
     }
 
     # EN behavior remains unchanged (>=25: 0.65..2.2)

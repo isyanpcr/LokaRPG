@@ -359,6 +359,24 @@ def test_c1_m19_async_cache_writer_close_resets_task_on_drain_error(tmp_path: Pa
     asyncio.run(run())
 
 
+def test_w22_async_cache_writer_close_honors_class_drain_patch(tmp_path: Path) -> None:
+    async def run() -> None:
+        with TranslationCache(tmp_path / "cache_cls.sqlite") as cache:
+            async with AsyncCacheWriter(cache) as writer:
+                with (
+                    patch.object(
+                        AsyncCacheWriter,
+                        "_drain_pending_sync",
+                        side_effect=RuntimeError("cls drain fail"),
+                    ),
+                    pytest.raises(RuntimeError, match="cls drain fail"),
+                ):
+                    await writer.close()
+                assert writer._task is None
+
+    asyncio.run(run())
+
+
 def test_c2_m12_jobs_index_exists(tmp_path: Path) -> None:
     db_path = tmp_path / "cache.sqlite"
     with TranslationCache(db_path):

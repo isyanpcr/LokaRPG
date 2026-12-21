@@ -804,3 +804,143 @@ def test_ai_client_multi_key_rotation_rpd_401_402_rpm_and_exhaustion() -> None:
                 await client.complete(system_prompt="s", user_prompt="u", stage="translator")
 
     asyncio.run(run_all_402())
+
+
+def test_w22_auth_error_rotation_and_single_key_fail_fast() -> None:
+    """400 API_KEY_INVALID and 403 rotate in key pools and fail_fast on single keys."""
+    seen: list[str] = []
+    _, clock, sleep_fn = _fake_clock_and_sleep()
+
+    def pool_handler(request: httpx.Request) -> httpx.Response:
+        k = request.headers.get("x-goog-api-key", "")
+        seen.append(k)
+        if k == "AIzaBad400Key00001":
+            return httpx.Response(
+                400, json={"error": {"status": "INVALID_ARGUMENT", "message": "API_KEY_INVALID"}}
+            )
+        if k == "AIzaBad403Key00002":
+            return httpx.Response(403, json={"error": {"message": "Forbidden"}})
+        return _gemini_ok_response("Pool OK!")
+
+    cfg_pool = AIProviderConfig(
+        provider="gemini",
+        model_id="gemini-3.5-flash-lite",
+        api_keys=(
+            SecretStr("AIzaBad400Key00001"),
+            SecretStr("AIzaBad403Key00002"),
+            SecretStr("AIzaGoodKey0000003"),
+        ),
+    )
+
+    async def run_pool() -> str:
+        async with AIClient(
+            cfg_pool,
+            transport=httpx.MockTransport(pool_handler),
+            sleep_fn=sleep_fn,
+            clock=clock,
+            rng=lambda: 0.0,
+        ) as client:
+            res = await client.complete(system_prompt="s", user_prompt="u", stage="translator")
+            return res.text
+
+    assert asyncio.run(run_pool()) == "Pool OK!"
+    assert seen == ["AIzaBad400Key00001", "AIzaBad403Key00002", "AIzaGoodKey0000003"]
+
+    single_calls = 0
+
+    def single_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal single_calls
+        single_calls += 1
+        return httpx.Response(400, json={"error": {"message": "PERMISSION_DENIED"}})
+
+    cfg_single = AIProviderConfig(
+        provider="gemini",
+        model_id="gemini-3.5-flash-lite",
+        api_key=SecretStr("AIzaSingleBad00001"),
+    )
+
+    async def run_single() -> None:
+        async with AIClient(
+            cfg_single,
+            transport=httpx.MockTransport(single_handler),
+            sleep_fn=sleep_fn,
+            clock=clock,
+            max_retries=2,
+        ) as client:
+            with pytest.raises(TranslationBackendError) as exc_info:
+                await client.complete(system_prompt="s", user_prompt="u", stage="translator")
+            assert exc_info.value.fail_fast is True
+            assert exc_info.value.status_code == 400
+
+    asyncio.run(run_single())
+    assert single_calls == 1
+
+
+def test_w22_key_pool_active_breaker_and_half_open_probe() -> None:
+    """active_circuit_breaker and is_any_half_open track enabled slots instead of slots[0]."""
+    _, clock, sleep_fn = _fake_clock_and_sleep()
+    cfg = AIProviderConfig(
+        provider="gemini",
+        model_id="gemini-3.5-flash-lite",
+        api_keys=(SecretStr("AIzaSlot0000000001"), SecretStr("AIzaSlot0000000002")),
+    )
+    client = AIClient(cfg, sleep_fn=sleep_fn, clock=clock, rng=lambda: 0.0)
+    assert client._key_pool is not None
+    slot0, slot1 = client._key_pool.slots
+    assert client.active_circuit_breaker is slot0.circuit_breaker
+    assert client.is_any_half_open() is False
+
+    # Disable slot 0 and move slot 1 to half_open after opening + advancing clock.
+    client._key_pool.mark_disabled(slot0, "auth_error", RuntimeError("bad key"))
+    assert client.active_circuit_breaker is slot1.circuit_breaker
+    slot1.circuit_breaker.failure_threshold = 1
+    slot1.circuit_breaker.record_failure()
+    assert slot1.circuit_breaker.state == "open"
+    t_now = clock()
+    client._key_pool.slots[1].circuit_breaker._clock = lambda: t_now + 60.0
+    assert slot1.circuit_breaker.state == "half_open"
+    assert client.is_any_half_open() is True
+    assert client.circuit_breaker is slot0.circuit_breaker
+
+
+def test_w22_resolved_api_keys_strips_whitespace() -> None:
+    cfg = AIProviderConfig(
+        provider="openai_compat",
+        model_id="gpt-4o-mini",
+        api_key=SecretStr("  sk-primary-12345  "),
+        api_keys=(SecretStr("sk-primary-12345"), SecretStr("\tsk-second-67890\n")),
+    )
+    assert [k.get_secret_value() for k in cfg.resolved_api_keys()] == [
+        "sk-primary-12345",
+        "sk-second-67890",
+    ]
+
+
+def test_w22_sanitize_error_text_userinfo_socks_and_fragment() -> None:
+    from lokarpg.translators.ai_client import sanitize_error_text
+
+    # Single-token userinfo is redacted while already-redacted user:pass stays untouched.
+    assert (
+        sanitize_error_text("https://tokSecret123@example.com/v1")
+        == "https://[REDACTED]@example.com/v1"
+    )
+    assert (
+        sanitize_error_text("https://user:[REDACTED]@example.com/v1")
+        == "https://user:[REDACTED]@example.com/v1"
+    )
+    assert (
+        sanitize_error_text("socks5://tokSecret123@proxy.local:1080")
+        == "socks5://[REDACTED]@proxy.local:1080"
+    )
+    assert (
+        sanitize_error_text("socks4a://alice:s3cr3t@proxy.local:1080")
+        == "socks4a://alice:[REDACTED]@proxy.local:1080"
+    )
+    assert (
+        sanitize_error_text("https://example.com/cb#access_token=abc999xyz&state=ok")
+        == "https://example.com/cb#access_token=[REDACTED]&state=ok"
+    )
+    assert (
+        sanitize_error_text("https://example.com/cb%23api_key%3Dabc999xyz")
+        == "https://example.com/cb%23api_key%3D[REDACTED]"
+    )

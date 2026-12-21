@@ -1046,10 +1046,21 @@
     trigger.setAttribute("aria-haspopup", "listbox");
     trigger.setAttribute("aria-expanded", "false");
     trigger.setAttribute("aria-controls", menuId);
+    let hasAccessibleName = false;
     if (typeof document.querySelector === "function") {
       const labelEl = document.querySelector(`label[for="${baseId}"]`);
       if (labelEl && labelEl.textContent) {
         trigger.setAttribute("aria-label", labelEl.textContent.trim());
+        hasAccessibleName = true;
+      }
+    }
+    if (!hasAccessibleName && typeof selectEl.getAttribute === "function") {
+      const ariaLabel = selectEl.getAttribute("aria-label");
+      const ariaLabelledBy = selectEl.getAttribute("aria-labelledby");
+      if (ariaLabel && ariaLabel.trim()) {
+        trigger.setAttribute("aria-label", ariaLabel.trim());
+      } else if (ariaLabelledBy && ariaLabelledBy.trim()) {
+        trigger.setAttribute("aria-labelledby", ariaLabelledBy.trim());
       }
     }
 
@@ -1333,6 +1344,16 @@
       btn.setAttribute("aria-pressed", num === stepNum ? "true" : "false");
     });
     if (stepNum !== 4) {
+      if (
+        typeof window !== "undefined" &&
+        window.LokaEditor &&
+        typeof window.LokaEditor.closeForNavigation === "function"
+      ) {
+        const rebuiltSummary = window.LokaEditor.closeForNavigation();
+        if (rebuiltSummary) {
+          renderJobSummary(rebuiltSummary);
+        }
+      }
       const edView = byId("result-editor-view");
       if (edView) edView.classList.add("hidden");
       const sumView = byId("result-summary-view");
@@ -2809,20 +2830,130 @@
     qa_punctuation_drift: "Tanda baca berubah drastis",
     qa_glossary_mismatch: "Istilah tidak sesuai kamus",
     qa_repetition: "Kata atau frasa berulang tidak wajar",
-    qa_forbidden_word: "Mengandung kata yang dilarang aturan QA",
-    qa_forbidden_format: "Format penulisan tidak sesuai aturan QA",
+    qa_forbidden_word: "Mengandung kata yang dilarang",
+    qa_forbidden_format: "Format penulisan tidak sesuai aturan",
     qa_end_punctuation_mismatch: "Tanda baca akhir kalimat berbeda",
     qa_emoji_parity: "Jumlah simbol/emoji tidak cocok",
-    qa_choice_condition_leak: "Syarat kode pilihan bocor ke teks",
+    qa_choice_condition_leak: "Kode syarat pilihan ikut tampil",
     qa_glued_entity: "Kata atau nama tokoh menempel tanpa spasi",
     qa_lowercase_pronoun_boundary: "Huruf kapital kata ganti/awal tidak tepat",
-    qa_tag_leak: "Kode atau tag internal game bocor ke teks",
+    qa_tag_leak: "Kode game bocor ke teks",
     qa_script_leak: "Aksara asing tersisa",
     qa_pronoun_mix: "Kata sapaan/ganti orang tidak konsisten",
     qa_midword_truncation: "Ada kata yang terpotong di tengah",
     qa_cek_kata_warning: "Kata tidak baku terdeteksi",
-    qa_narrator_slang_warning: "Narasi memakai kata terlalu santai/slang",
+    qa_narrator_slang_warning: "Narasi terlalu santai / bahasa gaul",
   };
+
+  const EXTRA_FLAG_LABELS = {
+    qa_warning: "Catatan kualitas",
+    internal_tag_leak: "Tag internal game bocor ke teks",
+    unexpected_angle_tag: "Muncul tag kurung sudut tidak dikenal",
+    layer1_token_mismatch: "Kode kendali game tidak cocok",
+    choice_condition_mismatch: "Syarat kode pilihan berubah",
+    layer2_style_mismatch: "Kode gaya teks (warna/ikon) tidak cocok",
+    midword_closing_tag: "Tag penutup memotong kata di tengah",
+    dangling_color_tag: "Tag warna tidak ditutup dengan benar",
+    caret_count_mismatch: "Jumlah penanda jeda akhir (^) tidak cocok",
+    caret_not_at_end: "Penanda jeda akhir (^) tidak berada di ujung kalimat",
+    raw_newline_forbidden: "Ada baris baru mentah yang tidak diizinkan",
+    wait_pair_count_mismatch: "Jumlah penanda jeda waktu tidak cocok",
+    wait_pair_unbalanced: "Pasangan penanda jeda waktu tidak seimbang",
+    pause_shifted_to_start: "Penanda jeda berpindah ke awal kalimat",
+    pause_mid_word: "Penanda jeda memotong kata di tengah",
+    empty_translation_body: "Isi terjemahan kosong",
+    continuation_indent_mismatch: "Indentasi baris lanjutan tidak cocok",
+    malformed_continuation_line: "Format baris lanjutan rusak",
+    malformed_402_parameters: "Parameter pilihan dialog (402) rusak",
+    choice_402_label_desync: "Label cabang pilihan (402) tidak sinkron",
+    command_skeleton_mismatch: "Struktur perintah event tidak cocok",
+    fallback_per_segment: "Terjemahan cadangan per potongan kalimat",
+    fallback_free_plain: "Terjemahan cadangan mode gratis sederhana",
+    short_phrase_dict: "Diterjemahkan dari kamus frasa singkat",
+    nonverbal_onomatopoeia: "Seruan atau bunyi non-verbal",
+    expressive_vocalization: "Ekspresi vokal singkat",
+  };
+
+  const QA_FLAG_SEVERITY = {
+    qa_empty_translation: "high",
+    qa_tag_leak: "high",
+    qa_choice_condition_leak: "high",
+    qa_lost_number: "high",
+    qa_midword_truncation: "high",
+    qa_forbidden_format: "high",
+    qa_script_leak: "high",
+    qa_untranslated_exact: "high",
+    qa_still_english: "high",
+    qa_high_english_overlap: "medium",
+    qa_glossary_mismatch: "medium",
+    qa_pronoun_mix: "medium",
+    qa_forbidden_word: "medium",
+    qa_repetition: "medium",
+    qa_glued_entity: "medium",
+    qa_length_ratio: "medium",
+    qa_punctuation_drift: "medium",
+    qa_end_punctuation_mismatch: "medium",
+    qa_hapax_consonant_anomaly: "medium",
+    qa_lowercase_pronoun_boundary: "low",
+    qa_emoji_parity: "low",
+    qa_adj_sekali_warning: "low",
+    qa_stiff_dialogue_formal_words_warning: "low",
+    qa_cek_kata_warning: "low",
+    qa_narrator_slang_warning: "low",
+    qa_warning: "low",
+    internal_tag_leak: "high",
+    unexpected_angle_tag: "high",
+    layer1_token_mismatch: "high",
+    choice_condition_mismatch: "high",
+    layer2_style_mismatch: "high",
+    midword_closing_tag: "high",
+    dangling_color_tag: "high",
+    caret_count_mismatch: "high",
+    caret_not_at_end: "high",
+    raw_newline_forbidden: "high",
+    wait_pair_count_mismatch: "high",
+    wait_pair_unbalanced: "high",
+    pause_shifted_to_start: "high",
+    pause_mid_word: "high",
+    empty_translation_body: "high",
+    continuation_indent_mismatch: "high",
+    malformed_continuation_line: "high",
+    malformed_402_parameters: "high",
+    choice_402_label_desync: "high",
+    command_skeleton_mismatch: "high",
+    fallback_per_segment: "medium",
+    fallback_free_plain: "medium",
+    short_phrase_dict: "low",
+    nonverbal_onomatopoeia: "low",
+    expressive_vocalization: "low",
+  };
+
+  const SEVERITY_RANK = { high: 3, medium: 2, low: 1 };
+
+  function getQaFlagSeverity(rawFlag) {
+    const key = String(rawFlag || "").trim();
+    if (key && Object.prototype.hasOwnProperty.call(QA_FLAG_SEVERITY, key)) {
+      return QA_FLAG_SEVERITY[key];
+    }
+    return "high";
+  }
+
+  function classifyQaFlagsSeverity(flags) {
+    if (!Array.isArray(flags) || flags.length === 0) {
+      return "high";
+    }
+    let best = "low";
+    for (let i = 0; i < flags.length; i += 1) {
+      const sev = getQaFlagSeverity(flags[i]);
+      if ((SEVERITY_RANK[sev] || 3) > (SEVERITY_RANK[best] || 0)) {
+        best = sev;
+      }
+      if (best === "high") {
+        return "high";
+      }
+    }
+    return best;
+  }
 
   const QA_STRUCTURAL_FLAGS = new Set([
     "qa_tag_leak",
@@ -2838,8 +2969,11 @@
     if (!raw) {
       return isQuarantine ? "Baris dikarantina: kode game dilindungi" : "Catatan kualitas";
     }
-    if (QA_FLAG_LABELS[raw]) {
+    if (Object.prototype.hasOwnProperty.call(QA_FLAG_LABELS, raw)) {
       return QA_FLAG_LABELS[raw];
+    }
+    if (Object.prototype.hasOwnProperty.call(EXTRA_FLAG_LABELS, raw)) {
+      return EXTRA_FLAG_LABELS[raw];
     }
     const lower = raw.toLowerCase();
     if (isQuarantine) {
@@ -2851,24 +2985,12 @@
       ) {
         return "Baris dikarantina: kode/tag game dilindungi";
       }
-      if (!raw.includes("_")) {
-        return `Karantina: ${raw}`;
-      }
-      const cleaned = raw.replace(/^quarantined?_?/i, "").replace(/_/g, " ").trim();
-      return cleaned ? `Karantina: ${cleaned}` : "Baris dikarantina";
+      return "Baris dikarantina: format atau kode game dilindungi";
     }
     if (lower.includes("placeholder") || lower.includes("escape")) {
       return "Kode atau penanda teks berubah/terlewat";
     }
-    const stripped = raw
-      .replace(/^qa_/i, "")
-      .replace(/_warning$/i, "")
-      .replace(/_/g, " ")
-      .trim();
-    if (!stripped) {
-      return "Catatan kualitas";
-    }
-    return `Catatan: ${stripped.charAt(0).toUpperCase()}${stripped.slice(1)}`;
+    return "Catatan kualitas";
   }
 
   function isStructuralQaFlags(flags, isQuarantine) {
@@ -2971,9 +3093,24 @@
     const groups = new Map();
 
     const addItem = (isQuarantine, file, location, flagsList, rawText) => {
-      const cleanFlags = Array.from(
-        new Set(flagsList.map((f) => String(f || "").trim()).filter(Boolean))
-      );
+      const expanded = [];
+      flagsList.forEach((entry) => {
+        const str = String(entry || "").trim();
+        if (!str) {
+          return;
+        }
+        if (isQuarantine) {
+          str.split(/[;,]/).forEach((part) => {
+            const clean = part.trim();
+            if (clean) {
+              expanded.push(clean);
+            }
+          });
+        } else {
+          expanded.push(str);
+        }
+      });
+      const cleanFlags = Array.from(new Set(expanded));
       const normText = String(rawText || "").replace(/\r\n/g, "\n").trim();
       const key = `${isQuarantine ? "q" : "f"}::${cleanFlags.slice().sort().join("|")}::${normText}`;
       if (!groups.has(key)) {
@@ -3009,6 +3146,51 @@
     byId("cov-percent").textContent = `${cov.translated_percent}%`;
     byId("cov-units").textContent = `${cov.translated_units} / ${cov.total_units}`;
     byId("cov-qa-flags").textContent = String(cov.qa_flagged_count);
+    const breakdownEl = byId("cov-qa-breakdown");
+    if (breakdownEl) {
+      const flaggedTotal = Number(cov.qa_flagged_count || 0);
+      const hasExplicit =
+        typeof cov.qa_high_count === "number" &&
+        typeof cov.qa_medium_count === "number" &&
+        typeof cov.qa_low_count === "number" &&
+        (cov.qa_high_count > 0 ||
+          cov.qa_medium_count > 0 ||
+          cov.qa_low_count > 0 ||
+          flaggedTotal === 0);
+      let highCount = null;
+      let mediumCount = null;
+      let lowCount = null;
+      if (hasExplicit) {
+        highCount = cov.qa_high_count;
+        mediumCount = cov.qa_medium_count;
+        lowCount = cov.qa_low_count;
+      } else if (Array.isArray(data.qa_flagged_items) && data.qa_flagged_items.length > 0) {
+        highCount = 0;
+        mediumCount = 0;
+        lowCount = 0;
+        data.qa_flagged_items.forEach((item) => {
+          const flags = Array.isArray(item.flags) ? item.flags : [];
+          let sev = item.severity;
+          if (sev !== "high" && sev !== "medium" && sev !== "low") {
+            sev = classifyQaFlagsSeverity(flags);
+          }
+          if (sev === "low") {
+            lowCount += 1;
+          } else if (sev === "medium") {
+            mediumCount += 1;
+          } else {
+            highCount += 1;
+          }
+        });
+      }
+      if (highCount !== null && mediumCount !== null && lowCount !== null) {
+        breakdownEl.textContent = `Tinggi: ${highCount} · Sedang: ${mediumCount} · Rendah: ${lowCount}`;
+        breakdownEl.classList.remove("hidden");
+      } else {
+        breakdownEl.textContent = "";
+        breakdownEl.classList.add("hidden");
+      }
+    }
     byId("cov-quarantined").textContent = String(cov.quarantined_count);
     byId("cov-mapinfos").textContent = cov.mapinfos_untouched ? "Ya (Utuh)" : "Dimodifikasi";
     byId("cov-logic").textContent = String(cov.untouched_logic_total);
@@ -3053,12 +3235,30 @@
         tdLoc.title = group.locations.join("\n");
         tdLoc.appendChild(buildQaLocationCell(group.locations, group.count));
 
-        // 3. Catatan column (gamer-friendly Indonesian + raw flag tooltip)
+        // 3. Catatan column (severity badges with raw flag tooltip)
         const tdReason = document.createElement("td");
-        const friendlyReasons = Array.from(
-          new Set(group.flags.map((fl) => humanizeQaFlag(fl, group.isQuarantine)))
-        );
-        tdReason.textContent = friendlyReasons.join(" · ") || "-";
+        const labelSeverity = new Map();
+        group.flags.forEach((fl) => {
+          const label = humanizeQaFlag(fl, group.isQuarantine);
+          const sev = group.isQuarantine ? "high" : getQaFlagSeverity(fl);
+          const prev = labelSeverity.get(label);
+          if (!prev || (SEVERITY_RANK[sev] || 3) > (SEVERITY_RANK[prev] || 0)) {
+            labelSeverity.set(label, sev);
+          }
+        });
+        if (labelSeverity.size === 0) {
+          tdReason.textContent = "-";
+        } else {
+          const flagList = document.createElement("div");
+          flagList.className = "qa-flag-list";
+          labelSeverity.forEach((sev, label) => {
+            const badge = document.createElement("span");
+            badge.className = `qa-flag-badge is-${sev}`;
+            badge.textContent = label;
+            flagList.appendChild(badge);
+          });
+          tdReason.appendChild(flagList);
+        }
         tdReason.title = group.flags.join(", ");
 
         // 4. Terjemahan (ID) preview column (cleaned for style warnings, raw for code errors)
@@ -3337,6 +3537,9 @@
       }
     } catch (err) {
       clearIdleWatchdog();
+      if (state.sseController !== ctrl || state.jobId !== jobId) {
+        return;
+      }
       if (err && err.name === "AbortError") {
         return;
       }
@@ -3346,7 +3549,11 @@
           state.sseController = null;
         }
         if (err.status === 404) {
+          stopJobTicker();
+          state.jobId = null;
+          state.jobStatus = null;
           clearSessionState();
+          applyUiLockState();
         }
         byId("status-connection").textContent = "Terputus";
         showAlert(err.message);
@@ -3716,14 +3923,41 @@
     if (!state.jobId) {
       return;
     }
+    const targetJobId = state.jobId;
     setBusy(triggerBtn, true);
     try {
+      const editorApi = typeof window !== "undefined" ? window.LokaEditor : null;
+      const dirtyArtifacts =
+        kind === "zip" &&
+        editorApi &&
+        typeof editorApi.hasDirtyArtifacts === "function" &&
+        editorApi.hasDirtyArtifacts();
+      if (dirtyArtifacts) {
+        const rebuildResp = await apiFetch(
+          `/api/jobs/${encodeURIComponent(targetJobId)}/rebuild`,
+          { method: "POST" }
+        );
+        const rebuildData = await rebuildResp.json();
+        if (state.jobId !== targetJobId) {
+          return;
+        }
+        if (!rebuildData.artifacts_dirty && typeof editorApi.markArtifactsClean === "function") {
+          editorApi.markArtifactsClean(rebuildData.summary || null);
+        }
+        if (rebuildData.summary) {
+          renderJobSummary(rebuildData.summary);
+        }
+        showAlert("Patch dibangun ulang dengan edit terbaru sebelum diunduh.", "info");
+      }
       const collapsedChk = kind === "xlsx" ? byId("chk-collapsed-review") : null;
       const suffix = collapsedChk && collapsedChk.checked ? "?collapsed=true" : "";
       const resp = await apiFetch(
-        `/api/jobs/${encodeURIComponent(state.jobId)}/download/${encodeURIComponent(kind)}${suffix}`
+        `/api/jobs/${encodeURIComponent(targetJobId)}/download/${encodeURIComponent(kind)}${suffix}`
       );
       const blob = await resp.blob();
+      if (state.jobId !== targetJobId) {
+        return;
+      }
       const fallbackNames = {
         zip: "patch-id.zip",
         delta: "patch-delta.json",
@@ -5731,12 +5965,21 @@
 
     if (typeof window.addEventListener === "function") {
       window.addEventListener("beforeunload", (event) => {
+        const editorApi = typeof window !== "undefined" ? window.LokaEditor : null;
         const editorDirty =
-          typeof window !== "undefined" &&
-          window.LokaEditor &&
-          typeof window.LokaEditor.hasUnsavedChanges === "function" &&
-          window.LokaEditor.hasUnsavedChanges();
-        if (state.jobStatus === "running" || state.jobStatus === "queued" || editorDirty) {
+          editorApi &&
+          typeof editorApi.hasUnsavedChanges === "function" &&
+          editorApi.hasUnsavedChanges();
+        const artifactsDirty =
+          editorApi &&
+          typeof editorApi.hasDirtyArtifacts === "function" &&
+          editorApi.hasDirtyArtifacts();
+        if (
+          state.jobStatus === "running" ||
+          state.jobStatus === "queued" ||
+          editorDirty ||
+          artifactsDirty
+        ) {
           event.preventDefault();
           event.returnValue = "";
         }
@@ -5750,6 +5993,8 @@
       window.__LOKARPG_EDITOR_BRIDGE__ = {
         getJobId: () => state.jobId,
         getSourceLang: () => getEffectiveSourceLang(),
+        getQaFlagLabels: () => Object.assign({}, QA_FLAG_LABELS),
+        getQaFlagSeverities: () => Object.assign({}, QA_FLAG_SEVERITY),
         apiFetch,
         onClose: (updatedSummary) => {
           const edView = byId("result-editor-view");

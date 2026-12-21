@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import sqlite3
 from pathlib import Path
 
@@ -75,7 +76,7 @@ def test_wal_pragmas_and_schema_initialized(tmp_path: Path) -> None:
         assert pragmas["busy_timeout"] == 15000
         assert pragmas["foreign_keys"] == 1
 
-    with sqlite3.connect(db_path) as raw_conn:
+    with contextlib.closing(sqlite3.connect(db_path)) as raw_conn:
         indexes = {
             row[0]
             for row in raw_conn.execute(
@@ -646,3 +647,153 @@ def test_update_job_config_persists_canonical_json_and_blocks_secrets(tmp_path: 
             sort_keys=True,
             separators=(",", ":"),
         )
+
+
+def test_quarantine_corrupt_db_retries_and_handles_sidecars(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    from lokarpg.core.cache import _quarantine_corrupt_db
+
+    # Transient PermissionError on db replace succeeds after retry.
+    db_retry = tmp_path / "retry.db"
+    db_retry.write_bytes(b"corrupt")
+    real_replace = Path.replace
+    attempts = {"count": 0}
+
+    def flaky_replace(self: Path, target: Path) -> Path:
+        if self == db_retry and attempts["count"] == 0:
+            attempts["count"] += 1
+            raise PermissionError("busy")
+        return real_replace(self, target)
+
+    with (
+        patch.object(Path, "replace", flaky_replace),
+        patch("lokarpg.core.cache.time.sleep"),
+    ):
+        moved = _quarantine_corrupt_db(db_retry)
+    assert moved.exists()
+    assert not db_retry.exists()
+
+    # Persistent PermissionError on db replace raises descriptive error.
+    db_locked = tmp_path / "locked.db"
+    db_locked.write_bytes(b"corrupt")
+
+    def always_fail(self: Path, target: Path) -> Path:
+        raise PermissionError("still locked")
+
+    with (
+        patch.object(Path, "replace", always_fail),
+        patch("lokarpg.core.cache.time.sleep"),
+        pytest.raises(PermissionError, match="Cannot quarantine corrupt SQLite database"),
+    ):
+        _quarantine_corrupt_db(db_locked)
+
+    # Sidecar rename failure falls back to unlink so stale WAL/SHM is removed.
+    db_wal = tmp_path / "wal.db"
+    wal_file = tmp_path / "wal.db-wal"
+    shm_file = tmp_path / "wal.db-shm"
+    db_wal.write_bytes(b"corrupt")
+    wal_file.write_bytes(b"stale-wal")
+    shm_file.write_bytes(b"stale-shm")
+
+    def fail_sidecar_replace(self: Path, target: Path) -> Path:
+        if self.name.endswith(("-wal", "-shm")):
+            raise PermissionError("sidecar locked")
+        return real_replace(self, target)
+
+    with (
+        patch.object(Path, "replace", fail_sidecar_replace),
+        patch("lokarpg.core.cache.time.sleep"),
+    ):
+        _quarantine_corrupt_db(db_wal)
+    assert not wal_file.exists()
+    assert not shm_file.exists()
+
+    # Sidecar rename + unlink failure raises descriptive PermissionError.
+    db_wal_fail = tmp_path / "wal_fail.db"
+    wal_fail = tmp_path / "wal_fail.db-wal"
+    db_wal_fail.write_bytes(b"corrupt")
+    wal_fail.write_bytes(b"stale-wal")
+
+    def fail_sidecar_unlink(self: Path, missing_ok: bool = False) -> None:
+        if self == wal_fail:
+            raise PermissionError("cannot unlink")
+
+    with (
+        patch.object(Path, "replace", fail_sidecar_replace),
+        patch.object(Path, "unlink", fail_sidecar_unlink),
+        patch("lokarpg.core.cache.time.sleep"),
+        pytest.raises(PermissionError, match="Cannot quarantine or remove SQLite sidecar"),
+    ):
+        _quarantine_corrupt_db(db_wal_fail)
+
+
+def test_assert_no_secrets_socks_fragment_encoding_and_kv() -> None:
+    blocked_values = [
+        "socks://user:pass123@127.0.0.1:1080",
+        "socks4://user:pass123@127.0.0.1:1080",
+        "socks4a://user:pass123@127.0.0.1:1080",
+        "socks5://user:pass123@127.0.0.1:1080",
+        "socks5h://user:pass123@127.0.0.1:1080",
+        "https://example.com/cb#access_token=tok9999",
+        "https://example.com/cb%23access_token%3Dtok9999",
+        "https%253A%252F%252Fexample.com%252F%253Fapi_key%253Dsecret999",
+        "Bearer%2520abcdef123456",
+        "password=hunter2",
+        "passwd: secretval",
+        "api_key=real_secret_123",
+        "apikey: real_secret_123",
+        "client_secret=real_secret_123",
+        "access_token=real_secret_123",
+        "auth-token: real_secret_123",
+        "api-token=real_secret_123",
+    ]
+    for val in blocked_values:
+        with pytest.raises(CacheSecurityError, match="credential-like"):
+            assert_no_secrets({"note": val})
+
+    safe_values = [
+        "socks5://user:[REDACTED]@127.0.0.1:1080",
+        "https://example.com/cb#access_token=[REDACTED]&ok=1",
+        "password=[REDACTED]",
+        "api_key: [REDACTED]",
+        "access_token=[REDACTED]",
+        "client_secret=[REDACTED]",
+    ]
+    for val in safe_values:
+        assert_no_secrets({"note": val})
+
+
+def test_async_cache_writer_close_drains_on_loop_with_thread_offload(tmp_path: Path) -> None:
+    import threading
+    from unittest.mock import patch
+
+    import lokarpg.core.cache as cache_mod
+
+    db_path = tmp_path / "drain_thread.db"
+
+    async def run() -> None:
+        loop_thread = threading.get_ident()
+        exec_threads: list[int] = []
+        real_exec = cache_mod._execute_write_batch
+
+        def tracked_exec(*args: object, **kwargs: object) -> list[object]:
+            exec_threads.append(threading.get_ident())
+            return real_exec(*args, **kwargs)  # type: ignore[arg-type]
+
+        with TranslationCache(db_path) as cache:
+            async with cache.async_writer() as writer:
+                # Enqueue an item with close() directly so _drain_pending_async runs it.
+                loop = asyncio.get_running_loop()
+                fut: asyncio.Future[object] = loop.create_future()
+                writer._queue.put_nowait(
+                    ("upsert_translations", [_sample_entry(source_text="Hi")], False, fut)
+                )
+                with patch.object(cache_mod, "_execute_write_batch", tracked_exec):
+                    await writer.close()
+                assert fut.done()
+                assert fut.result() == 1
+                assert exec_threads
+                assert all(tid != loop_thread for tid in exec_threads)
+
+    asyncio.run(run())

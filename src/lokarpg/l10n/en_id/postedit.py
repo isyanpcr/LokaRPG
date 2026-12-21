@@ -48,9 +48,12 @@ _DECADE_FIX_RE = re.compile(
 _MV_BATTLE_LEADING_LOWER_RE = re.compile(r"^[ \t]+[a-z]")
 _MV_BATTLE_LEADING_WORD_RE = re.compile(r"^([ \t]*)([A-Za-zÀ-ÖØ-öø-ÿ][A-Za-zÀ-ÖØ-öø-ÿ'-]*)")
 _LINE_MARGIN_RE = re.compile(r"^([ \t\u3000]*)(.*?)([ \t\u3000]*)$", re.DOTALL)
-_JP_ELLIPSIS_RUN_RE = re.compile(r"(?:\u2026{2,}|\u30fb{3,}|。{3,})")
+_JP_ELLIPSIS_RUN_RE = re.compile(r"(?:\u2026+|\u30fb{3,}|。{3,})")
 _JP_ASCII_ELLIPSIS_RUN_RE = re.compile(r"\.{4,}")
-_JP_CHOONPU_DASH_RE = re.compile(r"\u30FC{2,}")
+_JP_ELLIPSIS_COMMA_RE = re.compile(r"\.{3,}\s*,")
+_JP_CHOONPU_DASH_RE = re.compile(r"[\u30FC\u2015\uFF0D\u2014]{2,}")
+# Strip a stray choonpu only after Latin letters and before punctuation, spaces, or EOS.
+_JP_TRAILING_CHOONPU_RE = re.compile(r"(?<=[A-Za-zÀ-ÿ])\u30FC(?=[!?.,;:'\"”’)\]\s\u2014\u2026]|$)")
 _JP_PUNCT_BEFORE_LATIN_RE = re.compile(r"([。、，．！？])(?=[A-Za-z])")
 _URL_INLINE_RE = re.compile(r"https?://[^\s。、「」『』（）！？，．]+", re.IGNORECASE)
 _JP_FULLWIDTH_ALNUM_MAP: dict[str, str] = {
@@ -81,8 +84,8 @@ _JP_FULLWIDTH_TRANS = str.maketrans({**_JP_FULLWIDTH_ALNUM_MAP, **_JP_FULLWIDTH_
 _FULLWIDTH_EXCL_QUEST_TRANS = str.maketrans({"！": "!", "？": "?"})
 
 RegisterKind = Literal["santai", "netral", "formal"]
-_SPACE_BEFORE_PUNCT_RE = re.compile(r"[ \t]+([?!,;]|:(?![)D(\[/PpOo*]|3(?![0-9])))")
-_SPACE_BEFORE_ELLIPSIS_RE = re.compile(r"[ \t\u00a0]+(\.{3}|\.{2}(?=[!?])|…)")
+_SPACE_BEFORE_PUNCT_RE = re.compile(r"(?<![ \t])[ \t]+([?!,;]|:(?![)D(\[/PpOo*]|3(?![0-9])))")
+_SPACE_BEFORE_ELLIPSIS_RE = re.compile(r"(?<![ \t\u00a0])[ \t\u00a0]+(\.{3}|\.{2}(?=[!?])|…)")
 _COMMA_BEFORE_ELLIPSIS_RE = re.compile(r",[ \t]*(\.{3,}|…)")
 _DASH_BEFORE_ELLIPSIS_RE = re.compile(r"[\u2014\u2015\u2013][ \t]*(\.{3,}|…)")
 _FACE_TAG_RE = re.compile(r"\[face:[^\]\r\n]+\]", re.IGNORECASE)
@@ -110,7 +113,7 @@ KAOMOJI_BARE_RE = re.compile(
     r"(?![A-Za-z0-9_])"
 )
 _ELLIPSIS_BEFORE_WORD_RE = re.compile(r"(\.{3}|…)(?=[A-Za-z0-9])")
-_SPACE_BEFORE_PERIOD_RE = re.compile(r"[ \t]+(\.)(?!\.)")
+_SPACE_BEFORE_PERIOD_RE = re.compile(r"(?<![ \t])[ \t]+(\.)(?!\.)")
 _SPLIT_PERIOD_ELLIPSIS_RE = re.compile(r"\.[ \t\u00a0]+(\.{3,})")
 _TRAILING_MULTI_DOT_RE = re.compile(r"(?<=[^\s.])\.{4,}(?=[!?\"'”’»)\]]*(?:$|\s))")
 _MULTI_SPACE_RE = re.compile(r" {2,}")
@@ -792,6 +795,7 @@ class _CompiledRule:
     buckets: frozenset[str] | None = None
     registers: frozenset[str] | None = None
     replace_group: int | None = None
+    is_regex: bool = False
 
 
 @dataclass(frozen=True)
@@ -845,6 +849,7 @@ def _compile_rule(entry: dict[str, Any]) -> _CompiledRule:
         buckets=buckets,
         registers=registers,
         replace_group=replace_group,
+        is_regex=is_regex,
     )
 
 
@@ -1287,7 +1292,11 @@ def _apply_compiled_rules(
         elif rule.preserve_initial_case:
             out = rule.regex.sub(partial(_rule_case_repl, rule.replacement), out)
         else:
-            out = rule.regex.sub(rule.replacement, out)
+            # Literal rules must bypass re.sub template parsing so backslashes survive verbatim.
+            if rule.is_regex:
+                out = rule.regex.sub(rule.replacement, out)
+            else:
+                out = rule.regex.sub(lambda _, rep=rule.replacement: rep, out)
     return out
 
 
@@ -1317,11 +1326,12 @@ def _source_ends_with_three_dots(
 
 
 def _normalize_jp_segment(seg: str) -> str:
-    # Keep single choonpu intact so lone katakana leaks still trigger QA.
     work = _JP_CHOONPU_DASH_RE.sub("\u2014", seg)
     work = _JP_ELLIPSIS_RUN_RE.sub("...", work)
     work = _JP_ASCII_ELLIPSIS_RUN_RE.sub("...", work).translate(_JP_FULLWIDTH_ALNUM_TRANS)
-    return _JP_PUNCT_BEFORE_LATIN_RE.sub(r"\1 ", work).translate(_JP_FULLWIDTH_PUNCT_TRANS)
+    work = _JP_PUNCT_BEFORE_LATIN_RE.sub(r"\1 ", work).translate(_JP_FULLWIDTH_PUNCT_TRANS)
+    work = _JP_TRAILING_CHOONPU_RE.sub("", work)
+    return _JP_ELLIPSIS_COMMA_RE.sub("...", work)
 
 
 def _normalize_jp_span_preserving_urls(span: str) -> str:
@@ -1339,6 +1349,18 @@ def _normalize_jp_span_preserving_urls(span: str) -> str:
     if cursor < len(span):
         parts.append(_normalize_jp_segment(span[cursor:]))
     return "".join(parts)
+
+
+def normalize_jp_punctuation_preserving_urls(text: str) -> str:
+    """Normalize JP dashes, stray choonpu, ellipses, and fullwidth forms outside escapes/URLs."""
+    if not text:
+        return text
+    if "\\" not in text and "\uff3c" not in text:
+        return _normalize_jp_span_preserving_urls(text)
+    return "".join(
+        _normalize_jp_span_preserving_urls(tok.raw) if tok.kind == "TEXT" else tok.raw
+        for tok in tokenize_mv_escapes(text)
+    )
 
 
 def _normalize_jp_text_preserving_margins(
@@ -2617,7 +2639,7 @@ class PostEditor:
                             and payload.code_key not in ("\\c[0]", "\\c")
                         )
                     )
-                    and re.search(r"[,;]$", out[-1])
+                    and out[-1].endswith((",", ";"))
                 ):
                     out.append(" ")
                 out.append(payload.raw)

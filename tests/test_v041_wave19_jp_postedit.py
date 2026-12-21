@@ -7,6 +7,7 @@ import pytest
 from lokarpg.l10n.en_id.postedit import (
     PostEditor,
     _normalize_jp_span_preserving_urls,
+    normalize_jp_punctuation_preserving_urls,
     postedit_indonesian,
 )
 
@@ -17,6 +18,12 @@ from lokarpg.l10n.en_id.postedit import (
         ("Tungguーー", "待ってーー", "Tunggu\u2014"),
         ("Tungguーーー!", "待ってーーー！", "Tunggu\u2014!"),
         ("Ayoーーーーpergi", "さあーーーー行こう", "Ayo\u2014pergi"),
+        ("Tunggu――", "待って――", "Tunggu\u2014"),
+        ("Tunggu－－", "待って－－", "Tunggu\u2014"),
+        ("Tungguー―", "待ってー―", "Tunggu\u2014"),
+        ("Tunggu―ー", "待って―ー", "Tunggu\u2014"),
+        ("Tunggu\u2014ー", "待って――", "Tunggu\u2014"),
+        ("Tunggu\u2014\u2014", "待って――", "Tunggu\u2014"),
     ],
 )
 def test_jp_choonpu_runs_normalize_to_em_dash(raw: str, source: str, expected: str) -> None:
@@ -24,10 +31,29 @@ def test_jp_choonpu_runs_normalize_to_em_dash(raw: str, source: str, expected: s
     assert editor.postedit(raw, source_text=source) == expected
 
 
-def test_jp_single_choonpu_is_preserved_for_qa_leak_detection() -> None:
+@pytest.mark.parametrize(
+    ("raw", "source", "expected"),
+    [
+        ("Ada apa nihー?", "なんだよー？", "Ada apa nih?"),
+        ("Ada apa nihー？", "なんだよー？", "Ada apa nih?"),
+        ("Haloー", "ハロー", "Halo"),
+        ("Okeー!", "オッケー！", "Oke!"),
+        ("Ayoー sekarang", "さあー今", "Ayo sekarang"),
+        ("Ayoー…", "さあー…", "Ayo..."),
+        ("Ayoー\u2014", "さあーー", "Ayo\u2014"),
+    ],
+)
+def test_jp_single_trailing_choonpu_after_latin_is_stripped(
+    raw: str, source: str, expected: str
+) -> None:
     editor = PostEditor(source_lang="ja")
-    assert editor.postedit("Ada apa nihー?", source_text="なんだよー？") == "Ada apa nihー?"
+    assert editor.postedit(raw, source_text=source) == expected
+
+
+def test_jp_single_choonpu_after_katakana_is_preserved() -> None:
+    editor = PostEditor(source_lang="ja")
     assert editor.postedit("ラーメン", source_text="ラーメン") == "ラーメン"
+    assert editor.postedit("アリス・ボブ", source_text="アリス・ボブ") == "アリス・ボブ"
 
 
 @pytest.mark.parametrize(
@@ -36,6 +62,12 @@ def test_jp_single_choonpu_is_preserved_for_qa_leak_detection() -> None:
         ("Apa.... ya?", "何……かな？", "Apa... ya?"),
         ("Tunggu......", "待って……", "Tunggu..."),
         ("Tunggu...", "待って…", "Tunggu..."),
+        ("Tunggu…", "待って…", "Tunggu..."),
+        ("Tunggu……", "待って……", "Tunggu..."),
+        ("Tunggu・・・・・・", "待って・・・・・・", "Tunggu..."),
+        ("Delca......,", "デルカ……、", "Delca..."),
+        ("Delca......、", "デルカ……、", "Delca..."),
+        ("Delca... , aku", "デルカ…、私", "Delca... Aku"),
         ("Tunggu..", "待って..", "Tunggu.."),
         ("Tungguーー...... sebentar", "待ってーー……少し", "Tunggu\u2014... sebentar"),
         # Trailing ellipsis triggers strip_dash_before_ellipsis once ーー becomes —.
@@ -54,6 +86,7 @@ def test_jp_ascii_ellipsis_runs_collapse_to_three_dots(
     [
         "https://example.com/a----b",
         "https://example.com/aーーb",
+        "https://example.com/a――b",
         "https://sozaino.site/archives/18311",
     ],
 )
@@ -68,6 +101,17 @@ def test_jp_urls_are_not_mutated_by_choonpu_or_ellipsis_rules(url: str) -> None:
 def test_normalize_jp_span_preserving_urls_skips_ellipsis_in_url() -> None:
     url = "https://example.com/a....b"
     assert _normalize_jp_span_preserving_urls(f"Cek {url} yaーー....") == f"Cek {url} ya\u2014..."
+    url_ell = "https://example.com/a…b"
+    assert (
+        _normalize_jp_span_preserving_urls(f"Cek {url_ell} yaーー…") == f"Cek {url_ell} ya\u2014..."
+    )
+
+
+def test_normalize_jp_punctuation_preserving_urls_keeps_urls_and_escapes() -> None:
+    url = "https://example.com/a――b"
+    raw = rf"Cek {url} yaー! \N[1] Delca......, Tunggu・・・・・・"
+    expected = rf"Cek {url} ya! \N[1] Delca... Tunggu..."
+    assert normalize_jp_punctuation_preserving_urls(raw) == expected
 
 
 def test_jp_choonpu_and_ellipsis_do_not_run_for_en_source() -> None:

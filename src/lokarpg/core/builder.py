@@ -45,6 +45,7 @@ from lokarpg.core.models import (
     UnitBucket,
     ValidationIssue,
 )
+from lokarpg.core.qa import count_qa_severities
 from lokarpg.core.shield import tokenize_mv_escapes
 from lokarpg.core.validator import (
     collect_command_skeleton,
@@ -903,6 +904,10 @@ def build_coverage_report(
     total = len(eligible_units)
     pct = round((translated_count / total) * 100.0, 2) if total > 0 else 0.0
 
+    qa_high_count, qa_medium_count, qa_low_count = (
+        count_qa_severities(qa_report.unit_flags) if qa_report else (0, 0, 0)
+    )
+
     return CoverageReport(
         game_title=parsed.profile.game_title,
         engine=parsed.profile.engine,
@@ -913,6 +918,9 @@ def build_coverage_report(
         quarantined_count=len(quarantined_list),
         quarantined_items=tuple(quarantined_list),
         qa_flagged_count=qa_report.total_flagged if qa_report else 0,
+        qa_high_count=qa_high_count,
+        qa_medium_count=qa_medium_count,
+        qa_low_count=qa_low_count,
         qa_flag_counts=dict(qa_report.flag_counts) if qa_report else {},
         system_report=system_report,
         layout_report=layout_report,

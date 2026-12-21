@@ -11,7 +11,7 @@ import re
 import tempfile
 import threading
 import weakref
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Self, TypeVar
@@ -76,11 +76,85 @@ def assert_max_nesting_depth(
 
 
 EXEMPT_KEEP_CATEGORIES: frozenset[str] = frozenset({"actors", "custom"})
+JP_REPLACEMENT_CATEGORIES: frozenset[str] = frozenset({"actors", "npcs", "speakers", "custom"})
 
 
 def is_exempt_keep_category(category: str | None) -> bool:
     """Return True when a glossary keep category is exempt from common-English filtering."""
     return (category or "").strip().casefold() in EXEMPT_KEEP_CATEGORIES
+
+
+def build_jp_term_replacements(
+    style_profile: GameStyleProfile | None,
+    source_lang: str = "ja",
+    *,
+    bucket: UnitBucket | None = None,
+) -> dict[str, str]:
+    """Return longest-match-first JP term replacements for mode='translate' entries."""
+    if source_lang != "ja" or style_profile is None or not style_profile.glossary:
+        return {}
+    pairs: list[tuple[str, str]] = []
+    for raw_term, entry in style_profile.glossary.items():
+        if entry.mode != "translate":
+            continue
+        if entry.category.strip().casefold() not in JP_REPLACEMENT_CATEGORIES:
+            continue
+        if bucket is not None and entry.buckets and bucket not in entry.buckets:
+            continue
+        term = raw_term.strip()
+        target = entry.target.strip()
+        if not term or not target or target == term:
+            continue
+        pairs.append((term, target))
+    if not pairs:
+        return {}
+    pairs.sort(key=lambda kv: (-len(kv[0]), kv[0]))
+    return dict(pairs)
+
+
+_build_jp_term_replacements = build_jp_term_replacements
+
+
+def release_jp_compound_terms(
+    terms: Iterable[str],
+    style_profile: GameStyleProfile | None,
+    *,
+    source_lang: str = "ja",
+    bucket: UnitBucket | None = None,
+    jp_replacements: Mapping[str, str] | None = None,
+) -> tuple[str, ...]:
+    """Drop un-kept JP nakaguro compounds when any component has a translation override."""
+    items = tuple(terms)
+    if (
+        source_lang != "ja"
+        or style_profile is None
+        or not style_profile.glossary
+        or not any("\u30fb" in t for t in items)
+    ):
+        return items
+    replacements = (
+        jp_replacements
+        if jp_replacements is not None
+        else build_jp_term_replacements(style_profile, source_lang, bucket=bucket)
+    )
+    if not replacements:
+        return items
+    explicit_keep = {
+        raw_k.strip()
+        for raw_k, entry in style_profile.glossary.items()
+        if entry.mode == "keep" and (bucket is None or not entry.buckets or bucket in entry.buckets)
+    }
+    return tuple(
+        t
+        for t in items
+        if not (
+            "\u30fb" in t
+            and t.strip() not in explicit_keep
+            and any(
+                part in replacements for raw_part in t.split("\u30fb") if (part := raw_part.strip())
+            )
+        )
+    )
 
 
 def canonical_json_sha256(data: Any) -> str:
@@ -1182,6 +1256,8 @@ QAFlagCode = Literal[
     "qa_narrator_slang_warning",
 ]
 
+QASeverity = Literal["high", "medium", "low"]
+
 
 class QAIssue(BaseModel):
     """Single non-LLM linguistic QA finding attached to a translated unit."""
@@ -1257,6 +1333,9 @@ class CoverageReport(BaseModel):
     quarantined_count: int = 0
     quarantined_items: tuple[CoverageQuarantinedItem, ...] = ()
     qa_flagged_count: int = 0
+    qa_high_count: int = 0
+    qa_medium_count: int = 0
+    qa_low_count: int = 0
     qa_flag_counts: dict[str, int] = Field(default_factory=dict)
     system_report: SystemTranslationReport | None = None
     layout_report: LayoutReport | None = None
@@ -1466,6 +1545,7 @@ class WebQAFlaggedItem(BaseModel):
     file_name: str = ""
     location: str = ""
     flags: tuple[str, ...] = ()
+    severity: QASeverity = "high"
     source_en: str = ""
     translation_id: str = ""
 
@@ -1516,6 +1596,7 @@ class EditorUnitItem(BaseModel):
     origin: str
     status: EditorUnitStatus
     qa_flags: tuple[str, ...] = ()
+    severity: QASeverity | None = None
     tags: tuple[str, ...] = ()
     line_count: int = 0
     max_lines: int = 4
@@ -1533,6 +1614,9 @@ class EditorFileSummary(BaseModel):
     translated: int = 0
     edited: int = 0
     flagged: int = 0
+    qa_high_count: int = 0
+    qa_medium_count: int = 0
+    qa_low_count: int = 0
     quarantined: int = 0
 
 
@@ -1545,6 +1629,9 @@ class EditorGlobalSummary(BaseModel):
     translated: int = 0
     edited: int = 0
     flagged: int = 0
+    qa_high_count: int = 0
+    qa_medium_count: int = 0
+    qa_low_count: int = 0
     quarantined: int = 0
     artifacts_dirty: bool = False
     can_undo_batch: bool = False
@@ -1563,6 +1650,9 @@ class EditorUnitsResponse(BaseModel):
     files: tuple[EditorFileSummary, ...] = ()
     summary: EditorGlobalSummary
     qa_flag_counts: dict[str, int] = Field(default_factory=dict)
+    qa_high_count: int = 0
+    qa_medium_count: int = 0
+    qa_low_count: int = 0
 
 
 class EditorUnitMutationResponse(BaseModel):

@@ -8,6 +8,7 @@ from urllib.parse import parse_qs
 
 import httpx
 import pytest
+from conftest import async_wait_until
 
 from lokarpg.core.builder import _build_unit_manual_xlsx_key
 from lokarpg.core.cache import TranslationCache
@@ -82,14 +83,21 @@ async def _start_and_wait_job(client: httpx.AsyncClient, game_root: Path) -> str
     assert job_resp.status_code == 200
     job_id = job_resp.json()["job_id"]
 
-    for _ in range(120):
+    async def _poll_completed() -> bool:
         snap = (await client.get(f"/api/jobs/{job_id}", headers=HEADERS)).json()
         if snap["status"] == "completed":
-            return job_id
+            return True
         if snap["status"] in ("failed", "cancelled"):
             raise AssertionError(f"Job ended unexpectedly: {snap}")
-        await asyncio.sleep(0.05)
-    raise AssertionError("Timed out waiting for job completion")
+        return False
+
+    await async_wait_until(
+        _poll_completed,
+        timeout=10.0,
+        interval=0.05,
+        message="Timed out waiting for job completion",
+    )
+    return job_id
 
 
 @pytest.mark.anyio

@@ -27,7 +27,7 @@ from lokarpg.core.shield import (
     restore_normalization,
 )
 from lokarpg.core.validator import validate_translation
-from lokarpg.l10n.en_id.postedit import PostEditor
+from lokarpg.l10n.en_id.postedit import PostEditor, _cleanup_punctuation
 from lokarpg.translators.ai_translator import _GlossaryIndex, _PrefixLongestMatcher
 from lokarpg.translators.free_google import FreeGoogleTranslator, _split_ja_gtx_text
 from lokarpg.web.job_manager import JobManager
@@ -38,6 +38,14 @@ _JA_SYSTEM_MESSAGES_PATH = (
     / "lokarpg"
     / "data"
     / "ja_id"
+    / "system_messages_id.json"
+)
+_EN_SYSTEM_MESSAGES_PATH = (
+    Path(__file__).resolve().parents[1]
+    / "src"
+    / "lokarpg"
+    / "data"
+    / "en_id"
     / "system_messages_id.json"
 )
 
@@ -343,32 +351,35 @@ def test_resume_job_atomic_source_lang_and_stale_reset(tmp_path: Path) -> None:
 
     async def _run() -> None:
         jm = JobManager()
-        summary = await jm.register_scan(project_path=jp_game, provider="ollama")
-        snap = await jm.start_job(scan_id=summary.scan_id, mode="free", source_lang="auto")
-        job = jm._jobs[snap.job_id]
-        job.snapshot = job.snapshot.model_copy(update={"status": "paused"})
+        try:
+            summary = await jm.register_scan(project_path=jp_game, provider="ollama")
+            snap = await jm.start_job(scan_id=summary.scan_id, mode="free", source_lang="auto")
+            job = jm._jobs[snap.job_id]
+            job.snapshot = job.snapshot.model_copy(update={"status": "paused"})
 
-        with (
-            patch.object(jm, "_build_ai_config", side_effect=ValueError("Missing API key")),
-            pytest.raises(ValueError, match="Missing API key"),
-        ):
-            jm.resume_job(
-                snap.job_id,
-                mode="ai",
-                provider="openai_compat",
-                source_lang="en",
-            )
-        assert job.source_lang == "auto"
-        assert job.resolved_source_lang == "ja"
+            with (
+                patch.object(jm, "_build_ai_config", side_effect=ValueError("Missing API key")),
+                pytest.raises(ValueError, match="Missing API key"),
+            ):
+                jm.resume_job(
+                    snap.job_id,
+                    mode="ai",
+                    provider="openai_compat",
+                    source_lang="en",
+                )
+            assert job.source_lang == "auto"
+            assert job.resolved_source_lang == "ja"
 
-        job.style_profile = GameStyleProfile(genre_and_tone="stale-jp")
-        job.editor_state_cache = ([], {}, None, 0.0)  # type: ignore[assignment]
-        jm.resume_job(snap.job_id, mode="free", source_lang="en")
-        assert job.source_lang == "en"
-        assert job.resolved_source_lang == "en"
-        assert job.style_profile is None
-        assert job.editor_state_cache is None
-        jm.cancel_job(snap.job_id)
+            job.style_profile = GameStyleProfile(genre_and_tone="stale-jp")
+            job.editor_state_cache = ([], {}, None, 0.0)  # type: ignore[assignment]
+            jm.resume_job(snap.job_id, mode="free", source_lang="en")
+            assert job.source_lang == "en"
+            assert job.resolved_source_lang == "en"
+            assert job.style_profile is None
+            assert job.editor_state_cache is None
+            jm.cancel_job(snap.job_id)
+        finally:
+            await jm.shutdown()
 
     asyncio.run(_run())
 
@@ -400,3 +411,43 @@ def test_split_ja_gtx_text_and_sentence_join() -> None:
             assert outs == ["Halo dunia. Apa kabar?"]
 
     asyncio.run(_run())
+
+
+def test_en_system_messages_battle_parameter_order() -> None:
+    data = json.loads(_EN_SYSTEM_MESSAGES_PATH.read_text(encoding="utf-8"))
+    msgs = data["messages"]
+    for key in (
+        "actorRecovery",
+        "actorGain",
+        "actorLoss",
+        "actorDrain",
+        "enemyRecovery",
+        "enemyGain",
+        "enemyLoss",
+        "enemyDrain",
+    ):
+        assert "%3 %2" in msgs[key]["id"], f"{key} id wrong order: {msgs[key]['id']!r}"
+        assert "%2 %3" not in msgs[key]["id"], f"{key} id still swaps %2/%3: {msgs[key]['id']!r}"
+        assert "%2 %3" in msgs[key]["en"], f"{key} en must remain unchanged: {msgs[key]['en']!r}"
+
+
+def test_postedit_literal_replacement_with_backslashes_avoids_re_error() -> None:
+    editor = PostEditor(extra_replacements=[{"pattern": "path_lama", "replacement": r"C:\Games\1"}])
+    assert editor.postedit("Simpan di path_lama") == r"Simpan di C:\Games\1"
+
+
+def test_postedit_whitespace_punct_regexes_run_linear_time() -> None:
+    for ws_char in (" ", "\u00a0"):
+        payload = (ws_char * 8000) + "x"
+        t0 = time.perf_counter()
+        result = _cleanup_punctuation(payload)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert result.endswith("x")
+        assert elapsed_ms < 100.0, f"Expected linear time for {ws_char!r}, got {elapsed_ms:.2f}ms"
+
+
+def test_postedit_no_leading_space_after_comma_newline_before_escape() -> None:
+    editor = PostEditor()
+    assert editor.postedit("Halo,\n\\N[1]") == "Halo,\n\\N[1]"
+    assert editor.postedit("Halo;\n\\C[1]ya") == "Halo;\n\\C[1]Ya"
+    assert editor.postedit("Berhenti,\\N[1]") == "Berhenti, \\N[1]"

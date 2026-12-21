@@ -1,0 +1,12 @@
+* text=auto eol=lf
+
+# Windows scripts must stay CRLF
+*.bat text eol=crlf
+
+# Binary assets (including RPG Maker encrypted .png_ and .woff)
+*.png binary
+*.png_ binary
+*.gif binary
+*.ico binary
+*.woff binary
+*.woff2 binary

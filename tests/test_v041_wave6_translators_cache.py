@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import math
 import sqlite3
@@ -281,36 +282,35 @@ def test_en6_free_google_dedups_tier2_and_tier3_requests() -> None:
 
 def test_jp7_cache_migrates_source_lang_isolates_tm_and_keeps_query_plans(tmp_path: Path) -> None:
     db_path = tmp_path / "legacy_cache.db"
-    conn = sqlite3.connect(db_path)
-    conn.executescript(
-        """
-        CREATE TABLE translations (
-            cache_key TEXT PRIMARY KEY,
-            source_hash TEXT NOT NULL,
-            context_bucket TEXT NOT NULL,
-            speaker_id TEXT NOT NULL,
-            mode TEXT NOT NULL,
-            provider TEXT NOT NULL,
-            model_id TEXT NOT NULL,
-            source_text TEXT NOT NULL,
-            translated_text TEXT NOT NULL,
-            origin TEXT NOT NULL CHECK(origin IN ('draft_mt', 'ai_cerdas', 'human_edit')),
-            qa_flags TEXT NOT NULL DEFAULT '[]',
-            updated_at TEXT NOT NULL
-        );
-        CREATE INDEX idx_translations_tm
-            ON translations (source_hash, context_bucket, origin);
-        CREATE INDEX idx_translations_non_human
-            ON translations (origin, source_hash, context_bucket, translated_text)
-            WHERE origin != 'human_edit';
-        INSERT INTO translations VALUES (
-            'old-en-key', 'h_light', 'UI_MENU', 'NARRATOR', 'free', 'google_free',
-            'clients5+gtx', 'Light', 'Cahaya', 'human_edit', '[]', '2026-01-01T00:00:00Z'
-        );
-        """
-    )
-    conn.commit()
-    conn.close()
+    with contextlib.closing(sqlite3.connect(db_path)) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE translations (
+                cache_key TEXT PRIMARY KEY,
+                source_hash TEXT NOT NULL,
+                context_bucket TEXT NOT NULL,
+                speaker_id TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                source_text TEXT NOT NULL,
+                translated_text TEXT NOT NULL,
+                origin TEXT NOT NULL CHECK(origin IN ('draft_mt', 'ai_cerdas', 'human_edit')),
+                qa_flags TEXT NOT NULL DEFAULT '[]',
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX idx_translations_tm
+                ON translations (source_hash, context_bucket, origin);
+            CREATE INDEX idx_translations_non_human
+                ON translations (origin, source_hash, context_bucket, translated_text)
+                WHERE origin != 'human_edit';
+            INSERT INTO translations VALUES (
+                'old-en-key', 'h_light', 'UI_MENU', 'NARRATOR', 'free', 'google_free',
+                'clients5+gtx', 'Light', 'Cahaya', 'human_edit', '[]', '2026-01-01T00:00:00Z'
+            );
+            """
+        )
+        conn.commit()
 
     cache = TranslationCache(db_path)
     cols = {row[1] for row in cache._conn.execute("PRAGMA table_info(translations)").fetchall()}

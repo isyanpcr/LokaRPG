@@ -12,6 +12,7 @@ import signal
 import sqlite3
 import sys
 import threading
+import weakref
 import xml.etree.ElementTree as ET
 import zipfile
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -20,6 +21,7 @@ from typing import Annotated, Any, Literal
 
 import yaml
 from fastapi import Body, FastAPI, HTTPException, Query, Request, Response, UploadFile
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -68,6 +70,7 @@ from lokarpg.translators.ai_client import (
 from lokarpg.translators.base import TranslationBackendError
 from lokarpg.translators.profiler import AIProfilerError
 from lokarpg.web.job_manager import (
+    _RESERVED_SUB_QUEUE,
     ArtifactKind,
     EditorValidationError,
     JobConflictError,
@@ -428,7 +431,8 @@ class _JsonBodySizeMiddleware:
         is_upload_route = path == "/api/scan" or (
             path.startswith("/api/jobs/") and path.endswith("/import-xlsx")
         )
-        if is_upload_route and "multipart/form-data" in content_type:
+        media_type = content_type.split(";", 1)[0].strip().lower()
+        if is_upload_route and media_type == "multipart/form-data":
             await self.app(scope, receive, send)
             return
 
@@ -616,6 +620,23 @@ def create_app(
             },
             status_code=422,
         )
+
+    @app.exception_handler(RequestValidationError)
+    async def _handle_request_validation(
+        _req: Request,
+        exc: RequestValidationError,
+    ) -> JSONResponse:
+        parts: list[str] = []
+        for err in exc.errors():
+            loc = ".".join(str(part) for part in err.get("loc", ()) if part != "body")
+            msg = str(err.get("msg", "Input tidak valid."))
+            parts.append(f"{loc}: {msg}" if loc else msg)
+        # Omit Pydantic's raw `input` payload so plaintext secrets like `api_key` never echo back.
+        detail = sanitize_error_text(
+            "; ".join(parts) or "Format permintaan tidak valid.",
+            extra_secrets=store.iter_active_secrets(),
+        )
+        return JSONResponse({"detail": detail}, status_code=422)
 
     @app.exception_handler(UnsafeArchiveError)
     @app.exception_handler(ProjectInspectionError)
@@ -1053,6 +1074,17 @@ def create_app(
             extra_kwargs["extra_params"] = body.extra_params
         if body.source_lang is not None:
             extra_kwargs["source_lang"] = body.source_lang
+        if hasattr(manager, "resume_job_async"):
+            return await manager.resume_job_async(
+                job_id,
+                mode=body.mode,
+                provider=body.provider,
+                model_id=body.model,
+                base_url=body.base_url,
+                billing_tier=body.billing_tier,
+                register=body.style_register,
+                **extra_kwargs,
+            )
         return manager.resume_job(
             job_id,
             mode=body.mode,
@@ -1099,14 +1131,52 @@ def create_app(
     @app.get("/api/jobs/{job_id}/events")
     async def stream_job_events(job_id: str) -> StreamingResponse:
         manager.get_snapshot(job_id)
+        if shutdown_event.is_set() or manager.is_shutting_down:
+
+            async def _empty_stream() -> AsyncIterator[str]:
+                if False:  # pragma: no cover
+                    yield ""
+
+            return StreamingResponse(
+                _empty_stream(),
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-store",
+                    "X-Accel-Buffering": "no",
+                },
+            )
+
+        # Reserve slot atomically before returning StreamingResponse so overflow yields HTTP 409.
+        sub_queue = manager.reserve_subscriber(job_id)
+        finalize_handle: weakref.finalize[Any, Any] | None = None
+
+        def _release_once() -> None:
+            if finalize_handle is not None:
+                finalize_handle.detach()
+            if sub_queue is not None:
+                manager.release_subscriber(job_id, sub_queue)
 
         async def _event_stream() -> AsyncIterator[str]:
-            if shutdown_event.is_set() or manager.is_shutting_down:
+            if sub_queue is None or shutdown_event.is_set() or manager.is_shutting_down:
+                _release_once()
                 return
-            sub_iter = manager.subscribe(job_id).__aiter__()
+            sub_iter: AsyncIterator[tuple[str, str]] | None = None
             shutdown_waiter: asyncio.Task[bool] | None = None
             next_item_task: asyncio.Task[tuple[str, str]] | None = None
             try:
+                reserved_tok = _RESERVED_SUB_QUEUE.set(sub_queue)
+                try:
+                    sub_iter = manager.subscribe(job_id).__aiter__()
+                    first_item = await sub_iter.__anext__()
+                except StopAsyncIteration:
+                    return
+                finally:
+                    _RESERVED_SUB_QUEUE.reset(reserved_tok)
+                first_name, first_payload = first_item
+                if first_name == "keepalive":
+                    yield ": keepalive\n\n"
+                else:
+                    yield f"event: {first_name}\ndata: {first_payload}\n\n"
                 while not (shutdown_event.is_set() or manager.is_shutting_down):
                     if shutdown_waiter is None:
                         shutdown_waiter = asyncio.create_task(shutdown_event.wait())
@@ -1144,19 +1214,30 @@ def create_app(
                     shutdown_waiter.cancel()
                     with suppress(asyncio.CancelledError):
                         await shutdown_waiter
-                aclose = getattr(sub_iter, "aclose", None)
-                if callable(aclose):
-                    with suppress(Exception):
-                        await aclose()
+                if sub_iter is not None:
+                    aclose = getattr(sub_iter, "aclose", None)
+                    if callable(aclose):
+                        with suppress(Exception):
+                            await aclose()
+                _release_once()
 
-        return StreamingResponse(
-            _event_stream(),
-            media_type="text/event-stream",
-            headers={
-                "Cache-Control": "no-store",
-                "X-Accel-Buffering": "no",
-            },
-        )
+        gen = _event_stream()
+        try:
+            if sub_queue is not None:
+                finalize_handle = weakref.finalize(
+                    gen, manager.release_subscriber, job_id, sub_queue
+                )
+            return StreamingResponse(
+                gen,
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-store",
+                    "X-Accel-Buffering": "no",
+                },
+            )
+        except BaseException:
+            _release_once()
+            raise
 
     @app.get("/api/jobs/{job_id}/summary", response_model=WebJobSummary)
     async def get_job_summary_route(job_id: str) -> WebJobSummary:
