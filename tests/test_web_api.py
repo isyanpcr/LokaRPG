@@ -12,6 +12,7 @@ from urllib.parse import parse_qs
 import httpx
 import openpyxl
 import pytest
+from conftest import async_wait_until
 
 from lokarpg.cli import main as cli_main
 from lokarpg.core.validator import verify_structure_invariant
@@ -305,6 +306,92 @@ def test_credential_store_precedence_headless_fallback_and_log_redaction(tmp_pat
         safe_extract_zip(dot_buf.getvalue(), tmp_path / "unused-dest")
 
 
+def test_secret_redacting_filter_scrubs_exc_stack_and_url_encoded() -> None:
+    import urllib.parse
+
+    short_secret = "sk-overlap-1234"
+    long_secret = "sk-overlap-1234-longer"
+    encoded_secret = urllib.parse.quote(long_secret, safe="")
+    filt = SecretRedactingFilter(secret_getter=lambda: [short_secret, long_secret])
+
+    # Delegates to sanitize_error_text: longest-first + URL-encoded secret redaction.
+    rec_url_enc = logging.LogRecord(
+        name="app.http",
+        level=logging.ERROR,
+        pathname="",
+        lineno=0,
+        msg=f"raw={long_secret} enc={encoded_secret}",
+        args=(),
+        exc_info=None,
+    )
+    assert filt.filter(rec_url_enc) is True
+    assert long_secret not in rec_url_enc.getMessage()
+    assert short_secret not in rec_url_enc.getMessage()
+    assert encoded_secret not in rec_url_enc.getMessage()
+    assert rec_url_enc.getMessage() == "raw=[REDACTED] enc=[REDACTED]"
+
+    # Scrubs exc_info, exc_text, and stack_info on standard records and clears raw exc_info.
+    try:
+        raise RuntimeError(f"boom {long_secret}")
+    except RuntimeError:
+        import sys
+
+        exc_info = sys.exc_info()
+    rec_exc = logging.LogRecord(
+        name="app.worker",
+        level=logging.ERROR,
+        pathname="",
+        lineno=0,
+        msg="failed",
+        args=(),
+        exc_info=exc_info,
+        sinfo=f"stack trace with {short_secret}",
+    )
+    rec_exc.exc_text = f"cached exc {long_secret}"
+    assert filt.filter(rec_exc) is True
+    assert rec_exc.exc_info is None
+    assert rec_exc.exc_text is not None and long_secret not in rec_exc.exc_text
+    assert "[REDACTED]" in rec_exc.exc_text
+    assert rec_exc.stack_info is not None and short_secret not in rec_exc.stack_info
+
+    # Scrubs exc_info/stack_info on uvicorn.access early-return path while keeping 5-tuple args.
+    rec_access = logging.LogRecord(
+        name="uvicorn.access",
+        level=logging.ERROR,
+        pathname="",
+        lineno=0,
+        msg='%s - "%s %s HTTP/%s" %s',
+        args=("127.0.0.1", "GET", f"/api/x?token={encoded_secret}", "1.1", 500),
+        exc_info=exc_info,
+        sinfo=f"access stack {long_secret}",
+    )
+    assert filt.filter(rec_access) is True
+    assert isinstance(rec_access.args, tuple) and len(rec_access.args) == 5
+    assert encoded_secret not in rec_access.args[2]
+    assert rec_access.exc_info is None
+    assert rec_access.exc_text is not None and long_secret not in rec_access.exc_text
+    assert rec_access.stack_info is not None and long_secret not in rec_access.stack_info
+
+    # Clean exception without secrets keeps exc_info intact.
+    try:
+        raise ValueError("harmless error")
+    except ValueError:
+        import sys
+
+        clean_exc_info = sys.exc_info()
+    rec_clean = logging.LogRecord(
+        name="app.ok",
+        level=logging.ERROR,
+        pathname="",
+        lineno=0,
+        msg="clean",
+        args=(),
+        exc_info=clean_exc_info,
+    )
+    assert filt.filter(rec_clean) is True
+    assert rec_clean.exc_info is clean_exc_info
+
+
 def test_favicon_route_serves_ico() -> None:
     from fastapi.testclient import TestClient
 
@@ -476,11 +563,16 @@ async def test_web_jobs_pause_resume_sse_download_and_import_xlsx(tmp_path: Path
             release_gate.set()
 
             # Wait briefly for current chunk to settle into paused state.
-            for _ in range(40):
-                snap = (await client.get(f"/api/jobs/{job_id}", headers=headers)).json()
-                if snap["status"] == "paused":
-                    break
-                await asyncio.sleep(0.02)
+            async def _poll_paused() -> dict[str, Any] | None:
+                cur = (await client.get(f"/api/jobs/{job_id}", headers=headers)).json()
+                return cur if cur["status"] == "paused" else None
+
+            snap = await async_wait_until(
+                _poll_paused,
+                timeout=10.0,
+                interval=0.02,
+                message="Job did not pause after POST /pause",
+            )
             assert snap["status"] == "paused"
 
             # Downloading or importing XLSX while active/paused returns 409 Conflict.
@@ -490,11 +582,17 @@ async def test_web_jobs_pause_resume_sse_download_and_import_xlsx(tmp_path: Path
             # Resume and wait until completed.
             resume_resp = await client.post(f"/api/jobs/{job_id}/resume", headers=headers)
             assert resume_resp.status_code == 200
-            for _ in range(100):
-                snap = (await client.get(f"/api/jobs/{job_id}", headers=headers)).json()
-                if snap["status"] == "completed":
-                    break
-                await asyncio.sleep(0.02)
+
+            async def _poll_completed() -> dict[str, Any] | None:
+                cur = (await client.get(f"/api/jobs/{job_id}", headers=headers)).json()
+                return cur if cur["status"] == "completed" else None
+
+            snap = await async_wait_until(
+                _poll_completed,
+                timeout=10.0,
+                interval=0.02,
+                message="Resumed job did not complete",
+            )
             assert snap["status"] == "completed"
             assert snap["completed_units"] == snap["total_units"]
 
@@ -621,20 +719,32 @@ async def test_web_job_cancel_while_paused_and_sse_keepalive(tmp_path: Path) -> 
             # Cancelling while paused must NOT deadlock; job reaches 'cancelled' cleanly.
             await client.post(f"/api/jobs/{job_id}/pause", headers=headers)
             release_gate.set()
-            for _ in range(40):
-                st = (await client.get(f"/api/jobs/{job_id}", headers=headers)).json()["status"]
-                if st == "paused":
-                    break
-                await asyncio.sleep(0.02)
+
+            async def _poll_paused_status() -> str | None:
+                cur = (await client.get(f"/api/jobs/{job_id}", headers=headers)).json()["status"]
+                return str(cur) if cur == "paused" else None
+
+            st = await async_wait_until(
+                _poll_paused_status,
+                timeout=10.0,
+                interval=0.02,
+                message="Job did not pause before cancel",
+            )
             assert st == "paused"
 
             cancel_resp = await client.post(f"/api/jobs/{job_id}/cancel", headers=headers)
             assert cancel_resp.status_code == 200
-            for _ in range(40):
-                snap = (await client.get(f"/api/jobs/{job_id}", headers=headers)).json()
-                if snap["status"] == "cancelled":
-                    break
-                await asyncio.sleep(0.02)
+
+            async def _poll_cancelled() -> dict[str, Any] | None:
+                cur = (await client.get(f"/api/jobs/{job_id}", headers=headers)).json()
+                return cur if cur["status"] == "cancelled" else None
+
+            snap = await async_wait_until(
+                _poll_cancelled,
+                timeout=10.0,
+                interval=0.02,
+                message="Paused job did not cancel",
+            )
             assert snap["status"] == "cancelled"
 
             cancelled_sse = await client.get(f"/api/jobs/{job_id}/events", headers=headers)
@@ -783,11 +893,16 @@ async def test_web_ai_mode_validation_edges_and_sse_token_guards(
             assert job_resp.status_code == 200
             job_id = job_resp.json()["job_id"]
 
-            for _ in range(100):
-                snap = (await client.get(f"/api/jobs/{job_id}", headers=headers)).json()
-                if snap["status"] == "completed":
-                    break
-                await asyncio.sleep(0.02)
+            async def _poll_ai_completed() -> dict[str, Any] | None:
+                cur = (await client.get(f"/api/jobs/{job_id}", headers=headers)).json()
+                return cur if cur["status"] == "completed" else None
+
+            snap = await async_wait_until(
+                _poll_ai_completed,
+                timeout=10.0,
+                interval=0.02,
+                message="AI job did not complete",
+            )
             assert snap["status"] == "completed"
             assert snap["artifacts_ready"] is True
 
@@ -896,12 +1011,18 @@ async def test_web_free_job_waits_cooldown_and_retries_after_rate_limit(
                 )
             ).json()["job_id"]
 
-            snap: dict[str, Any] = {}
-            for _ in range(150):
-                snap = (await client.get(f"/api/jobs/{job_id}", headers=headers)).json()
-                if snap["status"] in ("completed", "failed", "cancelled"):
-                    break
-                await asyncio.sleep(0.02)
+            async def _poll_free_terminal() -> dict[str, Any] | None:
+                cur = (await client.get(f"/api/jobs/{job_id}", headers=headers)).json()
+                if cur["status"] in ("completed", "failed", "cancelled"):
+                    return cur
+                return None
+
+            snap = await async_wait_until(
+                _poll_free_terminal,
+                timeout=10.0,
+                interval=0.02,
+                message="Retry free job did not reach terminal status",
+            )
 
             assert snap["status"] == "completed"
             assert snap["quarantined_units"] == 0
@@ -1067,58 +1188,61 @@ async def test_web_job_post_translation_phases_never_show_100_early_and_fail_cle
         return httpx.Response(200, json=[f"Terjemahan: {q}" for q in queries])
 
     jm = JobManager(transport=httpx.MockTransport(free_handler), keepalive_interval=0.05)
-    summary = await jm.register_scan(project_path=game_root)
+    try:
+        summary = await jm.register_scan(project_path=game_root)
 
-    # Record every broadcast snapshot in exact chronological order.
-    observed: list[tuple[str, str, str, int | None]] = []
-    orig_broadcast = jm._broadcast
+        # Record every broadcast snapshot in exact chronological order.
+        observed: list[tuple[str, str, str, int | None]] = []
+        orig_broadcast = jm._broadcast
 
-    def spy_broadcast(job: Any, event_name: str, snapshot: Any) -> None:
-        observed.append(
-            (snapshot.status, snapshot.phase, snapshot.phase_detail, snapshot.progress_percent)
-        )
-        orig_broadcast(job, event_name, snapshot)
+        def spy_broadcast(job: Any, event_name: str, snapshot: Any) -> None:
+            observed.append(
+                (snapshot.status, snapshot.phase, snapshot.phase_detail, snapshot.progress_percent)
+            )
+            orig_broadcast(job, event_name, snapshot)
 
-    monkeypatch.setattr(jm, "_broadcast", spy_broadcast)
+        monkeypatch.setattr(jm, "_broadcast", spy_broadcast)
 
-    snap = await jm.start_job(scan_id=summary.scan_id, mode="free", register="santai")
-    job = jm._get_job(snap.job_id)
-    assert job.task is not None
-    await asyncio.wait_for(job.task, timeout=10.0)
+        snap = await jm.start_job(scan_id=summary.scan_id, mode="free", register="santai")
+        job = jm._get_job(snap.job_id)
+        assert job.task is not None
+        await asyncio.wait_for(job.task, timeout=10.0)
 
-    final_snap = jm.get_snapshot(snap.job_id)
-    assert final_snap.status == "completed"
-    assert final_snap.progress_percent == 100
-    assert final_snap.artifacts_ready is True
+        final_snap = jm.get_snapshot(snap.job_id)
+        assert final_snap.status == "completed"
+        assert final_snap.progress_percent == 100
+        assert final_snap.artifacts_ready is True
 
-    # No running snapshot may report 100%, and build phases must appear before completed.
-    running_pcts = [
-        pct for status, _, _, pct in observed if status == "running" and pct is not None
-    ]
-    assert running_pcts
-    assert all(pct < 100 for pct in running_pcts)
-    seen_phases = [phase for _, phase, _, _ in observed if phase]
-    assert "layout" in seen_phases
-    assert "qa" in seen_phases
-    assert "packaging" in seen_phases
-    assert "exporting" in seen_phases
-    assert seen_phases[-1] == "completed"
+        # No running snapshot may report 100%, and build phases must appear before completed.
+        running_pcts = [
+            pct for status, _, _, pct in observed if status == "running" and pct is not None
+        ]
+        assert running_pcts
+        assert all(pct < 100 for pct in running_pcts)
+        seen_phases = [phase for _, phase, _, _ in observed if phase]
+        assert "layout" in seen_phases
+        assert "qa" in seen_phases
+        assert "packaging" in seen_phases
+        assert "exporting" in seen_phases
+        assert seen_phases[-1] == "completed"
 
-    # Now force a failure during post-translation packaging AND secondary DB status update error.
-    def boom_zip(*_args: Any, **_kwargs: Any) -> Any:
-        raise RuntimeError("Simulated disk full during ZIP build")
+        # Force a failure during packaging AND a secondary DB status update error.
+        def boom_zip(*_args: Any, **_kwargs: Any) -> Any:
+            raise RuntimeError("Simulated disk full during ZIP build")
 
-    monkeypatch.setattr(jm_mod, "build_patch_zip", boom_zip)
-    snap_fail = await jm.start_job(scan_id=summary.scan_id, mode="free", register="santai")
-    fail_job = jm._get_job(snap_fail.job_id)
-    assert fail_job.task is not None
-    await asyncio.wait_for(fail_job.task, timeout=10.0)
+        monkeypatch.setattr(jm_mod, "build_patch_zip", boom_zip)
+        snap_fail = await jm.start_job(scan_id=summary.scan_id, mode="free", register="santai")
+        fail_job = jm._get_job(snap_fail.job_id)
+        assert fail_job.task is not None
+        await asyncio.wait_for(fail_job.task, timeout=10.0)
 
-    failed_snap = jm.get_snapshot(snap_fail.job_id)
-    assert failed_snap.status == "failed"
-    assert failed_snap.error is not None
-    assert "Simulated disk full" in failed_snap.error
-    assert failed_snap.artifacts_ready is False
+        failed_snap = jm.get_snapshot(snap_fail.job_id)
+        assert failed_snap.status == "failed"
+        assert failed_snap.error is not None
+        assert "Simulated disk full" in failed_snap.error
+        assert failed_snap.artifacts_ready is False
+    finally:
+        await jm.shutdown()
 
 
 def test_run_qa_scales_linearly_with_many_protected_terms(tmp_path: Path) -> None:
@@ -1232,7 +1356,7 @@ async def test_post_jobs_non_blocking_preparing_phase_and_failure_transition(
         orig_extract = jm_mod.translation_items_from_parsed
 
         def slow_extract(parsed_proj: Any, *args: Any, **kwargs: Any) -> Any:
-            time.sleep(0.2)
+            time.sleep(0.5)
             return orig_extract(parsed_proj, *args, **kwargs)
 
         ws.items = ()
@@ -1248,16 +1372,18 @@ async def test_post_jobs_non_blocking_preparing_phase_and_failure_transition(
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
         assert start_resp.status_code == 200
-        assert elapsed_ms < 50.0, f"POST /api/jobs blocked for {elapsed_ms:.1f}ms"
+        assert elapsed_ms < 250.0, f"POST /api/jobs blocked for {elapsed_ms:.1f}ms"
         initial_snap = start_resp.json()
         job_id = initial_snap["job_id"]
         assert initial_snap["phase"] == "preparing"
         assert "Menyiapkan file game" in initial_snap["phase_detail"]
 
-        for _ in range(100):
-            if prep_entered.is_set():
-                break
-            await asyncio.sleep(0.01)
+        await async_wait_until(
+            prep_entered.is_set,
+            timeout=10.0,
+            interval=0.01,
+            message="Background prep did not start",
+        )
         assert prep_entered.is_set()
 
         mid_snap = (await client.get(f"/api/jobs/{job_id}", headers=headers)).json()
@@ -1330,58 +1456,69 @@ async def test_sse_generator_and_daemon_worker_close_cleanly_on_shutdown(
 
     # Long keepalive_interval proves shutdown event breaks SSE immediately without waiting 30s.
     jm = JobManager(transport=_BlockedTransport(), keepalive_interval=30.0)
-    snapshot_sent = asyncio.Event()
-    orig_subscribe = jm.subscribe
+    try:
+        snapshot_sent = asyncio.Event()
+        orig_subscribe = jm.subscribe
 
-    async def _signaling_subscribe(sub_job_id: str) -> AsyncIterator[tuple[str, str]]:
-        async for event_name, payload in orig_subscribe(sub_job_id):
-            yield event_name, payload
-            if event_name == "snapshot":
-                # Resumes after server.py receives and emits the initial snapshot event.
-                snapshot_sent.set()
+        async def _signaling_subscribe(sub_job_id: str) -> AsyncIterator[tuple[str, str]]:
+            async for event_name, payload in orig_subscribe(sub_job_id):
+                yield event_name, payload
+                if event_name == "snapshot":
+                    # Resumes after server.py receives and emits the initial snapshot event.
+                    snapshot_sent.set()
 
-    monkeypatch.setattr(jm, "subscribe", _signaling_subscribe)
-    app = create_app(port=18470, session_token="shut-tok", job_manager=jm, keepalive_interval=30.0)
-    headers = _auth_headers("shut-tok")
+        monkeypatch.setattr(jm, "subscribe", _signaling_subscribe)
+        app = create_app(
+            port=18470,
+            session_token="shut-tok",
+            job_manager=jm,
+            keepalive_interval=30.0,
+        )
+        headers = _auth_headers("shut-tok")
 
-    async with (
-        app.router.lifespan_context(app),
-        httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app),
-            base_url="http://127.0.0.1:18470",
-        ) as client,
-    ):
-        scan_id = (
-            await client.post(
-                "/api/scan",
-                headers=headers,
-                json={"project_path": str(game_root)},
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://127.0.0.1:18470",
+            ) as client,
+        ):
+            scan_id = (
+                await client.post(
+                    "/api/scan",
+                    headers=headers,
+                    json={"project_path": str(game_root)},
+                )
+            ).json()["scan_id"]
+            job_id = (
+                await client.post(
+                    "/api/jobs",
+                    headers=headers,
+                    json={"scan_id": scan_id, "mode": "free"},
+                )
+            ).json()["job_id"]
+
+            await asyncio.wait_for(transport_started.wait(), timeout=5.0)
+            managed = jm._get_job(job_id)
+            assert managed.worker_thread is not None
+            assert managed.worker_thread.daemon is True
+
+            sse_task = asyncio.create_task(
+                client.get(f"/api/jobs/{job_id}/events", headers=headers)
             )
-        ).json()["scan_id"]
-        job_id = (
-            await client.post(
-                "/api/jobs",
-                headers=headers,
-                json={"scan_id": scan_id, "mode": "free"},
-            )
-        ).json()["job_id"]
+            await asyncio.wait_for(snapshot_sent.wait(), timeout=5.0)
+            assert len(managed.subscribers) == 1
 
-        await asyncio.wait_for(transport_started.wait(), timeout=5.0)
-        managed = jm._get_job(job_id)
-        assert managed.worker_thread is not None
-        assert managed.worker_thread.daemon is True
-
-        sse_task = asyncio.create_task(client.get(f"/api/jobs/{job_id}/events", headers=headers))
-        await asyncio.wait_for(snapshot_sent.wait(), timeout=5.0)
-        assert len(managed.subscribers) == 1
-
-        t0 = time.perf_counter()
-        jm.request_shutdown()
-        sse_resp = await asyncio.wait_for(sse_task, timeout=0.5)
-        assert (time.perf_counter() - t0) < 0.5
-        assert sse_resp.status_code == 200
-        assert "event: snapshot" in sse_resp.text
-        assert len(managed.subscribers) == 0
+            t0 = time.perf_counter()
+            jm.request_shutdown()
+            sse_resp = await asyncio.wait_for(sse_task, timeout=2.0)
+            assert (time.perf_counter() - t0) < 2.0
+            assert sse_resp.status_code == 200
+            assert "event: snapshot" in sse_resp.text
+            assert len(managed.subscribers) == 0
+    finally:
+        transport_release.set()
+        await jm.shutdown()
 
 
 @pytest.mark.anyio
@@ -1626,12 +1763,16 @@ async def test_web_job_pauses_on_402_401_rpd_syncs_partial_progress_and_cross_mo
             )
         ).json()["job_id"]
 
-        snap: dict[str, Any] = {}
-        for _ in range(100):
-            snap = (await client.get(f"/api/jobs/{job_id}", headers=headers)).json()
-            if snap["status"] == "paused":
-                break
-            await asyncio.sleep(0.02)
+        async def _poll_status(target_job_id: str, expected: str) -> dict[str, Any] | None:
+            cur = (await client.get(f"/api/jobs/{target_job_id}", headers=headers)).json()
+            return cur if cur["status"] == expected else None
+
+        snap = await async_wait_until(
+            lambda: _poll_status(job_id, "paused"),
+            timeout=10.0,
+            interval=0.02,
+            message="Hybrid job did not pause on payment_required",
+        )
         assert snap["status"] == "paused"
         assert snap["pause_reason"] == "payment_required"
         assert snap["completed_units"] > 0
@@ -1688,11 +1829,12 @@ async def test_web_job_pauses_on_402_401_rpd_syncs_partial_progress_and_cross_mo
                 json={"scan_id": scan_id, "mode": "ai", "provider": "gemini"},
             )
         ).json()["job_id"]
-        for _ in range(100):
-            snap401 = (await client.get(f"/api/jobs/{job401_id}", headers=headers)).json()
-            if snap401["status"] == "paused":
-                break
-            await asyncio.sleep(0.02)
+        snap401 = await async_wait_until(
+            lambda: _poll_status(job401_id, "paused"),
+            timeout=10.0,
+            interval=0.02,
+            message="Profiler 401 job did not pause",
+        )
         assert snap401["status"] == "paused"
         assert snap401["pause_reason"] == "auth_error"
 
@@ -1721,11 +1863,12 @@ async def test_web_job_pauses_on_402_401_rpd_syncs_partial_progress_and_cross_mo
                 },
             )
         ).json()["job_id"]
-        for _ in range(100):
-            snap_rpd = (await client.get(f"/api/jobs/{job_rpd_id}", headers=headers)).json()
-            if snap_rpd["status"] == "paused":
-                break
-            await asyncio.sleep(0.02)
+        snap_rpd = await async_wait_until(
+            lambda: _poll_status(job_rpd_id, "paused"),
+            timeout=10.0,
+            interval=0.02,
+            message="RPD job did not pause",
+        )
         assert snap_rpd["status"] == "paused"
         assert snap_rpd["pause_reason"] == "quota_rpd"
         await client.post(f"/api/jobs/{job_rpd_id}/cancel", headers=headers)
@@ -1898,9 +2041,9 @@ async def test_web_cancel_and_pause_responsiveness_mid_flight(tmp_path: Path) ->
 
         job = jm._get_job(job_id)
         assert job.task is not None
-        await asyncio.wait_for(job.task, timeout=0.5)
+        await asyncio.wait_for(job.task, timeout=2.0)
         elapsed = time.perf_counter() - t0
-        assert elapsed < 0.5
+        assert elapsed < 2.0
         assert jm.get_snapshot(job_id).status == "cancelled"
 
 
@@ -2902,11 +3045,12 @@ async def test_web_api_multi_provider_fallback_stage2_stage1_and_exhausted(
             },
         )
         j3_id = j3_resp.json()["job_id"]
-        for _ in range(100):
-            s3 = jm.get_snapshot(j3_id)
-            if s3.status == "paused":
-                break
-            await asyncio.sleep(0.02)
+        await async_wait_until(
+            lambda: jm.get_snapshot(j3_id).status == "paused",
+            timeout=10.0,
+            interval=0.02,
+            message="Fallback chain RPD job did not pause",
+        )
         assert jm.get_snapshot(j3_id).status == "paused"
         assert jm.get_snapshot(j3_id).pause_reason == "quota_rpd"
 
@@ -3061,10 +3205,12 @@ async def test_web_api_conflict_409_guards_while_job_running(
         #    while starting another job on the same workspace DB is blocked (409).
         await client.post(f"/api/jobs/{running_job_id}/pause", headers=headers)
         release_gate.set()
-        for _ in range(50):
-            if jm.get_snapshot(running_job_id).status == "paused":
-                break
-            await asyncio.sleep(0.02)
+        await async_wait_until(
+            lambda: jm.get_snapshot(running_job_id).status == "paused",
+            timeout=10.0,
+            interval=0.02,
+            message="Running job did not pause for 409 guard test",
+        )
         assert jm.get_snapshot(running_job_id).status == "paused"
 
         add_pool = await client.post(

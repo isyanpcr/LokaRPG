@@ -26,18 +26,18 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
 
       - name: Set up Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "26"
 
@@ -59,3 +59,121 @@ jobs:
         run: |
           node --check src/lokarpg/web/static/app.js
           node --check src/lokarpg/web/static/editor.js
+
+  packaging-and-audit:
+    name: Build package and run dependency audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install packaging and audit tools
+        run: |
+          python -m pip install --upgrade pip "build>=1.2.2,<2" "twine>=6.1.0,<7" "pip-audit>=2.7,<3"
+
+      - name: Build wheel and sdist and verify metadata
+        run: |
+          python -m build
+          twine check --strict dist/*
+
+      - name: Verify wheel and sdist contain all required assets
+        run: |
+          python - <<'PY'
+          import glob, sys, tarfile, zipfile
+          wheels = glob.glob("dist/*.whl")
+          if len(wheels) != 1:
+              sys.exit(f"Expected exactly 1 wheel, found: {wheels}")
+          sdists = glob.glob("dist/*.tar.gz")
+          if len(sdists) != 1:
+              sys.exit(f"Expected exactly 1 sdist (.tar.gz), found: {sdists}")
+          required = {
+              "lokarpg/data/en_id/forbidden_words_id.yaml",
+              "lokarpg/data/en_id/postedit_rules_id.yaml",
+              "lokarpg/data/en_id/short_phrases_id.json",
+              "lokarpg/data/en_id/system_messages_id.json",
+              "lokarpg/data/ja_id/short_phrases_id.json",
+              "lokarpg/data/ja_id/system_messages_id.json",
+              "lokarpg/web/static/app.js",
+              "lokarpg/web/static/editor.js",
+              "lokarpg/web/static/styles.css",
+              "lokarpg/web/static/fonts/OFL.txt",
+              "lokarpg/web/static/fonts/fraunces-latin-opsz-normal.woff2",
+              "lokarpg/web/static/fonts/ibm-plex-mono-latin-400-normal.woff2",
+              "lokarpg/web/static/fonts/ibm-plex-mono-latin-500-normal.woff2",
+              "lokarpg/web/static/fonts/plus-jakarta-sans-latin-wght-normal.woff2",
+              "lokarpg/web/static/img/apple-touch-icon.png",
+              "lokarpg/web/static/img/favicon-32x32.png",
+              "lokarpg/web/static/img/favicon.ico",
+              "lokarpg/web/static/img/lokarpg_horizontal_dark.png",
+              "lokarpg/web/static/img/lokarpg_horizontal_light.png",
+              "lokarpg/web/templates/index.html",
+          }
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = set(zf.namelist())
+          missing = sorted(required - names)
+          if missing:
+              sys.exit(f"Wheel is missing required package data: {missing}")
+          with tarfile.open(sdists[0], "r:gz") as tf:
+              sdist_names = tf.getnames()
+          sdist_missing = sorted(
+              rel for rel in required if not any(n.endswith(f"src/{rel}") for n in sdist_names)
+          )
+          if sdist_missing:
+              sys.exit(f"Sdist is missing required package data: {sdist_missing}")
+          print(f"Verified {len(required)} required assets in wheel and sdist")
+          PY
+
+      - name: Smoke-test installed wheel
+        run: |
+          python -m venv /tmp/wheel-smoke
+          /tmp/wheel-smoke/bin/python -m pip install dist/*.whl
+          /tmp/wheel-smoke/bin/lokarpg --version
+          /tmp/wheel-smoke/bin/python - <<'PY'
+          from lokarpg import _paths
+          for rel in (
+              _paths.JA_ID_DATA_DIR / "short_phrases_id.json",
+              _paths.JA_ID_DATA_DIR / "system_messages_id.json",
+              _paths.EN_ID_DATA_DIR / "forbidden_words_id.yaml",
+              _paths.EN_ID_DATA_DIR / "postedit_rules_id.yaml",
+              _paths.EN_ID_DATA_DIR / "short_phrases_id.json",
+              _paths.EN_ID_DATA_DIR / "system_messages_id.json",
+              _paths.WEB_STATIC_DIR / "app.js",
+              _paths.WEB_STATIC_DIR / "editor.js",
+              _paths.WEB_STATIC_DIR / "styles.css",
+              _paths.WEB_STATIC_DIR / "fonts" / "OFL.txt",
+              _paths.WEB_STATIC_DIR / "fonts" / "fraunces-latin-opsz-normal.woff2",
+              _paths.WEB_STATIC_DIR / "fonts" / "ibm-plex-mono-latin-400-normal.woff2",
+              _paths.WEB_STATIC_DIR / "fonts" / "ibm-plex-mono-latin-500-normal.woff2",
+              _paths.WEB_STATIC_DIR / "fonts" / "plus-jakarta-sans-latin-wght-normal.woff2",
+              _paths.WEB_STATIC_DIR / "img" / "apple-touch-icon.png",
+              _paths.WEB_STATIC_DIR / "img" / "favicon-32x32.png",
+              _paths.WEB_STATIC_DIR / "img" / "favicon.ico",
+              _paths.WEB_STATIC_DIR / "img" / "lokarpg_horizontal_dark.png",
+              _paths.WEB_STATIC_DIR / "img" / "lokarpg_horizontal_light.png",
+              _paths.WEB_TEMPLATES_DIR / "index.html",
+          ):
+              assert rel.is_file(), f"Missing installed asset: {rel}"
+          print("Verified installed wheel assets via lokarpg._paths")
+          PY
+
+      - name: Run pip-audit on wheel environment
+        run: |
+          /tmp/wheel-smoke/bin/python - <<'PY'
+          import importlib.metadata as m, pathlib
+          lines = sorted(
+              f"{dist.metadata['Name']}=={dist.version}"
+              for dist in m.distributions()
+              if (dist.metadata["Name"] or "").lower() not in {"lokarpg", "pip"}
+          )
+          pathlib.Path("/tmp/wheel-reqs.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+          PY
+          pip-audit --progress-spinner off -r /tmp/wheel-reqs.txt

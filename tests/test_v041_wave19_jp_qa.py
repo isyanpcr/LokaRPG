@@ -16,11 +16,14 @@ from lokarpg.core.models import (
 from lokarpg.core.qa import (
     _JP_LEAK_RE,
     _extract_end_punctuation_from_tokens,
+    _extract_prose_numbers,
     _is_compatible_end_punctuation,
     _is_url_only_text,
     _QAContext,
+    audit_hapax_legomena,
     check_unit_qa,
     is_strict_en_passthrough,
+    is_truncated_translation,
     run_qa,
 )
 from lokarpg.core.shield import tokenize_mv_escapes
@@ -304,3 +307,312 @@ def test_script_leak_flags_translated_actor_even_when_unit_speaker_matches() -> 
         _qa_context=ctx,
     )
     assert "qa_script_leak" in {iss.code for iss in direct_issues}
+
+
+def test_jp_ruby_tags_stripped_in_qa_and_truncation_while_keeping_raw_leaks() -> None:
+    ruby_src = r"これは\ruby[伝説,でんせつ]の{剣|けん}だ。本当に長い台詞でありますよ！"
+    dst_ok = "Ini pedang legendaris. Benar-benar dialog yang panjang sekali!"
+    issues = check_unit_qa(
+        _make_unit(ruby_src, unit_id="u_ruby_ok"),
+        dst_ok,
+        source_lang="ja",
+        force_no_lingua=True,
+        only_codes=frozenset({"qa_length_ratio", "qa_end_punctuation_mismatch", "qa_lost_number"}),
+    )
+    assert issues == []
+
+    # Truncation strips ruby so base length (2*6 + 13 = 25) drives the threshold check.
+    trunc_src = r"\r[漢字,かんじ]" * 6 + "長い文章をここに書いておく。"
+    assert is_truncated_translation(trunc_src, "Pendek saja", source_lang="ja") is True
+    assert (
+        is_truncated_translation(r"\ruby[冒険者,ぼうけんしゃ]の旅", "Perjalanan.", source_lang="ja")
+        is False
+    )
+
+    # Raw source_text_eval is still passed to choice condition leak & tag leak checks.
+    raw_choice = _make_unit(r"if(s[1]) \ruby[進,すす]む", unit_id="u_ruby_choice", bucket="CHOICE")
+    choice_issues = check_unit_qa(
+        raw_choice,
+        "Maju",
+        source_lang="ja",
+        force_no_lingua=True,
+        only_codes=frozenset({"qa_choice_condition_leak"}),
+    )
+    assert "qa_choice_condition_leak" in {iss.code for iss in choice_issues}
+
+    # EN source_lang must not strip ruby-like braces/brackets.
+    en_src = r"Choose {Sword|Blade} right now!"
+    en_issues = check_unit_qa(
+        _make_unit(en_src, unit_id="u_en_brace"),
+        "Pilih sekarang!",
+        source_lang="en",
+        force_no_lingua=True,
+        only_codes=frozenset({"qa_length_ratio"}),
+    )
+    assert en_issues == []
+
+
+def test_jp_length_ratio_scales_with_kanji_ratio() -> None:
+    only_len = frozenset({"qa_length_ratio"})
+
+    # 8..11 chars: 0.50..5.00
+    u_short = _make_unit("あいうえおかきく")  # 8 chars
+    assert check_unit_qa(u_short, "a" * 40, source_lang="ja", only_codes=only_len) == []
+    assert "qa_length_ratio" in {
+        i.code for i in check_unit_qa(u_short, "a" * 41, source_lang="ja", only_codes=only_len)
+    }
+
+    # 12..24 chars: 0.75..min(5.25, 4.00 + 2.00 * kanji_ratio)
+    u_mid_kana = _make_unit("あいうえおかきくけこさし")  # 12 kana, kanji_ratio=0 -> max 4.00
+    assert check_unit_qa(u_mid_kana, "a" * 48, source_lang="ja", only_codes=only_len) == []
+    assert check_unit_qa(u_mid_kana, "a" * 9, source_lang="ja", only_codes=only_len) == []
+    assert "qa_length_ratio" in {
+        i.code for i in check_unit_qa(u_mid_kana, "a" * 49, source_lang="ja", only_codes=only_len)
+    }
+
+    u_mid_kanji = _make_unit(
+        "黒竜伝説英雄王剣士魔法騎士団"
+    )  # 14 kanji, ratio=1.0 -> cap 5.25 (73.5)
+    assert check_unit_qa(u_mid_kanji, "a" * 73, source_lang="ja", only_codes=only_len) == []
+    assert "qa_length_ratio" in {
+        i.code for i in check_unit_qa(u_mid_kanji, "a" * 74, source_lang="ja", only_codes=only_len)
+    }
+
+    # >=25 chars: 0.80..min(4.80, 3.80 + 1.50 * kanji_ratio)
+    u_long_kana = _make_unit("あ" * 25)  # kanji_ratio=0 -> max 3.80 (95 chars)
+    assert check_unit_qa(u_long_kana, "a" * 95, source_lang="ja", only_codes=only_len) == []
+    assert "qa_length_ratio" in {
+        i.code for i in check_unit_qa(u_long_kana, "a" * 96, source_lang="ja", only_codes=only_len)
+    }
+
+    u_long_kanji = _make_unit(
+        "黒竜伝説英雄王剣士魔法騎士団城砦神殿帝国軍砦城王剣"
+    )  # 25 kanji -> cap 4.80
+    assert check_unit_qa(u_long_kanji, "a" * 120, source_lang="ja", only_codes=only_len) == []
+    assert "qa_length_ratio" in {
+        i.code
+        for i in check_unit_qa(u_long_kanji, "a" * 121, source_lang="ja", only_codes=only_len)
+    }
+
+    # EN unchanged: >=25 chars still 0.65..2.2
+    u_en = _make_unit("We walked down the quiet street inside the village.")
+    assert "qa_length_ratio" in {
+        i.code for i in check_unit_qa(u_en, "a" * 120, source_lang="en", only_codes=only_len)
+    }
+
+
+def test_jp_end_punctuation_qa02_rules_and_en_unchanged() -> None:
+    for dst_p in ("!", "...", "?!", "!?"):
+        assert _is_compatible_end_punctuation("bare", dst_p, source_lang="ja") is True
+        assert _is_compatible_end_punctuation("bare", dst_p, source_lang="en") is False
+
+    # ("!", "?!") / ("!", "!?") allowed for JA only with question cue.
+    for src in (
+        "これでいいのか！",
+        "そうかな！",
+        "本当かしら！",
+        "来るのか！",
+        "本当だろう！",
+        "そうでしょ！",
+        "なんだっけ！",
+        "なんでこんなことに！",
+        "なぜここに！",
+        "なにやってる！",
+        "何だそれは！",
+        "誰だ！",
+        "どこへ行く！",
+        "いつ来る！",
+        "どうした！",
+    ):
+        for dst_p in ("?!", "!?"):
+            assert (
+                _is_compatible_end_punctuation(
+                    "!",
+                    dst_p,
+                    source_lang="ja",
+                    source_text=src,
+                )
+                is True
+            ), (src, dst_p)
+
+    # Without JP question cue, ("!", "?!") and ("!", "!?") are rejected.
+    for src in ("行くぞ！", "すごい！", "待ってくれ！"):
+        assert _is_compatible_end_punctuation("!", "?!", source_lang="ja", source_text=src) is False
+        assert _is_compatible_end_punctuation("!", "!?", source_lang="ja", source_text=src) is False
+
+    # Always reject ("!", "?") and ("?", ".") even for JA.
+    assert _is_compatible_end_punctuation("!", "?", source_lang="ja", source_text="誰だ！") is False
+    assert _is_compatible_end_punctuation("?", ".", source_lang="ja", source_text="誰だ？") is False
+    # EN stays rejected even with question cue.
+    assert (
+        _is_compatible_end_punctuation("!", "?!", source_lang="en", source_text="誰だ！") is False
+    )
+
+
+def test_jp_hapax_skips_non_initial_title_case_single_3c_only() -> None:
+    units = [
+        _make_unit("物語の舞台。", unit_id="u_ok_title"),
+        _make_unit("始まり。", unit_id="u_init_title"),
+        _make_unit("魔法。", unit_id="u_bad_4c"),
+        _make_unit("呪い。", unit_id="u_bad_rep"),
+        _make_unit("伝説。", unit_id="u_bad_two_3c"),
+    ]
+    translations = {
+        "u_ok_title": "Di kota Kaldros yang sunyi.",
+        "u_init_title": "Kaldron sudah tiba.",
+        "u_bad_4c": "Di kota Kaldrst yang gelap.",
+        "u_bad_rep": "Di desa Bllldrt yang tua.",
+        "u_bad_two_3c": "Di negeri Brtkldor kuno.",
+    }
+    ja_flagged = {
+        iss.unit_id for iss in audit_hapax_legomena(units, translations, source_lang="ja")
+    }
+    assert "u_ok_title" not in ja_flagged
+    assert "u_init_title" in ja_flagged
+    assert "u_bad_4c" in ja_flagged
+    assert "u_bad_rep" in ja_flagged
+    assert "u_bad_two_3c" in ja_flagged
+
+    # EN mode keeps flagging non-initial Title Case 3-consonant hapax.
+    en_flagged = {
+        iss.unit_id for iss in audit_hapax_legomena(units, translations, source_lang="en")
+    }
+    assert "u_ok_title" in en_flagged
+
+
+def test_jp_prose_numbers_fullwidth_latin_and_collective_people_counters() -> None:
+    assert _extract_prose_numbers("CG３Ｄ") == []
+    assert _extract_prose_numbers("ＣＧ３Ｄ") == []
+    assert _extract_prose_numbers("h3ro") == []
+    assert _extract_prose_numbers("sw0rd") == []
+    assert _extract_prose_numbers("５００円") == ["500"]
+
+    only_num = frozenset({"qa_lost_number"})
+    for src, dst in (
+        ("1人で行く", "Pergi sendiri."),
+        ("1人で行く", "Pergi sendirian."),
+        ("1人の剣士", "Seorang pendekar."),
+        ("1人だけ", "Satu orang saja."),
+        ("2人で戦う", "Bertarung berdua."),
+        ("2人が来た", "Dua orang datang."),
+        ("3人で進む", "Maju bertiga."),
+        ("3人いる", "Ada tiga orang."),
+        ("4人で歌う", "Bernyanyi berempat."),
+        ("5人で守る", "Menjaga berlima."),
+        ("6人で走る", "Berlari berenam."),
+        ("7人で探す", "Mencari bertujuh."),
+        ("8人で運ぶ", "Mengangkat berdelapan."),
+        ("9人で集まる", "Berkumpul bersembilan."),
+        ("10人で挑む", "Menantang bersepuluh."),
+        ("10人いる", "Ada sepuluh orang."),
+        ("２人で戦う", "Bertarung berdua."),
+    ):
+        issues = check_unit_qa(
+            _make_unit(src),
+            dst,
+            source_lang="ja",
+            force_no_lingua=True,
+            only_codes=only_num,
+        )
+        assert issues == [], (src, dst, issues)
+
+    # Mismatched counter still gets flagged.
+    mismatch = check_unit_qa(
+        _make_unit("1人で行く"),
+        "Pergi berlima.",
+        source_lang="ja",
+        force_no_lingua=True,
+        only_codes=only_num,
+    )
+    assert "qa_lost_number" in {i.code for i in mismatch}
+
+    # Double source occurrence with only one collective word still gets flagged.
+    partial = check_unit_qa(
+        _make_unit("2人と2人で戦う"),
+        "Bertarung berdua saja.",
+        source_lang="ja",
+        force_no_lingua=True,
+        only_codes=only_num,
+    )
+    assert "qa_lost_number" in {i.code for i in partial}
+
+
+def test_midword_truncation_allows_horizontal_bars_and_double_dashes() -> None:
+    for tail in ("\u2015", "\u2015\u2015", "\u2014\u2014"):
+        assert (
+            is_truncated_translation(f"待ってくれ{tail}", "Tunggu sebentar-", source_lang="ja")
+            is False
+        )
+        issues = check_unit_qa(
+            _make_unit(f"待ってくれ{tail}"),
+            "Tunggu sebentar-",
+            source_lang="ja",
+            force_no_lingua=True,
+            only_codes=frozenset({"qa_midword_truncation"}),
+        )
+        assert issues == [], tail
+
+
+def test_jp_term_pattern_str_uses_actor_kanji_suffixes() -> None:
+    import re
+
+    from lokarpg.core.qa import _jp_term_pattern_str
+
+    ark_re = re.compile(_jp_term_pattern_str("アーク"))
+    assert ark_re.search("アーク溶接") is None
+    assert ark_re.search("アークが来た") is not None
+    assert ark_re.search("アーク様") is not None
+    assert ark_re.search("アーク家") is not None
+
+    delka_re = re.compile(_jp_term_pattern_str("デルカ"))
+    assert delka_re.search("デルカ様") is not None
+    assert delka_re.search("デルカ家") is not None
+    assert delka_re.search("デルカ隊") is not None
+    assert delka_re.search("デルカ溶接") is None
+
+    # 4+ katakana terms keep matching before non-suffix kanji.
+    long_kata_re = re.compile(_jp_term_pattern_str("クロノス"))
+    assert long_kata_re.search("クロノス帝国") is not None
+
+
+def test_script_leak_flags_low_confidence_ja_auto_seeded_actor_and_npc() -> None:
+    style = GameStyleProfile(
+        genre_and_tone="JRPG",
+        glossary={
+            "蒼井海斗": GlossaryTerm(
+                target="蒼井海斗", mode="keep", confidence="low", category="Actors"
+            ),
+            "構成員": GlossaryTerm(target="構成員", mode="keep", confidence="low", category="NPCs"),
+            "黒木": GlossaryTerm(target="黒木", mode="keep", confidence="high", category="Actors"),
+            "特別語": GlossaryTerm(
+                target="特別語", mode="keep", confidence="low", category="Custom"
+            ),
+        },
+    )
+    units = [
+        _make_unit("蒼井海斗が来た。", unit_id="u_low_actor"),
+        _make_unit("構成員が来た。", unit_id="u_low_npc"),
+        _make_unit("黒木が来た。", unit_id="u_high_actor"),
+        _make_unit("特別語を見た。", unit_id="u_low_custom"),
+    ]
+    parsed = _make_parsed(
+        units,
+        terms_by_table={"Actors": ()},
+        protected_terms=frozenset(),
+    )
+    report = run_qa(
+        parsed,
+        {
+            "u_low_actor": "蒼井海斗 telah tiba.",
+            "u_low_npc": "構成員 telah tiba.",
+            "u_high_actor": "黒木 telah tiba.",
+            "u_low_custom": "Melihat 特別語.",
+        },
+        style_profile=style,
+        source_lang="ja",
+    )
+    flagged = {issue.unit_id for issue in report.issues if issue.code == "qa_script_leak"}
+    assert "u_low_actor" in flagged
+    assert "u_low_npc" in flagged
+    assert "u_high_actor" not in flagged
+    assert "u_low_custom" not in flagged

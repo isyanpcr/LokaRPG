@@ -9,6 +9,7 @@ LokaRPG (`src/lokarpg/`) adalah alat lokalisasi game RPG Maker MV & MZ (EN/JP ->
 3. **Keamanan kredensial:** Jangan pernah menaruh API key secara hardcoded atau menampilkannya di log; gunakan `keyring` / Pydantic `SecretStr` / `sanitize_error_text`.
 4. **Cakupan edit minimal:** Ubah hanya file yang relevan dengan issue dan selalu tambahkan unit test di folder `tests/` untuk setiap perbaikan bug.
 5. **Format pesan commit & judul PR:** Gunakan *Conventional Commits* (`fix:`, `feat:`, `docs:`, `chore:`, `test:`) agar sinkron dengan Release Please.
+6. **Jangan mem-patch global `os.name` di tes:** Patching `os.name` secara global merusak `pathlib.Path` lintas OS (mis. memicu `NotImplementedError` di Linux/CI saat menguji jalur Windows atau sebaliknya). Patch referensi modul `os` lokal target saja (mis. `patch("lokarpg.core.cache.os", SimpleNamespace(name="nt", path=os.path))`, lihat `tests/test_v041_wave10_core_perf_rules.py:390-393`).
 
 ## Verifikasi Wajib Sebelum Membuka PR
 Jalankan seluruh perintah ini dan pastikan semuanya lulus tanpa error:

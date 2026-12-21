@@ -16,35 +16,21 @@
     translated: "status-tag status-tag-muted",
     unchanged: "status-tag status-tag-muted",
   };
-  const FLAG_LABELS = {
-    qa_untranslated_exact: "Belum diterjemahkan",
-    qa_high_english_overlap: "Banyak kata Inggris tersisa",
-    qa_still_english: "Masih berbahasa Inggris",
-    qa_length_ratio: "Panjang teks janggal",
-    qa_empty_translation: "Terjemahan kosong",
-    qa_lost_number: "Angka berbeda",
-    qa_punctuation_drift: "Tanda baca berubah",
-    qa_glossary_mismatch: "Istilah glosarium tidak cocok",
-    qa_repetition: "Pengulangan kata berlebih",
-    qa_forbidden_word: "Kata terlarang / kaku",
-    qa_forbidden_format: "Format penulisan janggal",
-    qa_end_punctuation_mismatch: "Tanda baca akhir berbeda",
-    qa_emoji_parity: "Emoji / emotikon berbeda",
-    qa_hapax_consonant_anomaly: "Susunan huruf janggal",
-    qa_choice_condition_leak: "Syarat pilihan bocor",
-    qa_glued_entity: "Nama / istilah menempel",
-    qa_lowercase_pronoun_boundary: "Huruf kecil di awal kalimat",
-    qa_tag_leak: "Tag / kode placeholder bocor",
-    qa_script_leak: "Aksara asing tersisa",
-    qa_pronoun_mix: "Kata ganti tak konsisten",
-    qa_midword_truncation: "Kata terpotong kode escape",
-    qa_adj_sekali_warning: "Gaya bahasa terlalu kaku",
-    qa_stiff_dialogue_formal_words_warning: "Kata sambung dialog kaku",
-    qa_cek_kata_warning: "Perlu cek pilihan kata",
-    qa_narrator_slang_warning: "Narator memakai bahasa gaul",
+  const EDITOR_FLAG_LABELS = {
     editor_line_overflow: "Melebihi batas baris",
     editor_double_space: "Spasi ganda / berlebih",
     editor_unbalanced_brackets: "Kurung / kutip tak seimbang",
+  };
+  const EDITOR_FLAG_SEVERITY = {
+    editor_line_overflow: "medium",
+    editor_unbalanced_brackets: "medium",
+    editor_double_space: "low",
+  };
+  const SEVERITY_RANK = { high: 3, medium: 2, low: 1 };
+  const SEVERITY_BADGE_CLASS = {
+    high: "is-danger",
+    medium: "is-warn",
+    low: "is-info",
   };
 
   const editorState = {
@@ -64,6 +50,9 @@
     files: [],
     summary: null,
     qaFlagCounts: {},
+    qaHighCount: null,
+    qaMediumCount: null,
+    qaLowCount: null,
     artifactsDirty: false,
     canUndoBatch: false,
     activeUnitId: null,
@@ -83,6 +72,7 @@
   let replacePreviewSeq = 0;
   let replacePreviewController = null;
   let replaceApplySeq = 0;
+  let batchOpSeq = 0;
   let resetConfirmReturnFocus = null;
 
   const byId = (id) =>
@@ -103,10 +93,66 @@
     }
   }
 
+  function getFlagLabels() {
+    const bridge = getBridge();
+    const shared =
+      bridge && typeof bridge.getQaFlagLabels === "function" ? bridge.getQaFlagLabels() : null;
+    if (shared && typeof shared === "object") {
+      return Object.assign({}, shared, EDITOR_FLAG_LABELS);
+    }
+    return EDITOR_FLAG_LABELS;
+  }
+
+  function getFlagSeverities() {
+    const bridge = getBridge();
+    const shared =
+      bridge && typeof bridge.getQaFlagSeverities === "function"
+        ? bridge.getQaFlagSeverities()
+        : null;
+    if (shared && typeof shared === "object") {
+      return Object.assign({}, shared, EDITOR_FLAG_SEVERITY);
+    }
+    return EDITOR_FLAG_SEVERITY;
+  }
+
+  function getFlagSeverity(flagCode) {
+    const key = String(flagCode || "").trim();
+    const sevs = getFlagSeverities();
+    if (key && Object.prototype.hasOwnProperty.call(sevs, key)) {
+      return sevs[key];
+    }
+    return "high";
+  }
+
+  function classifyUnitSeverity(unit) {
+    if (unit && unit.status === "quarantined") {
+      return "high";
+    }
+    if (unit && (unit.severity === "high" || unit.severity === "medium" || unit.severity === "low")) {
+      return unit.severity;
+    }
+    const flags = unit && Array.isArray(unit.qa_flags) ? unit.qa_flags : [];
+    if (flags.length === 0) {
+      return "high";
+    }
+    let best = "low";
+    for (let i = 0; i < flags.length; i += 1) {
+      const sev = getFlagSeverity(flags[i]);
+      if ((SEVERITY_RANK[sev] || 3) > (SEVERITY_RANK[best] || 0)) {
+        best = sev;
+      }
+      if (best === "high") {
+        return "high";
+      }
+    }
+    return best;
+  }
+
   function formatFlagLabel(flagCode) {
     const key = String(flagCode || "");
-    if (Object.prototype.hasOwnProperty.call(FLAG_LABELS, key)) {
-      return FLAG_LABELS[key];
+    const labels = getFlagLabels();
+    if (Object.prototype.hasOwnProperty.call(labels, key)) {
+      return labels[key];
     }
     const cleaned = key.replace(/^(qa|editor)_/, "").replace(/_/g, " ").trim();
     if (!cleaned) {
@@ -119,8 +165,9 @@
     const text = String(rawWarning || "");
     const sepIdx = text.indexOf(": ");
     const code = sepIdx > 0 ? text.slice(0, sepIdx) : text;
-    if (Object.prototype.hasOwnProperty.call(FLAG_LABELS, code)) {
-      return FLAG_LABELS[code];
+    const labels = getFlagLabels();
+    if (Object.prototype.hasOwnProperty.call(labels, code)) {
+      return labels[code];
     }
     if (sepIdx > 0) {
       return formatFlagLabel(code);
@@ -209,7 +256,35 @@
       const st = btn.dataset ? btn.dataset.status : "";
       btn.setAttribute("aria-pressed", st === editorState.status ? "true" : "false");
     });
+    updateFlagTriagePills();
     updateDirtyBadge();
+  }
+
+  function updateFlagTriagePills() {
+    const highBtn = byId("btn-editor-flag-high");
+    const medBtn = byId("btn-editor-flag-medium");
+    const lowBtn = byId("btn-editor-flag-low");
+    if (highBtn) {
+      highBtn.setAttribute("aria-pressed", editorState.flag === "__high__" ? "true" : "false");
+      highBtn.textContent =
+        typeof editorState.qaHighCount === "number"
+          ? `Tinggi (${editorState.qaHighCount})`
+          : "Tinggi";
+    }
+    if (medBtn) {
+      medBtn.setAttribute("aria-pressed", editorState.flag === "__medium__" ? "true" : "false");
+      medBtn.textContent =
+        typeof editorState.qaMediumCount === "number"
+          ? `Sedang (${editorState.qaMediumCount})`
+          : "Sedang";
+    }
+    if (lowBtn) {
+      lowBtn.setAttribute("aria-pressed", editorState.flag === "__low__" ? "true" : "false");
+      lowBtn.textContent =
+        typeof editorState.qaLowCount === "number"
+          ? `Rendah (${editorState.qaLowCount})`
+          : "Rendah";
+    }
   }
 
   function formatFileLabel(fileItem) {
@@ -382,6 +457,30 @@
     anyOpt.textContent = `Ada catatan kualitas (${flaggedCount})`;
     opts.push(anyOpt);
 
+    const highOpt = document.createElement("option");
+    highOpt.value = "__high__";
+    highOpt.textContent =
+      typeof editorState.qaHighCount === "number"
+        ? `Tinggi (${editorState.qaHighCount})`
+        : "Tinggi";
+    opts.push(highOpt);
+
+    const medOpt = document.createElement("option");
+    medOpt.value = "__medium__";
+    medOpt.textContent =
+      typeof editorState.qaMediumCount === "number"
+        ? `Sedang (${editorState.qaMediumCount})`
+        : "Sedang";
+    opts.push(medOpt);
+
+    const lowOpt = document.createElement("option");
+    lowOpt.value = "__low__";
+    lowOpt.textContent =
+      typeof editorState.qaLowCount === "number"
+        ? `Rendah (${editorState.qaLowCount})`
+        : "Rendah";
+    opts.push(lowOpt);
+
     const noneOpt = document.createElement("option");
     noneOpt.value = "__none__";
     noneOpt.textContent = "Tanpa catatan (bersih)";
@@ -398,9 +497,13 @@
     const keepSelected =
       prev === "__any__" ||
       prev === "__none__" ||
+      prev === "__high__" ||
+      prev === "__medium__" ||
+      prev === "__low__" ||
       (prev && Object.prototype.hasOwnProperty.call(counts, prev));
     sel.value = keepSelected ? prev : "";
     editorState.flag = sel.value;
+    updateFlagTriagePills();
     syncCustomSelectEl(sel);
   }
 
@@ -479,6 +582,18 @@
     }
     const saved = unit.translated_text || unit.machine_text || "";
     return ta.value !== saved;
+  }
+
+  function hasDirtyArtifacts() {
+    return Boolean(editorState.artifactsDirty);
+  }
+
+  function markArtifactsClean(updatedSummary = null) {
+    editorState.artifactsDirty = false;
+    if (updatedSummary) {
+      editorState.lastRebuiltSummary = updatedSummary;
+    }
+    updateDirtyBadge();
   }
 
   function hasUnsavedChanges() {
@@ -695,7 +810,8 @@
     if (unit.status === "edited") {
       card.classList.add("is-edited");
     } else if (unit.status === "flagged" || unit.status === "quarantined") {
-      card.classList.add("is-flagged");
+      const rowSev = classifyUnitSeverity(unit);
+      card.classList.add("is-flagged", `is-flagged-${rowSev}`);
     }
 
     const head = document.createElement("div");
@@ -730,8 +846,10 @@
     if (Array.isArray(unit.qa_flags)) {
       unit.qa_flags.forEach((fl) => {
         const label = formatFlagLabel(fl);
+        const sev = unit.status === "quarantined" ? "high" : getFlagSeverity(fl);
+        const badgeCls = SEVERITY_BADGE_CLASS[sev] || "is-danger";
         const flBadge = document.createElement("span");
-        flBadge.className = "editor-mini-badge is-warn";
+        flBadge.className = `editor-mini-badge ${badgeCls}`;
         flBadge.textContent = label;
         flBadge.title = label;
         metaRight.appendChild(flBadge);
@@ -958,6 +1076,7 @@
       editorState.files = Array.isArray(data.files) ? data.files : [];
       editorState.summary = data.summary || null;
       editorState.qaFlagCounts = data.qa_flag_counts || {};
+      syncQaSeverityCounts(data);
       if (data.summary) {
         editorState.artifactsDirty = Boolean(data.summary.artifacts_dirty);
         editorState.canUndoBatch = Boolean(data.summary.can_undo_batch);
@@ -1004,6 +1123,7 @@
       editorState.files = Array.isArray(data.files) ? data.files : [];
       editorState.summary = data.summary || null;
       editorState.qaFlagCounts = data.qa_flag_counts || {};
+      syncQaSeverityCounts(data);
       if (data.summary) {
         editorState.artifactsDirty = Boolean(data.summary.artifacts_dirty);
         editorState.canUndoBatch = Boolean(data.summary.can_undo_batch);
@@ -1077,6 +1197,22 @@
     }
   }
 
+  function syncQaSeverityCounts(data) {
+    const sum = data && data.summary;
+    const readCount = (field) => {
+      if (typeof (data && data[field]) === "number") {
+        return data[field];
+      }
+      if (typeof (sum && sum[field]) === "number") {
+        return sum[field];
+      }
+      return null;
+    };
+    editorState.qaHighCount = readCount("qa_high_count");
+    editorState.qaMediumCount = readCount("qa_medium_count");
+    editorState.qaLowCount = readCount("qa_low_count");
+  }
+
   function cleanupPendingEditorWork() {
     clearSearchTimer();
     if (activeLoadController) {
@@ -1084,11 +1220,29 @@
       activeLoadController = null;
     }
     activeLoadSeq += 1;
+    summaryRefreshSeq += 1;
     saveSeq += 1;
     replaceApplySeq += 1;
+    batchOpSeq += 1;
     editorState.isLoading = false;
+    editorState.isSaving = false;
+    editorState.isBatchBusy = false;
     setLoadingIndicator(false);
     abortReplacePreview();
+    const rebuildBtn = byId("btn-editor-rebuild-download");
+    if (rebuildBtn) {
+      rebuildBtn.disabled = false;
+    }
+    updateToolbarControls();
+  }
+
+  function closeForNavigation() {
+    cleanupPendingEditorWork();
+    hideResetConfirm();
+    editorState.isOpen = false;
+    const summary = editorState.lastRebuiltSummary;
+    editorState.lastRebuiltSummary = null;
+    return summary;
   }
 
   function clearReplacePreview() {
@@ -1212,15 +1366,22 @@
       showFeedback("Simpan draft terlebih dahulu sebelum membangun ulang & mengunduh patch.", "warn");
       return;
     }
+    const savedJobId = jobId;
+    const opSeq = ++batchOpSeq;
+    editorState.isBatchBusy = true;
+    updateToolbarControls();
     const btn = byId("btn-editor-rebuild-download");
     if (btn) btn.disabled = true;
     try {
       if (editorState.artifactsDirty) {
         const resp = await bridge.apiFetch(
-          `/api/jobs/${encodeURIComponent(jobId)}/rebuild`,
+          `/api/jobs/${encodeURIComponent(savedJobId)}/rebuild`,
           { method: "POST" }
         );
         const data = await resp.json();
+        if (opSeq !== batchOpSeq || editorState.jobId !== savedJobId) {
+          return;
+        }
         editorState.artifactsDirty = Boolean(data.artifacts_dirty);
         if (data.summary) {
           editorState.lastRebuiltSummary = data.summary;
@@ -1228,11 +1389,21 @@
         updateDirtyBadge();
         showFeedback("Patch berhasil diperbarui dan siap diunduh.", "info");
       }
+      if (opSeq !== batchOpSeq || editorState.jobId !== savedJobId) {
+        return;
+      }
       await bridge.triggerPatchDownload();
     } catch (err) {
+      if (opSeq !== batchOpSeq || editorState.jobId !== savedJobId) {
+        return;
+      }
       showFeedback((err && err.message) || "Gagal membangun ulang patch.", "error");
     } finally {
-      if (btn) btn.disabled = false;
+      if (opSeq === batchOpSeq && editorState.jobId === savedJobId) {
+        editorState.isBatchBusy = false;
+        if (btn) btn.disabled = false;
+        updateToolbarControls();
+      }
     }
   }
 
@@ -1350,6 +1521,7 @@
       return;
     }
     const seq = ++replaceApplySeq;
+    const opSeq = ++batchOpSeq;
     const savedJobId = jobId;
     editorState.isBatchBusy = true;
     updateToolbarControls();
@@ -1363,7 +1535,7 @@
         }
       );
       const data = await resp.json();
-      if (seq !== replaceApplySeq || editorState.jobId !== savedJobId) {
+      if (seq !== replaceApplySeq || opSeq !== batchOpSeq || editorState.jobId !== savedJobId) {
         return;
       }
       editorState.artifactsDirty = Boolean(data.artifacts_dirty);
@@ -1375,12 +1547,12 @@
       showFeedback(`Ganti massal selesai: ${data.updated_count} baris diperbarui${skippedMsg}.`, "info");
       await loadUnits();
     } catch (err) {
-      if (seq !== replaceApplySeq || editorState.jobId !== savedJobId) {
+      if (seq !== replaceApplySeq || opSeq !== batchOpSeq || editorState.jobId !== savedJobId) {
         return;
       }
       showFeedback((err && err.message) || "Gagal menerapkan ganti massal.", "error");
     } finally {
-      if (seq === replaceApplySeq && editorState.jobId === savedJobId) {
+      if (seq === replaceApplySeq && opSeq === batchOpSeq && editorState.jobId === savedJobId) {
         editorState.isBatchBusy = false;
         updateToolbarControls();
       }
@@ -1396,6 +1568,7 @@
     if (!confirmDiscardDraftIfNeeded()) {
       return;
     }
+    const seq = ++batchOpSeq;
     const savedJobId = jobId;
     editorState.isBatchBusy = true;
     updateToolbarControls();
@@ -1405,7 +1578,7 @@
         { method: "POST" }
       );
       const data = await resp.json();
-      if (editorState.jobId !== savedJobId) {
+      if (seq !== batchOpSeq || editorState.jobId !== savedJobId) {
         return;
       }
       editorState.artifactsDirty = Boolean(data.artifacts_dirty);
@@ -1414,12 +1587,12 @@
       showFeedback(`Undo berhasil: ${data.affected_count} baris dikembalikan.`, "info");
       await loadUnits();
     } catch (err) {
-      if (editorState.jobId !== savedJobId) {
+      if (seq !== batchOpSeq || editorState.jobId !== savedJobId) {
         return;
       }
       showFeedback((err && err.message) || "Gagal membatalkan batch.", "error");
     } finally {
-      if (editorState.jobId === savedJobId) {
+      if (seq === batchOpSeq && editorState.jobId === savedJobId) {
         editorState.isBatchBusy = false;
         updateToolbarControls();
       }
@@ -1432,6 +1605,7 @@
     if (!bridge || !jobId || editorState.isBatchBusy || editorState.isSaving) {
       return;
     }
+    const seq = ++batchOpSeq;
     const savedJobId = jobId;
     const scope = editorState.file ? "file" : "all";
     editorState.isBatchBusy = true;
@@ -1446,7 +1620,7 @@
         }
       );
       const data = await resp.json();
-      if (editorState.jobId !== savedJobId) {
+      if (seq !== batchOpSeq || editorState.jobId !== savedJobId) {
         return;
       }
       editorState.artifactsDirty = Boolean(data.artifacts_dirty);
@@ -1456,12 +1630,12 @@
       showFeedback(`Reset selesai: ${data.affected_count} edit manual dihapus.`, "info");
       await loadUnits();
     } catch (err) {
-      if (editorState.jobId !== savedJobId) {
+      if (seq !== batchOpSeq || editorState.jobId !== savedJobId) {
         return;
       }
       showFeedback((err && err.message) || "Gagal mereset edit manual.", "error");
     } finally {
-      if (editorState.jobId === savedJobId) {
+      if (seq === batchOpSeq && editorState.jobId === savedJobId) {
         editorState.isBatchBusy = false;
         updateToolbarControls();
       }
@@ -1480,12 +1654,10 @@
         if (!confirmDiscardDraftIfNeeded()) {
           return;
         }
-        cleanupPendingEditorWork();
-        hideResetConfirm();
-        editorState.isOpen = false;
+        const rebuiltSummary = closeForNavigation();
         const bridge = getBridge();
         if (bridge && typeof bridge.onClose === "function") {
-          bridge.onClose(editorState.lastRebuiltSummary);
+          bridge.onClose(rebuiltSummary);
         }
       });
     }
@@ -1570,9 +1742,40 @@
         editorState.offset = 0;
         editorState.activeUnitId = null;
         clearReplacePreview();
+        updateFlagTriagePills();
         loadUnits();
       });
     }
+
+    [
+      byId("btn-editor-flag-high"),
+      byId("btn-editor-flag-medium"),
+      byId("btn-editor-flag-low"),
+    ].forEach((pill) => {
+      if (!pill) {
+        return;
+      }
+      pill.addEventListener("click", () => {
+        const targetFlag = (pill.dataset && pill.dataset.flag) || "";
+        if (!targetFlag) {
+          return;
+        }
+        if (!confirmDiscardDraftIfNeeded()) {
+          return;
+        }
+        clearSearchTimer();
+        editorState.flag = editorState.flag === targetFlag ? "" : targetFlag;
+        editorState.offset = 0;
+        editorState.activeUnitId = null;
+        if (flagSel) {
+          flagSel.value = editorState.flag;
+          syncCustomSelectEl(flagSel);
+        }
+        clearReplacePreview();
+        updateFlagTriagePills();
+        loadUnits();
+      });
+    });
 
     const textSearch = byId("editor-text-search");
     if (textSearch) {
@@ -1776,6 +1979,9 @@
   if (typeof window !== "undefined") {
     window.LokaEditor = {
       hasUnsavedChanges,
+      hasDirtyArtifacts,
+      markArtifactsClean,
+      closeForNavigation,
       confirmDiscardDraftIfNeeded,
     };
   }

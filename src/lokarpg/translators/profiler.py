@@ -27,6 +27,7 @@ from lokarpg.core.models import (
 from lokarpg.core.script_detect import _ASCII_ALPHA_RE, _JP_SCRIPT_RE
 from lokarpg.core.shield import (
     SHIELD_TERM_TABLES,
+    collect_safe_ja_speaker_names,
     expand_conjunction_shield_terms,
     has_standalone_conjunction,
     is_common_english_term,
@@ -590,6 +591,24 @@ def _parse_profiler_response(
             if key.lower() not in existing_lower:
                 glossary[key] = _default_ja_actor_term(key, latin)
                 existing_lower.add(key.lower())
+        for npc in collect_safe_ja_speaker_names(parsed, min_count=2):
+            if npc.lower() not in existing_lower:
+                npc_latin = romanize_katakana(npc)
+                if npc_latin is not None:
+                    glossary[npc] = GlossaryTerm(
+                        target=npc_latin,
+                        mode="translate",
+                        confidence="high",
+                        category="NPCs",
+                    )
+                else:
+                    glossary[npc] = GlossaryTerm(
+                        target=npc,
+                        mode="keep",
+                        confidence="low",
+                        category="NPCs",
+                    )
+                existing_lower.add(npc.lower())
     else:
         for table in _PROFILER_TERM_TABLES:
             for raw_term in parsed.profile.database.terms_by_table.get(table, ()):

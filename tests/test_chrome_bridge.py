@@ -9,6 +9,7 @@ from typing import Any
 
 import httpx
 import pytest
+from conftest import async_wait_until
 
 from lokarpg.core.cache import TranslationCache
 from lokarpg.core.models import (
@@ -298,8 +299,9 @@ async def test_web_api_client_batch_lifecycle_and_auth(tmp_path: Path) -> None:
         assert job_data["model_id"] == "chrome-translator-api"
 
         seen_stale_409 = False
-        final_snap: dict[str, Any] | None = None
-        for _ in range(40):
+
+        async def _drive_client_batch() -> bool:
+            nonlocal seen_stale_409
             poll = await client.get(
                 f"/api/jobs/{job_id}/client-batch",
                 headers=_auth_headers(token),
@@ -307,10 +309,9 @@ async def test_web_api_client_batch_lifecycle_and_auth(tmp_path: Path) -> None:
             assert poll.status_code == 200
             payload = poll.json()
             if payload["status"] == "done":
-                break
+                return True
             if payload["status"] == "idle":
-                await asyncio.sleep(0.05)
-                continue
+                return False
             assert payload["status"] == "batch"
             assert payload["source_lang"] == "en"
             assert payload["target_lang"] == "id"
@@ -331,13 +332,28 @@ async def test_web_api_client_batch_lifecycle_and_auth(tmp_path: Path) -> None:
                 },
             )
             assert ok_submit.status_code == 200
+            return False
 
-        for _ in range(40):
+        await async_wait_until(
+            _drive_client_batch,
+            timeout=10.0,
+            interval=0.05,
+            message="Client batch bridge did not finish",
+        )
+
+        async def _poll_terminal() -> dict[str, Any] | None:
             st_resp = await client.get(f"/api/jobs/{job_id}", headers=_auth_headers(token))
-            final_snap = st_resp.json()
-            if final_snap["status"] in ("completed", "failed", "cancelled"):
-                break
-            await asyncio.sleep(0.05)
+            snap_payload: dict[str, Any] = st_resp.json()
+            if snap_payload["status"] in ("completed", "failed", "cancelled"):
+                return snap_payload
+            return None
+
+        final_snap = await async_wait_until(
+            _poll_terminal,
+            timeout=10.0,
+            interval=0.05,
+            message="Chrome bridge job did not reach terminal status",
+        )
 
         assert final_snap is not None
         assert final_snap["status"] == "completed"
@@ -454,12 +470,18 @@ async def test_job_manager_hybrid_chrome_builtin_and_resume_to_google_free(
         assert snap.model_id == "gemini-3.5-flash-lite"
 
         # Wait for first Chrome batch and send disconnect error to trigger pause.
-        claimed = None
-        for _ in range(50):
-            claimed = await jm.claim_client_batch(snap.job_id, timeout=0.1)
-            if claimed is not None and claimed.get("status") == "batch":
-                break
-            await asyncio.sleep(0.05)
+        async def _claim_first_batch() -> dict[str, Any] | None:
+            claimed_item = await jm.claim_client_batch(snap.job_id, timeout=0.1)
+            if claimed_item is not None and claimed_item.get("status") == "batch":
+                return claimed_item
+            return None
+
+        claimed = await async_wait_until(
+            _claim_first_batch,
+            timeout=10.0,
+            interval=0.05,
+            message="No Chrome client batch arrived",
+        )
         assert claimed is not None and claimed["status"] == "batch"
 
         await jm.submit_client_batch(
@@ -469,12 +491,12 @@ async def test_job_manager_hybrid_chrome_builtin_and_resume_to_google_free(
             error="Tab Chrome terputus",
         )
 
-        paused_snap = snap
-        for _ in range(40):
-            paused_snap = jm.get_snapshot(snap.job_id)
-            if paused_snap.status == "paused":
-                break
-            await asyncio.sleep(0.05)
+        paused_snap = await async_wait_until(
+            lambda: s if (s := jm.get_snapshot(snap.job_id)).status == "paused" else None,
+            timeout=10.0,
+            interval=0.05,
+            message="Chrome bridge job did not pause after disconnect error",
+        )
         assert paused_snap.status == "paused"
 
         # Resume by switching free_engine back to google_free.
@@ -483,12 +505,17 @@ async def test_job_manager_hybrid_chrome_builtin_and_resume_to_google_free(
         assert resumed.provider == "google_free"
         assert resumed.model_id == "clients5+gtx"
 
-        done_snap = resumed
-        for _ in range(60):
-            done_snap = jm.get_snapshot(snap.job_id)
-            if done_snap.status in ("completed", "failed", "cancelled"):
-                break
-            await asyncio.sleep(0.05)
+        done_snap = await async_wait_until(
+            lambda: (
+                s
+                if (s := jm.get_snapshot(snap.job_id)).status
+                in ("completed", "failed", "cancelled")
+                else None
+            ),
+            timeout=10.0,
+            interval=0.05,
+            message="Resumed google_free job did not reach terminal status",
+        )
         assert done_snap.status == "completed"
     finally:
         await jm.shutdown()
@@ -505,20 +532,28 @@ async def test_job_manager_cancel_chrome_builtin_does_not_hang(tmp_path: Path) -
             mode="free",
             free_engine="chrome_builtin",
         )
+
         # Wait until at least one batch is waiting in the bridge queue.
-        for _ in range(40):
+        async def _claim_waiting_batch() -> dict[str, Any] | None:
             claimed = await jm.claim_client_batch(snap.job_id, timeout=0.1)
             if claimed is not None and claimed.get("status") == "batch":
-                break
-            await asyncio.sleep(0.02)
+                return claimed
+            return None
+
+        await async_wait_until(
+            _claim_waiting_batch,
+            timeout=10.0,
+            interval=0.02,
+            message="No Chrome batch queued before cancel",
+        )
 
         jm.cancel_job(snap.job_id)
-        final_snap = snap
-        for _ in range(40):
-            final_snap = jm.get_snapshot(snap.job_id)
-            if final_snap.status == "cancelled":
-                break
-            await asyncio.sleep(0.05)
+        final_snap = await async_wait_until(
+            lambda: s if (s := jm.get_snapshot(snap.job_id)).status == "cancelled" else None,
+            timeout=10.0,
+            interval=0.05,
+            message="Cancelled Chrome bridge job did not reach cancelled status",
+        )
         assert final_snap.status == "cancelled"
     finally:
         await jm.shutdown()

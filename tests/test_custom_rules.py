@@ -10,6 +10,7 @@ from lokarpg.core.custom_rules import (
     compute_free_rules_hash,
     parse_custom_glossary_text,
     parse_custom_qa_rules_text,
+    render_glossary_template_yaml,
 )
 from lokarpg.core.models import GameStyleProfile, GlossaryTerm
 
@@ -59,3 +60,52 @@ def test_compute_free_rules_hash_zero_churn_and_invalidates_on_replacements() ->
     h2 = compute_free_rules_hash(profile, with_repl_2)
     assert h1 != profile.glossary_hash()
     assert h1 != h2
+
+
+def test_render_glossary_template_yaml_comments_low_confidence_and_roundtrips() -> None:
+    empty_yaml = render_glossary_template_yaml(None, source_lang="ja")
+    assert parse_custom_glossary_text(empty_yaml) == {}
+    assert "JA -> ID" in empty_yaml
+
+    profile = GameStyleProfile(
+        game_title="TestJP",
+        genre_and_tone="RPG",
+        glossary={
+            "デルカ": GlossaryTerm(
+                target="Deruka",
+                mode="translate",
+                confidence="high",
+                category="Actors",
+            ),
+            "王都ルミナ": GlossaryTerm(
+                target="Ibukota Lumina",
+                mode="translate",
+                confidence="high",
+                category="Custom",
+                buckets=("UI_MENU",),
+            ),
+            "蒼井海斗": GlossaryTerm(
+                target="蒼井海斗",
+                mode="keep",
+                confidence="low",
+                category="Actors",
+            ),
+            "影山": GlossaryTerm(
+                target="影山",
+                mode="keep",
+                confidence="low",
+                category="NPCs",
+            ),
+        },
+    )
+    rendered = render_glossary_template_yaml(profile, source_lang="ja")
+    assert "# 蒼井海斗:" in rendered
+    assert "#   target: 蒼井海斗" in rendered
+    assert "# 影山:" in rendered
+
+    parsed = parse_custom_glossary_text(rendered)
+    assert set(parsed.keys()) == {"デルカ", "王都ルミナ"}
+    assert parsed["デルカ"].target == "Deruka"
+    assert parsed["デルカ"].mode == "translate"
+    assert parsed["デルカ"].category == "Actors"
+    assert parsed["王都ルミナ"].buckets == ("UI_MENU",)

@@ -342,9 +342,9 @@ def _is_wait_pair_balanced(tokens: Sequence[EscapeToken]) -> bool:
     for tok in tokens:
         if tok.kind != "ESCAPE_WAIT_PAIR":
             continue
-        if tok.raw == "\\>":
+        if tok.code_key == "\\>":
             depth += 1
-        elif tok.raw == "\\<":
+        elif tok.code_key == "\\<":
             depth -= 1
             if depth < 0:
                 return False
@@ -395,7 +395,7 @@ def _classify_pause_zones(
     visible = [_is_visible_token_for_pause(tok) for tok in resolved]
     zones: Counter[str] = Counter()
     for idx, tok in enumerate(resolved):
-        if tok.kind != "ESCAPE_YANFLY" or tok.raw not in _PAUSE_CODE_KEYS:
+        if tok.kind != "ESCAPE_YANFLY" or tok.code_key not in _PAUSE_CODE_KEYS:
             continue
         has_before = any(visible[:idx])
         has_after = any(visible[idx + 1 :])
@@ -411,7 +411,7 @@ def _classify_pause_zones(
 def _count_midword_pauses(tokens: Sequence[EscapeToken]) -> int:
     count = 0
     for idx, tok in enumerate(tokens):
-        if tok.kind != "ESCAPE_YANFLY" or tok.raw not in _PAUSE_CODE_KEYS:
+        if tok.kind != "ESCAPE_YANFLY" or tok.code_key not in _PAUSE_CODE_KEYS:
             continue
         if idx == 0 or idx + 1 >= len(tokens):
             continue
@@ -443,7 +443,8 @@ def validate_translation(
         has_jp_in_ruby = False
         ruby_stripped_source: str | None = None
         stripped_tokens: Sequence[EscapeToken] | None = None
-        if "\\r" in source_text.lower():
+        src_lower = source_text.lower()
+        if "\\r" in src_lower or "\uff3cr" in src_lower:
             candidate_stripped = strip_ruby_tags(source_text)
             if candidate_stripped != source_text:
                 cand_tokens = tokenize_mv_escapes(candidate_stripped)
@@ -627,8 +628,8 @@ def validate_translation(
             )
         )
 
-    src_wait = Counter(t.raw for t in src_tokens if t.kind == "ESCAPE_WAIT_PAIR")
-    dst_wait = Counter(t.raw for t in dst_tokens if t.kind == "ESCAPE_WAIT_PAIR")
+    src_wait = Counter(t.code_key for t in src_tokens if t.kind == "ESCAPE_WAIT_PAIR")
+    dst_wait = Counter(t.code_key for t in dst_tokens if t.kind == "ESCAPE_WAIT_PAIR")
     if src_wait != dst_wait:
         issues.append(
             ValidationIssue(

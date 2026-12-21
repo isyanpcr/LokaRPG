@@ -235,11 +235,63 @@ class TestAITranslatorPhase2:
         assert "pro-drop" in sys_ja.lower() or "subjek" in sys_ja.lower()
         assert "keigo" in sys_ja.lower() or "teineigo" in sys_ja.lower()
         assert len(sys_ja) <= len(sys_en)
+        assert 3700 <= len(sys_ja) <= 4200
+        for required_term in (
+            "daring->online",
+            "luring->offline",
+            "swafoto->selfie",
+            "gawai",
+            "telepon genggam",
+            "surel",
+            "pranala->link",
+            "tetikus->mouse",
+            "papan ketik->keyboard",
+            "kelekatan",
+            "baal",
+            "selerang",
+            "tetemu",
+            "ya/oh tuhanku",
+            "bener2",
+            "90-an",
+            "di-ghosting",
+            "vibes-nya",
+            "kayak",
+            "kaya",
+            "kami",
+            "kita",
+            "tier_1_sopan_santai",
+            "tier_2_santai_natural",
+            "tier_3_sangat_gaul",
+        ):
+            assert required_term in sys_ja.lower(), f"Missing {required_term!r} in JA prompt"
+
+        sys_ja_jsonl, _ = tr_ja._build_prompts(
+            [prep_ja], [payload_ja], fmt="jsonl", prev_context=(), next_context=()
+        )
+        sys_en_jsonl, _ = tr_en._build_prompts(
+            [prep_en], [payload_en], fmt="jsonl", prev_context=(), next_context=()
+        )
+        assert len(sys_ja_jsonl) <= len(sys_en_jsonl)
 
         sys_ja_plain, _ = tr_ja._build_prompts(
             [prep_ja], [payload_ja], fmt="plain_text", prev_context=(), next_context=()
         )
         assert "Translate the Japanese RPG line to natural Indonesian" in sys_ja_plain
+        assert len(sys_ja_plain) <= len(sys_en_plain)
+
+    def test_effective_prompt_ver_busts_jp_only(self) -> None:
+        tr_en = AITranslator(_make_ai_config(), source_lang="en", use_short_phrases=False)
+        tr_en_reg = AITranslator(
+            _make_ai_config(), source_lang="en", register="santai", use_short_phrases=False
+        )
+        tr_ja = AITranslator(_make_ai_config(), source_lang="ja", use_short_phrases=False)
+        tr_ja_reg = AITranslator(
+            _make_ai_config(), source_lang="ja", register="santai", use_short_phrases=False
+        )
+        assert tr_en.effective_prompt_ver == "v1"
+        assert tr_en_reg.effective_prompt_ver == "v1:santai"
+        assert tr_ja.effective_prompt_ver == "v1:jp2"
+        assert tr_ja_reg.effective_prompt_ver == "v1:santai:jp2"
 
     def test_keep_terms_not_dropped_by_common_english_filter_for_ja(self) -> None:
         style = GameStyleProfile(

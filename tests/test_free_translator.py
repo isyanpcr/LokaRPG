@@ -4030,3 +4030,597 @@ def test_short_phrase_dict_choice_ui_fallback_and_outer_tag_preservation() -> No
         "Muat Permainan<Continue>",
         "Muat Permainan<Continue>",
     ]
+
+
+def test_w22_free_google_keeps_exempt_common_english_actor_and_custom_terms() -> None:
+    from lokarpg.core.models import GameStyleProfile, GlossaryTerm
+
+    profile = GameStyleProfile(
+        game_title="ExemptTest",
+        genre_and_tone="RPG",
+        glossary={
+            "Hope": GlossaryTerm(target="Hope", mode="keep", category="Actors"),
+            "Light": GlossaryTerm(target="Light", mode="keep", category="Custom"),
+            "Apple": GlossaryTerm(target="Apple", mode="keep", category="Items"),
+        },
+    )
+    tr = FreeGoogleTranslator(
+        source_lang="en",
+        style_profile=profile,
+        glossary_keep_terms=("Hope", "Light", "Apple"),
+    )
+    assert tr._glossary_keep_terms == ("Hope", "Light")
+
+
+def test_w22_dummy_names_preserved_allows_indonesian_clitics() -> None:
+    from lokarpg.translators.free_google import _all_dummy_names_preserved
+
+    for clitic_form in (
+        "Pegang tangan Alexnya.",
+        "Pegang tangan Alex-nya!",
+        "Tanya Alexku.",
+        "Bantu Alex-mu.",
+        "Apakah Alexkah itu?",
+        "Hanya Alexlah yang bisa.",
+        "Entah Alextah.",
+        "Bahkan Alexpun diam.",
+        "Itu milik Alex'nya.",
+    ):
+        assert _all_dummy_names_preserved(clitic_form, {"Alex": "Metcalfe"}) is True
+
+    assert _all_dummy_names_preserved("Pegang tangan Alexander.", {"Alex": "Metcalfe"}) is False
+    assert (
+        _all_dummy_names_preserved("Alex menemui dia.", {"Alex": "Metcalfe", "Maya": "Logan"})
+        is False
+    )
+
+
+def test_w22_free_google_fail_fast_raises_only_when_configured() -> None:
+    from lokarpg.translators.base import TranslationBackendError
+
+    def html_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "text/html"}, text="<html>cap</html>")
+
+    items = [TranslationItem(unit_id="u1", source_text="Hello there.", bucket="DIALOGUE")]
+
+    async def _run(raise_flag: bool) -> BatchTranslationResult:
+        _, clock, sleep_fn = _instant_clock_and_sleep()
+        async with FreeGoogleTranslator(
+            transport=httpx.MockTransport(html_handler),
+            sleep_fn=sleep_fn,  # type: ignore[arg-type]
+            clock=clock,  # type: ignore[arg-type]
+            raise_on_breaker_exhausted=raise_flag,
+        ) as tr:
+            return await tr.translate_batch(items)
+
+    swallowed = asyncio.run(_run(False))
+    assert swallowed.results[0].quarantined is True
+
+    with pytest.raises(TranslationBackendError) as exc_info:
+        asyncio.run(_run(True))
+    assert exc_info.value.fail_fast is True
+
+
+def test_w22_gtx_fallback_does_not_clear_5xx_or_steal_half_open_probe() -> None:
+    calls = 0
+
+    def gtx_ok(_request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(200, json=[[["Halo", "Hello"]]])
+
+    async def _run() -> tuple[str, bool, bool]:
+        t = [100.0]
+
+        def clock() -> float:
+            return t[0]
+
+        async def sleep_fn(delay: float) -> None:
+            t[0] += delay
+
+        breaker = CircuitBreaker(failure_threshold=1, cooldown_seconds=5.0, clock=clock)
+        breaker.record_failure()
+        assert breaker.state == "open"
+        t[0] = 106.0
+        assert breaker.state == "half_open"
+
+        tr = FreeGoogleTranslator(
+            transport=httpx.MockTransport(gtx_ok),
+            circuit_breaker=breaker,
+            sleep_fn=sleep_fn,  # type: ignore[arg-type]
+            clock=clock,  # type: ignore[arg-type]
+        )
+        tr._clients5_open_via_5xx = True
+        try:
+            # Consume half-open probe for clients5; gtx must not touch it or clear 5xx flag.
+            assert breaker.try_enter() is True
+            out = await tr._get_gtx_singleton("Hello", fmt="text", stats={})
+            with pytest.raises(CircuitBreakerOpenError):
+                breaker.try_enter()
+            breaker.release_half_open_probe()
+            return out, tr._clients5_open_via_5xx, breaker.try_enter()
+        finally:
+            await tr.aclose()
+
+    out, flag_kept, second_probe_allowed = asyncio.run(_run())
+    assert out == "Halo"
+    assert calls == 1
+    assert flag_kept is True
+    assert second_probe_allowed is True
+
+
+def test_w22_free_google_tier1_jp_passthrough_quarantined_counted_once() -> None:
+    def echo_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=["Attack now"])
+
+    items = [TranslationItem(unit_id="jp1", source_text="Attack now", bucket="DIALOGUE")]
+
+    async def _run() -> BatchTranslationResult:
+        _, clock, sleep_fn = _instant_clock_and_sleep()
+        async with FreeGoogleTranslator(
+            source_lang="ja",
+            transport=httpx.MockTransport(echo_handler),
+            sleep_fn=sleep_fn,  # type: ignore[arg-type]
+            clock=clock,  # type: ignore[arg-type]
+            max_rate_limit_retries=0,
+        ) as tr:
+            return await tr.translate_batch(items)
+
+    res = asyncio.run(_run())
+    assert res.results[0].quarantined is True
+    assert res.stats["quarantined"] == 1
+
+
+def test_w22_free_google_capitalizes_jp_speaker_box_single_and_multiline() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = request.content.decode("utf-8")
+        if "ボス" in body or "%E3%83%9C%E3%82%B9" in body:
+            return httpx.Response(200, json=["bos"])
+        if "ログレス" in body or "%E3%83%AD%E3%82%B0%E3%83%AC%E3%82%B9" in body:
+            return httpx.Response(200, json=["logres"])
+        return httpx.Response(200, json=["bos"])
+
+    items = [
+        TranslationItem(unit_id="ev1:speaker", source_text="ボス", bucket="UI_MENU"),
+        TranslationItem(unit_id="ev2:speaker", source_text="ログレス", bucket="UI_MENU"),
+        TranslationItem(unit_id="ev3:0", source_text="ボス", bucket="DIALOGUE"),
+    ]
+
+    async def _run() -> tuple[list[str], str]:
+        _, clock, sleep_fn = _instant_clock_and_sleep()
+        async with FreeGoogleTranslator(
+            source_lang="ja",
+            transport=httpx.MockTransport(handler),
+            sleep_fn=sleep_fn,  # type: ignore[arg-type]
+            clock=clock,  # type: ignore[arg-type]
+        ) as tr:
+            res = await tr.translate_batch(items)
+            tag_item = TranslationItem(
+                unit_id="ev4:speaker",
+                source_text=r"\c[2]ボス\c[0]",
+                bucket="UI_MENU",
+            )
+            tag_cand = tr._finalize_candidate(tag_item, r"\c[2]bos\c[0]")
+            return [r.translated_text for r in res.results], tag_cand
+
+    got, tag_cand = asyncio.run(_run())
+    assert got == ["Bos", "Logres", "bos"]
+    assert tag_cand == r"\c[2]Bos\c[0]"
+
+
+def test_w22_free_google_multiline_speaker_applies_postedit_fn() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "clients5.google.com":
+            import urllib.parse
+
+            parsed = urllib.parse.parse_qs(request.content.decode("utf-8"))
+            qs = parsed.get("q", [])
+            return httpx.Response(200, json=["bos" if i == 0 else "logres" for i in range(len(qs))])
+        return httpx.Response(500)
+
+    items = [
+        TranslationItem(unit_id="ev1:speaker", source_text="ボス\nログレス", bucket="UI_MENU"),
+    ]
+
+    async def _run() -> BatchTranslationResult:
+        _, clock, sleep_fn = _instant_clock_and_sleep()
+        async with FreeGoogleTranslator(
+            source_lang="ja",
+            transport=httpx.MockTransport(handler),
+            sleep_fn=sleep_fn,  # type: ignore[arg-type]
+            clock=clock,  # type: ignore[arg-type]
+        ) as tr:
+            return await tr.translate_batch(items)
+
+    res = asyncio.run(_run())
+    assert res.results[0].translated_text == "Bos\nLogres"
+
+
+def test_w22_free_google_tier3_and_cache_recheck_pass_custom_tags_and_source_lang(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import lokarpg.translators.free_google as fg_mod
+
+    seen_tokenize_kwargs: list[dict[str, object]] = []
+    orig_tokenize = fg_mod.tokenize_mv_escapes
+
+    def spy_tokenize(text: str, *args, **kwargs):  # type: ignore[no-untyped-def]
+        seen_tokenize_kwargs.append(dict(kwargs))
+        return orig_tokenize(text, *args, **kwargs)
+
+    seen_norm_kwargs: list[dict[str, object]] = []
+    orig_norm = fg_mod.normalize_for_translation
+
+    def spy_norm(text: str, *args, **kwargs):  # type: ignore[no-untyped-def]
+        seen_norm_kwargs.append(dict(kwargs))
+        return orig_norm(text, *args, **kwargs)
+
+    monkeypatch.setattr(fg_mod, "tokenize_mv_escapes", spy_tokenize)
+    monkeypatch.setattr(fg_mod, "normalize_for_translation", spy_norm)
+
+    cache = TranslationCache(tmp_path / "cache.sqlite")
+    item = TranslationItem(
+        unit_id="u_cache",
+        source_text="Hello there",
+        bucket="DIALOGUE",
+    )
+
+    async def _run() -> None:
+        _, clock, sleep_fn = _instant_clock_and_sleep()
+
+        def ok_handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json=["Halo di sana"])
+
+        async with FreeGoogleTranslator(
+            cache=cache,
+            custom_tags=("hl",),
+            source_lang="ja",
+            transport=httpx.MockTransport(ok_handler),
+            sleep_fn=sleep_fn,  # type: ignore[arg-type]
+            clock=clock,  # type: ignore[arg-type]
+        ) as tr:
+            state = orig_norm(item.source_text, bucket=item.bucket, source_lang="ja")
+            await tr._translate_tier3_body(item, state, {})
+            cache.upsert_translations(
+                [
+                    CacheEntry(
+                        cache_key=tr._build_key(item, tr._primary_shield_mode),
+                        source_hash=hash_source_text(item.source_text),
+                        context_bucket=item.bucket,
+                        speaker_id=item.speaker,
+                        mode=tr._primary_shield_mode,
+                        provider=tr.provider_name,
+                        model_id=tr.model_id,
+                        source_text=item.source_text,
+                        translated_text="Halo di sana",
+                        origin="draft_mt",
+                        source_lang="ja",
+                    )
+                ]
+            )
+            await tr.translate_batch([item])
+
+    try:
+        asyncio.run(_run())
+    finally:
+        cache.close()
+
+    assert any(kw.get("custom_tags") == ("hl",) for kw in seen_tokenize_kwargs)
+    assert any(
+        kw.get("custom_tags") == ("hl",) and kw.get("source_lang") == "ja"
+        for kw in seen_norm_kwargs
+    )
+
+
+def test_free_ja_actor_profile_seeder_romanizes_katakana_and_unlocks_kanji() -> None:
+    from lokarpg.core.models import GameStyleProfile, GlossaryTerm
+    from lokarpg.translators.free_google import seed_free_ja_actor_profile
+
+    actors = ("デルカ", "カイト", "バーリ", "ヴァイス", "デルカ・ヴァイス", "蒼井海斗")
+    seeded, unlocked = seed_free_ja_actor_profile(None, actors, source_lang="ja", game_title="JP")
+    assert seeded is not None
+    assert seeded.glossary["デルカ"].mode == "translate"
+    assert seeded.glossary["デルカ"].target == "Deruka"
+    assert seeded.glossary["デルカ"].category == "Actors"
+    assert seeded.glossary["カイト"].target == "Kaito"
+    assert seeded.glossary["バーリ"].target == "Baari"
+    assert seeded.glossary["ヴァイス"].target == "Vaisu"
+    assert seeded.glossary["デルカ・ヴァイス"].target == "Deruka Vaisu"
+    assert "蒼井海斗" not in seeded.glossary
+    assert "蒼井海斗" in unlocked
+
+    # EN source mode leaves profile and unlock list untouched.
+    en_profile, en_unlocked = seed_free_ja_actor_profile(None, actors, source_lang="en")
+    assert en_profile is None
+    assert en_unlocked == ()
+
+    # Explicit user mode='keep' entries (custom or saved profile) must never be overridden.
+    user_profile = GameStyleProfile(
+        game_title="JP",
+        genre_and_tone="RPG",
+        glossary={
+            "蒼井海斗": GlossaryTerm(target="蒼井海斗", mode="keep", category="Actors"),
+            "デルカ": GlossaryTerm(target="デルカ", mode="keep", category="Custom"),
+        },
+    )
+    merged, merged_unlocked = seed_free_ja_actor_profile(
+        user_profile, actors, source_lang="ja", game_title="JP"
+    )
+    assert merged is not None
+    assert merged.glossary["蒼井海斗"].mode == "keep"
+    assert merged.glossary["デルカ"].mode == "keep"
+    assert merged.glossary["デルカ"].category == "Custom"
+    assert merged.glossary["カイト"].target == "Kaito"
+    assert "蒼井海斗" not in merged_unlocked
+
+
+def test_free_ja_translates_actors_and_dialogue_while_respecting_explicit_keep() -> None:
+    from lokarpg.translators.free_google import seed_free_ja_actor_profile
+
+    actors = ("デルカ", "カイト", "ヴァイス", "デルカ・ヴァイス", "蒼井海斗")
+    seeded, unlocked = seed_free_ja_actor_profile(None, actors, source_lang="ja", game_title="JP")
+    assert seeded is not None
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        queries = parse_qs(request.content.decode("utf-8"))["q"]
+        out: list[str] = []
+        for q in queries:
+            if "蒼井海斗" in q:
+                out.append(q.replace("蒼井海斗", "Kaito Aoi"))
+            elif "の部屋" in q:
+                out.append(q.replace("の部屋", " kamar"))
+            elif "を手に入れた！" in q:
+                out.append(q.replace("を手に入れた！", " berhasil didapatkan!"))
+            else:
+                out.append(q)
+        return httpx.Response(200, json=out)
+
+    items = [
+        TranslationItem(
+            unit_id="Map001:ev12:p0:cmd10:101:speaker",
+            source_text="デルカ",
+            bucket="UI_MENU",
+            speaker="デルカ",
+            protected_terms=("デルカ",),
+        ),
+        TranslationItem(
+            unit_id="Map004:ev5:p0:cmd12:101:speaker",
+            source_text="デルカ・ヴァイス",
+            bucket="UI_MENU",
+            speaker="デルカ・ヴァイス",
+            protected_terms=("デルカ・ヴァイス", "デルカ", "ヴァイス"),
+        ),
+        TranslationItem(
+            unit_id="Actors:1:name",
+            source_text="カイト",
+            bucket="UI_MENU",
+            protected_terms=("カイト",),
+        ),
+        TranslationItem(
+            unit_id="Map001:displayName",
+            source_text="デルカの部屋",
+            bucket="UI_MENU",
+            protected_terms=("デルカ",),
+        ),
+        TranslationItem(
+            unit_id="Actors:10:name",
+            source_text="蒼井海斗",
+            bucket="UI_MENU",
+            protected_terms=("蒼井海斗",),
+        ),
+        TranslationItem(
+            unit_id="Map001:ev2:p0:cmd1:101:p0",
+            source_text="エクスカリバーを手に入れた！",
+            bucket="DIALOGUE",
+        ),
+    ]
+
+    async def _run() -> BatchTranslationResult:
+        _, clock, sleep_fn = _instant_clock_and_sleep()
+        async with FreeGoogleTranslator(
+            transport=httpx.MockTransport(handler),
+            sleep_fn=sleep_fn,  # type: ignore[arg-type]
+            clock=clock,  # type: ignore[arg-type]
+            source_lang="ja",
+            style_profile=seeded,
+            glossary_keep_terms=("エクスカリバー",),
+            unlocked_actor_terms=unlocked,
+        ) as tr:
+            return await tr.translate_batch(items)
+
+    res = asyncio.run(_run())
+    by_id = {r.unit_id: r for r in res.results}
+    assert by_id["Map001:ev12:p0:cmd10:101:speaker"].translated_text == "Deruka"
+    assert by_id["Map004:ev5:p0:cmd12:101:speaker"].translated_text == "Deruka Vaisu"
+    assert by_id["Actors:1:name"].translated_text == "Kaito"
+    assert "Deruka" in by_id["Map001:displayName"].translated_text
+    assert "デルカ" not in by_id["Map001:displayName"].translated_text
+    assert by_id["Actors:10:name"].translated_text == "Kaito Aoi"
+    assert "エクスカリバー" in by_id["Map001:ev2:p0:cmd1:101:p0"].translated_text
+
+
+def test_free_ja_normalizes_u30fb_and_u00b7_ellipsis_across_all_three_paths() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        queries = parse_qs(request.content.decode("utf-8"))["q"]
+        out: list[str] = []
+        for q in queries:
+            if "これ話すの長くなるけどいい？" in q:
+                out.append("Ini akan menjadi cerita yang panjang, tapi oke?")
+            elif "ええ" in q:
+                out.append("Ya······")
+            else:
+                out.append(q)
+        return httpx.Response(200, json=out)
+
+    ja_items = [
+        TranslationItem(unit_id="skip_dots", source_text="・・・・・・", bucket="DIALOGUE"),
+        TranslationItem(unit_id="skip_bang", source_text="・・・・・・！", bucket="DIALOGUE"),
+        TranslationItem(unit_id="skip_q", source_text="・・・・・・？", bucket="DIALOGUE"),
+        TranslationItem(unit_id="skip_dash", source_text="---", bucket="DIALOGUE"),
+        TranslationItem(unit_id="skip_punct", source_text="！？", bucket="DIALOGUE"),
+        TranslationItem(
+            unit_id="lead_orn",
+            source_text="・・・・・・これ話すの長くなるけどいい？",
+            bucket="DIALOGUE",
+        ),
+        TranslationItem(unit_id="mt_u00b7", source_text="ええ・・・・・・", bucket="DIALOGUE"),
+        TranslationItem(
+            unit_id="keep_dot",
+            source_text="アリス・ボブ",
+            bucket="DIALOGUE",
+            protected_terms=("アリス・ボブ",),
+        ),
+    ]
+
+    async def _run(src_lang: str, batch: list[TranslationItem]) -> BatchTranslationResult:
+        _, clock, sleep_fn = _instant_clock_and_sleep()
+        async with FreeGoogleTranslator(
+            transport=httpx.MockTransport(handler),
+            sleep_fn=sleep_fn,  # type: ignore[arg-type]
+            clock=clock,  # type: ignore[arg-type]
+            source_lang=src_lang,
+        ) as tr:
+            return await tr.translate_batch(batch)
+
+    ja_res = {r.unit_id: r.translated_text for r in asyncio.run(_run("ja", ja_items)).results}
+    assert ja_res["skip_dots"] == "..."
+    assert ja_res["skip_bang"] == "...!"
+    assert ja_res["skip_q"] == "...?"
+    assert ja_res["skip_dash"] == "---"
+    assert ja_res["skip_punct"] == "！？"
+    assert ja_res["lead_orn"].startswith("...")
+    assert "・・・" not in ja_res["lead_orn"]
+    assert ja_res["mt_u00b7"] == "Ya..."
+    assert ja_res["keep_dot"] == "アリス・ボブ"
+
+    en_items = [
+        TranslationItem(unit_id="en_skip", source_text="・・・・・・", bucket="DIALOGUE"),
+        TranslationItem(unit_id="en_dots", source_text="Wait (´・ω・｀)", bucket="DIALOGUE"),
+    ]
+    en_res = {r.unit_id: r.translated_text for r in asyncio.run(_run("en", en_items)).results}
+    assert en_res["en_skip"] == "・・・・・・"
+    assert "(´・ω・｀)" in en_res["en_dots"]
+
+
+def test_job_manager_free_ja_seeds_actors_and_unlocks_kanji_without_profile_yaml(
+    tmp_path: Path,
+) -> None:
+    from lokarpg.web.job_manager import JobManager
+
+    game_root = tmp_path / "jp_free_game"
+    data_dir = game_root / "data"
+    data_dir.mkdir(parents=True)
+    (game_root / "js" / "plugins").mkdir(parents=True)
+    (game_root / "fonts").mkdir(parents=True)
+    (game_root / "js" / "rmmz_core.js").write_text("", encoding="utf-8")
+    (game_root / "js" / "plugins.js").write_text("var $plugins = [];", encoding="utf-8")
+    (data_dir / "System.json").write_text(
+        json.dumps({"gameTitle": "デルカテスト", "locale": "ja_JP"}),
+        encoding="utf-8",
+    )
+    (data_dir / "Actors.json").write_text(
+        json.dumps(
+            [
+                None,
+                {"id": 1, "name": "デルカ"},
+                {"id": 2, "name": "蒼井海斗"},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    (data_dir / "MapInfos.json").write_text(
+        json.dumps([None, {"id": 1, "name": "デルカの部屋"}]),
+        encoding="utf-8",
+    )
+    (data_dir / "Map001.json").write_text(
+        json.dumps(
+            {
+                "displayName": "デルカの部屋",
+                "events": [
+                    None,
+                    {
+                        "id": 1,
+                        "name": "EV001",
+                        "pages": [
+                            {
+                                "list": [
+                                    {
+                                        "code": 101,
+                                        "indent": 0,
+                                        "parameters": ["", 0, 0, 2, "デルカ"],
+                                    },
+                                    {"code": 401, "indent": 0, "parameters": ["・・・・・・！"]},
+                                    {
+                                        "code": 101,
+                                        "indent": 0,
+                                        "parameters": ["", 0, 0, 2, "蒼井海斗"],
+                                    },
+                                    {"code": 401, "indent": 0, "parameters": ["ええ・・・・・・"]},
+                                    {"code": 0, "indent": 0, "parameters": []},
+                                ]
+                            }
+                        ],
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    for tbl in (
+        "Classes",
+        "Skills",
+        "Items",
+        "Weapons",
+        "Armors",
+        "Enemies",
+        "Troops",
+        "States",
+        "CommonEvents",
+    ):
+        (data_dir / f"{tbl}.json").write_text("[null]", encoding="utf-8")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        queries = parse_qs(request.content.decode("utf-8"))["q"]
+        out: list[str] = []
+        for q in queries:
+            if "蒼井海斗" in q:
+                out.append(q.replace("蒼井海斗", "Kaito Aoi"))
+            elif "の部屋" in q:
+                out.append(q.replace("の部屋", " kamar"))
+            elif "ええ" in q:
+                out.append("Ya······")
+            else:
+                out.append(q)
+        return httpx.Response(200, json=out)
+
+    async def _run() -> dict[str, str]:
+        jm = JobManager(transport=httpx.MockTransport(handler))
+        try:
+            scan = await jm.register_scan(project_path=game_root)
+            snap = await jm.start_job(scan_id=scan.scan_id, mode="free", source_lang="ja")
+            job = jm._jobs[snap.job_id]
+            assert job.task is not None
+            await asyncio.wait_for(job.task, timeout=10.0)
+            assert jm.get_snapshot(snap.job_id).status == "completed"
+            ws = jm._get_workspace(scan.scan_id)
+            with TranslationCache(ws.db_path) as cache:
+                rows = cache.list_job_progress(snap.job_id)
+                tr_map = cache.get_translations_batch([r.cache_key for r in rows])
+                return {
+                    r.unit_id: tr_map[r.cache_key].translated_text
+                    for r in rows
+                    if r.cache_key in tr_map
+                }
+        finally:
+            await jm.shutdown()
+
+    got = asyncio.run(_run())
+    assert got["Actors:1:name"] == "Deruka"
+    assert got["Actors:2:name"] == "Kaito Aoi"
+    assert "Deruka" in got["Map001:displayName"]
+    assert "デルカ" not in got["Map001:displayName"]
+    assert got["Map001:ev1:p0:cmd0:101:speaker"] == "Deruka"
+    assert got["Map001:ev1:p0:cmd0:101:p0"] == "...!"
+    assert got["Map001:ev1:p0:cmd2:101:speaker"] == "Kaito Aoi"
+    assert got["Map001:ev1:p0:cmd2:101:p0"] == "Ya..."

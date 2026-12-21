@@ -139,19 +139,19 @@
     },
     "actorRecovery": {
       "en": "%1 recovered %2 %3!",
-      "id": "%1 memulihkan %2 %3!"
+      "id": "%1 memulihkan %3 %2!"
     },
     "actorGain": {
       "en": "%1 gained %2 %3!",
-      "id": "%1 bertambah %2 %3!"
+      "id": "%1 bertambah %3 %2!"
     },
     "actorLoss": {
       "en": "%1 lost %2 %3!",
-      "id": "%1 kehilangan %2 %3!"
+      "id": "%1 kehilangan %3 %2!"
     },
     "actorDrain": {
       "en": "%1 was drained of %2 %3!",
-      "id": "%1 terkuras %2 %3!"
+      "id": "%1 terkuras %3 %2!"
     },
     "actorNoHit": {
       "en": "Miss! %1 took no damage!",
@@ -167,19 +167,19 @@
     },
     "enemyRecovery": {
       "en": "%1 recovered %2 %3!",
-      "id": "%1 memulihkan %2 %3!"
+      "id": "%1 memulihkan %3 %2!"
     },
     "enemyGain": {
       "en": "%1 gained %2 %3!",
-      "id": "%1 bertambah %2 %3!"
+      "id": "%1 bertambah %3 %2!"
     },
     "enemyLoss": {
       "en": "%1 lost %2 %3!",
-      "id": "%1 kehilangan %2 %3!"
+      "id": "%1 kehilangan %3 %2!"
     },
     "enemyDrain": {
       "en": "%1 was drained of %2 %3!",
-      "id": "%1 terkuras %2 %3!"
+      "id": "%1 terkuras %3 %2!"
     },
     "enemyNoHit": {
       "en": "Miss! %1 took no damage!",

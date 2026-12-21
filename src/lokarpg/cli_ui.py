@@ -44,19 +44,48 @@ QA_FLAG_LABELS: dict[str, str] = {
     "qa_punctuation_drift": "Tanda baca berubah drastis",
     "qa_glossary_mismatch": "Istilah tidak sesuai kamus",
     "qa_repetition": "Kata atau frasa berulang tidak wajar",
-    "qa_forbidden_word": "Mengandung kata yang dilarang aturan QA",
-    "qa_forbidden_format": "Format penulisan tidak sesuai aturan QA",
+    "qa_forbidden_word": "Mengandung kata yang dilarang",
+    "qa_forbidden_format": "Format penulisan tidak sesuai aturan",
     "qa_end_punctuation_mismatch": "Tanda baca akhir kalimat berbeda",
     "qa_emoji_parity": "Jumlah simbol/emoji tidak cocok",
-    "qa_choice_condition_leak": "Syarat kode pilihan bocor ke teks",
+    "qa_choice_condition_leak": "Kode syarat pilihan ikut tampil",
     "qa_glued_entity": "Kata atau nama tokoh menempel tanpa spasi",
     "qa_lowercase_pronoun_boundary": "Huruf kapital kata ganti/awal tidak tepat",
-    "qa_tag_leak": "Kode atau tag internal game bocor ke teks",
+    "qa_tag_leak": "Kode game bocor ke teks",
     "qa_script_leak": "Aksara asing tersisa",
     "qa_pronoun_mix": "Kata sapaan/ganti orang tidak konsisten",
     "qa_midword_truncation": "Ada kata yang terpotong di tengah",
     "qa_cek_kata_warning": "Kata tidak baku terdeteksi",
-    "qa_narrator_slang_warning": "Narasi memakai kata terlalu santai/slang",
+    "qa_narrator_slang_warning": "Narasi terlalu santai / bahasa gaul",
+}
+
+_EXTRA_FLAG_LABELS: dict[str, str] = {
+    "qa_warning": "Catatan kualitas",
+    "internal_tag_leak": "Tag internal game bocor ke teks",
+    "unexpected_angle_tag": "Muncul tag kurung sudut tidak dikenal",
+    "layer1_token_mismatch": "Kode kendali game tidak cocok",
+    "choice_condition_mismatch": "Syarat kode pilihan berubah",
+    "layer2_style_mismatch": "Kode gaya teks (warna/ikon) tidak cocok",
+    "midword_closing_tag": "Tag penutup memotong kata di tengah",
+    "dangling_color_tag": "Tag warna tidak ditutup dengan benar",
+    "caret_count_mismatch": "Jumlah penanda jeda akhir (^) tidak cocok",
+    "caret_not_at_end": "Penanda jeda akhir (^) tidak berada di ujung kalimat",
+    "raw_newline_forbidden": "Ada baris baru mentah yang tidak diizinkan",
+    "wait_pair_count_mismatch": "Jumlah penanda jeda waktu tidak cocok",
+    "wait_pair_unbalanced": "Pasangan penanda jeda waktu tidak seimbang",
+    "pause_shifted_to_start": "Penanda jeda berpindah ke awal kalimat",
+    "pause_mid_word": "Penanda jeda memotong kata di tengah",
+    "empty_translation_body": "Isi terjemahan kosong",
+    "continuation_indent_mismatch": "Indentasi baris lanjutan tidak cocok",
+    "malformed_continuation_line": "Format baris lanjutan rusak",
+    "malformed_402_parameters": "Parameter pilihan dialog (402) rusak",
+    "choice_402_label_desync": "Label cabang pilihan (402) tidak sinkron",
+    "command_skeleton_mismatch": "Struktur perintah event tidak cocok",
+    "fallback_per_segment": "Terjemahan cadangan per potongan kalimat",
+    "fallback_free_plain": "Terjemahan cadangan mode gratis sederhana",
+    "short_phrase_dict": "Diterjemahkan dari kamus frasa singkat",
+    "nonverbal_onomatopoeia": "Seruan atau bunyi non-verbal",
+    "expressive_vocalization": "Ekspresi vokal singkat",
 }
 
 
@@ -143,13 +172,11 @@ def format_clock_mmss(seconds: float) -> str:
     return f"{m:02d}:{s:02d}"
 
 
-def humanize_qa_flag(raw_flag: str, *, is_quarantine: bool = False) -> str:
-    """Convert raw QA flag code into gamer-friendly Indonesian."""
-    raw = str(raw_flag or "").strip()
-    if not raw:
-        return "Baris dikarantina: kode game dilindungi" if is_quarantine else "Catatan kualitas"
+def _humanize_single_qa_flag(raw: str, *, is_quarantine: bool) -> str:
     if raw in QA_FLAG_LABELS:
         return QA_FLAG_LABELS[raw]
+    if raw in _EXTRA_FLAG_LABELS:
+        return _EXTRA_FLAG_LABELS[raw]
     lower = raw.lower()
     if is_quarantine:
         if any(tok in lower for tok in ("escape", "placeholder", "code", "tag")):
@@ -166,6 +193,24 @@ def humanize_qa_flag(raw_flag: str, *, is_quarantine: bool = False) -> str:
     if not stripped:
         return "Catatan kualitas"
     return f"Catatan: {stripped[0].upper()}{stripped[1:]}"
+
+
+def humanize_qa_flag(raw_flag: str, *, is_quarantine: bool = False) -> str:
+    """Convert raw QA flag code into gamer-friendly Indonesian."""
+    raw = str(raw_flag or "").strip()
+    if not raw:
+        return "Baris dikarantina: kode game dilindungi" if is_quarantine else "Catatan kualitas"
+    if raw in QA_FLAG_LABELS:
+        return QA_FLAG_LABELS[raw]
+    if raw in _EXTRA_FLAG_LABELS:
+        return _EXTRA_FLAG_LABELS[raw]
+    if ";" in raw or "," in raw:
+        parts = [p.strip() for p in re.split(r"[;,]", raw) if p.strip()]
+        if len(parts) > 1:
+            return "; ".join(
+                _humanize_single_qa_flag(p, is_quarantine=is_quarantine) for p in parts
+            )
+    return _humanize_single_qa_flag(raw, is_quarantine=is_quarantine)
 
 
 def compact_qa_locations(locations: Sequence[str]) -> str:

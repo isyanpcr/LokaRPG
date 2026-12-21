@@ -114,16 +114,21 @@ def _sanitize_cli_text(text: str) -> str:
         return _FALLBACK_SECRET_RE.sub("[REDACTED]", text)
 
 
+def _resolve_api_keys(
+    provider: AIProviderKind,
+    *,
+    store: Any | None = None,
+) -> tuple[SecretStr, ...]:
+    if store is None:
+        from lokarpg.web.security import CredentialStore
+
+        store = CredentialStore()
+    return tuple(store.get_keys(provider))
+
+
 def _resolve_api_key(provider: AIProviderKind) -> SecretStr | None:
-    from pydantic import SecretStr
-
-    from lokarpg.translators.ai_client import ENV_KEY_BY_PROVIDER
-
-    for env_name in ENV_KEY_BY_PROVIDER.get(provider, ()):
-        raw = os.environ.get(env_name, "").strip()
-        if raw:
-            return SecretStr(raw)
-    return None
+    keys = _resolve_api_keys(provider)
+    return keys[0] if keys else None
 
 
 def _default_work_dir(game_dir: Path) -> Path:
@@ -385,6 +390,7 @@ async def _run_translate_async(
         TranslatedItemResult,
         TranslationMode,
         UnitProgressRecord,
+        is_active_keep_glossary_term,
         is_exempt_keep_category,
     )
     from lokarpg.core.shield import is_common_english_term, normalize_for_translation
@@ -415,7 +421,11 @@ async def _run_translate_async(
         PauseableBackendError,
         TranslationBackendError,
     )
-    from lokarpg.translators.free_google import FreeGoogleTranslator
+    from lokarpg.translators.free_google import (
+        FreeGoogleTranslator,
+        fold_unlocked_actors_into_rules_hash,
+        seed_free_ja_actor_profile,
+    )
     from lokarpg.translators.profiler import GameStyleProfiler
 
     started_at = time.monotonic()
@@ -650,8 +660,12 @@ async def _run_translate_async(
             ai_cfg: AIProviderConfig | None = None
             fallback_cfgs: list[AIProviderConfig] = []
             if mode in ("ai", "hybrid"):
+                from lokarpg.web.security import CredentialStore
+
+                cred_store = CredentialStore()
                 model_id = req_model or DEFAULT_MODEL_BY_PROVIDER[provider]
-                api_key = _resolve_api_key(provider)
+                api_keys = _resolve_api_keys(provider, store=cred_store)
+                api_key = api_keys[0] if api_keys else None
                 if provider != "ollama" and eff_base_url is None and api_key is None:
                     expected = ", ".join(ENV_KEY_BY_PROVIDER.get(provider, ()))
                     raise _MissingApiKeyError(provider, expected)
@@ -660,6 +674,7 @@ async def _run_translate_async(
                     provider=provider,
                     model_id=model_id,
                     api_key=api_key,
+                    api_keys=api_keys,
                     base_url=eff_base_url,
                     billing_tier=billing_tier,
                     temperature=eff_temp_value,
@@ -667,7 +682,8 @@ async def _run_translate_async(
                 )
                 for fb_raw in getattr(args, "fallback", ()) or ():
                     fb_prov, fb_model = _parse_fallback_spec(fb_raw)
-                    fb_key = _resolve_api_key(fb_prov)
+                    fb_keys = _resolve_api_keys(fb_prov, store=cred_store)
+                    fb_key = fb_keys[0] if fb_keys else None
                     fb_base_url = eff_base_url if fb_prov == provider else None
                     if fb_prov != "ollama" and fb_base_url is None and fb_key is None:
                         expected = ", ".join(ENV_KEY_BY_PROVIDER.get(fb_prov, ()))
@@ -677,6 +693,7 @@ async def _run_translate_async(
                             provider=fb_prov,
                             model_id=fb_model or DEFAULT_MODEL_BY_PROVIDER[fb_prov],
                             api_key=fb_key,
+                            api_keys=fb_keys,
                             base_url=fb_base_url,
                             billing_tier=billing_tier,
                             temperature=eff_temp_value,
@@ -784,13 +801,24 @@ async def _run_translate_async(
                     )
                     if custom_glossary:
                         free_profile = merge_custom_glossary(free_profile, custom_glossary)
+                    free_unlocked_actors: tuple[str, ...] = ()
+                    if resolved_source_lang == "ja":
+                        free_profile, free_unlocked_actors = seed_free_ja_actor_profile(
+                            free_profile,
+                            project_profile.database.terms_by_table.get("Actors", ()),
+                            source_lang=resolved_source_lang,
+                            game_title=project_profile.game_title,
+                        )
                     free_register: RegisterKind = derive_free_register(register, free_profile)
-                    free_glossary_hash = compute_free_rules_hash(free_profile, custom_qa_rules)
+                    free_glossary_hash = fold_unlocked_actors_into_rules_hash(
+                        compute_free_rules_hash(free_profile, custom_qa_rules),
+                        free_unlocked_actors,
+                    )
                     free_keep_terms = (
                         tuple(
                             term
                             for term, entry in free_profile.glossary.items()
-                            if entry.mode == "keep"
+                            if is_active_keep_glossary_term(entry, resolved_source_lang)
                             and (
                                 is_exempt_keep_category(entry.category)
                                 or resolved_source_lang == "ja"
@@ -815,6 +843,7 @@ async def _run_translate_async(
                         style_guide_hash=build_free_style_guide_hash(free_register, free_profile),
                         custom_tags=project_profile.plugins.custom_text_macros,
                         source_lang=resolved_source_lang,
+                        unlocked_actor_terms=free_unlocked_actors,
                     ) as free_tr:
                         cfg_meta: dict[str, Any] = {
                             "mode": "free",
@@ -1009,7 +1038,7 @@ async def _run_translate_async(
                                     tuple(
                                         term
                                         for term, entry in style_profile.glossary.items()
-                                        if entry.mode == "keep"
+                                        if is_active_keep_glossary_term(entry, resolved_source_lang)
                                         and (
                                             is_exempt_keep_category(entry.category)
                                             or resolved_source_lang == "ja"
@@ -1345,10 +1374,51 @@ def _cmd_export(args: argparse.Namespace) -> int:
     custom_qa_rules = (
         load_custom_qa_rules(Path(custom_qa_rules_arg)) if custom_qa_rules_arg else None
     )
+    glossary_template_arg = getattr(args, "export_glossary_template", None)
     game_dir = Path(args.game_dir)
     work_dir = _default_work_dir(game_dir)
     db_path = Path(args.db) if args.db else work_dir / "cache.db"
     profile_path = Path(args.profile) if args.profile else work_dir / "style_profile.yaml"
+
+    written_template: tuple[str, str] | None = None
+    if glossary_template_arg:
+        from lokarpg.core.custom_rules import render_glossary_template_yaml
+
+        template_path = Path(glossary_template_arg)
+        tpl_profile = _load_style_profile(profile_path)
+        req_tpl_lang = str(getattr(args, "source", "auto") or "auto")
+        tpl_source_lang = "ja" if req_tpl_lang == "auto" else req_tpl_lang
+        template_yaml = render_glossary_template_yaml(
+            tpl_profile,
+            source_lang=tpl_source_lang,
+        )
+        template_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{template_path.name}.",
+            suffix=".tmp",
+            dir=str(template_path.parent),
+        )
+        tmp_tpl = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(template_yaml)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_tpl, template_path)
+        except BaseException:
+            tmp_tpl.unlink(missing_ok=True)
+            raise
+        written_template = ("Templat Kamus", str(template_path))
+        if not any((args.zip, args.delta, args.xlsx, args.report, args.mtool)):
+            console.rule("Templat Kamus Kustom")
+            console.kv_grid(
+                [
+                    ("Profil sumber", str(profile_path) if profile_path.is_file() else "(kosong)"),
+                    ("Bahasa sumber", tpl_source_lang),
+                    written_template,
+                ]
+            )
+            return 0
 
     with CliProgress(console) as progress:
         progress.start_stage(1, "Pindai Game")
@@ -1394,7 +1464,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
         )
 
         progress.start_stage(5, "Rakit Patch")
-        written_files: list[tuple[str, str]] = []
+        written_files: list[tuple[str, str]] = [written_template] if written_template else []
         sys_report: SystemTranslationReport | None = None
         if zip_out is not None:
             _, manifest = build_patch_zip(
@@ -2016,6 +2086,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--profile",
         default=None,
         help="Berkas profil gaya bahasa & kamus istilah (style_profile.yaml)",
+    )
+    exp_qa.add_argument(
+        "--export-glossary-template",
+        default=None,
+        metavar="PATH",
+        help="Simpan templat kamus kustom YAML dari style_profile.yaml (entri low dikomentari)",
     )
 
     exp_adv = p_exp.add_argument_group("Tampilan & Lanjutan")

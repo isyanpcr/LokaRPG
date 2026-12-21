@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import inspect
 import json
 import logging
@@ -92,9 +93,15 @@ from lokarpg.core.models import (
     WebPreviewSample,
     WebQAFlaggedItem,
     WebScanSummary,
+    is_active_keep_glossary_term,
     is_exempt_keep_category,
 )
-from lokarpg.core.qa import _QAContext, check_unit_qa, run_qa
+from lokarpg.core.qa import (
+    _QAContext,
+    check_unit_qa,
+    classify_qa_flags_severity,
+    run_qa,
+)
 from lokarpg.core.script_detect import detect_project_source_lang, evaluate_source_lang_mismatch
 from lokarpg.core.shield import (
     is_common_english_term,
@@ -134,7 +141,12 @@ from lokarpg.translators.base import (
     TranslationBackendError,
 )
 from lokarpg.translators.chrome_bridge import ChromeBridgeTranslator, StaleClientBatchError
-from lokarpg.translators.free_google import BaseFreeTranslator, FreeGoogleTranslator
+from lokarpg.translators.free_google import (
+    BaseFreeTranslator,
+    FreeGoogleTranslator,
+    fold_unlocked_actors_into_rules_hash,
+    seed_free_ja_actor_profile,
+)
 from lokarpg.translators.profiler import GameStyleProfiler
 from lokarpg.web.security import MAX_RULES_YAML_BYTES, CredentialStore, safe_extract_zip
 
@@ -144,6 +156,9 @@ logger = logging.getLogger(__name__)
 _TERMINAL_STATUSES: frozenset[WebJobStatus] = frozenset({"completed", "cancelled", "failed"})
 _ACTIVE_STATUSES: frozenset[WebJobStatus] = frozenset({"queued", "running", "paused"})
 _MAX_JOB_SUBSCRIBERS = 32
+_RESERVED_SUB_QUEUE: contextvars.ContextVar[asyncio.Queue[tuple[str, str]] | None] = (
+    contextvars.ContextVar("lokarpg_reserved_sub_queue", default=None)
+)
 MAX_CACHED_SCANS = 12
 MAX_RETAINED_TERMINAL_JOBS = 64
 TERMINAL_JOB_TTL_SECONDS = 24 * 3600.0
@@ -245,13 +260,14 @@ class _DaemonJobWorker:
                 Callable[..., Any],
                 tuple[Any, ...],
                 dict[str, Any],
-                asyncio.AbstractEventLoop,
-                asyncio.Future[Any],
+                asyncio.AbstractEventLoop | None,
+                asyncio.Future[Any] | None,
             ]
             | None
         ] = SimpleQueue()
         self.thread = threading.Thread(target=self._run_loop, name=name, daemon=True)
         self._busy_event = threading.Event()
+        self._state_lock = threading.Lock()
         self._started = False
         self._stopped = False
 
@@ -259,15 +275,26 @@ class _DaemonJobWorker:
     def is_busy(self) -> bool:
         return self._busy_event.is_set()
 
+    @property
+    def is_stopped(self) -> bool:
+        with self._state_lock:
+            return self._stopped
+
+    @property
+    def is_queue_empty(self) -> bool:
+        return self._queue.empty()
+
     def start(self) -> None:
-        if not self._started:
-            self._started = True
-            self.thread.start()
+        with self._state_lock:
+            if not self._started and not self._stopped:
+                self._started = True
+                self.thread.start()
 
     def stop(self) -> None:
-        if not self._stopped:
-            self._stopped = True
-            self._queue.put(None)
+        with self._state_lock:
+            if not self._stopped:
+                self._stopped = True
+                self._queue.put(None)
 
     def _run_loop(self) -> None:
         while True:
@@ -275,27 +302,42 @@ class _DaemonJobWorker:
             if item is None:
                 return
             fn, args, kwargs, loop, fut = item
-            if fut.cancelled():
+            if fut is not None and fut.cancelled():
                 continue
             self._busy_event.set()
             try:
                 res = fn(*args, **kwargs)
             except BaseException as exc:  # noqa: BLE001
-                with suppress(RuntimeError):
-                    loop.call_soon_threadsafe(_resolve_future_error, fut, exc)
+                if loop is not None and fut is not None:
+                    with suppress(RuntimeError):
+                        loop.call_soon_threadsafe(_resolve_future_error, fut, exc)
+                else:
+                    logger.warning("Background worker task %r failed: %s", fn, exc)
             else:
-                with suppress(RuntimeError):
-                    loop.call_soon_threadsafe(_resolve_future_result, fut, res)
+                if loop is not None and fut is not None:
+                    with suppress(RuntimeError):
+                        loop.call_soon_threadsafe(_resolve_future_result, fut, res)
             finally:
                 self._busy_event.clear()
 
+    def submit_best_effort(self, fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> bool:
+        """Enqueue work without awaiting a result when the worker is active and not stopped."""
+        with self._state_lock:
+            if self._stopped or not self._started:
+                return False
+            self._queue.put((fn, args, kwargs, None, None))
+            return True
+
     async def run(self, fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
-        if self._stopped:
-            raise _JobCancelledError("Daemon job worker stopped")
-        self.start()
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[Any] = loop.create_future()
-        self._queue.put((fn, args, kwargs, loop, fut))
+        with self._state_lock:
+            if self._stopped:
+                raise _JobCancelledError("Daemon job worker stopped")
+            if not self._started:
+                self._started = True
+                self.thread.start()
+            self._queue.put((fn, args, kwargs, loop, fut))
         return await fut
 
 
@@ -473,6 +515,7 @@ class _ManagedJob:
     editor_map_names_cache: Any = None
     editor_summary_cache: Any = None
     qa_context_cache: tuple[tuple[Any, ...], _QAContext] | None = None
+    _snapshot_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
 @dataclass
@@ -962,8 +1005,13 @@ class JobManager:
             raise JobNotFoundError(f"Unknown job_id: {job_id}")
         return job
 
+    def _snapshot_lock_for(self, job: _ManagedJob) -> threading.Lock | threading.RLock:
+        lock = getattr(job, "_snapshot_lock", None)
+        return lock if lock is not None else self._lifecycle_lock
+
     def _broadcast(self, job: _ManagedJob, event_name: str, snapshot: JobSnapshot) -> None:
-        job.snapshot = snapshot
+        with self._snapshot_lock_for(job):
+            job.snapshot = snapshot
         payload = snapshot.model_dump_json()
         for queue in tuple(job.subscribers):
             if queue.full():
@@ -1001,7 +1049,10 @@ class JobManager:
         job.telemetry.events.append(
             JobEventEntry(offset_seconds=offset, level=level, message=message)
         )
-        job.snapshot = job.snapshot.model_copy(update={"recent_events": list(job.telemetry.events)})
+        with self._snapshot_lock_for(job):
+            job.snapshot = job.snapshot.model_copy(
+                update={"recent_events": list(job.telemetry.events)}
+            )
 
     def _record_lane_chunk_progress(
         self,
@@ -1186,21 +1237,23 @@ class JobManager:
         event_name: str = "snapshot",
         **changes: Any,
     ) -> None:
-        telemetry_fields = self._build_telemetry_fields(
-            job,
-            completed_units=changes.get("completed_units"),
-            total_units=changes.get("total_units"),
-            retries=changes.get("retries"),
-            status=changes.get("status"),
-            phase=changes.get("phase"),
-        )
-        merged_changes = {**telemetry_fields, **changes}
-        updated = job.snapshot.model_copy(update=merged_changes)
-        if updated.status in _TERMINAL_STATUSES:
-            if getattr(job, "finished_at", None) is None:
-                job.finished_at = time.monotonic()
-        else:
-            job.finished_at = None
+        with self._snapshot_lock_for(job):
+            telemetry_fields = self._build_telemetry_fields(
+                job,
+                completed_units=changes.get("completed_units"),
+                total_units=changes.get("total_units"),
+                retries=changes.get("retries"),
+                status=changes.get("status"),
+                phase=changes.get("phase"),
+            )
+            merged_changes = {**telemetry_fields, **changes}
+            updated = job.snapshot.model_copy(update=merged_changes)
+            if updated.status in _TERMINAL_STATUSES:
+                if getattr(job, "finished_at", None) is None:
+                    job.finished_at = time.monotonic()
+            else:
+                job.finished_at = None
+            job.snapshot = updated
         self._broadcast(job, event_name, updated)
 
     def has_running_job(self) -> _ManagedJob | None:
@@ -1838,8 +1891,9 @@ class JobManager:
                 self._jobs.pop(job_id, None)
                 worker.stop()
                 raise
+            initial_snapshot = job.snapshot
         self._prune_terminal_jobs(keep_scan_id=scan_id)
-        return job.snapshot
+        return initial_snapshot
 
     async def _run_job_sync(
         self,
@@ -2186,7 +2240,10 @@ class JobManager:
                     await self._record_hybrid_pause_exc(
                         sync,
                         CircuitBreakerOpenError(free_breaker.remaining_cooldown_seconds()),
-                        from_free_bridge=isinstance(free_tr, ChromeBridgeTranslator),
+                        from_free_bridge=isinstance(
+                            free_tr,
+                            (BaseFreeTranslator, FreeGoogleTranslator, ChromeBridgeTranslator),
+                        ),
                     )
                     return
             if self._hybrid_workers_stopping(job, sync):
@@ -2225,7 +2282,10 @@ class JobManager:
                     await self._record_hybrid_pause_exc(
                         sync,
                         exc,
-                        from_free_bridge=isinstance(free_tr, ChromeBridgeTranslator),
+                        from_free_bridge=isinstance(
+                            free_tr,
+                            (BaseFreeTranslator, FreeGoogleTranslator, ChromeBridgeTranslator),
+                        ),
                     )
                     return
 
@@ -2277,7 +2337,14 @@ class JobManager:
                                 await self._record_hybrid_pause_exc(
                                     sync,
                                     exc,
-                                    from_free_bridge=isinstance(free_tr, ChromeBridgeTranslator),
+                                    from_free_bridge=isinstance(
+                                        free_tr,
+                                        (
+                                            BaseFreeTranslator,
+                                            FreeGoogleTranslator,
+                                            ChromeBridgeTranslator,
+                                        ),
+                                    ),
                                 )
                                 return
                             d_hits += retry_res.stats.get("cache_hits", 0)
@@ -2418,7 +2485,10 @@ class JobManager:
         job_id = job.snapshot.job_id
         free_breaker = getattr(free_tr, "circuit_breaker", None) if free_tr is not None else None
         ai_chunk_limit = (
-            recommended_batch_sizing(ai_tr.config).ai_chunk_items
+            recommended_batch_sizing(
+                ai_tr.config,
+                source_lang=job.resolved_source_lang,
+            ).ai_chunk_items
             if job.mode == "ai" and ai_tr is not None
             else 160
         )
@@ -2523,7 +2593,11 @@ class JobManager:
                     ) = await self._sync_partial_chunk_progress(job, cache, chunk, key_for_item)
                     if (
                         can_failover
-                        and not isinstance(free_tr, ChromeBridgeTranslator)
+                        and job.mode != "free"
+                        and not isinstance(
+                            free_tr,
+                            (BaseFreeTranslator, FreeGoogleTranslator, ChromeBridgeTranslator),
+                        )
                         and self._try_advance_fallback(job, exc)
                     ):
                         return "rebuild"
@@ -2579,7 +2653,11 @@ class JobManager:
                         ) = await self._sync_partial_chunk_progress(job, cache, chunk, key_for_item)
                         if (
                             can_failover
-                            and not isinstance(free_tr, ChromeBridgeTranslator)
+                            and job.mode != "free"
+                            and not isinstance(
+                                free_tr,
+                                (BaseFreeTranslator, FreeGoogleTranslator, ChromeBridgeTranslator),
+                            )
                             and self._try_advance_fallback(job, exc)
                         ):
                             return "rebuild"
@@ -2705,7 +2783,10 @@ class JobManager:
                 return "rebuild" if job.backend_dirty else "done"
 
             free_chunks = _chunk_translation_items(free_items, max_chunk_items=160)
-            ai_chunk_limit = recommended_batch_sizing(ai_tr.config).ai_chunk_items
+            ai_chunk_limit = recommended_batch_sizing(
+                ai_tr.config,
+                source_lang=job.resolved_source_lang,
+            ).ai_chunk_items
             ai_chunks = _chunk_translation_items(ai_items, max_chunk_items=ai_chunk_limit)
             sync = _HybridBatchSync(progress_lock=progress_lock, stop_event=asyncio.Event())
 
@@ -2738,8 +2819,13 @@ class JobManager:
                                 cancelled_by_abort = True
                             elif fatal_exc is None:
                                 fatal_exc = dt_exc
-                    # Cancel sibling immediately on fatal error/abort so free calls cannot hang.
-                    if cancelled_by_abort or fatal_exc is not None or self._should_abort_job(job):
+                    # Cancel sibling immediately on error/abort/pause so free calls cannot hang.
+                    if (
+                        cancelled_by_abort
+                        or fatal_exc is not None
+                        or self._should_abort_job(job)
+                        or sync.stop_event.is_set()
+                    ):
                         for pt in pending_tasks:
                             pt.cancel()
                         if pending_tasks:
@@ -3036,6 +3122,7 @@ class JobManager:
             "report": report_path,
         }
         units_by_id = {u.unit_id: u for u in ws.parsed.units}
+        sev_order = {"high": 0, "medium": 1, "low": 2}
         qa_items: list[WebQAFlaggedItem] = []
         for uid, flags in qa_report.unit_flags.items():
             unit = units_by_id.get(uid)
@@ -3049,10 +3136,12 @@ class JobManager:
                     flags=flags,
                     source_en=unit.source_text,
                     translation_id=raw_translations.get(uid, ""),
+                    severity=classify_qa_flags_severity(flags),
                 )
             )
-            if len(qa_items) >= 100:
-                break
+        # Rank high > medium > low before truncating so critical issues are never crowded out.
+        qa_items.sort(key=lambda item: sev_order.get(item.severity, 0))
+        qa_items = qa_items[:100]
 
         previews: list[WebPreviewSample] = []
         seen_previews: set[tuple[str, str]] = set()
@@ -3087,13 +3176,14 @@ class JobManager:
         # Keep artifacts_dirty True if any mutation occurred during the build.
         with self._artifact_rev_lock:
             still_dirty = self._current_artifact_rev(job) != start_rev
-            job.snapshot = job.snapshot.model_copy(
-                update={
-                    "qa_flagged_units": qa_report.total_flagged,
-                    "artifacts_ready": True,
-                    "artifacts_dirty": still_dirty,
-                }
-            )
+            with self._snapshot_lock_for(job):
+                job.snapshot = job.snapshot.model_copy(
+                    update={
+                        "qa_flagged_units": qa_report.total_flagged,
+                        "artifacts_ready": True,
+                        "artifacts_dirty": still_dirty,
+                    }
+                )
 
     async def _run_job(self, job: _ManagedJob) -> None:
         ws = job.workspace
@@ -3120,8 +3210,10 @@ class JobManager:
                 GameStyleProfile | None,
             ]:
                 self._raise_if_aborted(job)
-                if ws.items and job.resolved_source_lang == _resolve_detected_source_lang(
-                    ws.summary
+                if (
+                    not getattr(job, "source_lang_reset_pending", False)
+                    and ws.items
+                    and job.resolved_source_lang == _resolve_detected_source_lang(ws.summary)
                 ):
                     resolved_items = list(ws.items)
                 else:
@@ -3273,6 +3365,15 @@ class JobManager:
 
             while True:
                 self._raise_if_aborted(job)
+                if getattr(job, "source_lang_reset_pending", False):
+                    items = await self._run_job_sync(
+                        job,
+                        lambda: list(
+                            translation_items_from_parsed(
+                                ws.parsed, source_lang=job.resolved_source_lang
+                            )
+                        ),
+                    )
                 ai_units, free_units = _count_route_units(
                     items,
                     job.mode,
@@ -3418,6 +3519,7 @@ class JobManager:
                                     def _init_paused_db(
                                         _mode: str = init_db_mode,
                                         _meta: dict[str, Any] = init_meta,
+                                        _items: list[TranslationItem] = items,
                                     ) -> None:
                                         cache.create_job(
                                             job_id,
@@ -3427,7 +3529,7 @@ class JobManager:
                                             model_id=job.snapshot.model_id,
                                             config=_meta,
                                             status="paused",
-                                            total_units=len(items),
+                                            total_units=len(_items),
                                         )
                                         cache.register_job_units(
                                             job_id,
@@ -3439,7 +3541,7 @@ class JobManager:
                                                     cache_key=f"pending:{it.unit_id}",
                                                     status="pending",
                                                 )
-                                                for it in items
+                                                for it in _items
                                             ],
                                         )
 
@@ -3517,21 +3619,33 @@ class JobManager:
                     job.chrome_bridge = None
                     job.bridge_ready_event.clear()
                     if job.mode in ("free", "hybrid"):
-                        free_glossary_hash = compute_free_rules_hash(
-                            job.style_profile, job.custom_qa_rules
+                        effective_free_profile = job.style_profile
+                        free_unlocked_actors: tuple[str, ...] = ()
+                        if job.mode == "free" and job.resolved_source_lang == "ja":
+                            effective_free_profile, free_unlocked_actors = (
+                                seed_free_ja_actor_profile(
+                                    effective_free_profile,
+                                    ws.profile.database.terms_by_table.get("Actors", ()),
+                                    source_lang=job.resolved_source_lang,
+                                    game_title=getattr(ws.profile, "game_title", ""),
+                                )
+                            )
+                        free_glossary_hash = fold_unlocked_actors_into_rules_hash(
+                            compute_free_rules_hash(effective_free_profile, job.custom_qa_rules),
+                            free_unlocked_actors,
                         )
                         free_keep_terms = (
                             tuple(
                                 term
-                                for term, entry in job.style_profile.glossary.items()
-                                if entry.mode == "keep"
+                                for term, entry in effective_free_profile.glossary.items()
+                                if is_active_keep_glossary_term(entry, job.resolved_source_lang)
                                 and (
                                     is_exempt_keep_category(entry.category)
                                     or job.resolved_source_lang == "ja"
                                     or not is_common_english_term(term)
                                 )
                             )
-                            if job.style_profile is not None
+                            if effective_free_profile is not None
                             else ()
                         )
                         free_post_editor = PostEditor(
@@ -3541,7 +3655,9 @@ class JobManager:
                             ),
                             source_lang=job.resolved_source_lang,
                         )
-                        free_style_hash = build_free_style_guide_hash(free_reg, job.style_profile)
+                        free_style_hash = build_free_style_guide_hash(
+                            free_reg, effective_free_profile
+                        )
                         if job.free_engine == "chrome_builtin":
                             bridge_tr = await stack.enter_async_context(
                                 ChromeBridgeTranslator(
@@ -3549,7 +3665,7 @@ class JobManager:
                                     post_editor=free_post_editor,
                                     glossary_hash=free_glossary_hash,
                                     glossary_keep_terms=free_keep_terms,
-                                    style_profile=job.style_profile,
+                                    style_profile=effective_free_profile,
                                     style_guide_hash=free_style_hash,
                                     telemetry=job.telemetry.free_telemetry,
                                     custom_tags=ws.parsed.profile.plugins.custom_text_macros,
@@ -3568,17 +3684,21 @@ class JobManager:
                                     post_editor=free_post_editor,
                                     glossary_hash=free_glossary_hash,
                                     glossary_keep_terms=free_keep_terms,
-                                    style_profile=job.style_profile,
+                                    style_profile=effective_free_profile,
                                     style_guide_hash=free_style_hash,
                                     telemetry=job.telemetry.free_telemetry,
                                     custom_tags=ws.parsed.profile.plugins.custom_text_macros,
                                     source_lang=job.resolved_source_lang,
                                     raise_on_breaker_exhausted=True,
+                                    unlocked_actor_terms=free_unlocked_actors,
                                 )
                             )
                     if job.mode in ("ai", "hybrid"):
                         assert ai_cfg is not None
-                        sizing = recommended_batch_sizing(ai_cfg)
+                        sizing = recommended_batch_sizing(
+                            ai_cfg,
+                            source_lang=job.resolved_source_lang,
+                        )
                         ai_tr = await stack.enter_async_context(
                             AITranslator(
                                 ai_cfg,
@@ -3668,9 +3788,10 @@ class JobManager:
                             _db_mode: str = db_mode,
                             _cfg_meta: dict[str, Any] = cfg_meta,
                             _key_fn: Callable[[TranslationItem], str] = _key_for,
+                            _items: list[TranslationItem] = items,
                         ) -> dict[str, str]:
                             built_keys: dict[str, str] = {}
-                            for idx, it in enumerate(items):
+                            for idx, it in enumerate(_items):
                                 if idx % 250 == 0:
                                     self._raise_if_aborted(job)
                                 built_keys[it.unit_id] = _key_fn(it)
@@ -3682,7 +3803,7 @@ class JobManager:
                                 provider=job.snapshot.provider,
                                 model_id=job.snapshot.model_id,
                                 config=_cfg_meta,
-                                total_units=len(items),
+                                total_units=len(_items),
                             )
                             cache.register_job_units(
                                 job_id,
@@ -3694,16 +3815,59 @@ class JobManager:
                                         cache_key=built_keys[it.unit_id],
                                         status="pending",
                                     )
-                                    for it in items
+                                    for it in _items
                                 ],
                             )
                             return built_keys
 
                         key_for_item = await self._run_job_sync(job, _init_db_job)
                         created_in_db = True
+                        if getattr(job, "source_lang_reset_pending", False):
+                            job.source_lang_reset_pending = False
                     else:
                         if getattr(job, "source_lang_reset_pending", False):
-                            await self._run_job_sync(job, cache.reset_job_progress, job_id)
+
+                            def _reset_and_sync_units(
+                                _db_mode: str = db_mode,
+                                _cfg_meta: dict[str, Any] = cfg_meta,
+                                _key_fn: Callable[[TranslationItem], str] = _key_for,
+                                _items: list[TranslationItem] = items,
+                            ) -> dict[str, str]:
+                                built_keys = {it.unit_id: _key_fn(it) for it in _items}
+                                existing_ids = {
+                                    rec.unit_id for rec in cache.list_job_progress(job_id)
+                                }
+                                new_ids = set(built_keys)
+                                if existing_ids != new_ids:
+                                    # Rebuild progress rows cleanly when EN<->JA changes unit IDs.
+                                    cache.delete_job(job_id)
+                                    cache.create_job(
+                                        job_id,
+                                        ws.project_root,
+                                        mode=_db_mode,
+                                        provider=job.snapshot.provider,
+                                        model_id=job.snapshot.model_id,
+                                        config=_cfg_meta,
+                                        total_units=len(_items),
+                                    )
+                                    cache.register_job_units(
+                                        job_id,
+                                        [
+                                            UnitProgressRecord(
+                                                job_id=job_id,
+                                                unit_id=it.unit_id,
+                                                file_name=it.file_name,
+                                                cache_key=built_keys[it.unit_id],
+                                                status="pending",
+                                            )
+                                            for it in _items
+                                        ],
+                                    )
+                                else:
+                                    cache.reset_job_progress(job_id)
+                                return built_keys
+
+                            key_for_item = await self._run_job_sync(job, _reset_and_sync_units)
                             state.completed = 0
                             state.translated = 0
                             state.quarantined = 0
@@ -3712,6 +3876,22 @@ class JobManager:
                             state.retries = 0
                             state.in_flight_ai_completed = 0
                             state.pending_units = list(items)
+                            job.telemetry.lane_rates = {
+                                "free": _LaneRateState(),
+                                "ai": _LaneRateState(),
+                            }
+                            self._update_snapshot(
+                                job,
+                                total_units=len(items),
+                                completed_units=0,
+                                translated_units=0,
+                                quarantined_units=0,
+                                skipped_units=0,
+                                cache_hits=0,
+                                progress_percent=0,
+                                ai_units=ai_units,
+                                free_units=free_units,
+                            )
                             job.source_lang_reset_pending = False
                         else:
                             resumable = await self._run_job_sync(
@@ -3721,8 +3901,8 @@ class JobManager:
                             state.pending_units = [
                                 it for it in items if it.unit_id in resumable_ids
                             ]
-                        for it in state.pending_units:
-                            key_for_item[it.unit_id] = _key_for(it)
+                            for it in state.pending_units:
+                                key_for_item[it.unit_id] = _key_for(it)
                         if job.backend_dirty:
                             await self._run_job_sync(
                                 job,
@@ -3766,7 +3946,10 @@ class JobManager:
                         source_lang=job.resolved_source_lang,
                     )
                     ai_chunk_len = (
-                        recommended_batch_sizing(ai_tr.config).ai_chunk_items
+                        recommended_batch_sizing(
+                            ai_tr.config,
+                            source_lang=job.resolved_source_lang,
+                        ).ai_chunk_items
                         if ai_tr is not None
                         else 160
                     )
@@ -3960,11 +4143,17 @@ class JobManager:
             )
         finally:
             worker = job.worker
-            if cache is not None and not (
-                self.is_shutting_down and worker is not None and worker.is_busy
-            ):
-                with suppress(Exception):
-                    await _run_in_daemon_thread(cache.close)
+            if cache is not None:
+                if worker is not None:
+                    if not worker.is_busy and worker.is_queue_empty and not worker.is_stopped:
+                        with suppress(Exception):
+                            await worker.run(cache.close)
+                    elif not worker.is_stopped:
+                        # Queue close behind in-flight work so SQLite closes on its owning thread.
+                        worker.submit_best_effort(cache.close)
+                elif not self.is_shutting_down:
+                    with suppress(Exception):
+                        await _run_in_daemon_thread(cache.close)
             if worker is not None:
                 worker.stop()
 
@@ -3995,6 +4184,7 @@ class JobManager:
         temperature: float | None = None,
         extra_params: Mapping[str, Any] | None = None,
         source_lang: str | None = None,
+        _precomputed_route_items: tuple[str, list[TranslationItem]] | None = None,
     ) -> JobSnapshot:
         """Resume a paused job, optionally switching mode, free engine, provider, or register."""
         has_override = any(
@@ -4165,8 +4355,22 @@ class JobManager:
             job.extra_params = target_extra_params
 
             if was_paused or has_override:
+                if job.source_lang_reset_pending:
+                    if (
+                        _precomputed_route_items is not None
+                        and _precomputed_route_items[0] == new_resolved_source_lang
+                    ):
+                        route_items = list(_precomputed_route_items[1])
+                    else:
+                        route_items = list(
+                            translation_items_from_parsed(
+                                job.workspace.parsed, source_lang=new_resolved_source_lang
+                            )
+                        )
+                else:
+                    route_items = list(job.workspace.items)
                 ai_units, free_units = _count_route_units(
-                    job.workspace.items,
+                    route_items,
                     target_mode,
                     custom_tags=job.workspace.profile.plugins.custom_text_macros,
                     source_lang=job.resolved_source_lang,
@@ -4185,6 +4389,18 @@ class JobManager:
                     "pause_reason": None,
                     "error": None,
                 }
+                if source_lang_changed:
+                    update_kwargs.update(
+                        {
+                            "total_units": len(route_items),
+                            "completed_units": 0,
+                            "translated_units": 0,
+                            "quarantined_units": 0,
+                            "skipped_units": 0,
+                            "cache_hits": 0,
+                            "progress_percent": 0,
+                        }
+                    )
                 if was_paused:
                     update_kwargs["status"] = "running"
                 self._update_snapshot(job, **update_kwargs)
@@ -4192,6 +4408,64 @@ class JobManager:
             job._error_pause_pending = False
             job.pause_event.set()
             return job.snapshot
+
+    async def resume_job_async(
+        self,
+        job_id: str,
+        *,
+        mode: TranslationMode | None = None,
+        free_engine: FreeEngineKind | None = None,
+        provider: AIProviderKind | None = None,
+        model_id: str | None = None,
+        base_url: str | None = None,
+        billing_tier: BillingTier | None = None,
+        register: RegisterKind | None = None,
+        temperature: float | None = None,
+        extra_params: Mapping[str, Any] | None = None,
+        source_lang: str | None = None,
+    ) -> JobSnapshot:
+        """Resume a job, offloading EN<->JA re-extraction via asyncio.to_thread."""
+        extract_args: tuple[ParsedProject, str] | None = None
+        if source_lang in ("en", "ja", "auto"):
+            with self._lifecycle_lock:
+                job = self._jobs.get(job_id)
+                if job is not None and job.snapshot.status == "paused":
+                    target_lang = (
+                        _resolve_detected_source_lang(job.workspace.summary)
+                        if source_lang == "auto" and job.workspace.summary is not None
+                        else (
+                            source_lang if source_lang in ("en", "ja") else job.resolved_source_lang
+                        )
+                    )
+                    if (
+                        target_lang != job.resolved_source_lang
+                        or (source_lang == "auto" and job.source_lang != "auto")
+                        or job.source_lang_reset_pending
+                    ):
+                        extract_args = (job.workspace.parsed, target_lang)
+        precomputed: tuple[str, list[TranslationItem]] | None = None
+        if extract_args is not None:
+            parsed_obj, target_lang = extract_args
+            extracted = await asyncio.to_thread(
+                lambda p=parsed_obj, lang=target_lang: list(
+                    translation_items_from_parsed(p, source_lang=lang)
+                )
+            )
+            precomputed = (target_lang, extracted)
+        return self.resume_job(
+            job_id,
+            mode=mode,
+            free_engine=free_engine,
+            provider=provider,
+            model_id=model_id,
+            base_url=base_url,
+            billing_tier=billing_tier,
+            register=register,
+            temperature=temperature,
+            extra_params=extra_params,
+            source_lang=source_lang,
+            _precomputed_route_items=precomputed,
+        )
 
     def cancel_job(self, job_id: str) -> JobSnapshot:
         """Cooperatively cancel an active or paused job without deadlocking."""
@@ -4270,17 +4544,46 @@ class JobManager:
             return job.snapshot.model_copy(update=self._build_telemetry_fields(job))
         return job.snapshot
 
+    def reserve_subscriber(self, job_id: str) -> asyncio.Queue[tuple[str, str]] | None:
+        """Atomically reserve an SSE subscriber slot before sending response headers."""
+        self._loop = asyncio.get_running_loop()
+        if self.is_shutting_down:
+            return None
+        with self._lifecycle_lock:
+            job = self._get_job(job_id)
+            if len(job.subscribers) >= _MAX_JOB_SUBSCRIBERS:
+                raise JobConflictError("Batas koneksi pemantauan status tugas telah tercapai.")
+            queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue(maxsize=64)
+            job.subscribers.add(queue)
+            return queue
+
+    def release_subscriber(
+        self,
+        job_id: str,
+        queue: asyncio.Queue[tuple[str, str]],
+    ) -> None:
+        """Idempotently release a previously reserved SSE subscriber slot."""
+        with self._lifecycle_lock:
+            job = self._jobs.get(job_id)
+            if job is not None:
+                job.subscribers.discard(queue)
+
     async def subscribe(self, job_id: str) -> AsyncIterator[tuple[str, str]]:
         """Yield initial snapshot, incremental updates, and keepalive pings for SSE."""
         self._loop = asyncio.get_running_loop()
+        reserved = _RESERVED_SUB_QUEUE.get()
         if self.is_shutting_down:
+            if reserved is not None:
+                self.release_subscriber(job_id, reserved)
             return
-        job = self._get_job(job_id)
-        if len(job.subscribers) >= _MAX_JOB_SUBSCRIBERS:
-            raise JobConflictError("Batas koneksi pemantauan status tugas telah tercapai.")
-        queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue(maxsize=64)
-        job.subscribers.add(queue)
+        if reserved is None:
+            queue = self.reserve_subscriber(job_id)
+            if queue is None:
+                return
+        else:
+            queue = reserved
         try:
+            job = self._get_job(job_id)
             if self.is_shutting_down:
                 return
             initial_snap = self.get_snapshot(job_id)
@@ -4307,7 +4610,7 @@ class JobManager:
                         yield ("snapshot", job.snapshot.model_dump_json())
                         return
         finally:
-            job.subscribers.discard(queue)
+            self.release_subscriber(job_id, queue)
 
     async def import_xlsx_for_job(self, job_id: str, xlsx_bytes: bytes) -> int:
         """Import edited `.xlsx` rows as `human_edit` and invalidate cached export artifacts."""
@@ -4349,23 +4652,24 @@ class JobManager:
                         tmp_path.unlink(missing_ok=True)
 
         db_key = _norm_db_path(ws.db_path)
-        affected_jobs = [
-            target
-            for target in self._jobs.values()
-            if target is job
-            or (
-                _norm_db_path(target.workspace.db_path) == db_key
-                and target.snapshot.artifacts_ready
-            )
-        ]
+        with self._lifecycle_lock:
+            affected_jobs = [
+                target
+                for target in self._jobs.values()
+                if target is job
+                or (
+                    _norm_db_path(target.workspace.db_path) == db_key
+                    and target.snapshot.artifacts_ready
+                )
+            ]
         affected_jobs.sort(key=lambda item: item.snapshot.job_id)
 
         async with AsyncExitStack() as stack:
             for target_job in affected_jobs:
                 await stack.enter_async_context(target_job.artifact_lock)
-            if job.snapshot.status in _ACTIVE_STATUSES:
+            if job.snapshot.status in _ACTIVE_STATUSES or job.snapshot.status == "failed":
                 raise JobConflictError(
-                    "Tidak dapat mengimpor Excel saat proses terjemahan sedang aktif."
+                    f"Tidak dapat mengimpor Excel saat status tugas adalah {job.snapshot.status!r}."
                 )
             if self.has_active_job_for_db(ws.db_path, exclude_job_id=job_id):
                 raise JobConflictError(
@@ -4675,6 +4979,7 @@ class JobManager:
                 measurer=measurer,
                 max_width=max_width,
             )
+        qa_flags_tuple = tuple(row["qa_flags"])
         return EditorUnitItem(
             unit_id=unit.unit_id,
             index=row["index"],
@@ -4687,7 +4992,8 @@ class JobManager:
             machine_text=row["machine_text"],
             origin=row["origin"],
             status=row["status"],
-            qa_flags=tuple(row["qa_flags"]),
+            qa_flags=qa_flags_tuple,
+            severity=classify_qa_flags_severity(qa_flags_tuple) if qa_flags_tuple else None,
             tags=tags,
             line_count=line_count,
             max_lines=4,
@@ -4736,9 +5042,17 @@ class JobManager:
                 and len(summary_cached) == 2
                 and summary_cached[0] == summary_key
             ):
-                file_stats, g_total, g_translated, g_edited, g_flagged, g_quarantined = (
-                    summary_cached[1]
-                )
+                (
+                    file_stats,
+                    g_total,
+                    g_translated,
+                    g_edited,
+                    g_flagged,
+                    g_quarantined,
+                    g_high,
+                    g_medium,
+                    g_low,
+                ) = summary_cached[1]
             else:
                 file_stats = {}
                 g_total = 0
@@ -4746,6 +5060,9 @@ class JobManager:
                 g_edited = 0
                 g_flagged = 0
                 g_quarantined = 0
+                g_high = 0
+                g_medium = 0
+                g_low = 0
 
                 for row in rows:
                     u: TextUnit = row["unit"]
@@ -4759,13 +5076,17 @@ class JobManager:
                             "edited": 0,
                             "flagged": 0,
                             "quarantined": 0,
+                            "qa_high_count": 0,
+                            "qa_medium_count": 0,
+                            "qa_low_count": 0,
                         },
                     )
                     f_entry["total"] += 1
                     g_total += 1
                     is_q = row["is_quarantined"]
                     is_ed = row["is_edited"]
-                    has_flags = bool(row["qa_flags"])
+                    row_flags = row["qa_flags"]
+                    has_flags = bool(row_flags)
                     has_tr = not is_q and bool(row["translated_text"])
                     if has_tr:
                         f_entry["translated"] += 1
@@ -4776,12 +5097,32 @@ class JobManager:
                     if has_flags:
                         f_entry["flagged"] += 1
                         g_flagged += 1
+                        sev = classify_qa_flags_severity(row_flags)
+                        if sev == "high":
+                            f_entry["qa_high_count"] += 1
+                            g_high += 1
+                        elif sev == "medium":
+                            f_entry["qa_medium_count"] += 1
+                            g_medium += 1
+                        else:
+                            f_entry["qa_low_count"] += 1
+                            g_low += 1
                     if is_q:
                         f_entry["quarantined"] += 1
                         g_quarantined += 1
                 job.editor_summary_cache = (
                     summary_key,
-                    (file_stats, g_total, g_translated, g_edited, g_flagged, g_quarantined),
+                    (
+                        file_stats,
+                        g_total,
+                        g_translated,
+                        g_edited,
+                        g_flagged,
+                        g_quarantined,
+                        g_high,
+                        g_medium,
+                        g_low,
+                    ),
                 )
 
             q_norm = q.strip().casefold() if q and q.strip() else ""
@@ -4795,6 +5136,18 @@ class JobManager:
                         continue
                 elif flag == "__none__":
                     if row["qa_flags"]:
+                        continue
+                elif flag == "__high__":
+                    if not row["qa_flags"] or classify_qa_flags_severity(row["qa_flags"]) != "high":
+                        continue
+                elif flag == "__medium__":
+                    if (
+                        not row["qa_flags"]
+                        or classify_qa_flags_severity(row["qa_flags"]) != "medium"
+                    ):
+                        continue
+                elif flag == "__low__":
+                    if not row["qa_flags"] or classify_qa_flags_severity(row["qa_flags"]) != "low":
                         continue
                 elif flag and flag not in row["qa_flags"]:
                     continue
@@ -4838,6 +5191,9 @@ class JobManager:
                 quarantined=g_quarantined,
                 artifacts_dirty=job.snapshot.artifacts_dirty,
                 can_undo_batch=bool(job.editor_undo_stack),
+                qa_high_count=g_high,
+                qa_medium_count=g_medium,
+                qa_low_count=g_low,
             )
             return EditorUnitsResponse(
                 job_id=job_id,
@@ -4848,6 +5204,9 @@ class JobManager:
                 files=file_summaries,
                 summary=summary,
                 qa_flag_counts=qa_flag_counts,
+                qa_high_count=g_high,
+                qa_medium_count=g_medium,
+                qa_low_count=g_low,
             )
 
         async with job.artifact_lock:

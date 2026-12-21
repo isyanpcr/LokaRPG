@@ -303,165 +303,174 @@ async def test_ollama_job_manager_stage1_and_stage2_ai_and_hybrid_fail_fast(
     )
     store = CredentialStore(environ={})
 
-    # 1. Stage 1 Auto-Profiler fails fast when Ollama is not running.
-    def stage1_connect_err(request: httpx.Request) -> httpx.Response:
-        raise httpx.ConnectError("Connection refused", request=request)
-
-    jm1 = JobManager(
-        credential_store=store,
-        transport=httpx.MockTransport(stage1_connect_err),
-        keepalive_interval=0.05,
-    )
-    scan1 = await jm1.register_scan(
-        project_path=game_root,
-        provider="ollama",
-        model_id="gemma4:12b",
-    )
-    snap1 = await jm1.start_job(
-        scan_id=scan1.scan_id,
-        mode="ai",
-        provider="ollama",
-        model_id="gemma4:12b",
-    )
-    job1 = jm1._get_job(snap1.job_id)
-    assert job1.task is not None
-    await asyncio.wait_for(job1.task, timeout=5.0)
-    done1 = jm1.get_snapshot(snap1.job_id)
-    assert done1.status == "failed"
-    assert done1.phase == "failed"
-    assert done1.pause_reason is None
-    assert done1.artifacts_ready is False
-    assert done1.error is not None
-    assert "Ollama belum terpasang atau belum berjalan" in done1.error
-
-    # 2. Stage 2 AI mode with existing style_profile.yaml fails fast on 404 (no mass quarantine).
-    profile_yaml = GameStyleProfile(genre_and_tone="Fantasi Netral").to_yaml()
-
-    def stage2_404_handler(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(404, json={"error": "model 'gemma4:12b' not found"})
-
-    jm2 = JobManager(
-        credential_store=store,
-        transport=httpx.MockTransport(stage2_404_handler),
-        keepalive_interval=0.05,
-    )
-    scan2 = await jm2.register_scan(
-        project_path=game_root,
-        provider="ollama",
-        model_id="gemma4:12b",
-    )
-    ws2 = jm2._get_workspace(scan2.scan_id)
-    ws2.style_profile_path.parent.mkdir(parents=True, exist_ok=True)
-    ws2.style_profile_path.write_text(profile_yaml, encoding="utf-8")
-
-    snap2 = await jm2.start_job(
-        scan_id=scan2.scan_id,
-        mode="ai",
-        provider="ollama",
-        model_id="gemma4:12b",
-    )
-    job2 = jm2._get_job(snap2.job_id)
-    assert job2.task is not None
-    await asyncio.wait_for(job2.task, timeout=5.0)
-    done2 = jm2.get_snapshot(snap2.job_id)
-    assert done2.status == "failed"
-    assert done2.phase == "failed"
-    assert done2.pause_reason is None
-    assert done2.error is not None
-    assert "ollama pull gemma4:12b" in done2.error
-    assert "quarantined" not in done2.error.lower()
-
-    # 3. Stage 2 Hybrid mode where free_tr succeeds on choices but Ollama times out must FAIL.
-    def hybrid_timeout_handler(request: httpx.Request) -> httpx.Response:
-        if request.url.host == "clients5.google.com":
-            queries = parse_qs(request.content.decode("utf-8"))["q"]
-            return httpx.Response(200, json=[f"Gratis: {q}" for q in queries])
-        raise httpx.ReadTimeout("Ollama timed out", request=request)
-
-    jm3 = JobManager(
-        credential_store=store,
-        transport=httpx.MockTransport(hybrid_timeout_handler),
-        keepalive_interval=0.05,
-    )
-    scan3 = await jm3.register_scan(
-        project_path=game_root,
-        provider="ollama",
-        model_id="gemma4:12b",
-    )
-    snap3 = await jm3.start_job(
-        scan_id=scan3.scan_id,
-        mode="hybrid",
-        provider="ollama",
-        model_id="gemma4:12b",
-        register="santai",
-        profile_yaml=profile_yaml,
-    )
-    job3 = jm3._get_job(snap3.job_id)
-    assert job3.task is not None
-    await asyncio.wait_for(job3.task, timeout=5.0)
-    done3 = jm3.get_snapshot(snap3.job_id)
-    assert done3.status == "failed"
-    assert done3.phase == "failed"
-    assert done3.pause_reason is None
-    assert done3.artifacts_ready is False
-    assert done3.error is not None
-    assert "Ollama tidak merespons (timeout)" in done3.error
-
-    # 4. Hybrid mode must cancel in-flight free_task cleanly when AI worker fails fast.
-    never_released = asyncio.Event()
-    free_entered = asyncio.Event()
-    free_cancelled = False
-
-    class _SlowFreeAndFailingOllamaTransport(httpx.AsyncBaseTransport):
-        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-            nonlocal free_cancelled
-            if request.url.host == "clients5.google.com":
-                free_entered.set()
-                try:
-                    await never_released.wait()
-                except asyncio.CancelledError:
-                    free_cancelled = True
-                    raise
-                return httpx.Response(200, json=[])
-            await asyncio.wait_for(free_entered.wait(), timeout=2.0)
+    managers: list[JobManager] = []
+    try:
+        # 1. Stage 1 Auto-Profiler fails fast when Ollama is not running.
+        def stage1_connect_err(request: httpx.Request) -> httpx.Response:
             raise httpx.ConnectError("Connection refused", request=request)
 
-    game_root4 = _build_synthetic_mv_game(
-        tmp_path / "ollama_fail_fast_hybrid_cancel_game",
-        num_events=2,
-        choices_per_event=1,
-        dialogues_per_event=2,
-    )
-    jm4 = JobManager(
-        credential_store=store,
-        transport=_SlowFreeAndFailingOllamaTransport(),
-        keepalive_interval=0.05,
-    )
-    scan4 = await jm4.register_scan(
-        project_path=game_root4,
-        provider="ollama",
-        model_id="gemma4:12b",
-    )
-    t0 = time.perf_counter()
-    snap4 = await jm4.start_job(
-        scan_id=scan4.scan_id,
-        mode="hybrid",
-        provider="ollama",
-        model_id="gemma4:12b",
-        register="santai",
-        profile_yaml=profile_yaml,
-    )
-    job4 = jm4._get_job(snap4.job_id)
-    assert job4.task is not None
-    await asyncio.wait_for(job4.task, timeout=2.0)
-    elapsed = time.perf_counter() - t0
-    assert elapsed < 2.0
-    assert free_cancelled is True
-    done4 = jm4.get_snapshot(snap4.job_id)
-    assert done4.status == "failed"
-    assert done4.phase == "failed"
-    assert done4.error is not None
-    assert "Ollama belum terpasang atau belum berjalan" in done4.error
+        jm1 = JobManager(
+            credential_store=store,
+            transport=httpx.MockTransport(stage1_connect_err),
+            keepalive_interval=0.05,
+        )
+        managers.append(jm1)
+        scan1 = await jm1.register_scan(
+            project_path=game_root,
+            provider="ollama",
+            model_id="gemma4:12b",
+        )
+        snap1 = await jm1.start_job(
+            scan_id=scan1.scan_id,
+            mode="ai",
+            provider="ollama",
+            model_id="gemma4:12b",
+        )
+        job1 = jm1._get_job(snap1.job_id)
+        assert job1.task is not None
+        await asyncio.wait_for(job1.task, timeout=5.0)
+        done1 = jm1.get_snapshot(snap1.job_id)
+        assert done1.status == "failed"
+        assert done1.phase == "failed"
+        assert done1.pause_reason is None
+        assert done1.artifacts_ready is False
+        assert done1.error is not None
+        assert "Ollama belum terpasang atau belum berjalan" in done1.error
+
+        # 2. Stage 2 AI with existing style_profile.yaml fails fast on 404 (no mass quarantine).
+        profile_yaml = GameStyleProfile(genre_and_tone="Fantasi Netral").to_yaml()
+
+        def stage2_404_handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(404, json={"error": "model 'gemma4:12b' not found"})
+
+        jm2 = JobManager(
+            credential_store=store,
+            transport=httpx.MockTransport(stage2_404_handler),
+            keepalive_interval=0.05,
+        )
+        managers.append(jm2)
+        scan2 = await jm2.register_scan(
+            project_path=game_root,
+            provider="ollama",
+            model_id="gemma4:12b",
+        )
+        ws2 = jm2._get_workspace(scan2.scan_id)
+        ws2.style_profile_path.parent.mkdir(parents=True, exist_ok=True)
+        ws2.style_profile_path.write_text(profile_yaml, encoding="utf-8")
+
+        snap2 = await jm2.start_job(
+            scan_id=scan2.scan_id,
+            mode="ai",
+            provider="ollama",
+            model_id="gemma4:12b",
+        )
+        job2 = jm2._get_job(snap2.job_id)
+        assert job2.task is not None
+        await asyncio.wait_for(job2.task, timeout=5.0)
+        done2 = jm2.get_snapshot(snap2.job_id)
+        assert done2.status == "failed"
+        assert done2.phase == "failed"
+        assert done2.pause_reason is None
+        assert done2.error is not None
+        assert "ollama pull gemma4:12b" in done2.error
+        assert "quarantined" not in done2.error.lower()
+
+        # 3. Stage 2 Hybrid mode where free_tr succeeds on choices but Ollama times out must FAIL.
+        def hybrid_timeout_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.host == "clients5.google.com":
+                queries = parse_qs(request.content.decode("utf-8"))["q"]
+                return httpx.Response(200, json=[f"Gratis: {q}" for q in queries])
+            raise httpx.ReadTimeout("Ollama timed out", request=request)
+
+        jm3 = JobManager(
+            credential_store=store,
+            transport=httpx.MockTransport(hybrid_timeout_handler),
+            keepalive_interval=0.05,
+        )
+        managers.append(jm3)
+        scan3 = await jm3.register_scan(
+            project_path=game_root,
+            provider="ollama",
+            model_id="gemma4:12b",
+        )
+        snap3 = await jm3.start_job(
+            scan_id=scan3.scan_id,
+            mode="hybrid",
+            provider="ollama",
+            model_id="gemma4:12b",
+            register="santai",
+            profile_yaml=profile_yaml,
+        )
+        job3 = jm3._get_job(snap3.job_id)
+        assert job3.task is not None
+        await asyncio.wait_for(job3.task, timeout=5.0)
+        done3 = jm3.get_snapshot(snap3.job_id)
+        assert done3.status == "failed"
+        assert done3.phase == "failed"
+        assert done3.pause_reason is None
+        assert done3.artifacts_ready is False
+        assert done3.error is not None
+        assert "Ollama tidak merespons (timeout)" in done3.error
+
+        # 4. Hybrid mode must cancel in-flight free_task cleanly when AI worker fails fast.
+        never_released = asyncio.Event()
+        free_entered = asyncio.Event()
+        free_cancelled = False
+
+        class _SlowFreeAndFailingOllamaTransport(httpx.AsyncBaseTransport):
+            async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+                nonlocal free_cancelled
+                if request.url.host == "clients5.google.com":
+                    free_entered.set()
+                    try:
+                        await never_released.wait()
+                    except asyncio.CancelledError:
+                        free_cancelled = True
+                        raise
+                    return httpx.Response(200, json=[])
+                await asyncio.wait_for(free_entered.wait(), timeout=2.0)
+                raise httpx.ConnectError("Connection refused", request=request)
+
+        game_root4 = _build_synthetic_mv_game(
+            tmp_path / "ollama_fail_fast_hybrid_cancel_game",
+            num_events=2,
+            choices_per_event=1,
+            dialogues_per_event=2,
+        )
+        jm4 = JobManager(
+            credential_store=store,
+            transport=_SlowFreeAndFailingOllamaTransport(),
+            keepalive_interval=0.05,
+        )
+        managers.append(jm4)
+        scan4 = await jm4.register_scan(
+            project_path=game_root4,
+            provider="ollama",
+            model_id="gemma4:12b",
+        )
+        t0 = time.perf_counter()
+        snap4 = await jm4.start_job(
+            scan_id=scan4.scan_id,
+            mode="hybrid",
+            provider="ollama",
+            model_id="gemma4:12b",
+            register="santai",
+            profile_yaml=profile_yaml,
+        )
+        job4 = jm4._get_job(snap4.job_id)
+        assert job4.task is not None
+        await asyncio.wait_for(job4.task, timeout=2.0)
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 2.0
+        assert free_cancelled is True
+        done4 = jm4.get_snapshot(snap4.job_id)
+        assert done4.status == "failed"
+        assert done4.phase == "failed"
+        assert done4.error is not None
+        assert "Ollama belum terpasang atau belum berjalan" in done4.error
+    finally:
+        for jm in managers:
+            await jm.shutdown()
 
 
 @pytest.mark.anyio

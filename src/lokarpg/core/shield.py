@@ -1238,10 +1238,43 @@ _CUSTOM_BRACKET_TAG_RE = re.compile(r"\[(/?)([A-Za-z0-9_-]{1,32})\]")
 _CUSTOM_TAG_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 _PRINTF_RE = re.compile(r"%\d+")
 _MPP_RUBY_RE = re.compile(r"\{([^\{\}\|\r\n]+)\|([^\{\}\|\r\n]+)\}")
-_BROKEN_BRACKET_PREFIX_BEFORE_RE = re.compile(
-    r"(?<!\\)(?:\\\\)*\\(?:c|v|n|p|i|w|fs|px|py|oc|ow|af|pf|ii|iw|ia|is|it"
-    r"|ni|nw|na|ns|nt|nc|ac|an|pc|pn|ta|set|str|ruby|rb|r)$",
-    re.IGNORECASE,
+_BROKEN_BRACKET_PREFIXES: frozenset[str] = frozenset(
+    {
+        "c",
+        "v",
+        "n",
+        "p",
+        "i",
+        "w",
+        "fs",
+        "px",
+        "py",
+        "oc",
+        "ow",
+        "af",
+        "pf",
+        "ii",
+        "iw",
+        "ia",
+        "is",
+        "it",
+        "ni",
+        "nw",
+        "na",
+        "ns",
+        "nt",
+        "nc",
+        "ac",
+        "an",
+        "pc",
+        "pn",
+        "ta",
+        "set",
+        "str",
+        "ruby",
+        "rb",
+        "r",
+    }
 )
 _MZ_SLUG_MACRO_RE = re.compile(r"\[([a-z][a-z0-9_]{1,31})\]")
 _MZ_SLUG_UI_COMMON_WORDS: frozenset[str] = frozenset(
@@ -1290,15 +1323,15 @@ _CUSTOM_BRACKET_UI_GUARD_WORDS: frozenset[str] = _MZ_SLUG_UI_COMMON_WORDS | froz
     }
 )
 _LEADING_NAMEBOX_RE = re.compile(
-    r"^(?:\\n(?:bl|br|d[lcr]?|t[lcr]?|[lcrb1-5])?<[^>]+>)",
+    r"^(?:\\n(?:bl|br|d[lcr]?|t[lcr]?|[lcrb1-5])?<[^>\r\n]+>)",
     re.IGNORECASE,
 )
 _SPEAKER_TAG_RE = re.compile(
-    r"\\n(?:l|c|r|b|bl|br|d[lcr]?|t[lcr]?|[1-5])?<([^<>]+)>",
+    r"\\n(?:l|c|r|b|bl|br|d[lcr]?|t[lcr]?|[1-5])?<([^<>\r\n]+)>",
     re.IGNORECASE,
 )
 _STANDALONE_NAMEBOX_RE = re.compile(
-    r"^\s*\\n(?:l|c|r|b|bl|br|d[lcr]?|t[lcr]?|[1-5])?<([^<>]+)>\s*$",
+    r"^\s*\\n(?:l|c|r|b|bl|br|d[lcr]?|t[lcr]?|[1-5])?<([^<>\r\n]+)>\s*$",
     re.IGNORECASE,
 )
 # Omit word-boundary lookbehind so glued_left JS-condition checks still run.
@@ -2502,10 +2535,16 @@ def _match_yanfly_angle_end(text: str, pos: int) -> int | None:
             if body_start < len(text) and text[body_start] == "<":
                 close = text.find(">>", body_start + 1)
                 if close > body_start + 1:
+                    seg = text[body_start:close]
+                    if "\r" in seg or "\n" in seg:
+                        return None
                     return close + 2
                 return None
             close = text.find(">", body_start)
             if close > body_start:
+                seg = text[body_start:close]
+                if "\r" in seg or "\n" in seg:
+                    return None
                 return close + 1
             return None
     return None
@@ -2689,6 +2728,56 @@ def _normalize_custom_tags(custom_tags: Iterable[str]) -> frozenset[str]:
     return frozenset(out)
 
 
+def _find_fullwidth_escape_slice_end(text: str, pos: int) -> int:
+    """Bound fullwidth escape slicing so delimited codes >128 chars match in O(n) time."""
+    n = len(text)
+    scan = pos + 1
+    while scan < n and scan - (pos + 1) < 20 and text[scan].isascii() and text[scan].isalnum():
+        scan += 1
+    if scan < n and scan > pos + 1:
+        opener = text[scan]
+        if opener == "[":
+            b_depth = 1
+            cur = scan + 1
+            while cur < n and b_depth > 0:
+                c = text[cur]
+                if c in ("\r", "\n"):
+                    return -1
+                if c == "[":
+                    b_depth += 1
+                    if b_depth > 9:
+                        return -1
+                elif c == "]":
+                    b_depth -= 1
+                cur += 1
+            return cur if b_depth == 0 else -1
+        if opener == "<":
+            if scan + 1 < n and text[scan + 1] == "<":
+                close = text.find(">>", scan + 2)
+                if close == -1:
+                    return -1
+                seg = text[scan + 2 : close]
+                if "\r" in seg or "\n" in seg:
+                    return -1
+                return close + 2
+            close = text.find(">", scan + 1)
+            if close == -1:
+                return -1
+            seg = text[scan + 1 : close]
+            if "\r" in seg or "\n" in seg:
+                return -1
+            return close + 1
+        if opener == "{":
+            close = text.find("}", scan + 1)
+            if close == -1:
+                return -1
+            seg = text[scan + 1 : close]
+            if "\r" in seg or "\n" in seg:
+                return -1
+            return close + 1
+    return min(n, pos + 128)
+
+
 def _match_escape_at(
     text: str,
     pos: int,
@@ -2700,7 +2789,10 @@ def _match_escape_at(
     if ch == "\uff3c":
         if text.startswith("\uff3c\uff3c", pos):
             return EscapeToken(kind="ESCAPE_LITERAL", raw="\uff3c\uff3c", code_key="\\\\")
-        norm_slice = "\\" + text[pos + 1 : min(len(text), pos + 128)]
+        slice_end = _find_fullwidth_escape_slice_end(text, pos)
+        if slice_end == -1:
+            return None
+        norm_slice = "\\" + text[pos + 1 : slice_end]
         norm_tok = _match_escape_at(
             norm_slice,
             0,
@@ -2823,11 +2915,15 @@ def _match_escape_at(
                     scan = pos - 1
                     while scan >= 0 and text[scan].isalpha() and (pos - scan) <= 6:
                         scan -= 1
-                    if scan >= 0 and text[scan] == "\\":
+                    if (
+                        scan >= 0
+                        and text[scan] == "\\"
+                        and text[scan + 1 : pos].lower() in _BROKEN_BRACKET_PREFIXES
+                    ):
                         bs_start = scan
                         while bs_start > 0 and text[bs_start - 1] == "\\":
                             bs_start -= 1
-                        if _BROKEN_BRACKET_PREFIX_BEFORE_RE.search(text, bs_start, pos) is not None:
+                        if (scan - bs_start + 1) % 2 == 1:
                             return None
                 slug = slug_match.group(1)
                 if slug in _CUSTOM_BRACKET_UI_GUARD_WORDS:
@@ -3835,6 +3931,287 @@ def collect_safe_speaker_names(
     return tuple(sorted(safe, key=lambda n: (-len(n), n)))
 
 
+JA_GENERIC_SPEAKER_ROLES: frozenset[str] = frozenset(
+    {
+        "ナレーター",
+        "ナレーション",
+        "ナレ",
+        "システム",
+        "メッセージ",
+        "インフォ",
+        "チュートリアル",
+        "ガイド",
+        "オペレーター",
+        "アナウンサー",
+        "アナウンス",
+        "レポーター",
+        "スタッフ",
+        "プレイヤー",
+        "キャラクター",
+        "モブ",
+        "ダミー",
+        "テスト",
+        "イベント",
+        "ボス",
+        "ラスボス",
+        "モンスター",
+        "エネミー",
+        "ヒーロー",
+        "ヒロイン",
+        "メイド",
+        "シスター",
+        "ナイト",
+        "ガード",
+        "ソルジャー",
+        "キング",
+        "クイーン",
+        "プリンス",
+        "プリンセス",
+        "ゴブリン",
+        "スライム",
+        "ドラゴン",
+        "オーク",
+        "エルフ",
+        "ドワーフ",
+        "ゾンビ",
+        "ゴースト",
+        "デーモン",
+        "エンジェル",
+        "マスター",
+        "オーナー",
+        "ウェイトレス",
+        "ウェイター",
+        "バーテンダー",
+        "シェフ",
+        "ドクター",
+        "ナース",
+        "ギルドマスター",
+        "ショップ",
+        "ポリス",
+        "ハンター",
+        "アサシン",
+        "アーチャー",
+        "メイジ",
+        "プリースト",
+        "パラディン",
+        "ローグ",
+        "シーフ",
+        "ファイター",
+        "ウォリアー",
+        "バード",
+        "モンク",
+        "ネクロマンサー",
+        "ウィザード",
+        "ウィッチ",
+        "バンディット",
+        "スミス",
+        "キャプテン",
+        "コマンダー",
+        "ジェネラル",
+        "ディーラー",
+        "客",
+        "男",
+        "女",
+        "少年",
+        "少女",
+        "青年",
+        "老人",
+        "老婆",
+        "子供",
+        "子ども",
+        "村人",
+        "町人",
+        "住民",
+        "市民",
+        "兵士",
+        "衛兵",
+        "門番",
+        "騎士",
+        "王子",
+        "王女",
+        "王様",
+        "国王",
+        "女王",
+        "大臣",
+        "将軍",
+        "隊長",
+        "長老",
+        "神父",
+        "司祭",
+        "巫女",
+        "魔女",
+        "魔法使い",
+        "勇者",
+        "魔王",
+        "店主",
+        "店員",
+        "商人",
+        "宿屋",
+        "宿屋の主人",
+        "受付",
+        "受付嬢",
+        "学者",
+        "医者",
+        "先生",
+        "生徒",
+        "学生",
+        "師匠",
+        "弟子",
+        "父",
+        "母",
+        "兄",
+        "姉",
+        "弟",
+        "妹",
+        "祖父",
+        "祖母",
+        "旦那",
+        "奥さん",
+        "娘",
+        "息子",
+        "謎の声",
+        "声",
+        "誰か",
+        "通行人",
+        "旅人",
+        "冒険者",
+        "傭兵",
+        "盗賊",
+        "海賊",
+        "山賊",
+        "農夫",
+        "漁師",
+        "鍛冶屋",
+        "貴族",
+        "執事",
+        "侍女",
+        "使用人",
+        "警備員",
+        "警察",
+        "刑事",
+        "記者",
+        "主人公",
+        "構成員",
+        "一同",
+        "若頭",
+        "全員",
+    }
+)
+
+_JA_SPEAKER_TRAILING_INDEX_RE = re.compile(r"[A-Za-z0-9\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A]+$")
+
+
+def collect_safe_ja_speaker_names(
+    parsed: object,
+    min_count: int = 2,
+    *,
+    exclude_terms: Iterable[str] = (),
+) -> tuple[str, ...]:
+    """Harvest recurring non-Actor JP speaker names from MZ 101 params[4] and MV namebox tags."""
+    from lokarpg.l10n.ja_id.romanize import split_jp_name_parts, strip_jp_honorific
+
+    name_re = re.compile(
+        rf"^[{_KATAKANA_CLASS}{_KANJI_CLASS}]+(?:\u30fb[{_KATAKANA_CLASS}{_KANJI_CLASS}]+)*$"
+    )
+    excluded: set[str] = set()
+
+    def _add_excluded(raw: str) -> None:
+        cleaned = raw.strip()
+        if not cleaned:
+            return
+        excluded.add(cleaned.casefold())
+        base = strip_jp_honorific(cleaned)
+        if base:
+            excluded.add(base.casefold())
+            if "\u30fb" in base:
+                for part in split_jp_name_parts(base):
+                    if len(part) >= 2:
+                        excluded.add(part.casefold())
+
+    for term in exclude_terms:
+        if term:
+            _add_excluded(term)
+    profile = getattr(parsed, "profile", None)
+    database = getattr(profile, "database", None) if profile is not None else None
+    terms_by_table = getattr(database, "terms_by_table", None) if database is not None else None
+    if isinstance(terms_by_table, Mapping):
+        for actor in terms_by_table.get("Actors", ()):
+            if isinstance(actor, str):
+                _add_excluded(actor)
+
+    def _normalize_candidate(raw: str | None) -> str | None:
+        if not raw:
+            return None
+        cand = raw.strip()
+        if not cand or cand.upper() == "NARRATOR" or cand.startswith("face:"):
+            return None
+        if len(cand) < 2 or len(cand) > 20:
+            return None
+        if _JP_SCRIPT_RE.search(cand) is None:
+            return None
+        base_role = _JA_SPEAKER_TRAILING_INDEX_RE.sub("", cand).strip()
+        if cand in JA_GENERIC_SPEAKER_ROLES or base_role in JA_GENERIC_SPEAKER_ROLES:
+            return None
+        if name_re.fullmatch(cand) is None:
+            return None
+        cand_cf = cand.casefold()
+        stripped_cf = strip_jp_honorific(cand).casefold()
+        if cand_cf in excluded or stripped_cf in excluded:
+            return None
+        return cand
+
+    counts: dict[str, int] = {}
+    seen_speaker_unit_ids: set[str] = set()
+    seen_block_unit_ids: set[str] = set()
+
+    for block in getattr(parsed, "dialogue_blocks", ()) or ():
+        sp_uid = getattr(block, "speaker_name_unit_id", None)
+        if isinstance(sp_uid, str) and sp_uid:
+            seen_speaker_unit_ids.add(sp_uid)
+        for uid in getattr(block, "unit_ids", ()) or ():
+            if isinstance(uid, str) and uid:
+                seen_block_unit_ids.add(uid)
+        raw_sp = getattr(block, "speaker_name_source", None)
+        if not (isinstance(raw_sp, str) and raw_sp.strip()):
+            params = getattr(block, "header_parameters", ()) or ()
+            if len(params) > 4 and isinstance(params[4], str):
+                raw_sp = params[4]
+        cand = _normalize_candidate(raw_sp if isinstance(raw_sp, str) else None)
+        if cand is not None:
+            counts[cand] = counts.get(cand, 0) + 1
+
+    for unit in getattr(parsed, "units", ()) or ():
+        if getattr(unit, "protected_logic", False) or getattr(unit, "unsupported", False):
+            continue
+        uid = str(getattr(unit, "unit_id", "") or "")
+        if uid in seen_speaker_unit_ids:
+            continue
+        bucket = getattr(unit, "bucket", None)
+        src = str(getattr(unit, "source_text", "") or "")
+        if bucket == "UI_MENU" and uid.endswith(":speaker"):
+            cand = _normalize_candidate(src)
+            if cand is not None:
+                counts[cand] = counts.get(cand, 0) + 1
+            continue
+        if bucket != "DIALOGUE":
+            continue
+        tag_hits = _SPEAKER_TAG_RE.findall(src)
+        if tag_hits:
+            matched_in_unit: set[str] = set()
+            for raw_tag in tag_hits:
+                cand = _normalize_candidate(raw_tag)
+                if cand is not None and cand not in matched_in_unit:
+                    matched_in_unit.add(cand)
+                    counts[cand] = counts.get(cand, 0) + 1
+        elif uid not in seen_block_unit_ids:
+            cand = _normalize_candidate(str(getattr(unit, "speaker", "") or ""))
+            if cand is not None:
+                counts[cand] = counts.get(cand, 0) + 1
+
+    safe = [name for name, cnt in counts.items() if cnt >= min_count]
+    return tuple(sorted(safe, key=lambda n: (-len(n), n)))
+
+
 def _protect_roman_numerals(
     items: Sequence[tuple[bool, EscapeToken | str]],
 ) -> list[tuple[bool, EscapeToken | str]]:
@@ -3958,8 +4335,43 @@ _KANJI_CLASS = r"\u3005\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF"
 _LATIN_WORD_CLASS = r"A-Za-z0-9_\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u00FF\u0100-\u024F\u1E00-\u1EFF"
 _PURE_KATAKANA_RE = re.compile(rf"^[{_KATAKANA_CLASS}]+$")
 _PURE_KANJI_RE = re.compile(rf"^[{_KANJI_CLASS}]+$")
+_ACTOR_KANJI_SUFFIXES: tuple[str, ...] = (
+    "様",
+    "殿",
+    "氏",
+    "君",
+    "嬢",
+    "伯",
+    "公",
+    "王",
+    "妃",
+    "姫",
+    "神",
+    "卿",
+    "師",
+    "兄",
+    "姉",
+    "弟",
+    "妹",
+    "父",
+    "母",
+    "達",
+    "家",
+    "隊",
+    "組",
+    "軍",
+    "団",
+    "派",
+    "陣",
+    "衆",
+    "側",
+)
+_ACTOR_KANJI_SUFFIX_CLASS = "".join(_ACTOR_KANJI_SUFFIXES)
 _KATA_LEFT_BOUND = rf"(?<![{_KATAKANA_CLASS}])"
 _KATA_RIGHT_BOUND = rf"(?![{_KATAKANA_CLASS}])"
+_KATA_SHORT_RIGHT_BOUND = (
+    rf"(?![{_KATAKANA_CLASS}])(?!(?![{_ACTOR_KANJI_SUFFIX_CLASS}])[{_KANJI_CLASS}])"
+)
 _KANJI_LEFT_BOUND = rf"(?<![{_KANJI_CLASS}])"
 _KANJI_RIGHT_BOUND = rf"(?![{_KANJI_CLASS}])"
 
@@ -3983,7 +4395,8 @@ def _compile_terms_regex(terms: tuple[str, ...], ignore_case: bool) -> re.Patter
         for t in cjk_terms:
             esc = re.escape(t)
             if _PURE_KATAKANA_RE.fullmatch(t):
-                cjk_alts.append(f"{_KATA_LEFT_BOUND}{esc}{_KATA_RIGHT_BOUND}")
+                right_bound = _KATA_SHORT_RIGHT_BOUND if len(t) <= 3 else _KATA_RIGHT_BOUND
+                cjk_alts.append(f"{_KATA_LEFT_BOUND}{esc}{right_bound}")
             elif len(t) <= 2 and _PURE_KANJI_RE.fullmatch(t):
                 cjk_alts.append(f"{_KANJI_LEFT_BOUND}{esc}{_KANJI_RIGHT_BOUND}")
             else:
@@ -4491,7 +4904,7 @@ def _ai_tag_prefix(tok: EscapeToken) -> str:
 
 
 _AI_SPACE_RESTORE_KEYS: frozenset[str] = frozenset({"\\fi", "\\fb"})
-_AI_MIDWORD_CLITIC_RE = re.compile(r"^(?:ku|mu|nya|lah|kah|pun)(?![A-Za-z])", re.IGNORECASE)
+_AI_MIDWORD_CLITIC_RE = re.compile(r"^(?:ku|mu|nya|lah|kah|tah|pun)(?![A-Za-z])", re.IGNORECASE)
 
 
 def _mask_ai(
@@ -4528,6 +4941,9 @@ def _mask_ai(
             inline_map[tag] = (
                 term_replacements.get(payload, payload) if term_replacements else payload
             )
+            if void_spacing is not None and idx > 0 and _item_ends_with_space(items[idx - 1]):
+                # Record left space only so trailing clitics like <T0>nya remain attached.
+                void_spacing[tag] = (True, False)
             out.append(tag)
             continue
 
@@ -5005,11 +5421,16 @@ def _needs_void_word_guard_after(
 ) -> bool:
     if not next_part or not orig or _is_tight_prefix_escape(orig):
         return False
-    if not had_after and orig.startswith("\\"):
+    lower_orig = orig.lower()
+    if (
+        not had_after
+        and orig.startswith("\\")
+        and not lower_orig.startswith(("\\n[", "\\p[", "\\v["))
+    ):
         return False
     if not next_part[0].isalnum():
         return False
-    return orig[-1].isalnum() or orig.lower().startswith(("\\n[", "\\p["))
+    return orig[-1].isalnum() or lower_orig.startswith(("\\n[", "\\p["))
 
 
 def _restore_void_tags_with_spacing(
@@ -5055,7 +5476,14 @@ def _restore_void_tags_with_spacing(
         if not had_after and idx + 1 < len(parts):
             parts[idx + 1] = _SPURIOUS_TAG_TRAIL_SPACE_RE.sub("", parts[idx + 1])
         next_part = parts[idx + 1] if idx + 1 < len(parts) else ""
-        if (
+        is_glued_clitic_after = (
+            bool(next_part)
+            and bool(orig)
+            and not _is_tight_prefix_escape(orig)
+            and (orig[-1].isalnum() or orig.lower().startswith(("\\n[", "\\p[", "\\v[")))
+            and _AI_MIDWORD_CLITIC_RE.match(next_part) is not None
+        )
+        if not is_glued_clitic_after and (
             _needs_trailing_space(next_part, had_after)
             or (had_after and next_part.startswith(("\\fi", "\\fb", "\\FI", "\\FB")))
             or _needs_void_word_guard_after(next_part, orig, had_after=had_after)
@@ -5067,12 +5495,12 @@ def _restore_void_tags_with_spacing(
 
 
 _NAME_MAP_LEFT_BOUND = rf"(?<![{_LATIN_WORD_CLASS}])"
-_NAME_MAP_RIGHT_BOUND = rf"(?=(?:nya|ku|mu|kah|lah|pun)?(?![{_LATIN_WORD_CLASS}]))"
+_NAME_MAP_RIGHT_BOUND = rf"(?=(?:nya|ku|mu|kah|lah|tah|pun)?(?![{_LATIN_WORD_CLASS}]))"
 _ID_COLLISION_DUMMY_NAMES_LOWER: frozenset[str] = frozenset(
     k.casefold() for k in _ID_COLLISION_DUMMY_NAMES
 )
 _ID_CLITIC_SUFFIX_RE = re.compile(
-    rf"(?:nya|ku|mu|kah|lah|pun)(?![{_LATIN_WORD_CLASS}])",
+    rf"(?:nya|ku|mu|kah|lah|tah|pun)(?![{_LATIN_WORD_CLASS}])",
     re.IGNORECASE,
 )
 _ID_COLLISION_PRECEDING_RE = re.compile(
@@ -5131,7 +5559,8 @@ def _restore_name_map(body: str, name_map: Mapping[str, str]) -> str:
 
 
 _ESCAPED_FREE_HTML_TAG_RE = re.compile(
-    r"&lt;(/?)(b|x)((?:\s+id\s*=\s*(?:&quot;|\"|&#39;|')?(\d+)(?:&quot;|\"|&#39;|')?)?\s*/?)&gt;",
+    r"&lt;(/?)(b|i|strong|x)"
+    r"((?:\s+id\s*=\s*(?:&quot;|\"|&#39;|')?(\d+)(?:&quot;|\"|&#39;|')?)?\s*/?)&gt;",
     re.IGNORECASE,
 )
 
@@ -5146,23 +5575,32 @@ def _unescape_known_free_html_placeholders(
         return body
     known_pair_ids = set(pair_map.keys())
     known_inline_ids = set(inline_map.keys())
-    present_open_b = {
-        m.group(1) for m in re.finditer(r"<b\s+id\s*=\s*['\"]?(\d+)['\"]?\s*>", body, re.IGNORECASE)
+    present_open_pair_ids = {
+        m.group(2)
+        for m in re.finditer(
+            r"<(b|i|strong)\s+id\s*=\s*['\"]?(\d+)['\"]?\s*>",
+            body,
+            re.IGNORECASE,
+        )
     }
     present_x = {
         m.group(1)
         for m in re.finditer(r"<x\s+id\s*=\s*['\"]?(\d+)['\"]?\s*/?>", body, re.IGNORECASE)
     }
-    unescaped_b_ids: set[str] = set()
+    # Track open counts per tag name so mismatched closers stay escaped.
+    unescaped_pair_counts: dict[str, int] = {"b": 0, "i": 0, "strong": 0}
 
     def _replace(match: re.Match[str]) -> str:
         slash, tag, rest, tag_id = match.groups()
         tag_l = tag.lower()
-        if tag_l == "b":
+        if tag_l in unescaped_pair_counts:
             if slash:
-                return f"</{tag}>" if unescaped_b_ids else match.group(0)
-            if tag_id and tag_id in known_pair_ids and tag_id not in present_open_b:
-                unescaped_b_ids.add(tag_id)
+                if unescaped_pair_counts[tag_l] > 0:
+                    unescaped_pair_counts[tag_l] -= 1
+                    return f"</{tag}>"
+                return match.group(0)
+            if tag_id and tag_id in known_pair_ids and tag_id not in present_open_pair_ids:
+                unescaped_pair_counts[tag_l] += 1
                 return f"<{tag}{html.unescape(rest)}>"
             return match.group(0)
         if tag_id and tag_id in known_inline_ids and tag_id not in present_x:

@@ -318,28 +318,31 @@ def test_c1_low_free_google_parses_retry_after_header() -> None:
 
 def test_c1_m27_server_maps_keyerror_and_sqlite_error_to_500() -> None:
     jm = JobManager()
+    try:
 
-    def boom_key(*_args: object, **_kwargs: object) -> object:
-        raise KeyError("secret_internal")
+        def boom_key(*_args: object, **_kwargs: object) -> object:
+            raise KeyError("secret_internal")
 
-    def boom_db(*_args: object, **_kwargs: object) -> object:
-        raise sqlite3.OperationalError("database disk image is malformed")
+        def boom_db(*_args: object, **_kwargs: object) -> object:
+            raise sqlite3.OperationalError("database disk image is malformed")
 
-    app = create_app(port=18470, session_token="tok", job_manager=jm)
-    client = TestClient(
-        app,
-        base_url="http://127.0.0.1:18470",
-        raise_server_exceptions=False,
-    )
-    headers = {"X-Local-Token": "tok"}
-    with patch.object(jm, "list_jobs", side_effect=boom_key):
-        r1 = client.get("/api/jobs", headers=headers)
-    with patch.object(jm, "list_jobs", side_effect=boom_db):
-        r2 = client.get("/api/jobs", headers=headers)
-    assert r1.status_code == 500
-    assert r2.status_code == 500
-    assert "secret_internal" not in r1.text
-    assert "malformed" not in r2.text
+        app = create_app(port=18470, session_token="tok", job_manager=jm)
+        client = TestClient(
+            app,
+            base_url="http://127.0.0.1:18470",
+            raise_server_exceptions=False,
+        )
+        headers = {"X-Local-Token": "tok"}
+        with patch.object(jm, "list_jobs", side_effect=boom_key):
+            r1 = client.get("/api/jobs", headers=headers)
+        with patch.object(jm, "list_jobs", side_effect=boom_db):
+            r2 = client.get("/api/jobs", headers=headers)
+        assert r1.status_code == 500
+        assert r2.status_code == 500
+        assert "secret_internal" not in r1.text
+        assert "malformed" not in r2.text
+    finally:
+        asyncio.run(jm.shutdown())
 
 
 def test_c1_m28_pydantic_max_length_enforced_except_custom_rules_content() -> None:

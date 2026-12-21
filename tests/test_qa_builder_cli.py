@@ -885,6 +885,12 @@ def test_cli_free_short_phrases_register_ai_mode_and_error_guards(
         assert "Tunggu!" in ce_patched
 
     # Missing cloud API key fails preflight cleanly without traceback.
+    from lokarpg.web.security import CredentialStore as _RealCredentialStore
+
+    monkeypatch.setattr(
+        "lokarpg.web.security.CredentialStore",
+        lambda *a, **kw: _RealCredentialStore(keyring_backend=None, **kw),
+    )
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
     assert cli_main(["translate", str(game_root), "--mode", "ai", "--provider", "gemini"]) == 1
@@ -4782,3 +4788,224 @@ def test_qa_ignores_bom_in_source_text_without_mutating_unit() -> None:
         assert "qa_end_punctuation_mismatch" not in codes, (src, dst, issues)
         assert "qa_midword_truncation" not in codes, (src, dst, issues)
         assert unit.source_text == src
+
+
+def test_qa_wave21_loanwords_and_seksi_sekali_rule() -> None:
+    """New loanwords pass hapax QA; 'seksi sekali' is flagged and normalized for santai."""
+    from lokarpg.core.qa import _CASUAL_ADJ_SEKALI_STEMS
+    from lokarpg.l10n.en_id.postedit import PostEditor
+
+    added_loanwords = (
+        "stretching",
+        "korsleting",
+        "castle",
+        "flame",
+        "witch",
+        "match",
+        "catch",
+        "watch",
+        "sketch",
+        "scratch",
+        "switch",
+        "patch",
+        "glitch",
+        "kitchen",
+        "whistle",
+        "wrestle",
+    )
+    units = [_make_unit(f"lw_{i}", f"Check word {i}.") for i in range(len(added_loanwords))]
+    trans = {f"lw_{i}": f"Lihat kata {w} ini." for i, w in enumerate(added_loanwords)}
+    assert audit_hapax_legomena(units, trans) == []
+
+    assert "seksi" in _CASUAL_ADJ_SEKALI_STEMS
+    u_seksi = _make_unit("seksi_santai", "You look so sexy today!", bucket="DIALOGUE")
+    flags = {
+        i.code
+        for i in check_unit_qa(
+            u_seksi,
+            "Kamu kelihatan seksi sekali hari ini!",
+            register="santai",
+            force_no_lingua=True,
+        )
+    }
+    assert "qa_adj_sekali_warning" in flags
+
+    pe = PostEditor(default_register="santai")
+    assert pe.postedit("Kamu seksi sekali!", bucket="DIALOGUE", speaker="Hero") == (
+        "Kamu seksi banget!"
+    )
+    assert pe.postedit("Kamu seksi sekali!", bucket="NARRATION", speaker="Hero") == (
+        "Kamu seksi sekali!"
+    )
+
+    # Confirm 'daring' remains contextual (EN "Daring Strike" stays clean).
+    assert (
+        check_unit_qa(
+            _make_unit("daring_guard", "Use Daring Strike on the boss!"),
+            "Pakai Daring Strike ke arah bos!",
+            force_no_lingua=True,
+        )
+        == []
+    )
+
+
+def test_cli_keyring_multi_key_and_export_glossary_template(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from lokarpg.cli import _resolve_api_keys
+    from lokarpg.cli import main as cli_main
+    from lokarpg.core.custom_rules import parse_custom_glossary_text
+    from lokarpg.core.models import GameStyleProfile, GlossaryTerm
+    from lokarpg.web.security import CredentialStore
+
+    class _FakeKeyring:
+        def __init__(self, data: dict[tuple[str, str], str]) -> None:
+            self._data = dict(data)
+
+        def get_password(self, service: str, username: str) -> str | None:
+            return self._data.get((service, username))
+
+        def set_password(self, service: str, username: str, password: str) -> None:
+            self._data[(service, username)] = password
+
+        def delete_password(self, service: str, username: str) -> None:
+            self._data.pop((service, username), None)
+
+    kr = _FakeKeyring({("rpgmv-id-translator", "gemini"): "kr-key-1"})
+    monkeypatch.setenv("GEMINI_API_KEY", "kr-key-1, env-key-2, env-key-2, env-key-3")
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+
+    store = CredentialStore(keyring_backend=kr)
+    store.set_key("gemini", "sess-key-0", persist="session")
+    keys = _resolve_api_keys("gemini", store=store)
+    assert [k.get_secret_value() for k in keys] == [
+        "sess-key-0",
+        "kr-key-1",
+        "env-key-2",
+        "env-key-3",
+    ]
+
+    # Verify CLI translate forwards full deduplicated api_keys tuple to AIProviderConfig.
+    game_root = tmp_path / "mv_keys"
+    data_dir = game_root / "www" / "data"
+    data_dir.mkdir(parents=True)
+    (game_root / "www" / "index.html").write_text("<html></html>", encoding="utf-8")
+    (data_dir / "System.json").write_text(
+        json.dumps({"gameTitle": "Keys", "terms": {}}), encoding="utf-8"
+    )
+    (data_dir / "MapInfos.json").write_text("[]", encoding="utf-8")
+    (data_dir / "CommonEvents.json").write_text(
+        json.dumps([None, {"id": 1, "list": [{"code": 401, "indent": 0, "parameters": ["Hi"]}]}]),
+        encoding="utf-8",
+    )
+
+    captured_cfgs: list[object] = []
+
+    def _capture_store(*a: object, **kw: object) -> CredentialStore:
+        return CredentialStore(keyring_backend=kr, **kw)
+
+    import lokarpg.translators.ai_client as ai_client_mod
+
+    real_cfg_cls = ai_client_mod.AIProviderConfig
+
+    def _spy_cfg(*args: object, **kwargs: object) -> object:
+        cfg = real_cfg_cls(*args, **kwargs)  # type: ignore[arg-type]
+        captured_cfgs.append(cfg)
+        return cfg
+
+    monkeypatch.setattr("lokarpg.web.security.CredentialStore", _capture_store)
+    monkeypatch.setattr(ai_client_mod, "AIProviderConfig", _spy_cfg)
+
+    def _mock_ai(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        sys_text = body.get("systemInstruction", {}).get("parts", [{}])[0].get("text", "")
+        if "localization director" in sys_text:
+            payload = {
+                "genre_and_tone": "Fantasi",
+                "pronoun_entries": [],
+                "glossary_entries": [],
+            }
+            return httpx.Response(
+                200,
+                json={"candidates": [{"content": {"parts": [{"text": json.dumps(payload)}]}}]},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {"text": json.dumps({"translations": [{"id": "0", "text": "Hai"}]})}
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    assert (
+        cli_main(
+            [
+                "translate",
+                str(game_root),
+                "--mode",
+                "ai",
+                "--provider",
+                "gemini",
+                "--db",
+                str(tmp_path / "keys.db"),
+            ],
+            transport=httpx.MockTransport(_mock_ai),
+        )
+        == 0
+    )
+    assert captured_cfgs
+    assert [k.get_secret_value() for k in captured_cfgs[0].api_keys] == [  # type: ignore[attr-defined]
+        "kr-key-1",
+        "env-key-2",
+        "env-key-3",
+    ]
+
+    # --export-glossary-template works without cache.db and comments out low-confidence entries.
+    profile_path = tmp_path / "style_profile.yaml"
+    profile = GameStyleProfile(
+        game_title="Test JP",
+        genre_and_tone="Fantasi",
+        glossary={
+            "蒼井海斗": GlossaryTerm(
+                source="蒼井海斗",
+                target="Aoi Kaito",
+                category="Actors",
+                confidence="high",
+            ),
+            "古文書": GlossaryTerm(
+                source="古文書",
+                target="Naskah Kuno",
+                category="Items",
+                confidence="low",
+            ),
+        },
+    )
+    profile.save_yaml(profile_path)
+    tpl_out = tmp_path / "nested" / "glossary_template.yaml"
+    assert (
+        cli_main(
+            [
+                "export",
+                str(game_root),
+                "--profile",
+                str(profile_path),
+                "--export-glossary-template",
+                str(tpl_out),
+            ]
+        )
+        == 0
+    )
+    rendered = tpl_out.read_text(encoding="utf-8")
+    assert "蒼井海斗:" in rendered
+    assert "# 古文書:" in rendered
+    parsed_glossary = parse_custom_glossary_text(rendered, label=tpl_out.name)
+    assert "蒼井海斗" in parsed_glossary
+    assert "古文書" not in parsed_glossary

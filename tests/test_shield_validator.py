@@ -13,8 +13,14 @@ from lokarpg.core.models import (
     ValidationResult,
 )
 from lokarpg.core.shield import (
+    _ACTOR_KANJI_SUFFIXES,
+    _LEADING_NAMEBOX_RE,
+    _SPEAKER_TAG_RE,
+    _STANDALONE_NAMEBOX_RE,
     STAT_ACRONYMS,
     _compile_terms_regex,
+    _match_yanfly_angle_end,
+    _unescape_known_free_html_placeholders,
     collect_shield_terms,
     extract_inline_speaker_prefix,
     make_dedup_key,
@@ -28,6 +34,7 @@ from lokarpg.core.shield import (
     unshield_text,
 )
 from lokarpg.core.validator import (
+    _classify_pause_zones,
     validate_batch,
     validate_translation,
     verify_structure_invariant,
@@ -2310,3 +2317,166 @@ def test_shield_katakana_boundary_treats_nakaguro_as_separator() -> None:
         )
         assert p_kanji.masked_text.startswith("<T0>")
         assert p_kanji.inline_map["<T0>"] == "Deruka"
+
+
+def test_w21_fullwidth_backslash_escape_and_validator_code_key() -> None:
+    long_base = "漢" * 90
+    long_yomi = "か" * 90
+    fw_ruby = f"\uff3cr[{long_base},{long_yomi}]"
+    assert len(fw_ruby) > 128
+    tokens = tokenize_mv_escapes(f"前{fw_ruby}後")
+    ruby_tokens = [t for t in tokens if t.kind != "TEXT"]
+    assert len(ruby_tokens) == 1
+    assert ruby_tokens[0].raw == fw_ruby
+
+    long_name = "A" * 150
+    fw_name = f"\uff3cn<{long_name}>"
+    name_tokens = [t for t in tokenize_mv_escapes(fw_name) if t.kind != "TEXT"]
+    assert len(name_tokens) == 1
+    assert name_tokens[0].raw == fw_name
+
+    # Standalone long fullwidth backslashes must still tokenize quickly without O(n^2) copying.
+    t0 = time.perf_counter()
+    _ = tokenize_mv_escapes("\uff3ca" * 4000)
+    _ = tokenize_mv_escapes("\uff3c" + "x" * 8000)
+    assert time.perf_counter() - t0 < 1.0
+
+    # Validator uses code_key for fullwidth wait pairs, pauses, and JP ruby auto-detection.
+    res_wait_ok = validate_translation(
+        "\uff3c>cepat\uff3c<", "\uff3c>cepat\uff3c<", source_lang="en"
+    )
+    assert res_wait_ok.valid
+    res_wait_bad = validate_translation(
+        "\uff3c>cepat\uff3c<", "\uff3c<cepat\uff3c>", source_lang="en"
+    )
+    assert any(i.code == "wait_pair_unbalanced" for i in res_wait_bad.issues)
+    res_pause = validate_translation("Halo\uff3c.dunia", "Halo\uff3c.dunia", source_lang="en")
+    assert res_pause.valid
+    res_midword_pause = validate_translation(
+        "Halo \uff3c. dunia", "Halo\uff3c.dunia", source_lang="en"
+    )
+    assert any(i.code == "pause_mid_word" for i in res_midword_pause.issues)
+    assert _classify_pause_zones("\uff3c.Halo dunia") == {"LEADING": 1}
+    assert _classify_pause_zones("Halo dunia\uff3c.") == {"TRAILING": 1}
+    res_fw_ruby = validate_translation("\uff3cr[漢字,かんじ]だ", "Ini kanji")
+    assert res_fw_ruby.valid
+
+
+def test_w21_regex_guards_reject_newlines() -> None:
+    assert _match_yanfly_angle_end("\\n<Foo\nBar>", 0) is None
+    assert _match_yanfly_angle_end("\\n<Foo\rBar>", 0) is None
+    assert _match_yanfly_angle_end("\\n<<Foo\nBar>>", 0) is None
+    assert _match_yanfly_angle_end("\\n<Foo>", 0) == 7
+    assert _match_yanfly_angle_end("\\n<<Foo>>", 0) == 9
+
+    assert _LEADING_NAMEBOX_RE.match("\\n<Foo\nBar> halo") is None
+    assert _LEADING_NAMEBOX_RE.match("\\n<Foo\rBar> halo") is None
+    assert _SPEAKER_TAG_RE.search("\\n<Foo\nBar>") is None
+    assert _SPEAKER_TAG_RE.search("\\n<Foo\rBar>") is None
+    assert _STANDALONE_NAMEBOX_RE.match("\\n<Foo\nBar>") is None
+    assert _STANDALONE_NAMEBOX_RE.match("\\n<Foo\rBar>") is None
+
+
+def test_w21_unescape_html_placeholders_per_tag_tracking() -> None:
+    pair_map = {"0": (r"\fb", r"\fr", False, False), "1": (r"\fi", r"\fr", False, False)}
+    inline_map = {"2": r"\N[1]"}
+
+    mixed = (
+        '&lt;b id="0"&gt;bold&lt;/i&gt;&lt;/b&gt; '
+        '&lt;i id="1"&gt;ital&lt;/i&gt; '
+        '&lt;strong id="0"&gt;str&lt;/strong&gt; '
+        '&lt;x id="2"/&gt;'
+    )
+    out = _unescape_known_free_html_placeholders(mixed, pair_map, inline_map)
+    assert out == (
+        '<b id="0">bold&lt;/i&gt;</b> <i id="1">ital</i> <strong id="0">str</strong> <x id="2"/>'
+    )
+
+
+def test_w21_ai_term_left_spacing_clitic_tah_and_void_fallback() -> None:
+    # Left space on <T0> restores space in "ya<T0>" while keeping <T0>nya / <T0>tah tight.
+    p_ai = shield_text("Hey Kaito, welcome!", mode="ai", protected_terms=("Kaito",))
+    assert "<T0>" in p_ai.masked_text
+    assert unshield_text("ya<T0>", p_ai) == "ya Kaito"
+    assert unshield_text("Kamar <T0>nya", p_ai) == "Kamar Kaitonya"
+    assert unshield_text("Siapa<T0>tah", p_ai) == "Siapa Kaitotah"
+
+    # Enclitic -tah is protected by dummy collision guard for "Maya".
+    p_maya = shield_text(
+        "デルカの部屋",
+        mode="free_plain",
+        term_replacements={"デルカ": "Deruka"},
+        source_lang="ja",
+    ).model_copy(update={"name_map": {"Maya": "Deruka"}})
+    assert unshield_text("Mayatah dan Mayaku", p_maya) == "Mayatah dan Mayaku"
+
+    # Fallback <x id="0"/> keeps clitics tight while preserving word spacing and escape tightness.
+    many_terms = tuple(f"Relic{i:02d}" for i in range(25)) + ("Kaito",)
+    exhausted = shield_text(" ".join(many_terms), mode="free_html", protected_terms=many_terms)
+    kaito_id = next(k for k, v in exhausted.inline_map.items() if v == "Kaito")
+    assert unshield_text(f'<x id="{kaito_id}"/>nya', exhausted) == "Kaitonya"
+    assert unshield_text(f'<x id="{kaito_id}"/>tah', exhausted) == "Kaitotah"
+    assert unshield_text(f'<x id="{kaito_id}"/>tangan', exhausted) == "Kaito tangan"
+
+    p_nv = shield_text(r"\N[1]の\V[1]\G \C[1]kata", mode="free_html", source_lang="ja").model_copy(
+        update={
+            "inline_map": {"0": r"\N[1]", "1": r"\V[1]", "2": r"\G", "3": r"\C[1]"},
+            "void_spacing": {
+                "0": (False, False),
+                "1": (False, False),
+                "2": (False, True),
+                "3": (True, False),
+            },
+        }
+    )
+    assert unshield_text('<x id="0"/>nya', p_nv) == r"\N[1]nya"
+    assert unshield_text('<x id="0"/>tangan', p_nv) == r"\N[1] tangan"
+    assert unshield_text('<x id="1"/><x id="2"/>', p_nv) == r"\V[1]\G"
+    assert unshield_text('<x id="3"/>kata', p_nv) == r"\C[1]kata"
+
+
+def test_w21_short_katakana_kanji_boundary_uses_suffix_allowlist() -> None:
+    assert "様" in _ACTOR_KANJI_SUFFIXES
+    assert "家" in _ACTOR_KANJI_SUFFIXES
+    pat = _compile_terms_regex(("アーク", "デルカ"), ignore_case=False)
+    assert [m.group(0) for m in pat.finditer("アーク溶接")] == []
+    assert [m.group(0) for m in pat.finditer("デルカ様")] == ["デルカ"]
+    assert [m.group(0) for m in pat.finditer("デルカ家")] == ["デルカ"]
+    assert [m.group(0) for m in pat.finditer("アークの剣")] == ["アーク"]
+
+
+def test_broken_bracket_prefix_check_equivalence_and_linear_perf() -> None:
+    """Reject odd-backslash broken prefixes without regex backtracking on long repeats."""
+    for blocked in (
+        r"\c[hero]",
+        r"\C[hero]",
+        r"\\\c[hero]",
+        r"\ruby[hero]",
+        r"\RUBY[hero]",
+        r"\str[hero]",
+        r"\v[hero]",
+    ):
+        toks = tokenize_mv_escapes(blocked)
+        assert not any(t.kind == "ESCAPE_CORE" and t.raw == "[hero]" for t in toks), blocked
+
+    for allowed in (
+        "[hero]",
+        r"\\c[hero]",
+        r"\\\\c[hero]",
+        r"\foo[hero]",
+        r"\c [hero]",
+    ):
+        toks = tokenize_mv_escapes(allowed)
+        assert any(t.kind == "ESCAPE_CORE" and t.raw == "[hero]" for t in toks), allowed
+
+    spaces_input = r"\c" + (" " * 20000) + "[hero]"
+    backslashes_input = ("\\" * 20001) + "c[hero]"
+
+    t0 = time.perf_counter()
+    space_toks = tokenize_mv_escapes(spaces_input)
+    bs_toks = tokenize_mv_escapes(backslashes_input)
+    elapsed = time.perf_counter() - t0
+
+    assert any(t.kind == "ESCAPE_CORE" and t.raw == "[hero]" for t in space_toks)
+    assert not any(t.kind == "ESCAPE_CORE" and t.raw == "[hero]" for t in bs_toks)
+    assert elapsed < 0.05, f"broken bracket prefix check took {elapsed:.4f}s"

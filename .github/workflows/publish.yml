@@ -3,6 +3,12 @@ name: Publish to PyPI
 on:
   release:
     types: [published]
+  workflow_call:
+    inputs:
+      tag_name:
+        required: false
+        type: string
+        default: ""
   workflow_dispatch:
 
 permissions:
@@ -13,20 +19,27 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v7
+          ref: ${{ (github.event_name == 'workflow_call' && inputs.tag_name != '') && inputs.tag_name || github.ref }}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       - name: Verify release tag matches pyproject.toml version
-        if: github.event_name == 'release' || startsWith(github.ref, 'refs/tags/')
+        if: github.event_name == 'release' || github.event_name == 'workflow_call' || startsWith(github.ref, 'refs/tags/')
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag_name }}
           RELEASE_REF: ${{ github.ref }}
         run: |
           python - <<'PY'
           import os, pathlib, sys, tomllib
+          event_name = os.environ["EVENT_NAME"]
+          input_tag = os.environ["INPUT_TAG"].strip()
           ref = os.environ["RELEASE_REF"]
+          if event_name == "workflow_call" and input_tag:
+              ref = input_tag if input_tag.startswith("refs/tags/") else f"refs/tags/{input_tag}"
           if not ref.startswith("refs/tags/v"):
               sys.exit(f"Expected tag ref vX.Y.Z, got: {ref}")
           tag_version = ref.removeprefix("refs/tags/v")
@@ -61,8 +74,13 @@ jobs:
               "lokarpg/web/static/app.js",
               "lokarpg/web/static/editor.js",
               "lokarpg/web/static/styles.css",
+              "lokarpg/web/static/fonts/OFL.txt",
               "lokarpg/web/static/fonts/fraunces-latin-opsz-normal.woff2",
+              "lokarpg/web/static/fonts/ibm-plex-mono-latin-400-normal.woff2",
+              "lokarpg/web/static/fonts/ibm-plex-mono-latin-500-normal.woff2",
               "lokarpg/web/static/fonts/plus-jakarta-sans-latin-wght-normal.woff2",
+              "lokarpg/web/static/img/apple-touch-icon.png",
+              "lokarpg/web/static/img/favicon-32x32.png",
               "lokarpg/web/static/img/favicon.ico",
               "lokarpg/web/static/img/lokarpg_horizontal_dark.png",
               "lokarpg/web/static/img/lokarpg_horizontal_light.png",
@@ -102,8 +120,13 @@ jobs:
               _paths.WEB_STATIC_DIR / "app.js",
               _paths.WEB_STATIC_DIR / "editor.js",
               _paths.WEB_STATIC_DIR / "styles.css",
+              _paths.WEB_STATIC_DIR / "fonts" / "OFL.txt",
               _paths.WEB_STATIC_DIR / "fonts" / "fraunces-latin-opsz-normal.woff2",
+              _paths.WEB_STATIC_DIR / "fonts" / "ibm-plex-mono-latin-400-normal.woff2",
+              _paths.WEB_STATIC_DIR / "fonts" / "ibm-plex-mono-latin-500-normal.woff2",
               _paths.WEB_STATIC_DIR / "fonts" / "plus-jakarta-sans-latin-wght-normal.woff2",
+              _paths.WEB_STATIC_DIR / "img" / "apple-touch-icon.png",
+              _paths.WEB_STATIC_DIR / "img" / "favicon-32x32.png",
               _paths.WEB_STATIC_DIR / "img" / "favicon.ico",
               _paths.WEB_STATIC_DIR / "img" / "lokarpg_horizontal_dark.png",
               _paths.WEB_STATIC_DIR / "img" / "lokarpg_horizontal_light.png",
@@ -112,7 +135,7 @@ jobs:
               assert rel.is_file(), f"Missing installed asset: {rel}"
           print("Verified installed wheel assets via lokarpg._paths")
           PY
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: dist
           path: dist/
@@ -122,6 +145,7 @@ jobs:
     needs: build
     if: >-
       (github.event_name == 'release' && !github.event.release.prerelease) ||
+      (github.event_name == 'workflow_call' && startsWith(inputs.tag_name, 'v') && !contains(inputs.tag_name, '-')) ||
       (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -132,9 +156,9 @@ jobs:
       id-token: write
       contents: read
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: dist
           path: dist/
       - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@v1.14.3
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

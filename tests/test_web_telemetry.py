@@ -9,6 +9,7 @@ from urllib.parse import parse_qs
 
 import httpx
 import pytest
+from conftest import async_wait_until
 
 from lokarpg.core.models import (
     GameStyleProfile,
@@ -267,34 +268,43 @@ async def test_job_manager_hybrid_telemetry_parallel_phases_and_api_endpoints(
     monkeypatch.setitem(DEFAULT_RATE_LIMITS_BY_PROVIDER, "gemini", (6000, None))
     game_dir = _copy_fixture_game(tmp_path / "game")
     both_running_observed = False
+    free_in_flight = asyncio.Event()
+    ai_in_flight = asyncio.Event()
+    release_gate = asyncio.Event()
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal both_running_observed
-        if request.url.host == "clients5.google.com":
-            qs = parse_qs(request.content.decode("utf-8")).get("q", [])
-            return httpx.Response(200, json=[f"ID:{q}" for q in qs])
-        if request.url.host == "generativelanguage.googleapis.com":
-            payload = json.loads(request.content.decode("utf-8"))
-            user_txt = payload["contents"][0]["parts"][0]["text"]
-            rows = []
-            for line in user_txt.splitlines():
-                if line.startswith('{"id":'):
-                    obj = json.loads(line)
-                    rows.append({"id": obj["id"], "text": f"Terjemahan {obj['id']}."})
-            return httpx.Response(
-                200,
-                json={
-                    "candidates": [
-                        {
-                            "finishReason": "STOP",
-                            "content": {"parts": [{"text": json.dumps({"translations": rows})}]},
-                        }
-                    ]
-                },
-            )
-        return httpx.Response(404)
+    class _DualGatedTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            if request.url.host == "clients5.google.com":
+                free_in_flight.set()
+                await release_gate.wait()
+                qs = parse_qs(request.content.decode("utf-8")).get("q", [])
+                return httpx.Response(200, json=[f"ID:{q}" for q in qs])
+            if request.url.host == "generativelanguage.googleapis.com":
+                ai_in_flight.set()
+                await release_gate.wait()
+                payload = json.loads(request.content.decode("utf-8"))
+                user_txt = payload["contents"][0]["parts"][0]["text"]
+                rows = []
+                for line in user_txt.splitlines():
+                    if line.startswith('{"id":'):
+                        obj = json.loads(line)
+                        rows.append({"id": obj["id"], "text": f"Terjemahan {obj['id']}."})
+                return httpx.Response(
+                    200,
+                    json={
+                        "candidates": [
+                            {
+                                "finishReason": "STOP",
+                                "content": {
+                                    "parts": [{"text": json.dumps({"translations": rows})}]
+                                },
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(404)
 
-    transport = httpx.MockTransport(handler)
+    transport = _DualGatedTransport()
     manager = JobManager(transport=transport)
     app = create_app(job_manager=manager, session_token="test-token")
 
@@ -326,19 +336,44 @@ async def test_job_manager_hybrid_telemetry_parallel_phases_and_api_endpoints(
             assert start_resp.status_code == 200
             job_id = start_resp.json()["job_id"]
 
-            for _ in range(100):
+            await asyncio.wait_for(
+                asyncio.gather(free_in_flight.wait(), ai_in_flight.wait()),
+                timeout=10.0,
+            )
+
+            async def _both_phases_running() -> bool:
                 snap_resp = await client.get(f"/api/jobs/{job_id}")
                 assert snap_resp.status_code == 200
-                data: dict[str, Any] = snap_resp.json()
-                steps = {s["id"]: s for s in data["phase_steps"]}
-                if (
-                    steps.get("free_translate", {}).get("status") == "running"
-                    and steps.get("ai_translate", {}).get("status") == "running"
-                ):
-                    both_running_observed = True
-                if data["status"] in ("completed", "failed", "cancelled"):
-                    break
-                await asyncio.sleep(0.02)
+                steps_now = {s["id"]: s for s in snap_resp.json()["phase_steps"]}
+                return (
+                    steps_now.get("free_translate", {}).get("status") == "running"
+                    and steps_now.get("ai_translate", {}).get("status") == "running"
+                )
+
+            # Assert concurrent running state while both transports are gated in flight.
+            both_running_observed = await async_wait_until(
+                _both_phases_running,
+                timeout=10.0,
+                interval=0.02,
+                message="Both free_translate and ai_translate did not run concurrently",
+            )
+            assert both_running_observed is True
+            release_gate.set()
+
+            async def _job_terminal() -> dict[str, Any] | None:
+                snap_resp = await client.get(f"/api/jobs/{job_id}")
+                assert snap_resp.status_code == 200
+                payload: dict[str, Any] = snap_resp.json()
+                if payload["status"] in ("completed", "failed", "cancelled"):
+                    return payload
+                return None
+
+            data = await async_wait_until(
+                _job_terminal,
+                timeout=10.0,
+                interval=0.02,
+                message="Hybrid telemetry job did not reach terminal status",
+            )
 
             assert data["status"] == "completed", data.get("error")
             assert data["elapsed_seconds"] > 0.0
@@ -378,6 +413,7 @@ async def test_job_manager_hybrid_telemetry_parallel_phases_and_api_endpoints(
             assert "phase_steps" in sse_resp.text
             assert "recent_events" in sse_resp.text
     finally:
+        release_gate.set()
         await manager.shutdown()
 
 
@@ -387,46 +423,51 @@ async def test_job_manager_pause_excludes_paused_seconds_and_caps_events(
 ) -> None:
     game_dir = _copy_fixture_game(tmp_path / "game_pause")
     first_call = asyncio.Event()
+    release_gate = asyncio.Event()
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.host == "clients5.google.com":
-            first_call.set()
-            qs = parse_qs(request.content.decode("utf-8")).get("q", [])
-            return httpx.Response(200, json=[f"ID:{q}" for q in qs])
-        return httpx.Response(404)
+    class _PauseGatedTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            if request.url.host == "clients5.google.com":
+                first_call.set()
+                await release_gate.wait()
+                qs = parse_qs(request.content.decode("utf-8")).get("q", [])
+                return httpx.Response(200, json=[f"ID:{q}" for q in qs])
+            return httpx.Response(404)
 
-    manager = JobManager(transport=httpx.MockTransport(handler))
+    manager = JobManager(transport=_PauseGatedTransport())
     try:
         scan = await manager.register_scan(project_path=game_dir)
         snap = await manager.start_job(scan_id=scan.scan_id, mode="free")
         job = manager._get_job(snap.job_id)
 
-        for _ in range(50):
-            if manager.get_snapshot(snap.job_id).status == "running":
-                break
-            await asyncio.sleep(0.01)
-
+        # Hold the single 13-unit chunk in flight so pause_job() always lands before export.
+        await asyncio.wait_for(first_call.wait(), timeout=5.0)
         manager.pause_job(snap.job_id)
-        for _ in range(50):
-            if manager.get_snapshot(snap.job_id).status == "paused":
-                break
-            await asyncio.sleep(0.02)
+        release_gate.set()
 
-        paused_snap = manager.get_snapshot(snap.job_id)
-        if paused_snap.status == "paused":
-            await asyncio.sleep(0.15)
-            manager.resume_job(snap.job_id)
+        paused_snap = await async_wait_until(
+            lambda: s if (s := manager.get_snapshot(snap.job_id)).status == "paused" else None,
+            timeout=10.0,
+            interval=0.02,
+            message="Job did not pause after pause_job()",
+        )
+        assert paused_snap.status == "paused"
+        await asyncio.sleep(0.15)
+        manager.resume_job(snap.job_id)
 
-        for _ in range(100):
-            final = manager.get_snapshot(snap.job_id)
-            if final.status in ("completed", "failed", "cancelled"):
-                break
-            await asyncio.sleep(0.02)
-
-        final = manager.get_snapshot(snap.job_id)
+        final = await async_wait_until(
+            lambda: (
+                s
+                if (s := manager.get_snapshot(snap.job_id)).status
+                in ("completed", "failed", "cancelled")
+                else None
+            ),
+            timeout=10.0,
+            interval=0.02,
+            message="Job did not finish after resume_job()",
+        )
         assert final.status == "completed"
-        if paused_snap.status == "paused":
-            assert final.paused_seconds >= 0.1
+        assert final.paused_seconds >= 0.1
 
         for idx in range(40):
             manager._append_job_event(job, f"Event #{idx}")
@@ -434,6 +475,7 @@ async def test_job_manager_pause_excludes_paused_seconds_and_caps_events(
         assert len(updated.recent_events) == 30
         assert updated.recent_events[-1].message == "Event #39"
     finally:
+        release_gate.set()
         await manager.shutdown()
 
 
@@ -808,12 +850,12 @@ async def test_subscribe_list_jobs_fresh_elapsed_and_active_started_at_ms(
         # Pause freezes active_started_at_ms to None and stops elapsed growth.
         manager.pause_job(job_id)
         release_gate.set()
-        paused_snap = manager.get_snapshot(job_id)
-        for _ in range(100):
-            paused_snap = manager.get_snapshot(job_id)
-            if paused_snap.status == "paused":
-                break
-            await asyncio.sleep(0.02)
+        paused_snap = await async_wait_until(
+            lambda: s if (s := manager.get_snapshot(job_id)).status == "paused" else None,
+            timeout=10.0,
+            interval=0.02,
+            message="Live clock job did not enter paused state",
+        )
         assert paused_snap.status == "paused"
         assert paused_snap.active_started_at_ms is None
         paused_elapsed = paused_snap.elapsed_seconds
@@ -833,11 +875,17 @@ async def test_subscribe_list_jobs_fresh_elapsed_and_active_started_at_ms(
         assert resumed_snap.active_started_at_ms >= start_anchor_1 + 100
 
         resume_release_gate.set()
-        for _ in range(100):
-            final_snap = manager.get_snapshot(job_id)
-            if final_snap.status in ("completed", "failed", "cancelled"):
-                break
-            await asyncio.sleep(0.02)
+        final_snap = await async_wait_until(
+            lambda: (
+                s
+                if (s := manager.get_snapshot(job_id)).status
+                in ("completed", "failed", "cancelled")
+                else None
+            ),
+            timeout=10.0,
+            interval=0.02,
+            message="Live clock job did not reach terminal status",
+        )
         assert final_snap.status == "completed"
         assert final_snap.active_started_at_ms is None
     finally:

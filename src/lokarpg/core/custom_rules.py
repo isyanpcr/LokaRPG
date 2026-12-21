@@ -825,3 +825,62 @@ def compute_free_rules_hash(
             "replacements": list(custom_qa_rules.replacements),
         }
     )
+
+
+def render_glossary_template_yaml(
+    profile: GameStyleProfile | None,
+    *,
+    source_lang: str = "ja",
+) -> str:
+    """Render a valid custom glossary YAML template with low-confidence entries commented out."""
+    lang_label = (source_lang or "ja").strip().upper() or "JA"
+    lines: list[str] = [f"# LokaRPG Custom Glossary Template ({lang_label} -> ID)"]
+    if profile is None or not profile.glossary:
+        lines.append("# Uncomment and edit entries below as needed:")
+        lines.append("# 蒼井海斗:")
+        lines.append("#   target: Aoi Kaito")
+        lines.append("#   mode: translate")
+        lines.append("#   category: Actors")
+        return "\n".join(lines) + "\n"
+
+    active_entries: dict[str, dict[str, Any]] = {}
+    low_entries: list[tuple[str, dict[str, Any]]] = []
+    for raw_term, entry in profile.glossary.items():
+        term = raw_term.strip()
+        if not term:
+            continue
+        payload: dict[str, Any] = {
+            "target": entry.target,
+            "mode": entry.mode,
+        }
+        if entry.category:
+            payload["category"] = entry.category
+        if entry.buckets:
+            payload["buckets"] = list(entry.buckets)
+        if entry.confidence == "low":
+            low_entries.append((term, payload))
+        else:
+            active_entries[term] = payload
+
+    if active_entries:
+        dumped_active = yaml.safe_dump(
+            active_entries,
+            sort_keys=False,
+            allow_unicode=True,
+        ).rstrip("\n")
+        lines.append(dumped_active)
+
+    if low_entries:
+        if active_entries:
+            lines.append("")
+        lines.append("# Low-confidence entries (review, adjust target, then uncomment to apply):")
+        for term, payload in low_entries:
+            dumped = yaml.safe_dump(
+                {term: payload},
+                sort_keys=False,
+                allow_unicode=True,
+            ).rstrip("\n")
+            for row in dumped.splitlines():
+                lines.append(f"# {row}")
+
+    return "\n".join(lines) + "\n"

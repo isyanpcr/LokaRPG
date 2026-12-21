@@ -1095,32 +1095,37 @@ def test_job_manager_validates_detected_source_lang_and_populates_snapshot(
 
     async def _run() -> None:
         jm = JobManager()
-        summary = await jm.register_scan(project_path=jp_game, provider="ollama")
-        assert summary.detected_source_lang == "ja"
-        assert summary.source_lang_counts
+        try:
+            summary = await jm.register_scan(project_path=jp_game, provider="ollama")
+            assert summary.detected_source_lang == "ja"
+            assert summary.source_lang_counts
 
-        # Valid JP scan populates JobSnapshot fields.
-        snap_jp = await jm.start_job(scan_id=summary.scan_id, mode="free", source_lang="auto")
-        assert snap_jp.detected_source_lang == "ja"
-        assert snap_jp.source_lang_counts == summary.source_lang_counts
-        jm.cancel_job(snap_jp.job_id)
+            # Valid JP scan populates JobSnapshot fields.
+            snap_jp = await jm.start_job(scan_id=summary.scan_id, mode="free", source_lang="auto")
+            assert snap_jp.detected_source_lang == "ja"
+            assert snap_jp.source_lang_counts == summary.source_lang_counts
+            jm.cancel_job(snap_jp.job_id)
 
-        # Invalid detected_source_lang falls back to "en" in estimate, start, and resume.
-        ws = jm._get_workspace(summary.scan_id)
-        assert ws.summary is not None
-        ws.summary = ws.summary.model_copy(update={"detected_source_lang": "zh"})
-        seen_estimate_langs.clear()
-        await jm.estimate_cost(scan_id=summary.scan_id, mode="hybrid", provider="ollama")
-        assert seen_estimate_langs == ["en"]
+            # Invalid detected_source_lang falls back to "en" in estimate, start, and resume.
+            ws = jm._get_workspace(summary.scan_id)
+            assert ws.summary is not None
+            ws.summary = ws.summary.model_copy(update={"detected_source_lang": "zh"})
+            seen_estimate_langs.clear()
+            await jm.estimate_cost(scan_id=summary.scan_id, mode="hybrid", provider="ollama")
+            assert seen_estimate_langs == ["en"]
 
-        snap_fallback = await jm.start_job(scan_id=summary.scan_id, mode="free", source_lang="auto")
-        assert snap_fallback.detected_source_lang == "en"
-        job = jm._jobs[snap_fallback.job_id]
-        assert job.resolved_source_lang == "en"
-        job.snapshot = job.snapshot.model_copy(update={"status": "paused"})
-        jm.resume_job(snap_fallback.job_id, source_lang="auto")
-        assert job.resolved_source_lang == "en"
-        jm.cancel_job(snap_fallback.job_id)
+            snap_fallback = await jm.start_job(
+                scan_id=summary.scan_id, mode="free", source_lang="auto"
+            )
+            assert snap_fallback.detected_source_lang == "en"
+            job = jm._jobs[snap_fallback.job_id]
+            assert job.resolved_source_lang == "en"
+            job.snapshot = job.snapshot.model_copy(update={"status": "paused"})
+            jm.resume_job(snap_fallback.job_id, source_lang="auto")
+            assert job.resolved_source_lang == "en"
+            jm.cancel_job(snap_fallback.job_id)
+        finally:
+            await jm.shutdown()
 
     asyncio.run(_run())
 
@@ -1173,24 +1178,27 @@ def test_job_manager_resume_auto_preserves_explicit_source_lang(tmp_path: Path) 
 
     async def _run() -> None:
         jm = JobManager()
-        summary = await jm.register_scan(project_path=jp_game, provider="ollama")
-        assert summary.detected_source_lang == "ja"
+        try:
+            summary = await jm.register_scan(project_path=jp_game, provider="ollama")
+            assert summary.detected_source_lang == "ja"
 
-        snap = await jm.start_job(scan_id=summary.scan_id, mode="free", source_lang="en")
-        job = jm._jobs[snap.job_id]
-        assert job.source_lang == "en"
-        assert job.resolved_source_lang == "en"
+            snap = await jm.start_job(scan_id=summary.scan_id, mode="free", source_lang="en")
+            job = jm._jobs[snap.job_id]
+            assert job.source_lang == "en"
+            assert job.resolved_source_lang == "en"
 
-        job.snapshot = job.snapshot.model_copy(update={"status": "paused"})
-        jm.resume_job(snap.job_id, source_lang="auto")
-        assert job.source_lang == "auto"
-        assert job.resolved_source_lang == "ja"
-        assert job.source_lang_reset_pending is True
+            job.snapshot = job.snapshot.model_copy(update={"status": "paused"})
+            jm.resume_job(snap.job_id, source_lang="auto")
+            assert job.source_lang == "auto"
+            assert job.resolved_source_lang == "ja"
+            assert job.source_lang_reset_pending is True
 
-        job.snapshot = job.snapshot.model_copy(update={"status": "paused"})
-        jm.resume_job(snap.job_id, source_lang="ja")
-        assert job.source_lang == "ja"
-        assert job.resolved_source_lang == "ja"
-        jm.cancel_job(snap.job_id)
+            job.snapshot = job.snapshot.model_copy(update={"status": "paused"})
+            jm.resume_job(snap.job_id, source_lang="ja")
+            assert job.source_lang == "ja"
+            assert job.resolved_source_lang == "ja"
+            jm.cancel_job(snap.job_id)
+        finally:
+            await jm.shutdown()
 
     asyncio.run(_run())

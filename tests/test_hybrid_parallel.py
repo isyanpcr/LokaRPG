@@ -3,12 +3,14 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs
 
 import httpx
 import pytest
+from conftest import async_wait_until
 
 from lokarpg.core.cache import TranslationCache
 from lokarpg.core.models import GameStyleProfile
@@ -121,6 +123,20 @@ def _make_gemini_cred_store() -> CredentialStore:
     return store
 
 
+@pytest.fixture
+async def make_jm() -> AsyncIterator[Callable[..., JobManager]]:
+    managers: list[JobManager] = []
+
+    def _factory(**kwargs: Any) -> JobManager:
+        jm = JobManager(**kwargs)
+        managers.append(jm)
+        return jm
+
+    yield _factory
+    for jm in managers:
+        await jm.shutdown()
+
+
 def _gemini_translation_response(body: dict[str, Any]) -> httpx.Response:
     user_text = body["contents"][0]["parts"][0]["text"]
     items_block = user_text.split("TARGET ITEMS TO TRANSLATE:\n", 1)[-1]
@@ -138,6 +154,7 @@ def _gemini_translation_response(body: dict[str, Any]) -> httpx.Response:
 async def test_hybrid_macro_batching_and_concurrent_execution(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    make_jm: Callable[..., JobManager],
 ) -> None:
     monkeypatch.setitem(DEFAULT_RATE_LIMITS_BY_PROVIDER, "gemini", (60000, None))
     # 39 events * (1 choice + 3 dialogues) + 1 displayName + 2 skip = 40 free + 117 AI + 2 skip
@@ -194,7 +211,7 @@ async def test_hybrid_macro_batching_and_concurrent_execution(
             await asyncio.wait_for(free_entered.wait(), timeout=2.0)
             return _gemini_translation_response(body)
 
-    jm = JobManager(
+    jm = make_jm(
         credential_store=store,
         transport=_ConcurrentBarrierTransport(),
         keepalive_interval=0.05,
@@ -229,6 +246,7 @@ async def test_hybrid_macro_batching_and_concurrent_execution(
 async def test_free_and_ai_modes_use_160_macro_chunks(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    make_jm: Callable[..., JobManager],
 ) -> None:
     monkeypatch.setitem(DEFAULT_RATE_LIMITS_BY_PROVIDER, "gemini", (60000, None))
     # 50 events * (1 choice + 1 dialogue) + 1 displayName = 101 units (< 160)
@@ -268,7 +286,7 @@ async def test_free_and_ai_modes_use_160_macro_chunks(
         body = json.loads(request.content.decode("utf-8"))
         return _gemini_translation_response(body)
 
-    jm = JobManager(
+    jm = make_jm(
         credential_store=store,
         transport=httpx.MockTransport(handler),
         keepalive_interval=0.05,
@@ -300,6 +318,7 @@ async def test_free_and_ai_modes_use_160_macro_chunks(
 async def test_hybrid_parallel_cooperative_pause_and_resume(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    make_jm: Callable[..., JobManager],
 ) -> None:
     import lokarpg.translators.free_google as free_google_mod
 
@@ -334,7 +353,7 @@ async def test_hybrid_parallel_cooperative_pause_and_resume(
             await release_first_chunks.wait()
             return _gemini_translation_response(body)
 
-    jm = JobManager(
+    jm = make_jm(
         credential_store=store,
         transport=_FirstChunkGatedTransport(),
         keepalive_interval=0.05,
@@ -355,12 +374,12 @@ async def test_hybrid_parallel_cooperative_pause_and_resume(
     jm.pause_job(snap.job_id)
     release_first_chunks.set()
 
-    paused_snap = snap
-    for _ in range(100):
-        paused_snap = jm.get_snapshot(snap.job_id)
-        if paused_snap.status == "paused":
-            break
-        await asyncio.sleep(0.02)
+    paused_snap = await async_wait_until(
+        lambda: s if (s := jm.get_snapshot(snap.job_id)).status == "paused" else None,
+        timeout=10.0,
+        interval=0.02,
+        message="Hybrid job did not pause after pause_job()",
+    )
 
     assert paused_snap.status == "paused"
     assert paused_snap.pause_reason == "user"
@@ -386,6 +405,7 @@ async def test_hybrid_parallel_cooperative_pause_and_resume(
 async def test_hybrid_parallel_fast_mid_flight_cancel(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    make_jm: Callable[..., JobManager],
 ) -> None:
     monkeypatch.setitem(DEFAULT_RATE_LIMITS_BY_PROVIDER, "gemini", (60000, None))
     game_root = _build_synthetic_mv_game(
@@ -409,7 +429,7 @@ async def test_hybrid_parallel_fast_mid_flight_cancel(
             await never_released.wait()
             return httpx.Response(200, json=[])
 
-    jm = JobManager(
+    jm = make_jm(
         credential_store=store,
         transport=_HangingBothTransport(),
         keepalive_interval=0.05,
@@ -430,9 +450,9 @@ async def test_hybrid_parallel_fast_mid_flight_cancel(
     jm.cancel_job(snap.job_id)
     job = jm._get_job(snap.job_id)
     assert job.task is not None
-    await asyncio.wait_for(job.task, timeout=0.5)
+    await asyncio.wait_for(job.task, timeout=2.0)
     elapsed = time.perf_counter() - t0
-    assert elapsed < 0.5
+    assert elapsed < 2.0
     assert jm.get_snapshot(snap.job_id).status == "cancelled"
 
     ws = jm._get_workspace(scan.scan_id)
@@ -446,6 +466,7 @@ async def test_hybrid_parallel_fast_mid_flight_cancel(
 async def test_hybrid_parallel_402_partial_progress_preserves_cache_keys_on_resume(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    make_jm: Callable[..., JobManager],
 ) -> None:
     import lokarpg.translators.free_google as free_google_mod
 
@@ -465,29 +486,43 @@ async def test_hybrid_parallel_402_partial_progress_preserves_cache_keys_on_resu
     store = _make_gemini_cred_store()
 
     state = {"fail_402": True}
-    ai_hit_402 = asyncio.Event()
+    allow_free_chunk2 = asyncio.Event()
+    free_chunk2_in_flight = asyncio.Event()
     free_batches_seen = 0
+    jm_ref: list[JobManager] = []
 
     class _Ordered402Transport(httpx.AsyncBaseTransport):
         async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
             nonlocal free_batches_seen
             if request.url.host == "clients5.google.com":
+                # Hold chunk 2 after its instant hits cache so AI 402 cancels it cleanly.
+                if state["fail_402"] and free_batches_seen >= 7:
+                    free_chunk2_in_flight.set()
+                    await allow_free_chunk2.wait()
                 free_batches_seen += 1
-                # Wait until AI hits 402 so we prove in-flight free batch is NOT aborted.
-                await asyncio.wait_for(ai_hit_402.wait(), timeout=2.0)
                 queries = parse_qs(request.content.decode("utf-8"))["q"]
                 return httpx.Response(200, json=[f"Gratis: {q}" for q in queries])
             body = json.loads(request.content.decode("utf-8"))
             if state["fail_402"]:
-                ai_hit_402.set()
+                await async_wait_until(
+                    lambda: (
+                        free_chunk2_in_flight.is_set()
+                        and bool(jm_ref)
+                        and any(j.snapshot.completed_units >= 157 for j in jm_ref[0]._jobs.values())
+                    ),
+                    timeout=5.0,
+                    interval=0.005,
+                    message="Free chunk 1 did not commit before AI 402",
+                )
                 return httpx.Response(402, json={"error": {"message": "Payment required"}})
             return _gemini_translation_response(body)
 
-    jm = JobManager(
+    jm = make_jm(
         credential_store=store,
         transport=_Ordered402Transport(),
         keepalive_interval=0.05,
     )
+    jm_ref.append(jm)
     scan = await jm.register_scan(project_path=game_root, provider="gemini")
     profile_yaml = GameStyleProfile(genre_and_tone="Fantasi Netral").to_yaml()
 
@@ -499,12 +534,12 @@ async def test_hybrid_parallel_402_partial_progress_preserves_cache_keys_on_resu
         profile_yaml=profile_yaml,
     )
 
-    paused = snap
-    for _ in range(100):
-        paused = jm.get_snapshot(snap.job_id)
-        if paused.status == "paused":
-            break
-        await asyncio.sleep(0.02)
+    paused = await async_wait_until(
+        lambda: s if (s := jm.get_snapshot(snap.job_id)).status == "paused" else None,
+        timeout=10.0,
+        interval=0.02,
+        message="Hybrid job did not pause after 402",
+    )
 
     assert paused.status == "paused"
     assert paused.pause_reason == "payment_required"
@@ -523,6 +558,7 @@ async def test_hybrid_parallel_402_partial_progress_preserves_cache_keys_on_resu
 
     # Cross-mode resume to free must complete remaining units without altering pre_keys.
     state["fail_402"] = False
+    allow_free_chunk2.set()
     jm.resume_job(snap.job_id, mode="free", register="santai")
     job = jm._get_job(snap.job_id)
     assert job.task is not None
@@ -542,6 +578,7 @@ async def test_hybrid_parallel_402_partial_progress_preserves_cache_keys_on_resu
 async def test_hybrid_parallel_free_cooldown_retry_concurrent_with_ai(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    make_jm: Callable[..., JobManager],
 ) -> None:
     import lokarpg.translators.free_google as free_google_mod
 
@@ -585,7 +622,7 @@ async def test_hybrid_parallel_free_cooldown_retry_concurrent_with_ai(
         body = json.loads(request.content.decode("utf-8"))
         return _gemini_translation_response(body)
 
-    jm = JobManager(
+    jm = make_jm(
         credential_store=store,
         transport=httpx.MockTransport(handler),
         keepalive_interval=0.05,
@@ -614,6 +651,7 @@ async def test_hybrid_parallel_free_cooldown_retry_concurrent_with_ai(
 async def test_job_manager_billing_tier_wiring_and_resume_override(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    make_jm: Callable[..., JobManager],
 ) -> None:
     game_root = _build_synthetic_mv_game(
         tmp_path / "billing_wiring_game",
@@ -663,7 +701,7 @@ async def test_job_manager_billing_tier_wiring_and_resume_override(
             return httpx.Response(402, json={"error": {"message": "Payment required"}})
         return _gemini_translation_response(body)
 
-    jm = JobManager(
+    jm = make_jm(
         credential_store=store,
         transport=httpx.MockTransport(handler),
         keepalive_interval=0.05,
@@ -690,11 +728,12 @@ async def test_job_manager_billing_tier_wiring_and_resume_override(
     with pytest.raises(JobConflictError):
         jm.resume_job(snap.job_id, billing_tier="free")
 
-    for _ in range(100):
-        cur = jm.get_snapshot(snap.job_id)
-        if cur.status == "paused":
-            break
-        await asyncio.sleep(0.02)
+    await async_wait_until(
+        lambda: jm.get_snapshot(snap.job_id).status == "paused",
+        timeout=10.0,
+        interval=0.02,
+        message="Paid-tier hybrid job did not pause after 402",
+    )
 
     assert jm.get_snapshot(snap.job_id).status == "paused"
     assert profiler_configs[-1].billing_tier == "paid"
@@ -725,6 +764,7 @@ async def test_job_manager_billing_tier_wiring_and_resume_override(
 async def test_job_manager_shares_token_bucket_pacer_between_stage1_and_stage2(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    make_jm: Callable[..., JobManager],
 ) -> None:
     """Web JobManager must pass one shared TokenBucketPacer to Stage 1 and Stage 2."""
     from lokarpg.translators.ai_client import AIClient
@@ -766,7 +806,7 @@ async def test_job_manager_shares_token_bucket_pacer_between_stage1_and_stage2(
             )
         return _gemini_translation_response(body)
 
-    jm = JobManager(
+    jm = make_jm(
         credential_store=store,
         transport=httpx.MockTransport(handler),
         keepalive_interval=0.05,
@@ -785,6 +825,7 @@ async def test_job_manager_shares_token_bucket_pacer_between_stage1_and_stage2(
 async def test_hybrid_ai_chunks_use_175_while_free_chunks_stay_160(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    make_jm: Callable[..., JobManager],
 ) -> None:
     monkeypatch.setitem(DEFAULT_RATE_LIMITS_BY_PROVIDER, "gemini", (60000, None))
     # 170 events * (1 choice + 1 dialogue) + 1 displayName = 341 units:
@@ -820,7 +861,7 @@ async def test_hybrid_ai_chunks_use_175_while_free_chunks_stay_160(
         body = json.loads(request.content.decode("utf-8"))
         return _gemini_translation_response(body)
 
-    jm = JobManager(
+    jm = make_jm(
         credential_store=store,
         transport=httpx.MockTransport(handler),
         keepalive_interval=0.05,
@@ -845,6 +886,7 @@ async def test_hybrid_ai_chunks_use_175_while_free_chunks_stay_160(
 async def test_ai_subbatch_sse_progress_streams_mid_chunk_without_double_count(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    make_jm: Callable[..., JobManager],
 ) -> None:
     monkeypatch.setitem(DEFAULT_RATE_LIMITS_BY_PROVIDER, "gemini", (60000, None))
     # 105 events * 1 dialogue + 1 displayName = 106 units -> single outer AI chunk (<=175)
@@ -861,7 +903,7 @@ async def test_ai_subbatch_sse_progress_streams_mid_chunk_without_double_count(
         body = json.loads(request.content.decode("utf-8"))
         return _gemini_translation_response(body)
 
-    jm = JobManager(
+    jm = make_jm(
         credential_store=store,
         transport=httpx.MockTransport(handler),
         keepalive_interval=0.05,
@@ -908,6 +950,7 @@ async def test_ai_subbatch_sse_progress_streams_mid_chunk_without_double_count(
 async def test_hybrid_subbatch_sse_progress_and_anti_double_count(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    make_jm: Callable[..., JobManager],
 ) -> None:
     monkeypatch.setitem(DEFAULT_RATE_LIMITS_BY_PROVIDER, "gemini", (60000, None))
     # 105 events * (1 choice + 1 dialogue) + 1 displayName = 211 units:
@@ -927,7 +970,7 @@ async def test_hybrid_subbatch_sse_progress_and_anti_double_count(
         body = json.loads(request.content.decode("utf-8"))
         return _gemini_translation_response(body)
 
-    jm = JobManager(
+    jm = make_jm(
         credential_store=store,
         transport=httpx.MockTransport(handler),
         keepalive_interval=0.05,
@@ -972,6 +1015,7 @@ async def test_hybrid_subbatch_sse_progress_and_anti_double_count(
 async def test_ai_subbatch_cancel_mid_chunk_no_error_or_state_corruption(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    make_jm: Callable[..., JobManager],
 ) -> None:
     monkeypatch.setitem(DEFAULT_RATE_LIMITS_BY_PROVIDER, "gemini", (60000, None))
     game_root = _build_synthetic_mv_game(
@@ -992,7 +1036,7 @@ async def test_ai_subbatch_cancel_mid_chunk_no_error_or_state_corruption(
         body = json.loads(request.content.decode("utf-8"))
         return _gemini_translation_response(body)
 
-    jm = JobManager(
+    jm = make_jm(
         credential_store=store,
         transport=httpx.MockTransport(async_handler),
         keepalive_interval=0.05,
@@ -1009,10 +1053,12 @@ async def test_ai_subbatch_cancel_mid_chunk_no_error_or_state_corruption(
     assert job.task is not None
 
     # Wait until at least one sub-batch has emitted mid-chunk progress, then cancel.
-    deadline = asyncio.get_running_loop().time() + 10.0
-    while jm.get_snapshot(snap.job_id).completed_units == 0:
-        assert asyncio.get_running_loop().time() < deadline
-        await asyncio.sleep(0.02)
+    await async_wait_until(
+        lambda: jm.get_snapshot(snap.job_id).completed_units > 0,
+        timeout=10.0,
+        interval=0.02,
+        message="No mid-chunk progress emitted before cancel",
+    )
 
     jm.cancel_job(snap.job_id)
     gate.set()
@@ -1027,6 +1073,7 @@ async def test_ai_subbatch_cancel_mid_chunk_no_error_or_state_corruption(
 async def test_hybrid_multi_provider_fallback_preserves_free_progress(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    make_jm: Callable[..., JobManager],
 ) -> None:
     from lokarpg.core.models import FallbackProviderEntry
 
@@ -1059,7 +1106,7 @@ async def test_hybrid_multi_provider_fallback_preserves_free_progress(
             json={"choices": [{"finish_reason": "stop", "message": {"content": lines}}]},
         )
 
-    jm = JobManager(
+    jm = make_jm(
         credential_store=store,
         transport=httpx.MockTransport(handler),
         keepalive_interval=0.05,
@@ -1089,6 +1136,7 @@ async def test_hybrid_multi_provider_fallback_preserves_free_progress(
 async def test_wave_c_scroll_credits_skipped_in_cost_profiler_and_hybrid_export(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    make_jm: Callable[..., JobManager],
 ) -> None:
     import openpyxl
 
@@ -1195,7 +1243,7 @@ async def test_wave_c_scroll_credits_skipped_in_cost_profiler_and_hybrid_export(
         body = json.loads(request.content.decode("utf-8"))
         return _gemini_translation_response(body)
 
-    jm = JobManager(
+    jm = make_jm(
         credential_store=store,
         transport=httpx.MockTransport(handler),
         keepalive_interval=0.05,

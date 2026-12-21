@@ -60,6 +60,9 @@
   --danger-fg: #8F231E;
   --danger-bg: #FCECE9;
   --danger-border: #C25850;
+  --info-fg: #264B68;
+  --info-bg: #E6EEF4;
+  --info-border: #527B9C;
   --disabled-fg: #5C5044;
   --disabled-bg: #E6DCCB;
   --selection-bg: rgba(158, 118, 71, 0.24);
@@ -108,6 +111,9 @@
   --danger-fg: #F09B93;
   --danger-bg: #331B19;
   --danger-border: #B85850;
+  --info-fg: #A6CBE4;
+  --info-bg: #1A2834;
+  --info-border: #618EAE;
   --disabled-fg: #BEB2A0;
   --disabled-bg: #2D241C;
   --selection-bg: rgba(201, 164, 106, 0.28);
@@ -144,6 +150,9 @@
     --danger-fg: #F09B93;
     --danger-bg: #331B19;
     --danger-border: #B85850;
+    --info-fg: #A6CBE4;
+    --info-bg: #1A2834;
+    --info-border: #618EAE;
     --disabled-fg: #BEB2A0;
     --disabled-bg: #2D241C;
     --selection-bg: rgba(201, 164, 106, 0.28);
@@ -759,6 +768,15 @@ code {
   color: var(--fg-primary);
 }
 
+.stat-sublabel {
+  display: block;
+  margin-top: 2px;
+  font-size: 0.74rem;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--fg-muted);
+}
+
 .meta-block,
 .field-block {
   display: flex;
@@ -1303,7 +1321,7 @@ textarea:focus-visible {
   inset: 0 auto 0 0;
   width: 38%;
   border-radius: var(--radius-sm);
-  background-color: var(--accent-bronze);
+  background-color: var(--accent-primary);
   animation: lokarpg-indeterminate 1.25s ease-in-out infinite;
 }
 
@@ -1688,6 +1706,24 @@ input[type="text"][readonly] {
   background-color: var(--accent-tint);
   color: var(--accent-ink);
   border-color: var(--accent-primary);
+}
+
+.choice-pill.is-sev-high[aria-pressed="true"] {
+  background-color: var(--danger-bg);
+  color: var(--danger-fg);
+  border-color: var(--danger-border);
+}
+
+.choice-pill.is-sev-medium[aria-pressed="true"] {
+  background-color: var(--warn-bg);
+  color: var(--warn-fg);
+  border-color: var(--warn-border);
+}
+
+.choice-pill.is-sev-low[aria-pressed="true"] {
+  background-color: var(--info-bg);
+  color: var(--info-fg);
+  border-color: var(--info-border);
 }
 
 .billing-tier-pill,
@@ -2079,11 +2115,11 @@ progress#job-progress::-webkit-progress-bar {
 }
 
 progress#job-progress::-webkit-progress-value {
-  background-color: var(--accent-bronze);
+  background-color: var(--accent-primary);
 }
 
 progress#job-progress::-moz-progress-bar {
-  background-color: var(--accent-bronze);
+  background-color: var(--accent-primary);
 }
 
 .duration-strip {
@@ -2248,11 +2284,11 @@ progress.breakdown-bar::-webkit-progress-bar {
 }
 
 progress.breakdown-bar::-webkit-progress-value {
-  background-color: var(--accent-bronze);
+  background-color: var(--accent-primary);
 }
 
 progress.breakdown-bar::-moz-progress-bar {
-  background-color: var(--accent-bronze);
+  background-color: var(--accent-primary);
 }
 
 .telemetry-metrics-strip {
@@ -2433,6 +2469,41 @@ tr:last-child td {
 .qa-more-badge {
   background-color: var(--disabled-bg);
   color: var(--fg-muted);
+}
+
+.qa-flag-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.qa-flag-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.14rem 0.45rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  font-size: 0.78rem;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.qa-flag-badge.is-high {
+  background-color: var(--danger-bg);
+  color: var(--danger-fg);
+  border-color: var(--danger-border);
+}
+
+.qa-flag-badge.is-medium {
+  background-color: var(--warn-bg);
+  color: var(--warn-fg);
+  border-color: var(--warn-border);
+}
+
+.qa-flag-badge.is-low {
+  background-color: var(--info-bg);
+  color: var(--info-fg);
+  border-color: var(--info-border);
 }
 
 .result-summary-view {
@@ -2846,6 +2917,18 @@ progress.editor-file-progress::-moz-progress-bar {
   border-left: 3px solid var(--warn-border);
 }
 
+.editor-unit-row.is-flagged-high {
+  border-left: 3px solid var(--danger-border);
+}
+
+.editor-unit-row.is-flagged-medium {
+  border-left: 3px solid var(--warn-border);
+}
+
+.editor-unit-row.is-flagged-low {
+  border-left: 3px solid var(--info-border);
+}
+
 .editor-unit-row.is-editing {
   border-color: var(--accent-primary);
   background-color: var(--surface-subtle);
@@ -2910,6 +2993,12 @@ progress.editor-file-progress::-moz-progress-bar {
   border-color: var(--danger-border);
   background-color: var(--danger-bg);
   color: var(--danger-fg);
+}
+
+.editor-mini-badge.is-info {
+  border-color: var(--info-border);
+  background-color: var(--info-bg);
+  color: var(--info-fg);
 }
 
 .editor-unit-cols {

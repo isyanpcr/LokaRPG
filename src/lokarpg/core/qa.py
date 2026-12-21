@@ -25,17 +25,21 @@ from lokarpg.core.models import (
     QAFlagCode,
     QAIssue,
     QAReport,
+    QASeverity,
     TextUnit,
     UnitBucket,
+    is_active_keep_glossary_term,
     is_exempt_keep_category,
 )
 from lokarpg.core.script_detect import detect_project_source_lang, has_translatable_script
 from lokarpg.core.shield import (
+    _ACTOR_KANJI_SUFFIXES,
     is_common_english_term,
     is_expressive_vocalization,
     match_choice_directive_at,
     strip_asterisk_sfx,
     strip_inline_speaker_for_check,
+    strip_ruby_tags,
     tokenize_mv_escapes,
 )
 from lokarpg.core.validator import find_tag_leak_issues
@@ -50,6 +54,104 @@ from lokarpg.l10n.en_id.postedit import (
 )
 
 DEFAULT_FORBIDDEN_WORDS_PATH = EN_ID_DATA_DIR / "forbidden_words_id.yaml"
+
+QA_FLAG_SEVERITY: dict[QAFlagCode, QASeverity] = {
+    "qa_empty_translation": "high",
+    "qa_tag_leak": "high",
+    "qa_choice_condition_leak": "high",
+    "qa_lost_number": "high",
+    "qa_midword_truncation": "high",
+    "qa_forbidden_format": "high",
+    "qa_script_leak": "high",
+    "qa_untranslated_exact": "high",
+    "qa_still_english": "high",
+    "qa_high_english_overlap": "medium",
+    "qa_glossary_mismatch": "medium",
+    "qa_pronoun_mix": "medium",
+    "qa_forbidden_word": "medium",
+    "qa_repetition": "medium",
+    "qa_glued_entity": "medium",
+    "qa_length_ratio": "medium",
+    "qa_punctuation_drift": "medium",
+    "qa_end_punctuation_mismatch": "medium",
+    "qa_hapax_consonant_anomaly": "medium",
+    "qa_lowercase_pronoun_boundary": "low",
+    "qa_emoji_parity": "low",
+    "qa_adj_sekali_warning": "low",
+    "qa_stiff_dialogue_formal_words_warning": "low",
+    "qa_cek_kata_warning": "low",
+    "qa_narrator_slang_warning": "low",
+}
+
+_NON_CORE_FLAG_SEVERITY: dict[str, QASeverity] = {
+    "editor_line_overflow": "medium",
+    "editor_unbalanced_brackets": "medium",
+    "editor_double_space": "low",
+    "qa_warning": "low",
+    "internal_tag_leak": "high",
+    "unexpected_angle_tag": "high",
+    "layer1_token_mismatch": "high",
+    "choice_condition_mismatch": "high",
+    "layer2_style_mismatch": "high",
+    "midword_closing_tag": "high",
+    "dangling_color_tag": "high",
+    "caret_count_mismatch": "high",
+    "caret_not_at_end": "high",
+    "raw_newline_forbidden": "high",
+    "wait_pair_count_mismatch": "high",
+    "wait_pair_unbalanced": "high",
+    "pause_shifted_to_start": "high",
+    "pause_mid_word": "high",
+    "empty_translation_body": "high",
+    "continuation_indent_mismatch": "high",
+    "malformed_continuation_line": "high",
+    "malformed_402_parameters": "high",
+    "choice_402_label_desync": "high",
+    "command_skeleton_mismatch": "high",
+    "fallback_per_segment": "medium",
+    "fallback_free_plain": "medium",
+    "short_phrase_dict": "low",
+    "nonverbal_onomatopoeia": "low",
+    "expressive_vocalization": "low",
+}
+
+
+def get_qa_flag_severity(flag: str) -> QASeverity:
+    """Return severity for one QA flag; unknown codes default fail-safe to 'high'."""
+    if flag in QA_FLAG_SEVERITY:
+        return QA_FLAG_SEVERITY[flag]  # type: ignore[index]
+    return _NON_CORE_FLAG_SEVERITY.get(flag, "high")
+
+
+def classify_qa_flags_severity(flags: Sequence[str]) -> QASeverity:
+    """Return highest severity present (high > medium > low); empty defaults to 'high'."""
+    if not flags:
+        return "high"
+    has_medium = False
+    for flag in flags:
+        sev = get_qa_flag_severity(flag)
+        if sev == "high":
+            return "high"
+        if sev == "medium":
+            has_medium = True
+    return "medium" if has_medium else "low"
+
+
+def count_qa_severities(unit_flags: Mapping[str, Sequence[str]]) -> tuple[int, int, int]:
+    """Return (high_count, medium_count, low_count) partitioned across flagged units."""
+    high = 0
+    medium = 0
+    low = 0
+    for flags in unit_flags.values():
+        sev = classify_qa_flags_severity(flags)
+        if sev == "high":
+            high += 1
+        elif sev == "medium":
+            medium += 1
+        else:
+            low += 1
+    return high, medium, low
+
 
 _ALPHA_RE = re.compile(r"[A-Za-z]")
 _ALNUM_RE = re.compile(r"[A-Za-z0-9]")
@@ -76,8 +178,20 @@ _JP_LEAK_RE = re.compile(
     r"\U00020000-\U0002A6DF]"
 )
 _JP_KATAKANA_BOUNDARY = r"[\u30A1-\u30FA\u30FC-\u30FF\u31F0-\u31FF\uFF66-\uFF9F]"
+_JP_KANJI_BOUNDARY = r"[\u3005\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]"
+_ACTOR_KANJI_SUFFIX_CLASS = "".join(_ACTOR_KANJI_SUFFIXES)
+_JP_KATA_SHORT_RIGHT_BOUND = (
+    rf"(?!{_JP_KATAKANA_BOUNDARY})(?!(?![{_ACTOR_KANJI_SUFFIX_CLASS}]){_JP_KANJI_BOUNDARY})"
+)
 _JP_THREE_DOT_RE = re.compile(r"(?:\u30fb{3,}|。{3,}|\u2026{2,}|\.{4,})")
-_FULLWIDTH_NUM_TRANS = str.maketrans("０１２３４５６７８９％．，", "0123456789%.,")
+_FULLWIDTH_LATIN_SRC = "".join(chr(0xFF21 + i) for i in range(26)) + "".join(
+    chr(0xFF41 + i) for i in range(26)
+)
+_FULLWIDTH_LATIN_DST = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+_FULLWIDTH_NUM_TRANS = str.maketrans(
+    "０１２３４５６７８９％．，" + _FULLWIDTH_LATIN_SRC,
+    "0123456789%.," + _FULLWIDTH_LATIN_DST,
+)
 _JP_PUNCT_NORM_TRANS = str.maketrans(
     {
         "！": "!",
@@ -282,6 +396,7 @@ _CASUAL_ADJ_SEKALI_STEMS: tuple[str, ...] = (
     "kecil",
     "lama",
     "cepat",
+    "seksi",
 )
 _ADJ_SEKALI_RE = re.compile(
     r"\b(?:" + "|".join(_CASUAL_ADJ_SEKALI_STEMS) + r")\s+sekali\b"
@@ -407,9 +522,12 @@ def _is_short_kanji_term(text: str) -> bool:
 def _jp_term_pattern_str(cleaned: str) -> str:
     escaped = re.escape(cleaned)
     if _is_pure_katakana(cleaned):
-        return f"(?<!{_JP_KATAKANA_BOUNDARY}){escaped}(?!{_JP_KATAKANA_BOUNDARY})"
+        right_bound = (
+            _JP_KATA_SHORT_RIGHT_BOUND if len(cleaned) <= 3 else f"(?!{_JP_KATAKANA_BOUNDARY})"
+        )
+        return f"(?<!{_JP_KATAKANA_BOUNDARY}){escaped}{right_bound}"
     if _is_short_kanji_term(cleaned):
-        return f"(?<![\u4e00-\u9fff]){escaped}(?![\u4e00-\u9fff])"
+        return f"(?<!{_JP_KANJI_BOUNDARY}){escaped}(?!{_JP_KANJI_BOUNDARY})"
     return escaped
 
 
@@ -795,6 +913,24 @@ _JP_TIME_RE = re.compile(
     r"(午前|午後)?\s*(\d{1,2}|[〇零一二三四五六七八九十]{1,3})\s*時"
     r"(?:\s*(半)|(?:\s*(\d{1,2}|[〇零一二三四五六七八九十]{1,3})\s*分))?"
 )
+_JP_PEOPLE_COUNTER_RE = re.compile(r"(?<!\d)(10|[1-9])人")
+_JP_PEOPLE_COLLECTIVE_ID_RE: dict[str, re.Pattern[str]] = {
+    "1": re.compile(r"\b(?:sendiri(?:an)?|seorang|satu\s+orang)\b", re.IGNORECASE),
+    "2": re.compile(r"\b(?:berdua|dua\s+orang)\b", re.IGNORECASE),
+    "3": re.compile(r"\b(?:bertiga|tiga\s+orang)\b", re.IGNORECASE),
+    "4": re.compile(r"\b(?:berempat|empat\s+orang)\b", re.IGNORECASE),
+    "5": re.compile(r"\b(?:berlima|lima\s+orang)\b", re.IGNORECASE),
+    "6": re.compile(r"\b(?:berenam|enam\s+orang)\b", re.IGNORECASE),
+    "7": re.compile(r"\b(?:bertujuh|tujuh\s+orang)\b", re.IGNORECASE),
+    "8": re.compile(r"\b(?:berdelapan|delapan\s+orang)\b", re.IGNORECASE),
+    "9": re.compile(r"\b(?:bersembilan|sembilan\s+orang)\b", re.IGNORECASE),
+    "10": re.compile(r"\b(?:bersepuluh|sepuluh\s+orang)\b", re.IGNORECASE),
+}
+_JP_QUESTION_CUE_RE = re.compile(
+    r"(?:(?:かしら|かな|のか|だろう?|でしょう?|っけ|か)(?=[！？!?。．…、,\s\"'”’」』）)\]]|$)"
+    r"|なんで|なぜ|なに|何|誰|どこ|いつ|どう)"
+)
+_KANJI_CHAR_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
 
 
 def _is_all_caps_acronym_only(words: Sequence[str]) -> bool:
@@ -1135,13 +1271,24 @@ def _is_compatible_end_punctuation(
     dst_punct: str,
     *,
     source_lang: str = "en",
+    source_text: str = "",
 ) -> bool:
     if src_punct == dst_punct:
         return True
     if src_punct in _DASH_END_PUNCTS and dst_punct in _DASH_END_PUNCTS:
         return True
-    if source_lang == "ja" and (src_punct, dst_punct) in {("bare", "."), ("bare", "?")}:
-        return True
+    if source_lang == "ja":
+        if (src_punct, dst_punct) in {
+            ("bare", "."),
+            ("bare", "?"),
+            ("bare", "!"),
+            ("bare", "..."),
+            ("bare", "?!"),
+            ("bare", "!?"),
+        }:
+            return True
+        if (src_punct, dst_punct) in {("!", "?!"), ("!", "!?")}:
+            return bool(source_text and _JP_QUESTION_CUE_RE.search(source_text))
     return (src_punct, dst_punct) in {
         ("..?", "...?"),
         ("..!", "...!"),
@@ -1193,6 +1340,22 @@ _LOANWORDS: frozenset[str] = frozenset(
         "pause",
         "skip",
         "rank",
+        "stretching",
+        "korsleting",
+        "castle",
+        "flame",
+        "witch",
+        "match",
+        "catch",
+        "watch",
+        "sketch",
+        "scratch",
+        "switch",
+        "patch",
+        "glitch",
+        "kitchen",
+        "whistle",
+        "wrestle",
     }
 )
 
@@ -1638,6 +1801,18 @@ def _reconcile_jp_numbers(
                 for _ in range(cnt):
                     _consume_counter(rem_src, tok)
             _consume_counter(rem_dst, key)
+
+    if plain_dst and rem_src:
+        matched_dst_counts: dict[str, int] = {}
+        for match in _JP_PEOPLE_COUNTER_RE.finditer(norm_src):
+            key = match.group(1)
+            if rem_src.get(key, 0) <= rem_dst.get(key, 0):
+                continue
+            if key not in matched_dst_counts:
+                matched_dst_counts[key] = len(_JP_PEOPLE_COLLECTIVE_ID_RE[key].findall(plain_dst))
+            if matched_dst_counts[key] > 0:
+                matched_dst_counts[key] -= 1
+                _consume_counter(rem_src, key)
 
     return rem_src, rem_dst
 
@@ -2208,7 +2383,7 @@ class _QAContext:
                 base_phrases.setdefault(cleaned, cleaned)
         if style_profile is not None:
             for term, entry in style_profile.glossary.items():
-                if entry.mode == "keep":
+                if is_active_keep_glossary_term(entry, source_lang):
                     cleaned = term.strip()
                     if cleaned and (
                         is_exempt_keep_category(entry.category)
@@ -2232,7 +2407,7 @@ class _QAContext:
                     sl_phrases.setdefault(cleaned, cleaned)
             if style_profile is not None:
                 for term, entry in style_profile.glossary.items():
-                    if entry.mode == "keep":
+                    if is_active_keep_glossary_term(entry, source_lang):
                         cleaned = term.strip()
                         if cleaned:
                             sl_phrases.setdefault(cleaned, cleaned)
@@ -2270,6 +2445,8 @@ class _QAContext:
             for term, entry, words in term_words:
                 anchor = min(words, key=lambda w: (word_freq[w], -len(w))) if words else None
                 if entry.mode == "keep":
+                    if not is_active_keep_glossary_term(entry, source_lang):
+                        continue
                     if (
                         not is_exempt_keep_category(entry.category)
                         and source_lang != "ja"
@@ -2585,7 +2762,7 @@ def _collect_protected_phrases(
             phrases.setdefault(cleaned_sp, cleaned_sp)
     if style_profile is not None:
         for term, entry in style_profile.glossary.items():
-            if entry.mode == "keep":
+            if is_active_keep_glossary_term(entry, source_lang):
                 cleaned = term.strip()
                 if cleaned and (
                     is_exempt_keep_category(entry.category)
@@ -2899,7 +3076,10 @@ _MIDWORD_TRUNC_SRC_ALLOW_TAILS: tuple[str, ...] = (
     "-",
     "\u2014",
     "\u2013",
+    "\u2015",
     "--",
+    "\u2014\u2014",
+    "\u2015\u2015",
 )
 
 
@@ -2983,7 +3163,10 @@ def is_truncated_translation(
     source_lang: str = "en",
 ) -> bool:
     """Detect mid-word hyphen cutoffs or severely shortened bare-ending outputs."""
-    src_tokens = tokenize_mv_escapes(source_text.replace("\ufeff", ""))
+    src_eval = source_text.replace("\ufeff", "")
+    if source_lang == "ja":
+        src_eval = strip_ruby_tags(src_eval)
+    src_tokens = tokenize_mv_escapes(src_eval)
     dst_tokens = tokenize_mv_escapes(target_text)
     if _detect_midword_truncation(src_tokens, dst_tokens) is not None:
         return True
@@ -3037,7 +3220,9 @@ def check_unit_qa(
     source_text_eval = (
         unit.source_text.replace("\ufeff", "") if "\ufeff" in unit.source_text else unit.source_text
     )
-    src_tokens = tokenize_mv_escapes(source_text_eval)
+    src_tokens = tokenize_mv_escapes(
+        strip_ruby_tags(source_text_eval) if source_lang == "ja" else source_text_eval
+    )
     dst_tokens = tokenize_mv_escapes(translated_text)
     plain_src = _strip_escapes_from_tokens(src_tokens)
     choice_cond_issue = (
@@ -3372,16 +3557,27 @@ def check_unit_qa(
         src_len = len(src_body_eval)
         ratio = len(dst_body_clean) / src_len
         if source_lang == "ja":
-            if src_len >= 12:
-                if ratio < 0.80 or ratio > 3.75:
+            kanji_ratio = len(_KANJI_CHAR_RE.findall(src_body_eval)) / src_len
+            if src_len >= 25:
+                ja_min, ja_max = 0.80, min(4.80, 3.80 + 1.50 * kanji_ratio)
+                if ratio < ja_min or ratio > ja_max:
                     add(
                         "qa_length_ratio",
-                        f"Abnormal JP->ID length ratio {ratio:.2f} (expected 0.80-3.75)",
+                        f"Abnormal JP->ID length ratio {ratio:.2f} "
+                        f"(expected {ja_min:.2f}-{ja_max:.2f})",
                     )
-            elif src_len >= 8 and (ratio < 0.50 or ratio > 4.5):
+            elif src_len >= 12:
+                ja_min, ja_max = 0.75, min(5.25, 4.00 + 2.00 * kanji_ratio)
+                if ratio < ja_min or ratio > ja_max:
+                    add(
+                        "qa_length_ratio",
+                        f"Abnormal JP->ID length ratio {ratio:.2f} "
+                        f"(expected {ja_min:.2f}-{ja_max:.2f})",
+                    )
+            elif src_len >= 8 and (ratio < 0.50 or ratio > 5.00):
                 add(
                     "qa_length_ratio",
-                    f"Abnormal short JP->ID length ratio {ratio:.2f} (expected 0.50-4.5)",
+                    f"Abnormal short JP->ID length ratio {ratio:.2f} (expected 0.50-5.00)",
                 )
         elif src_len >= 25:
             if ratio < 0.65 or ratio > 2.2:
@@ -3748,7 +3944,12 @@ def check_unit_qa(
         norm_jp = source_lang == "ja"
         src_punct = _extract_end_punctuation_from_tokens(src_tokens, normalize_jp=norm_jp)
         dst_punct = _extract_end_punctuation_from_tokens(dst_tokens, normalize_jp=norm_jp)
-        if not _is_compatible_end_punctuation(src_punct, dst_punct, source_lang=source_lang):
+        if not _is_compatible_end_punctuation(
+            src_punct,
+            dst_punct,
+            source_lang=source_lang,
+            source_text=plain_src,
+        ):
             add(
                 "qa_end_punctuation_mismatch",
                 f"Ending punctuation mismatch: source {src_punct!r} vs target {dst_punct!r}",
@@ -3858,6 +4059,13 @@ def _find_unwhitelisted_consonant_run(word: str) -> str | None:
     return None
 
 
+def _is_single_three_consonant_run(word: str) -> bool:
+    if _REPEATED_CONSONANT_RE.search(word) is not None:
+        return False
+    runs = list(_CONSONANT_RUN_RE.finditer(word))
+    return len(runs) == 1 and len(runs[0].group(0)) == 3
+
+
 def audit_hapax_legomena(
     units: Sequence[TextUnit],
     translations: Mapping[str, str],
@@ -3865,6 +4073,7 @@ def audit_hapax_legomena(
     style_profile: GameStyleProfile | None = None,
     protected_terms: Sequence[str] = (),
     _precomputed_plain_dst: Mapping[str, str] | None = None,
+    source_lang: str = "en",
 ) -> list[QAIssue]:
     """Flag corpus-wide hapax words that contain non-Indonesian 3+ consonant clusters."""
     global_protected_words: set[str] = set(_LOANWORDS)
@@ -3882,7 +4091,7 @@ def audit_hapax_legomena(
     corpus_counts: Counter[str] = Counter()
     pair_groups: dict[
         tuple[str, str],
-        tuple[list[str], frozenset[str], list[tuple[str, frozenset[str]]]],
+        tuple[list[str], frozenset[str], frozenset[str], list[tuple[str, frozenset[str]]]],
     ] = {}
 
     for unit in units:
@@ -3904,7 +4113,7 @@ def audit_hapax_legomena(
         pair_key = (unit.source_text, translated_text)
         existing_group = pair_groups.get(pair_key)
         if existing_group is not None:
-            existing_group[2].append((unit.unit_id, speaker_protected))
+            existing_group[3].append((unit.unit_id, speaker_protected))
             continue
 
         if _precomputed_plain_dst is not None and unit.unit_id in _precomputed_plain_dst:
@@ -3913,10 +4122,23 @@ def audit_hapax_legomena(
             plain_dst = strip_escapes_to_plain(translated_text)
         if not plain_dst:
             continue
-        tokens = [
-            _normalize_hapax_token(tok)
-            for tok in _PLAIN_WORD_ALPHA_RE.findall(_mask_kaomoji(plain_dst))
-        ]
+        masked_dst = _mask_kaomoji(plain_dst)
+        tokens: list[str] = []
+        non_initial_titles: set[str] = set()
+        for match in _PLAIN_WORD_ALPHA_RE.finditer(masked_dst):
+            raw_tok = match.group(0)
+            norm_tok = _normalize_hapax_token(raw_tok)
+            tokens.append(norm_tok)
+            if (
+                source_lang == "ja"
+                and len(raw_tok) >= 2
+                and raw_tok[0].isupper()
+                and raw_tok[1:].islower()
+            ):
+                # Exempt mid-sentence JP proper nouns with a single 3-consonant cluster.
+                prefix = masked_dst[: match.start()].rstrip(_SENTENCE_LEADING_OPENER_STRIP)
+                if prefix and prefix[-1] not in ".!?…\n\r":
+                    non_initial_titles.add(norm_tok)
         if not tokens:
             continue
         src_words_set: set[str] = set()
@@ -3927,11 +4149,16 @@ def audit_hapax_legomena(
                 src_words_set.add(low[:-1])
         src_words_lower = frozenset(src_words_set)
         corpus_counts.update(tokens)
-        pair_groups[pair_key] = (tokens, src_words_lower, [(unit.unit_id, speaker_protected)])
+        pair_groups[pair_key] = (
+            tokens,
+            src_words_lower,
+            frozenset(non_initial_titles),
+            [(unit.unit_id, speaker_protected)],
+        )
 
     issues: list[QAIssue] = []
     seen_per_unit: set[tuple[str, str]] = set()
-    for tokens, src_words_lower, members in pair_groups.values():
+    for tokens, src_words_lower, non_initial_titles, members in pair_groups.values():
         for word in tokens:
             if corpus_counts[word] != 1:
                 continue
@@ -3940,6 +4167,12 @@ def audit_hapax_legomena(
             ):
                 continue
             if _is_nonverbal_interjection(word) or is_expressive_vocalization(word):
+                continue
+            if (
+                source_lang == "ja"
+                and word in non_initial_titles
+                and _is_single_three_consonant_run(word)
+            ):
                 continue
             bad_run = _find_unwhitelisted_consonant_run(word)
             if bad_run is None:
@@ -4052,6 +4285,7 @@ def run_qa(
         style_profile=style_profile,
         protected_terms=protected_db,
         _precomputed_plain_dst=plain_dst_cache,
+        source_lang=source_lang,
     )
     for issue in hapax_issues:
         all_issues.append(issue)

@@ -690,3 +690,161 @@ def test_jp_low4_chrome_bridge_defaults_by_source_lang() -> None:
     assert ja_bridge.max_batch_items == 15
     assert en_bridge.max_batch_chars == 2000
     assert en_bridge.max_batch_items == 20
+
+
+def test_w22_collect_safe_ja_speaker_names_and_profiler_seeds_npcs(tmp_path: Path) -> None:
+    from lokarpg.core.models import CommandLocation, DialogueBlock, TextUnit
+    from lokarpg.core.shield import JA_GENERIC_SPEAKER_ROLES, collect_safe_ja_speaker_names
+
+    assert "村人" in JA_GENERIC_SPEAKER_ROLES
+    assert "ナレーター" in JA_GENERIC_SPEAKER_ROLES
+    assert "ボス" in JA_GENERIC_SPEAKER_ROLES
+
+    loc = CommandLocation(file_name="Map001.json", container_kind="map_event", owner_id=1)
+
+    def _mz_block(idx: int, speaker: str) -> DialogueBlock:
+        return DialogueBlock(
+            block_id=f"b{idx}",
+            location=loc,
+            header_index=idx,
+            indent=0,
+            header_parameters=("", 0, 0, 2, speaker),
+            line_start_index=idx + 1,
+            line_end_index=idx + 1,
+            speaker=speaker,
+            has_choices_after=False,
+            segments=(),
+            paragraphs=("こんにちは。",),
+            unit_ids=(f"u_b{idx}",),
+            speaker_name_unit_id=f"u_b{idx}:speaker",
+            speaker_name_source=speaker,
+        )
+
+    blocks = (
+        _mz_block(1, "ミレイ"),
+        _mz_block(2, "ミレイ"),
+        _mz_block(3, "影山"),
+        _mz_block(4, "影山"),
+        _mz_block(5, "一回のみ"),
+        _mz_block(6, "村人"),
+        _mz_block(7, "村人"),
+        _mz_block(8, "ボス"),
+        _mz_block(9, "ボス"),
+        _mz_block(10, "デルカ"),
+        _mz_block(11, "デルカ"),
+    )
+    units = (
+        TextUnit(
+            unit_id="mv1",
+            file_name="Map001.json",
+            bucket="DIALOGUE",
+            source_text=r"\n<クララ>おはよう",
+            location="ev1",
+        ),
+        TextUnit(
+            unit_id="mv2",
+            file_name="Map001.json",
+            bucket="DIALOGUE",
+            source_text=r"\n<クララ>またね",
+            location="ev1",
+        ),
+        TextUnit(
+            unit_id="mv3",
+            file_name="Map001.json",
+            bucket="DIALOGUE",
+            source_text=r"\n<メイド>いらっしゃいませ",
+            location="ev1",
+        ),
+        TextUnit(
+            unit_id="mv4",
+            file_name="Map001.json",
+            bucket="DIALOGUE",
+            source_text=r"\n<メイド>どうぞ",
+            location="ev1",
+        ),
+        TextUnit(
+            unit_id="mv5",
+            file_name="Map001.json",
+            bucket="DIALOGUE",
+            source_text=r"\n<アーク>行くぞ",
+            location="ev1",
+        ),
+        TextUnit(
+            unit_id="mv6",
+            file_name="Map001.json",
+            bucket="DIALOGUE",
+            source_text=r"\n<アーク>待て",
+            location="ev1",
+        ),
+        # Should not double-count block 5's single occurrence via its :speaker unit.
+        TextUnit(
+            unit_id="u_b5:speaker",
+            file_name="Map001.json",
+            bucket="UI_MENU",
+            source_text="一回のみ",
+            location="ev1",
+        ),
+    )
+    base = _make_parsed(tmp_path, terms_by_table={"Actors": ("デルカ・ヴァイス", "アーク")})
+    parsed = base.model_copy(update={"dialogue_blocks": blocks, "units": units})
+
+    assert collect_safe_ja_speaker_names(parsed, min_count=2) == ("クララ", "ミレイ", "影山")
+
+    raw = json.dumps({"genre_and_tone": "JRPG", "glossary": {}})
+    profile = _parse_profiler_response(raw, parsed, source_lang="ja")
+    assert profile.glossary["ミレイ"].target == "Mirei"
+    assert profile.glossary["ミレイ"].mode == "translate"
+    assert profile.glossary["ミレイ"].confidence == "high"
+    assert profile.glossary["ミレイ"].category == "NPCs"
+    assert profile.glossary["クララ"].target == "Kurara"
+    assert profile.glossary["クララ"].mode == "translate"
+    assert profile.glossary["クララ"].confidence == "high"
+    assert profile.glossary["クララ"].category == "NPCs"
+    assert profile.glossary["影山"].target == "影山"
+    assert profile.glossary["影山"].mode == "keep"
+    assert profile.glossary["影山"].confidence == "low"
+    assert profile.glossary["影山"].category == "NPCs"
+    for excluded_name in ("村人", "ボス", "メイド", "一回のみ"):
+        assert excluded_name not in profile.glossary
+
+
+def test_ja_generic_speaker_roles_excludes_syndicate_and_group_labels(tmp_path: Path) -> None:
+    from lokarpg.core.models import CommandLocation, DialogueBlock
+    from lokarpg.core.shield import JA_GENERIC_SPEAKER_ROLES, collect_safe_ja_speaker_names
+
+    for role in ("構成員", "一同", "若頭"):
+        assert role in JA_GENERIC_SPEAKER_ROLES
+
+    loc = CommandLocation(file_name="Map001.json", container_kind="map_event", owner_id=1)
+
+    def _mz_block(idx: int, speaker: str) -> DialogueBlock:
+        return DialogueBlock(
+            block_id=f"r{idx}",
+            location=loc,
+            header_index=idx,
+            indent=0,
+            header_parameters=("", 0, 0, 2, speaker),
+            line_start_index=idx + 1,
+            line_end_index=idx + 1,
+            speaker=speaker,
+            has_choices_after=False,
+            segments=(),
+            paragraphs=("おい。",),
+            unit_ids=(f"u_r{idx}",),
+            speaker_name_unit_id=f"u_r{idx}:speaker",
+            speaker_name_source=speaker,
+        )
+
+    blocks = (
+        _mz_block(1, "構成員"),
+        _mz_block(2, "構成員"),
+        _mz_block(3, "一同"),
+        _mz_block(4, "一同"),
+        _mz_block(5, "若頭"),
+        _mz_block(6, "若頭"),
+        _mz_block(7, "影山"),
+        _mz_block(8, "影山"),
+    )
+    base = _make_parsed(tmp_path, terms_by_table={"Actors": ()})
+    parsed = base.model_copy(update={"dialogue_blocks": blocks, "units": ()})
+    assert collect_safe_ja_speaker_names(parsed, min_count=2) == ("影山",)

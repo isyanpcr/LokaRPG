@@ -26,6 +26,7 @@ from lokarpg.core.shield import (
 from lokarpg.engines.rm_json.inspector import inspect_project
 from lokarpg.engines.rm_json.parser import (
     _extract_command_list,
+    _is_extractable_jp_label,
     extract_project,
     inject_project,
 )
@@ -544,3 +545,15 @@ def test_parser_event_320_324_jp_extract_and_roundtrip_inject(tmp_path: Path) ->
     tr_patched = json.loads((out_data_dir / "Troops.json").read_text(encoding="utf-8"))
     tr_cmds = tr_patched[1]["pages"][0]["list"]
     assert tr_cmds[0]["parameters"] == [1, "Karudo"]
+
+
+def test_w21_jp_label_rejects_uppercase_digit_code_labels() -> None:
+    for code_label in ("END２", "STAGE１", "HP９９", "MAP_01", "BOSS1"):
+        ok, plain = _is_extractable_jp_label(code_label, "ja")
+        assert ok is False, code_label
+        assert plain == ""
+
+    for allowed in ("Hero", "Chrono", "END", "STAGE 1", "レベル１", "デルカ"):
+        ok, plain = _is_extractable_jp_label(allowed, "ja")
+        assert ok is True, allowed
+        assert plain == allowed

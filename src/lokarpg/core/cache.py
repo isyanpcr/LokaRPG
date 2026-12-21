@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import hashlib
 import json
 import os
 import re
 import sqlite3
 import threading
+import time
 import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
@@ -94,16 +94,18 @@ _SECRET_VALUE_RE = re.compile(
     r"|gho_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|gsk_[A-Za-z0-9]{20,}"
     r"|hf_[A-Za-z0-9]{20,}|pplx-[A-Za-z0-9._-]{8,}|xai-[A-Za-z0-9._-]{8,}"
     r"|nvapi-[A-Za-z0-9._-]{6,}|tvly-[A-Za-z0-9._-]{6,}"
-    r"|https?://[^/\s:@]+:(?!\[REDACTED\]@)[^/\s@]+@"
+    r"|(?:https?|socks(?:4|4a|5|5h)?)://[^/\s:@]+:(?!\[REDACTED\]@)[^/\s@]+@"
     r"|Bearer\s+(?!\[REDACTED\](?:[\s\"'&,};]|$))[A-Za-z0-9._+/=-]{6,}"
     r"|['\"]?(?:x-goog-api-key|x-api-key|x-auth-token|x-local-token"
-    r"|proxy-authorization|authorization|set-cookie|cookie)"
+    r"|proxy-authorization|authorization|set-cookie|cookie"
+    r"|password|passwd|api[-_]?key|apikey|client[-_]?secret"
+    r"|access[-_]?token|auth[-_]?token|api[-_]?token)"
     r"['\"]?\s*[=:]\s*['\"]?(?:(?:Basic|Token|Bearer)\s+)?"
     r"(?!\[REDACTED\](?:[\s\"'&,};]|$)|(?:Basic|Token|Bearer)\s+\[REDACTED\](?:[\s\"'&,};]|$))"
     r"[^\s\"'&,};]{4,}"
-    r"|(?:[?&]|%3[Ff]|%26)(?:key|x[-_]?api[-_]?key|api[-_]?key|api[-_]?token"
+    r"|(?:[?&#]|%3[Ff]|%26|%23)(?:key|x[-_]?api[-_]?key|api[-_]?key|api[-_]?token"
     r"|auth[-_]?token|client[-_]?secret|secret|password|passwd|auth|token|access[-_]?token)"
-    r"(?:=|%3[Dd])(?!\[REDACTED\](?:[&#\"'\s]|%26|$))[^\s&#\"']+)",
+    r"(?:=|%3[Dd])(?!\[REDACTED\](?:[&#\"'\s]|%26|%23|$))[^\s&#\"']+)",
     re.IGNORECASE,
 )
 
@@ -342,12 +344,18 @@ def assert_no_secrets(value: Any, *, field_path: str = "config") -> None:
             raise CacheSecurityError(
                 f"Refusing to persist credential-like value in SQLite: {field_path}"
             )
-        if "%" in value:
-            unquoted = urllib.parse.unquote(value)
-            if unquoted != value and _SECRET_VALUE_RE.search(unquoted):
+        candidate = value
+        for _ in range(4):
+            if "%" not in candidate:
+                break
+            unquoted = urllib.parse.unquote(candidate)
+            if unquoted == candidate:
+                break
+            if _SECRET_VALUE_RE.search(unquoted):
                 raise CacheSecurityError(
                     f"Refusing to persist credential-like value in SQLite: {field_path}"
                 )
+            candidate = unquoted
 
 
 def _row_to_cache_entry(row: sqlite3.Row) -> CacheEntry:
@@ -482,7 +490,9 @@ class AsyncCacheWriter:
     async def __aexit__(self, *_exc: object) -> None:
         await self.close()
 
-    def _drain_pending_sync(self) -> None:
+    def _pop_pending_items(
+        self,
+    ) -> list[tuple[str, Any, bool, asyncio.Future[Any] | None]]:
         pending: list[tuple[str, Any, bool, asyncio.Future[Any] | None]] = []
         while True:
             try:
@@ -491,6 +501,16 @@ class AsyncCacheWriter:
                 break
             if item is not None:
                 pending.append(item)
+        return pending
+
+    def _is_drain_sync_overridden(self) -> bool:
+        return (
+            "_drain_pending_sync" in self.__dict__
+            or type(self)._drain_pending_sync is not _BASE_DRAIN_PENDING_SYNC
+        )
+
+    def _drain_pending_sync(self) -> None:
+        pending = self._pop_pending_items()
         if not pending:
             return
         if self._cache._closed:
@@ -505,13 +525,35 @@ class AsyncCacheWriter:
             if fut is not None and not fut.done():
                 fut.set_result(results[idx])
 
+    async def _drain_pending_async(self) -> None:
+        pending = self._pop_pending_items()
+        if not pending:
+            return
+        if self._cache._closed:
+            _resolve_unfinished_futures(pending, RuntimeError("TranslationCache is closed"))
+            return
+        try:
+            results = await asyncio.to_thread(_execute_write_batch, self._cache, pending)
+        except BaseException as exc:
+            if isinstance(exc, asyncio.CancelledError):
+                _resolve_unfinished_futures(pending)
+            else:
+                _resolve_unfinished_futures(pending, exc)
+            raise
+        for idx, (_, _, _, fut) in enumerate(pending):
+            if fut is not None and not fut.done():
+                fut.set_result(results[idx])
+
     async def close(self) -> None:
         if self._closed:
             return
         self._closed = True
         task = self._task
         if task is None:
-            self._drain_pending_sync()
+            if self._is_drain_sync_overridden():
+                self._drain_pending_sync()
+            else:
+                await self._drain_pending_async()
             return
         try:
             self._queue.put_nowait(None)
@@ -522,7 +564,10 @@ class AsyncCacheWriter:
             raise
         finally:
             try:
-                self._drain_pending_sync()
+                if self._is_drain_sync_overridden():
+                    self._drain_pending_sync()
+                else:
+                    await self._drain_pending_async()
             finally:
                 self._task = None
 
@@ -604,6 +649,9 @@ class AsyncCacheWriter:
                     fut.set_result(results[idx])
 
 
+_BASE_DRAIN_PENDING_SYNC = AsyncCacheWriter._drain_pending_sync
+
+
 def _is_corrupt_sqlite_error(exc: sqlite3.DatabaseError) -> bool:
     msg = str(exc).lower()
     if "locked" in msg or "busy" in msg:
@@ -620,18 +668,47 @@ def _is_corrupt_sqlite_error(exc: sqlite3.DatabaseError) -> bool:
     )
 
 
+def _replace_with_retry(src: Path, dst: Path, *, attempts: int = 3) -> None:
+    last_exc: PermissionError | None = None
+    for attempt in range(attempts):
+        try:
+            src.replace(dst)
+            return
+        except PermissionError as exc:
+            last_exc = exc
+            if attempt + 1 < attempts:
+                time.sleep(0.05 * (attempt + 1))
+    assert last_exc is not None
+    raise last_exc
+
+
 def _quarantine_corrupt_db(db_path: Path) -> Path:
     target = db_path.with_name(f"{db_path.name}.corrupt")
     counter = 1
     while target.exists():
         target = db_path.with_name(f"{db_path.name}.corrupt.{counter}")
         counter += 1
-    db_path.replace(target)
+    try:
+        _replace_with_retry(db_path, target)
+    except PermissionError as exc:
+        raise PermissionError(
+            f"Cannot quarantine corrupt SQLite database '{db_path}' to '{target}': {exc}"
+        ) from exc
     for suffix in ("-wal", "-shm"):
         sidecar = db_path.with_name(f"{db_path.name}{suffix}")
-        if sidecar.exists():
-            with contextlib.suppress(OSError):
-                sidecar.replace(target.with_name(f"{target.name}{suffix}"))
+        if not sidecar.exists():
+            continue
+        sidecar_target = target.with_name(f"{target.name}{suffix}")
+        try:
+            _replace_with_retry(sidecar, sidecar_target)
+        except OSError as replace_exc:
+            # Remove sidecar if rename failed so stale WAL/SHM is never left with a fresh DB.
+            try:
+                sidecar.unlink(missing_ok=True)
+            except OSError as unlink_exc:
+                raise PermissionError(
+                    f"Cannot quarantine or remove SQLite sidecar '{sidecar}': {unlink_exc}"
+                ) from replace_exc
     return target
 
 
