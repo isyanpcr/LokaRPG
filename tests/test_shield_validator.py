@@ -2443,3 +2443,40 @@ def test_w21_short_katakana_kanji_boundary_uses_suffix_allowlist() -> None:
     assert [m.group(0) for m in pat.finditer("デルカ様")] == ["デルカ"]
     assert [m.group(0) for m in pat.finditer("デルカ家")] == ["デルカ"]
     assert [m.group(0) for m in pat.finditer("アークの剣")] == ["アーク"]
+
+
+def test_broken_bracket_prefix_check_equivalence_and_linear_perf() -> None:
+    """Reject odd-backslash broken prefixes without regex backtracking on long repeats."""
+    for blocked in (
+        r"\c[hero]",
+        r"\C[hero]",
+        r"\\\c[hero]",
+        r"\ruby[hero]",
+        r"\RUBY[hero]",
+        r"\str[hero]",
+        r"\v[hero]",
+    ):
+        toks = tokenize_mv_escapes(blocked)
+        assert not any(t.kind == "ESCAPE_CORE" and t.raw == "[hero]" for t in toks), blocked
+
+    for allowed in (
+        "[hero]",
+        r"\\c[hero]",
+        r"\\\\c[hero]",
+        r"\foo[hero]",
+        r"\c [hero]",
+    ):
+        toks = tokenize_mv_escapes(allowed)
+        assert any(t.kind == "ESCAPE_CORE" and t.raw == "[hero]" for t in toks), allowed
+
+    spaces_input = r"\c" + (" " * 20000) + "[hero]"
+    backslashes_input = ("\\" * 20001) + "c[hero]"
+
+    t0 = time.perf_counter()
+    space_toks = tokenize_mv_escapes(spaces_input)
+    bs_toks = tokenize_mv_escapes(backslashes_input)
+    elapsed = time.perf_counter() - t0
+
+    assert any(t.kind == "ESCAPE_CORE" and t.raw == "[hero]" for t in space_toks)
+    assert not any(t.kind == "ESCAPE_CORE" and t.raw == "[hero]" for t in bs_toks)
+    assert elapsed < 0.05, f"broken bracket prefix check took {elapsed:.4f}s"

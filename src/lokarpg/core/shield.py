@@ -1238,10 +1238,43 @@ _CUSTOM_BRACKET_TAG_RE = re.compile(r"\[(/?)([A-Za-z0-9_-]{1,32})\]")
 _CUSTOM_TAG_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 _PRINTF_RE = re.compile(r"%\d+")
 _MPP_RUBY_RE = re.compile(r"\{([^\{\}\|\r\n]+)\|([^\{\}\|\r\n]+)\}")
-_BROKEN_BRACKET_PREFIX_BEFORE_RE = re.compile(
-    r"(?<!\\)(?:\\\\)*\\(?:c|v|n|p|i|w|fs|px|py|oc|ow|af|pf|ii|iw|ia|is|it"
-    r"|ni|nw|na|ns|nt|nc|ac|an|pc|pn|ta|set|str|ruby|rb|r)$",
-    re.IGNORECASE,
+_BROKEN_BRACKET_PREFIXES: frozenset[str] = frozenset(
+    {
+        "c",
+        "v",
+        "n",
+        "p",
+        "i",
+        "w",
+        "fs",
+        "px",
+        "py",
+        "oc",
+        "ow",
+        "af",
+        "pf",
+        "ii",
+        "iw",
+        "ia",
+        "is",
+        "it",
+        "ni",
+        "nw",
+        "na",
+        "ns",
+        "nt",
+        "nc",
+        "ac",
+        "an",
+        "pc",
+        "pn",
+        "ta",
+        "set",
+        "str",
+        "ruby",
+        "rb",
+        "r",
+    }
 )
 _MZ_SLUG_MACRO_RE = re.compile(r"\[([a-z][a-z0-9_]{1,31})\]")
 _MZ_SLUG_UI_COMMON_WORDS: frozenset[str] = frozenset(
@@ -2882,11 +2915,15 @@ def _match_escape_at(
                     scan = pos - 1
                     while scan >= 0 and text[scan].isalpha() and (pos - scan) <= 6:
                         scan -= 1
-                    if scan >= 0 and text[scan] == "\\":
+                    if (
+                        scan >= 0
+                        and text[scan] == "\\"
+                        and text[scan + 1 : pos].lower() in _BROKEN_BRACKET_PREFIXES
+                    ):
                         bs_start = scan
                         while bs_start > 0 and text[bs_start - 1] == "\\":
                             bs_start -= 1
-                        if _BROKEN_BRACKET_PREFIX_BEFORE_RE.search(text, bs_start, pos) is not None:
+                        if (scan - bs_start + 1) % 2 == 1:
                             return None
                 slug = slug_match.group(1)
                 if slug in _CUSTOM_BRACKET_UI_GUARD_WORDS:
