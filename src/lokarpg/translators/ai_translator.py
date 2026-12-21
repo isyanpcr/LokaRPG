@@ -47,6 +47,7 @@ from lokarpg.core.models import (
     ValidationIssue,
     _normalize_speaker_lookup_keys,
     canonical_json_sha256,
+    is_active_keep_glossary_term,
     is_exempt_keep_category,
     release_jp_compound_terms,
 )
@@ -99,6 +100,7 @@ from lokarpg.l10n.en_id.postedit import (
     cleanup_narrator_slang_in_text,
     fix_medal_medan_in_text,
     has_deity_context_in_text,
+    normalize_jp_ellipsis_runs_preserving_urls,
     normalize_jp_punctuation_preserving_urls,
     restore_trailing_cutoff_dash,
     strip_comma_before_ellipsis,
@@ -270,6 +272,31 @@ def _normalize_jp_ellipsis_runs(text: str, protected_terms: Sequence[str] = ()) 
 
 
 _normalize_jp_punctuation_preserving_terms = _normalize_jp_ellipsis_runs
+
+
+def _normalize_jp_ellipsis_runs_preserving_terms(
+    text: str, protected_terms: Sequence[str] = ()
+) -> str:
+    """Collapse JP/MT ellipsis runs outside escapes, URLs, and protected glossary terms."""
+    if not text:
+        return text
+    if not protected_terms:
+        return normalize_jp_ellipsis_runs_preserving_urls(text)
+    sorted_terms = tuple(
+        sorted({t.strip() for t in protected_terms if t.strip()}, key=lambda t: (-len(t), t))
+    )
+    if not sorted_terms:
+        return normalize_jp_ellipsis_runs_preserving_urls(text)
+    parts: list[str] = []
+    for is_term, tok_payload in split_text_with_terms(tokenize_mv_escapes(text), sorted_terms):
+        if is_term:
+            assert isinstance(tok_payload, str)
+            parts.append(tok_payload)
+        elif tok_payload.kind == "TEXT":
+            parts.append(normalize_jp_ellipsis_runs_preserving_urls(tok_payload.raw))
+        else:
+            parts.append(tok_payload.raw)
+    return "".join(parts)
 
 
 def _restore_missing_ellipsis_terminal_punct(
@@ -787,7 +814,7 @@ class _GlossaryIndex:
                 lower_buckets[low_key] = ()
             is_custom = entry.category.strip().casefold() == "custom"
             if (
-                entry.mode == "keep"
+                is_active_keep_glossary_term(entry, source_lang)
                 and cleaned.upper() not in STAT_ACRONYMS
                 and not is_common_function_word(cleaned)
             ):
@@ -1656,7 +1683,7 @@ class AITranslator:
                     target = entry.target.strip()
                     if target and target != term.strip():
                         return False
-                elif entry.mode == "keep":
+                elif is_active_keep_glossary_term(entry, self.source_lang):
                     matched_keep = True
             if matched_keep:
                 return True
@@ -2946,6 +2973,8 @@ class AITranslator:
             ):
                 cleaned_body = _capitalize_leading_prose_body(cleaned_body)
             candidate = restore_normalization(cleaned_body, prep.state)
+            if self.source_lang == "ja":
+                candidate = _normalize_jp_ellipsis_runs_preserving_terms(candidate, eff_terms)
             candidate = strip_comma_before_ellipsis(
                 candidate,
                 prep.item.source_text,
@@ -3597,6 +3626,10 @@ class AITranslator:
             )
             if is_speaker_role and role_key and role_key in self.speaker_role_cache:
                 restored_role = restore_normalization(self.speaker_role_cache[role_key], state)
+                if self.source_lang == "ja":
+                    restored_role = _normalize_jp_ellipsis_runs_preserving_terms(
+                        restored_role, eff_terms
+                    )
                 if validate_translation(
                     item.source_text,
                     restored_role,

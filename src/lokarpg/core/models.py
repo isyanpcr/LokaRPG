@@ -76,12 +76,24 @@ def assert_max_nesting_depth(
 
 
 EXEMPT_KEEP_CATEGORIES: frozenset[str] = frozenset({"actors", "custom"})
+_AUTO_SEEDED_JA_KEEP_CATEGORIES: frozenset[str] = frozenset({"actors", "npcs"})
 JP_REPLACEMENT_CATEGORIES: frozenset[str] = frozenset({"actors", "npcs", "speakers", "custom"})
 
 
 def is_exempt_keep_category(category: str | None) -> bool:
     """Return True when a glossary keep category is exempt from common-English filtering."""
     return (category or "").strip().casefold() in EXEMPT_KEEP_CATEGORIES
+
+
+def is_active_keep_glossary_term(entry: GlossaryTerm, source_lang: str = "en") -> bool:
+    """Return True when a glossary keep entry actively locks text at runtime."""
+    if entry.mode != "keep":
+        return False
+    return not (
+        source_lang == "ja"
+        and entry.confidence == "low"
+        and entry.category.strip().casefold() in _AUTO_SEEDED_JA_KEEP_CATEGORIES
+    )
 
 
 def build_jp_term_replacements(

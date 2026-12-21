@@ -4311,3 +4311,316 @@ def test_w22_free_google_tier3_and_cache_recheck_pass_custom_tags_and_source_lan
         kw.get("custom_tags") == ("hl",) and kw.get("source_lang") == "ja"
         for kw in seen_norm_kwargs
     )
+
+
+def test_free_ja_actor_profile_seeder_romanizes_katakana_and_unlocks_kanji() -> None:
+    from lokarpg.core.models import GameStyleProfile, GlossaryTerm
+    from lokarpg.translators.free_google import seed_free_ja_actor_profile
+
+    actors = ("デルカ", "カイト", "バーリ", "ヴァイス", "デルカ・ヴァイス", "蒼井海斗")
+    seeded, unlocked = seed_free_ja_actor_profile(None, actors, source_lang="ja", game_title="JP")
+    assert seeded is not None
+    assert seeded.glossary["デルカ"].mode == "translate"
+    assert seeded.glossary["デルカ"].target == "Deruka"
+    assert seeded.glossary["デルカ"].category == "Actors"
+    assert seeded.glossary["カイト"].target == "Kaito"
+    assert seeded.glossary["バーリ"].target == "Baari"
+    assert seeded.glossary["ヴァイス"].target == "Vaisu"
+    assert seeded.glossary["デルカ・ヴァイス"].target == "Deruka Vaisu"
+    assert "蒼井海斗" not in seeded.glossary
+    assert "蒼井海斗" in unlocked
+
+    # EN source mode leaves profile and unlock list untouched.
+    en_profile, en_unlocked = seed_free_ja_actor_profile(None, actors, source_lang="en")
+    assert en_profile is None
+    assert en_unlocked == ()
+
+    # Explicit user mode='keep' entries (custom or saved profile) must never be overridden.
+    user_profile = GameStyleProfile(
+        game_title="JP",
+        genre_and_tone="RPG",
+        glossary={
+            "蒼井海斗": GlossaryTerm(target="蒼井海斗", mode="keep", category="Actors"),
+            "デルカ": GlossaryTerm(target="デルカ", mode="keep", category="Custom"),
+        },
+    )
+    merged, merged_unlocked = seed_free_ja_actor_profile(
+        user_profile, actors, source_lang="ja", game_title="JP"
+    )
+    assert merged is not None
+    assert merged.glossary["蒼井海斗"].mode == "keep"
+    assert merged.glossary["デルカ"].mode == "keep"
+    assert merged.glossary["デルカ"].category == "Custom"
+    assert merged.glossary["カイト"].target == "Kaito"
+    assert "蒼井海斗" not in merged_unlocked
+
+
+def test_free_ja_translates_actors_and_dialogue_while_respecting_explicit_keep() -> None:
+    from lokarpg.translators.free_google import seed_free_ja_actor_profile
+
+    actors = ("デルカ", "カイト", "ヴァイス", "デルカ・ヴァイス", "蒼井海斗")
+    seeded, unlocked = seed_free_ja_actor_profile(None, actors, source_lang="ja", game_title="JP")
+    assert seeded is not None
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        queries = parse_qs(request.content.decode("utf-8"))["q"]
+        out: list[str] = []
+        for q in queries:
+            if "蒼井海斗" in q:
+                out.append(q.replace("蒼井海斗", "Kaito Aoi"))
+            elif "の部屋" in q:
+                out.append(q.replace("の部屋", " kamar"))
+            elif "を手に入れた！" in q:
+                out.append(q.replace("を手に入れた！", " berhasil didapatkan!"))
+            else:
+                out.append(q)
+        return httpx.Response(200, json=out)
+
+    items = [
+        TranslationItem(
+            unit_id="Map001:ev12:p0:cmd10:101:speaker",
+            source_text="デルカ",
+            bucket="UI_MENU",
+            speaker="デルカ",
+            protected_terms=("デルカ",),
+        ),
+        TranslationItem(
+            unit_id="Map004:ev5:p0:cmd12:101:speaker",
+            source_text="デルカ・ヴァイス",
+            bucket="UI_MENU",
+            speaker="デルカ・ヴァイス",
+            protected_terms=("デルカ・ヴァイス", "デルカ", "ヴァイス"),
+        ),
+        TranslationItem(
+            unit_id="Actors:1:name",
+            source_text="カイト",
+            bucket="UI_MENU",
+            protected_terms=("カイト",),
+        ),
+        TranslationItem(
+            unit_id="Map001:displayName",
+            source_text="デルカの部屋",
+            bucket="UI_MENU",
+            protected_terms=("デルカ",),
+        ),
+        TranslationItem(
+            unit_id="Actors:10:name",
+            source_text="蒼井海斗",
+            bucket="UI_MENU",
+            protected_terms=("蒼井海斗",),
+        ),
+        TranslationItem(
+            unit_id="Map001:ev2:p0:cmd1:101:p0",
+            source_text="エクスカリバーを手に入れた！",
+            bucket="DIALOGUE",
+        ),
+    ]
+
+    async def _run() -> BatchTranslationResult:
+        _, clock, sleep_fn = _instant_clock_and_sleep()
+        async with FreeGoogleTranslator(
+            transport=httpx.MockTransport(handler),
+            sleep_fn=sleep_fn,  # type: ignore[arg-type]
+            clock=clock,  # type: ignore[arg-type]
+            source_lang="ja",
+            style_profile=seeded,
+            glossary_keep_terms=("エクスカリバー",),
+            unlocked_actor_terms=unlocked,
+        ) as tr:
+            return await tr.translate_batch(items)
+
+    res = asyncio.run(_run())
+    by_id = {r.unit_id: r for r in res.results}
+    assert by_id["Map001:ev12:p0:cmd10:101:speaker"].translated_text == "Deruka"
+    assert by_id["Map004:ev5:p0:cmd12:101:speaker"].translated_text == "Deruka Vaisu"
+    assert by_id["Actors:1:name"].translated_text == "Kaito"
+    assert "Deruka" in by_id["Map001:displayName"].translated_text
+    assert "デルカ" not in by_id["Map001:displayName"].translated_text
+    assert by_id["Actors:10:name"].translated_text == "Kaito Aoi"
+    assert "エクスカリバー" in by_id["Map001:ev2:p0:cmd1:101:p0"].translated_text
+
+
+def test_free_ja_normalizes_u30fb_and_u00b7_ellipsis_across_all_three_paths() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        queries = parse_qs(request.content.decode("utf-8"))["q"]
+        out: list[str] = []
+        for q in queries:
+            if "これ話すの長くなるけどいい？" in q:
+                out.append("Ini akan menjadi cerita yang panjang, tapi oke?")
+            elif "ええ" in q:
+                out.append("Ya······")
+            else:
+                out.append(q)
+        return httpx.Response(200, json=out)
+
+    ja_items = [
+        TranslationItem(unit_id="skip_dots", source_text="・・・・・・", bucket="DIALOGUE"),
+        TranslationItem(unit_id="skip_bang", source_text="・・・・・・！", bucket="DIALOGUE"),
+        TranslationItem(unit_id="skip_q", source_text="・・・・・・？", bucket="DIALOGUE"),
+        TranslationItem(unit_id="skip_dash", source_text="---", bucket="DIALOGUE"),
+        TranslationItem(unit_id="skip_punct", source_text="！？", bucket="DIALOGUE"),
+        TranslationItem(
+            unit_id="lead_orn",
+            source_text="・・・・・・これ話すの長くなるけどいい？",
+            bucket="DIALOGUE",
+        ),
+        TranslationItem(unit_id="mt_u00b7", source_text="ええ・・・・・・", bucket="DIALOGUE"),
+        TranslationItem(
+            unit_id="keep_dot",
+            source_text="アリス・ボブ",
+            bucket="DIALOGUE",
+            protected_terms=("アリス・ボブ",),
+        ),
+    ]
+
+    async def _run(src_lang: str, batch: list[TranslationItem]) -> BatchTranslationResult:
+        _, clock, sleep_fn = _instant_clock_and_sleep()
+        async with FreeGoogleTranslator(
+            transport=httpx.MockTransport(handler),
+            sleep_fn=sleep_fn,  # type: ignore[arg-type]
+            clock=clock,  # type: ignore[arg-type]
+            source_lang=src_lang,
+        ) as tr:
+            return await tr.translate_batch(batch)
+
+    ja_res = {r.unit_id: r.translated_text for r in asyncio.run(_run("ja", ja_items)).results}
+    assert ja_res["skip_dots"] == "..."
+    assert ja_res["skip_bang"] == "...!"
+    assert ja_res["skip_q"] == "...?"
+    assert ja_res["skip_dash"] == "---"
+    assert ja_res["skip_punct"] == "！？"
+    assert ja_res["lead_orn"].startswith("...")
+    assert "・・・" not in ja_res["lead_orn"]
+    assert ja_res["mt_u00b7"] == "Ya..."
+    assert ja_res["keep_dot"] == "アリス・ボブ"
+
+    en_items = [
+        TranslationItem(unit_id="en_skip", source_text="・・・・・・", bucket="DIALOGUE"),
+        TranslationItem(unit_id="en_dots", source_text="Wait (´・ω・｀)", bucket="DIALOGUE"),
+    ]
+    en_res = {r.unit_id: r.translated_text for r in asyncio.run(_run("en", en_items)).results}
+    assert en_res["en_skip"] == "・・・・・・"
+    assert "(´・ω・｀)" in en_res["en_dots"]
+
+
+def test_job_manager_free_ja_seeds_actors_and_unlocks_kanji_without_profile_yaml(
+    tmp_path: Path,
+) -> None:
+    from lokarpg.web.job_manager import JobManager
+
+    game_root = tmp_path / "jp_free_game"
+    data_dir = game_root / "data"
+    data_dir.mkdir(parents=True)
+    (game_root / "js" / "plugins").mkdir(parents=True)
+    (game_root / "fonts").mkdir(parents=True)
+    (game_root / "js" / "rmmz_core.js").write_text("", encoding="utf-8")
+    (game_root / "js" / "plugins.js").write_text("var $plugins = [];", encoding="utf-8")
+    (data_dir / "System.json").write_text(
+        json.dumps({"gameTitle": "デルカテスト", "locale": "ja_JP"}),
+        encoding="utf-8",
+    )
+    (data_dir / "Actors.json").write_text(
+        json.dumps(
+            [
+                None,
+                {"id": 1, "name": "デルカ"},
+                {"id": 2, "name": "蒼井海斗"},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    (data_dir / "MapInfos.json").write_text(
+        json.dumps([None, {"id": 1, "name": "デルカの部屋"}]),
+        encoding="utf-8",
+    )
+    (data_dir / "Map001.json").write_text(
+        json.dumps(
+            {
+                "displayName": "デルカの部屋",
+                "events": [
+                    None,
+                    {
+                        "id": 1,
+                        "name": "EV001",
+                        "pages": [
+                            {
+                                "list": [
+                                    {
+                                        "code": 101,
+                                        "indent": 0,
+                                        "parameters": ["", 0, 0, 2, "デルカ"],
+                                    },
+                                    {"code": 401, "indent": 0, "parameters": ["・・・・・・！"]},
+                                    {
+                                        "code": 101,
+                                        "indent": 0,
+                                        "parameters": ["", 0, 0, 2, "蒼井海斗"],
+                                    },
+                                    {"code": 401, "indent": 0, "parameters": ["ええ・・・・・・"]},
+                                    {"code": 0, "indent": 0, "parameters": []},
+                                ]
+                            }
+                        ],
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    for tbl in (
+        "Classes",
+        "Skills",
+        "Items",
+        "Weapons",
+        "Armors",
+        "Enemies",
+        "Troops",
+        "States",
+        "CommonEvents",
+    ):
+        (data_dir / f"{tbl}.json").write_text("[null]", encoding="utf-8")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        queries = parse_qs(request.content.decode("utf-8"))["q"]
+        out: list[str] = []
+        for q in queries:
+            if "蒼井海斗" in q:
+                out.append(q.replace("蒼井海斗", "Kaito Aoi"))
+            elif "の部屋" in q:
+                out.append(q.replace("の部屋", " kamar"))
+            elif "ええ" in q:
+                out.append("Ya······")
+            else:
+                out.append(q)
+        return httpx.Response(200, json=out)
+
+    async def _run() -> dict[str, str]:
+        jm = JobManager(transport=httpx.MockTransport(handler))
+        try:
+            scan = await jm.register_scan(project_path=game_root)
+            snap = await jm.start_job(scan_id=scan.scan_id, mode="free", source_lang="ja")
+            job = jm._jobs[snap.job_id]
+            assert job.task is not None
+            await asyncio.wait_for(job.task, timeout=10.0)
+            assert jm.get_snapshot(snap.job_id).status == "completed"
+            ws = jm._get_workspace(scan.scan_id)
+            with TranslationCache(ws.db_path) as cache:
+                rows = cache.list_job_progress(snap.job_id)
+                tr_map = cache.get_translations_batch([r.cache_key for r in rows])
+                return {
+                    r.unit_id: tr_map[r.cache_key].translated_text
+                    for r in rows
+                    if r.cache_key in tr_map
+                }
+        finally:
+            await jm.shutdown()
+
+    got = asyncio.run(_run())
+    assert got["Actors:1:name"] == "Deruka"
+    assert got["Actors:2:name"] == "Kaito Aoi"
+    assert "Deruka" in got["Map001:displayName"]
+    assert "デルカ" not in got["Map001:displayName"]
+    assert got["Map001:ev1:p0:cmd0:101:speaker"] == "Deruka"
+    assert got["Map001:ev1:p0:cmd0:101:p0"] == "...!"
+    assert got["Map001:ev1:p0:cmd2:101:speaker"] == "Kaito Aoi"
+    assert got["Map001:ev1:p0:cmd2:101:p0"] == "Ya..."

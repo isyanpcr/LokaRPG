@@ -677,6 +677,8 @@ async def test_run_job_finally_queues_cache_close_when_worker_busy(
 
     jm = JobManager()
     job = _make_minimal_managed_job(tmp_path, items=[_make_dummy_item("u1", "Hello")])
+    job.mode = "free"
+    job.snapshot = job.snapshot.model_copy(update={"mode": "free"})
     job.worker = worker
     jm._jobs[job.snapshot.job_id] = job
 
@@ -686,26 +688,31 @@ async def test_run_job_finally_queues_cache_close_when_worker_busy(
         lambda *_a, **_kw: fake_cache,
     )
     orig_run_job_sync = jm._run_job_sync
-    hit_count = 0
+    cache_opened = False
+    block_triggered = False
 
     async def _intercept_sync(cur_job: Any, fn: Any, *args: Any, **kwargs: Any) -> Any:
-        nonlocal hit_count
-        hit_count += 1
-        if hit_count == 1:
-            return await orig_run_job_sync(cur_job, fn, *args, **kwargs)
-        return await worker.run(_blocking_work)
+        nonlocal cache_opened, block_triggered
+        if cache_opened and not block_triggered:
+            block_triggered = True
+            return await worker.run(_blocking_work)
+        result = await orig_run_job_sync(cur_job, fn, *args, **kwargs)
+        if isinstance(result, tuple) and fake_cache in result:
+            cache_opened = True
+        return result
 
     monkeypatch.setattr(jm, "_run_job_sync", _intercept_sync)
     run_task = asyncio.create_task(jm._run_job(job))
-    assert await asyncio.to_thread(started.wait, 2.0)
-
-    job.cancel_flag.set()
-    run_task.cancel()
-    await run_task
-    assert worker.is_stopped is True
-
-    gate.set()
-    worker.thread.join(timeout=2.0)
+    try:
+        assert await asyncio.to_thread(started.wait, 5.0)
+        job.cancel_flag.set()
+        run_task.cancel()
+        await run_task
+        assert worker.is_stopped is True
+    finally:
+        gate.set()
+    worker.thread.join(timeout=5.0)
+    assert not worker.thread.is_alive()
     assert [name for name, _ in order] == ["work_start", "work_end", "cache_close"]
     assert len({tid for _, tid in order}) == 1
 

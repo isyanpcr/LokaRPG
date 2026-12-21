@@ -390,6 +390,7 @@ async def _run_translate_async(
         TranslatedItemResult,
         TranslationMode,
         UnitProgressRecord,
+        is_active_keep_glossary_term,
         is_exempt_keep_category,
     )
     from lokarpg.core.shield import is_common_english_term, normalize_for_translation
@@ -420,7 +421,11 @@ async def _run_translate_async(
         PauseableBackendError,
         TranslationBackendError,
     )
-    from lokarpg.translators.free_google import FreeGoogleTranslator
+    from lokarpg.translators.free_google import (
+        FreeGoogleTranslator,
+        fold_unlocked_actors_into_rules_hash,
+        seed_free_ja_actor_profile,
+    )
     from lokarpg.translators.profiler import GameStyleProfiler
 
     started_at = time.monotonic()
@@ -796,13 +801,24 @@ async def _run_translate_async(
                     )
                     if custom_glossary:
                         free_profile = merge_custom_glossary(free_profile, custom_glossary)
+                    free_unlocked_actors: tuple[str, ...] = ()
+                    if resolved_source_lang == "ja":
+                        free_profile, free_unlocked_actors = seed_free_ja_actor_profile(
+                            free_profile,
+                            project_profile.database.terms_by_table.get("Actors", ()),
+                            source_lang=resolved_source_lang,
+                            game_title=project_profile.game_title,
+                        )
                     free_register: RegisterKind = derive_free_register(register, free_profile)
-                    free_glossary_hash = compute_free_rules_hash(free_profile, custom_qa_rules)
+                    free_glossary_hash = fold_unlocked_actors_into_rules_hash(
+                        compute_free_rules_hash(free_profile, custom_qa_rules),
+                        free_unlocked_actors,
+                    )
                     free_keep_terms = (
                         tuple(
                             term
                             for term, entry in free_profile.glossary.items()
-                            if entry.mode == "keep"
+                            if is_active_keep_glossary_term(entry, resolved_source_lang)
                             and (
                                 is_exempt_keep_category(entry.category)
                                 or resolved_source_lang == "ja"
@@ -827,6 +843,7 @@ async def _run_translate_async(
                         style_guide_hash=build_free_style_guide_hash(free_register, free_profile),
                         custom_tags=project_profile.plugins.custom_text_macros,
                         source_lang=resolved_source_lang,
+                        unlocked_actor_terms=free_unlocked_actors,
                     ) as free_tr:
                         cfg_meta: dict[str, Any] = {
                             "mode": "free",
@@ -1021,7 +1038,7 @@ async def _run_translate_async(
                                     tuple(
                                         term
                                         for term, entry in style_profile.glossary.items()
-                                        if entry.mode == "keep"
+                                        if is_active_keep_glossary_term(entry, resolved_source_lang)
                                         and (
                                             is_exempt_keep_category(entry.category)
                                             or resolved_source_lang == "ja"

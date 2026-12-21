@@ -48,7 +48,7 @@ _DECADE_FIX_RE = re.compile(
 _MV_BATTLE_LEADING_LOWER_RE = re.compile(r"^[ \t]+[a-z]")
 _MV_BATTLE_LEADING_WORD_RE = re.compile(r"^([ \t]*)([A-Za-zÀ-ÖØ-öø-ÿ][A-Za-zÀ-ÖØ-öø-ÿ'-]*)")
 _LINE_MARGIN_RE = re.compile(r"^([ \t\u3000]*)(.*?)([ \t\u3000]*)$", re.DOTALL)
-_JP_ELLIPSIS_RUN_RE = re.compile(r"(?:\u2026+|\u30fb{3,}|。{3,})")
+_JP_ELLIPSIS_RUN_RE = re.compile(r"(?:\u2026+|\u30fb{3,}|\u00b7{3,}|。{3,})")
 _JP_ASCII_ELLIPSIS_RUN_RE = re.compile(r"\.{4,}")
 _JP_ELLIPSIS_COMMA_RE = re.compile(r"\.{3,}\s*,")
 _JP_CHOONPU_DASH_RE = re.compile(r"[\u30FC\u2015\uFF0D\u2014]{2,}")
@@ -1319,7 +1319,10 @@ def _source_ends_with_three_dots(
         rem = tok.raw.rstrip(closers)
         if not rem:
             continue
-        if source_lang == "ja" and re.search(r"(?:\u2026+|\u30fb{3,}|。{3,})$", rem) is not None:
+        if (
+            source_lang == "ja"
+            and re.search(r"(?:\u2026+|\u30fb{3,}|\u00b7{3,}|。{3,})$", rem) is not None
+        ):
             return True
         return re.search(r"(?<!\.)\.{3}$", rem) is not None
     return False
@@ -1349,6 +1352,35 @@ def _normalize_jp_span_preserving_urls(span: str) -> str:
     if cursor < len(span):
         parts.append(_normalize_jp_segment(span[cursor:]))
     return "".join(parts)
+
+
+def _normalize_jp_ellipsis_span_preserving_urls(span: str) -> str:
+    if not span or _JP_ELLIPSIS_RUN_RE.search(span) is None:
+        return span
+    if "http" not in span.lower():
+        return _JP_ELLIPSIS_RUN_RE.sub("...", span)
+    parts: list[str] = []
+    cursor = 0
+    for match in _URL_INLINE_RE.finditer(span):
+        if match.start() > cursor:
+            parts.append(_JP_ELLIPSIS_RUN_RE.sub("...", span[cursor : match.start()]))
+        parts.append(match.group(0))
+        cursor = match.end()
+    if cursor < len(span):
+        parts.append(_JP_ELLIPSIS_RUN_RE.sub("...", span[cursor:]))
+    return "".join(parts)
+
+
+def normalize_jp_ellipsis_runs_preserving_urls(text: str) -> str:
+    """Collapse JP/MT ellipsis runs outside MV escapes and URLs, keeping single nakaguro."""
+    if not text or _JP_ELLIPSIS_RUN_RE.search(text) is None:
+        return text
+    if "\\" not in text and "\uff3c" not in text:
+        return _normalize_jp_ellipsis_span_preserving_urls(text)
+    return "".join(
+        _normalize_jp_ellipsis_span_preserving_urls(tok.raw) if tok.kind == "TEXT" else tok.raw
+        for tok in tokenize_mv_escapes(text)
+    )
 
 
 def normalize_jp_punctuation_preserving_urls(text: str) -> str:

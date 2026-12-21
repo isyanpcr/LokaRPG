@@ -1028,3 +1028,186 @@ def test_free_google_effective_protected_terms_releases_jp_compound_via_shared_h
         protected_terms=("デルカ・ヴァイス", "デルカ", "蒼井・海斗"),
     )
     assert tr._effective_protected_terms(item) == ("蒼井・海斗",)
+
+
+def test_active_keep_filter_releases_low_confidence_ja_actors_npcs_across_ai_and_free() -> None:
+    from lokarpg.core.models import is_active_keep_glossary_term
+    from lokarpg.translators.ai_translator import _effective_protected_terms
+    from lokarpg.translators.free_google import FreeGoogleTranslator
+
+    low_actor = GlossaryTerm(target="蒼井海斗", mode="keep", confidence="low", category="Actors")
+    low_npc = GlossaryTerm(target="構成員", mode="keep", confidence="low", category="NPCs")
+    high_actor = GlossaryTerm(target="黒木", mode="keep", confidence="high", category="Actors")
+    low_custom = GlossaryTerm(target="特別語", mode="keep", confidence="low", category="Custom")
+    tr_term = GlossaryTerm(target="Deruka", mode="translate", confidence="high", category="Actors")
+
+    assert is_active_keep_glossary_term(low_actor, "ja") is False
+    assert is_active_keep_glossary_term(low_npc, "ja") is False
+    assert is_active_keep_glossary_term(high_actor, "ja") is True
+    assert is_active_keep_glossary_term(low_custom, "ja") is True
+    assert is_active_keep_glossary_term(tr_term, "ja") is False
+    # EN->ID keeps all mode="keep" entries active regardless of confidence.
+    assert is_active_keep_glossary_term(low_actor, "en") is True
+    assert is_active_keep_glossary_term(low_npc, "en") is True
+
+    profile = GameStyleProfile(
+        game_title="TestJP",
+        genre_and_tone="RPG",
+        glossary={
+            "蒼井海斗": low_actor,
+            "構成員": low_npc,
+            "黒木": high_actor,
+            "特別語": low_custom,
+        },
+    )
+    item = TranslationItem(
+        unit_id="u_sp",
+        source_text="蒼井海斗と構成員と黒木と特別語。",
+        bucket="DIALOGUE",
+        protected_terms=(),
+    )
+    assert _effective_protected_terms(item, profile, item.source_text, source_lang="ja") == (
+        "特別語",
+        "黒木",
+    )
+    assert _effective_protected_terms(item, profile, item.source_text, source_lang="en") == (
+        "蒼井海斗",
+        "構成員",
+        "特別語",
+        "黒木",
+    )
+
+    cfg = _make_jp_ai_config()
+    ai_tr = AITranslator(cfg, source_lang="ja", style_profile=profile)
+    assert ai_tr._is_protected_actor_label("蒼井海斗", item) is False
+    assert ai_tr._is_protected_actor_label("黒木", item) is True
+
+    free_tr = FreeGoogleTranslator(
+        source_lang="ja",
+        style_profile=profile,
+        glossary_keep_terms=("蒼井海斗", "構成員", "黒木", "特別語"),
+    )
+    assert free_tr._glossary_keep_terms == ("黒木", "特別語")
+    assert "蒼井海斗" not in free_tr._explicit_keep_terms_cf
+    assert "構成員" not in free_tr._explicit_keep_terms_cf
+    assert "黒木" in free_tr._explicit_keep_terms_cf
+    assert "特別語" in free_tr._explicit_keep_terms_cf
+
+
+def test_ai_translator_normalizes_jp_middle_dot_ornaments_after_restore_and_role_cache() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        user_content = body["messages"][-1]["content"]
+        translations: list[dict[str, object]] = []
+        for line in user_content.splitlines():
+            if not line.startswith('{"id":'):
+                continue
+            row = json.loads(line)
+            rid = row["id"]
+            src = row["text"]
+            if "これ話す" in src:
+                out = "Ceritanya ini bakal panjang, nggak apa-apa?"
+            elif "待って" in src:
+                out = "Tunggu・・・・・・"
+            elif "アリス・ボブ" in src:
+                out = "アリス・ボブ"
+            elif "こんにちは" in src:
+                out = "Halo (´・ω・｀)"
+            elif "役割" in src:
+                out = "Peran"
+            elif "見て" in src:
+                out = src.replace("見て", "Cek") + " ya"
+            else:
+                out = src
+            translations.append({"id": rid, "text": out})
+        payload = {"translations": translations}
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(payload)}}]
+            },
+        )
+
+    cfg = _make_jp_ai_config()
+
+    async def _run() -> dict[str, str]:
+        async with AITranslator(
+            cfg,
+            source_lang="ja",
+            client=AIClient(cfg, transport=httpx.MockTransport(handler), max_retries=0),
+            qa_retry_enabled=False,
+        ) as tr:
+            tr.speaker_role_cache["役割"] = "Peran"
+            items = [
+                TranslationItem(
+                    unit_id="u_lead",
+                    source_text="・・・・・・これ話すの長くなるけどいい？",
+                    bucket="DIALOGUE",
+                ),
+                TranslationItem(
+                    unit_id="u_trail",
+                    source_text="待って・・・・・・",
+                    bucket="DIALOGUE",
+                ),
+                TranslationItem(
+                    unit_id="u_mid",
+                    source_text="アリス・ボブ",
+                    bucket="DIALOGUE",
+                ),
+                TranslationItem(
+                    unit_id="u_kao",
+                    source_text="こんにちは (´・ω・｀)",
+                    bucket="DIALOGUE",
+                ),
+                TranslationItem(
+                    unit_id="u_url",
+                    source_text="見て https://example.com/a・・・・・・b",
+                    bucket="DIALOGUE",
+                ),
+                TranslationItem(
+                    unit_id="Map001:ev1:p0:cmd0:101:speaker",
+                    source_text="・・・・・・役割",
+                    bucket="UI_MENU",
+                ),
+            ]
+            res = await tr.translate_batch(items)
+            return {r.unit_id: r.translated_text for r in res.results}
+
+    out = asyncio.run(_run())
+    assert out["u_lead"] == "...Ceritanya ini bakal panjang, tidak apa-apa?"
+    assert out["u_trail"] == "Tunggu..."
+    assert out["u_mid"] == "アリス・ボブ"
+    assert out["u_kao"] == "Halo (´・ω・｀)"
+    assert out["u_url"] == "Cek https://example.com/a・・・・・・b ya"
+    assert out["Map001:ev1:p0:cmd0:101:speaker"] == "...Peran"
+
+    async def _run_en() -> str:
+        en_cfg = _make_jp_ai_config()
+
+        def en_handler(request: httpx.Request) -> httpx.Response:
+            payload = {"translations": [{"id": 0, "text": "Hello"}]}
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {"finish_reason": "stop", "message": {"content": json.dumps(payload)}}
+                    ]
+                },
+            )
+
+        async with AITranslator(
+            en_cfg,
+            source_lang="en",
+            client=AIClient(en_cfg, transport=httpx.MockTransport(en_handler), max_retries=0),
+            qa_retry_enabled=False,
+        ) as tr:
+            res = await tr.translate_batch(
+                [
+                    TranslationItem(
+                        unit_id="u_en", source_text="・・・・・・Hello", bucket="DIALOGUE"
+                    )
+                ]
+            )
+            return res.results[0].translated_text
+
+    assert asyncio.run(_run_en()) == "・・・・・・Hello"

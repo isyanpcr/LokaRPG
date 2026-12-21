@@ -217,7 +217,7 @@ def test_extra_flag_labels_and_severity_parity_with_app_js() -> None:
     def _extract_js_str_map(const_name: str) -> dict[str, str]:
         match = re.search(rf"const {const_name} = \{{(.*?)\}};", app_js, re.DOTALL)
         assert match is not None, const_name
-        pairs = re.findall(r'([a-z0-9_]+):\s*"((?:\\.|[^"])*)"', match.group(1))
+        pairs = re.findall(r'([a-z0-9_]+):\s*"((?:\\.|[^"\\])*)"', match.group(1))
         return {k: v.replace('\\"', '"') for k, v in pairs}
 
     js_labels = _extract_js_str_map("QA_FLAG_LABELS")

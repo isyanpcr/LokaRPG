@@ -573,3 +573,46 @@ def test_jp_term_pattern_str_uses_actor_kanji_suffixes() -> None:
     # 4+ katakana terms keep matching before non-suffix kanji.
     long_kata_re = re.compile(_jp_term_pattern_str("クロノス"))
     assert long_kata_re.search("クロノス帝国") is not None
+
+
+def test_script_leak_flags_low_confidence_ja_auto_seeded_actor_and_npc() -> None:
+    style = GameStyleProfile(
+        genre_and_tone="JRPG",
+        glossary={
+            "蒼井海斗": GlossaryTerm(
+                target="蒼井海斗", mode="keep", confidence="low", category="Actors"
+            ),
+            "構成員": GlossaryTerm(target="構成員", mode="keep", confidence="low", category="NPCs"),
+            "黒木": GlossaryTerm(target="黒木", mode="keep", confidence="high", category="Actors"),
+            "特別語": GlossaryTerm(
+                target="特別語", mode="keep", confidence="low", category="Custom"
+            ),
+        },
+    )
+    units = [
+        _make_unit("蒼井海斗が来た。", unit_id="u_low_actor"),
+        _make_unit("構成員が来た。", unit_id="u_low_npc"),
+        _make_unit("黒木が来た。", unit_id="u_high_actor"),
+        _make_unit("特別語を見た。", unit_id="u_low_custom"),
+    ]
+    parsed = _make_parsed(
+        units,
+        terms_by_table={"Actors": ()},
+        protected_terms=frozenset(),
+    )
+    report = run_qa(
+        parsed,
+        {
+            "u_low_actor": "蒼井海斗 telah tiba.",
+            "u_low_npc": "構成員 telah tiba.",
+            "u_high_actor": "黒木 telah tiba.",
+            "u_low_custom": "Melihat 特別語.",
+        },
+        style_profile=style,
+        source_lang="ja",
+    )
+    flagged = {issue.unit_id for issue in report.issues if issue.code == "qa_script_leak"}
+    assert "u_low_actor" in flagged
+    assert "u_low_npc" in flagged
+    assert "u_high_actor" not in flagged
+    assert "u_low_custom" not in flagged

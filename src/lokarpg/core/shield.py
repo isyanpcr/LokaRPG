@@ -4054,6 +4054,9 @@ JA_GENERIC_SPEAKER_ROLES: frozenset[str] = frozenset(
         "刑事",
         "記者",
         "主人公",
+        "構成員",
+        "一同",
+        "若頭",
         "全員",
     }
 )

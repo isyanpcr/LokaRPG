@@ -806,3 +806,45 @@ def test_w22_collect_safe_ja_speaker_names_and_profiler_seeds_npcs(tmp_path: Pat
     assert profile.glossary["影山"].category == "NPCs"
     for excluded_name in ("村人", "ボス", "メイド", "一回のみ"):
         assert excluded_name not in profile.glossary
+
+
+def test_ja_generic_speaker_roles_excludes_syndicate_and_group_labels(tmp_path: Path) -> None:
+    from lokarpg.core.models import CommandLocation, DialogueBlock
+    from lokarpg.core.shield import JA_GENERIC_SPEAKER_ROLES, collect_safe_ja_speaker_names
+
+    for role in ("構成員", "一同", "若頭"):
+        assert role in JA_GENERIC_SPEAKER_ROLES
+
+    loc = CommandLocation(file_name="Map001.json", container_kind="map_event", owner_id=1)
+
+    def _mz_block(idx: int, speaker: str) -> DialogueBlock:
+        return DialogueBlock(
+            block_id=f"r{idx}",
+            location=loc,
+            header_index=idx,
+            indent=0,
+            header_parameters=("", 0, 0, 2, speaker),
+            line_start_index=idx + 1,
+            line_end_index=idx + 1,
+            speaker=speaker,
+            has_choices_after=False,
+            segments=(),
+            paragraphs=("おい。",),
+            unit_ids=(f"u_r{idx}",),
+            speaker_name_unit_id=f"u_r{idx}:speaker",
+            speaker_name_source=speaker,
+        )
+
+    blocks = (
+        _mz_block(1, "構成員"),
+        _mz_block(2, "構成員"),
+        _mz_block(3, "一同"),
+        _mz_block(4, "一同"),
+        _mz_block(5, "若頭"),
+        _mz_block(6, "若頭"),
+        _mz_block(7, "影山"),
+        _mz_block(8, "影山"),
+    )
+    base = _make_parsed(tmp_path, terms_by_table={"Actors": ()})
+    parsed = base.model_copy(update={"dialogue_blocks": blocks, "units": ()})
+    assert collect_safe_ja_speaker_names(parsed, min_count=2) == ("影山",)

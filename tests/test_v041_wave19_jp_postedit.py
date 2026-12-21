@@ -65,6 +65,9 @@ def test_jp_single_choonpu_after_katakana_is_preserved() -> None:
         ("Tunggu…", "待って…", "Tunggu..."),
         ("Tunggu……", "待って……", "Tunggu..."),
         ("Tunggu・・・・・・", "待って・・・・・・", "Tunggu..."),
+        ("Ya······", "ええ・・・・・・", "Ya..."),
+        ("Tunggu···", "待って・・・", "Tunggu..."),
+        ("Halo (´・ω・｀)", "こんにちは (´・ω・｀)", "Halo (´・ω・｀)"),
         ("Delca......,", "デルカ……、", "Delca..."),
         ("Delca......、", "デルカ……、", "Delca..."),
         ("Delca... , aku", "デルカ…、私", "Delca... Aku"),
@@ -124,6 +127,7 @@ def test_jp_choonpu_and_ellipsis_do_not_run_for_en_source() -> None:
         postedit_indonesian("Apa.... ya?", source_text="What.... now?", source_lang="en")
         == "Apa.... ya?"
     )
+    assert postedit_indonesian("Ya······", source_text="Yes······", source_lang="en") == "Ya······"
 
 
 def test_jp_escaped_dots_stay_intact() -> None:

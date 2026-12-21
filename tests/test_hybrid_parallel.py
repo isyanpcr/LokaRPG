@@ -486,21 +486,34 @@ async def test_hybrid_parallel_402_partial_progress_preserves_cache_keys_on_resu
     store = _make_gemini_cred_store()
 
     state = {"fail_402": True}
-    ai_hit_402 = asyncio.Event()
+    allow_free_chunk2 = asyncio.Event()
+    free_chunk2_in_flight = asyncio.Event()
     free_batches_seen = 0
+    jm_ref: list[JobManager] = []
 
     class _Ordered402Transport(httpx.AsyncBaseTransport):
         async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
             nonlocal free_batches_seen
             if request.url.host == "clients5.google.com":
+                # Hold chunk 2 after its instant hits cache so AI 402 cancels it cleanly.
+                if state["fail_402"] and free_batches_seen >= 7:
+                    free_chunk2_in_flight.set()
+                    await allow_free_chunk2.wait()
                 free_batches_seen += 1
-                # Wait until AI hits 402 so we prove in-flight free batch is NOT aborted.
-                await asyncio.wait_for(ai_hit_402.wait(), timeout=2.0)
                 queries = parse_qs(request.content.decode("utf-8"))["q"]
                 return httpx.Response(200, json=[f"Gratis: {q}" for q in queries])
             body = json.loads(request.content.decode("utf-8"))
             if state["fail_402"]:
-                ai_hit_402.set()
+                await async_wait_until(
+                    lambda: (
+                        free_chunk2_in_flight.is_set()
+                        and bool(jm_ref)
+                        and any(j.snapshot.completed_units >= 157 for j in jm_ref[0]._jobs.values())
+                    ),
+                    timeout=5.0,
+                    interval=0.005,
+                    message="Free chunk 1 did not commit before AI 402",
+                )
                 return httpx.Response(402, json={"error": {"message": "Payment required"}})
             return _gemini_translation_response(body)
 
@@ -509,6 +522,7 @@ async def test_hybrid_parallel_402_partial_progress_preserves_cache_keys_on_resu
         transport=_Ordered402Transport(),
         keepalive_interval=0.05,
     )
+    jm_ref.append(jm)
     scan = await jm.register_scan(project_path=game_root, provider="gemini")
     profile_yaml = GameStyleProfile(genre_and_tone="Fantasi Netral").to_yaml()
 
@@ -544,6 +558,7 @@ async def test_hybrid_parallel_402_partial_progress_preserves_cache_keys_on_resu
 
     # Cross-mode resume to free must complete remaining units without altering pre_keys.
     state["fail_402"] = False
+    allow_free_chunk2.set()
     jm.resume_job(snap.job_id, mode="free", register="santai")
     job = jm._get_job(snap.job_id)
     assert job.task is not None

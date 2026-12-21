@@ -28,6 +28,7 @@ from lokarpg.core.models import (
     QASeverity,
     TextUnit,
     UnitBucket,
+    is_active_keep_glossary_term,
     is_exempt_keep_category,
 )
 from lokarpg.core.script_detect import detect_project_source_lang, has_translatable_script
@@ -2382,7 +2383,7 @@ class _QAContext:
                 base_phrases.setdefault(cleaned, cleaned)
         if style_profile is not None:
             for term, entry in style_profile.glossary.items():
-                if entry.mode == "keep":
+                if is_active_keep_glossary_term(entry, source_lang):
                     cleaned = term.strip()
                     if cleaned and (
                         is_exempt_keep_category(entry.category)
@@ -2406,7 +2407,7 @@ class _QAContext:
                     sl_phrases.setdefault(cleaned, cleaned)
             if style_profile is not None:
                 for term, entry in style_profile.glossary.items():
-                    if entry.mode == "keep":
+                    if is_active_keep_glossary_term(entry, source_lang):
                         cleaned = term.strip()
                         if cleaned:
                             sl_phrases.setdefault(cleaned, cleaned)
@@ -2444,6 +2445,8 @@ class _QAContext:
             for term, entry, words in term_words:
                 anchor = min(words, key=lambda w: (word_freq[w], -len(w))) if words else None
                 if entry.mode == "keep":
+                    if not is_active_keep_glossary_term(entry, source_lang):
+                        continue
                     if (
                         not is_exempt_keep_category(entry.category)
                         and source_lang != "ja"
@@ -2759,7 +2762,7 @@ def _collect_protected_phrases(
             phrases.setdefault(cleaned_sp, cleaned_sp)
     if style_profile is not None:
         for term, entry in style_profile.glossary.items():
-            if entry.mode == "keep":
+            if is_active_keep_glossary_term(entry, source_lang):
                 cleaned = term.strip()
                 if cleaned and (
                     is_exempt_keep_category(entry.category)

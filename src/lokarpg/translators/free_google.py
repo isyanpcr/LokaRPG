@@ -27,6 +27,7 @@ from lokarpg.core.models import (
     CacheEntry,
     EscapeToken,
     GameStyleProfile,
+    GlossaryTerm,
     NormalizationState,
     ShieldedPayload,
     ShieldMode,
@@ -35,6 +36,7 @@ from lokarpg.core.models import (
     UnitBucket,
     ValidationIssue,
     _build_jp_term_replacements,
+    is_active_keep_glossary_term,
     is_exempt_keep_category,
     release_jp_compound_terms,
 )
@@ -62,9 +64,11 @@ from lokarpg.core.shield import (
 from lokarpg.core.validator import validate_translation
 from lokarpg.l10n.en_id.postedit import (
     PostEditor,
+    normalize_jp_ellipsis_runs_preserving_urls,
     strip_unexpected_non_latin_chars,
     strip_unexpected_zero_width_chars,
 )
+from lokarpg.l10n.ja_id.romanize import expand_jp_actor_name_entries, romanize_katakana
 from lokarpg.translators.base import (
     AsyncRateLimiter,
     BackendTelemetry,
@@ -629,9 +633,94 @@ _TERMINAL_ABBR_OR_VER_RE = re.compile(
 
 
 _JA_TERMINAL_PUNCT_TRANS = str.maketrans({"。": ".", "！": "!", "？": "?"})
-_JA_ELLIPSIS_RUN_RE = re.compile(r"(?:\u2026+|\u30fb{3,}|。{3,})")
+_JA_ELLIPSIS_RUN_RE = re.compile(r"(?:\u2026+|\u30fb{3,}|\u00b7{3,}|。{3,})")
 _UNICODE_ELLIPSIS_RE = re.compile(r"(?:\u2026+|\u30fb{3,})")
 _OPEN_TAG_NAME_RE = re.compile(r"<([A-Za-z][A-Za-z0-9_-]*)(?=[\s>/])")
+
+
+def _normalize_jp_skipped_ellipsis(text: str) -> str:
+    """Normalize skipped JP ellipsis-only units while leaving non-ellipsis units verbatim."""
+    if not text or _JA_ELLIPSIS_RUN_RE.search(text) is None:
+        return text
+    if "\\" not in text and "\uff3c" not in text:
+        return _JA_ELLIPSIS_RUN_RE.sub("...", text).translate(_JA_TERMINAL_PUNCT_TRANS)
+    return "".join(
+        _JA_ELLIPSIS_RUN_RE.sub("...", tok.raw).translate(_JA_TERMINAL_PUNCT_TRANS)
+        if tok.kind == "TEXT"
+        else tok.raw
+        for tok in tokenize_mv_escapes(text)
+    )
+
+
+def seed_free_ja_actor_profile(
+    style_profile: GameStyleProfile | None,
+    actor_names: Sequence[str],
+    *,
+    source_lang: str = "en",
+    game_title: str = "",
+) -> tuple[GameStyleProfile | None, tuple[str, ...]]:
+    """Seed deterministic katakana actor romanizations and list unromanizable kanji actors."""
+    if source_lang != "ja" or not actor_names:
+        return style_profile, ()
+    glossary = dict(style_profile.glossary) if style_profile is not None else {}
+    existing_cf = {k.strip().casefold() for k in glossary if k.strip()}
+    added_any = False
+    unlocked: list[str] = []
+    unlocked_cf: set[str] = set()
+
+    for raw_actor in actor_names:
+        raw_clean = raw_actor.strip()
+        if not raw_clean:
+            continue
+        for key, latin in expand_jp_actor_name_entries(raw_clean).items():
+            key_cf = key.casefold()
+            if key_cf in existing_cf:
+                continue
+            if latin is not None:
+                glossary[key] = GlossaryTerm(
+                    target=latin,
+                    mode="translate",
+                    confidence="high",
+                    category="Actors",
+                )
+                existing_cf.add(key_cf)
+                added_any = True
+            elif key_cf not in unlocked_cf:
+                unlocked.append(key)
+                unlocked_cf.add(key_cf)
+        raw_cf = raw_clean.casefold()
+        if (
+            raw_cf not in existing_cf
+            and raw_cf not in unlocked_cf
+            and romanize_katakana(raw_clean) is None
+        ):
+            unlocked.append(raw_clean)
+            unlocked_cf.add(raw_cf)
+
+    if not added_any:
+        return style_profile, tuple(unlocked)
+    if style_profile is None:
+        return (
+            GameStyleProfile(
+                game_title=game_title,
+                genre_and_tone="Netral",
+                glossary=glossary,
+            ),
+            tuple(unlocked),
+        )
+    return style_profile.model_copy(update={"glossary": glossary}), tuple(unlocked)
+
+
+def fold_unlocked_actors_into_rules_hash(
+    base_hash: str,
+    unlocked_actor_terms: Sequence[str],
+) -> str:
+    """Fold unlocked free-mode kanji actor names into cache hash to avoid stale JP echoes."""
+    cleaned = sorted({t.strip().casefold() for t in unlocked_actor_terms if t and t.strip()})
+    if not cleaned:
+        return base_hash
+    payload = f"{base_hash}:unlocked:{'|'.join(cleaned)}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
 def _split_trailing_wrapper(text: str, *, source_lang: str = "en") -> tuple[str, str]:
@@ -1117,6 +1206,7 @@ class BaseFreeTranslator:
         custom_tags: Sequence[str] = (),
         source_lang: str = "en",
         raise_on_breaker_exhausted: bool = False,
+        unlocked_actor_terms: Sequence[str] = (),
     ) -> None:
         self.source_lang = source_lang
         self.raise_on_breaker_exhausted = raise_on_breaker_exhausted
@@ -1145,8 +1235,19 @@ class BaseFreeTranslator:
             {
                 raw_k.strip().casefold()
                 for raw_k, entry in style_profile.glossary.items()
-                if entry.mode == "keep"
+                if is_active_keep_glossary_term(entry, source_lang)
                 and is_exempt_keep_category(entry.category)
+                and raw_k.strip()
+            }
+            if style_profile is not None and style_profile.glossary
+            else set()
+        )
+        inactive_keep_cf: set[str] = (
+            {
+                raw_k.strip().casefold()
+                for raw_k, entry in style_profile.glossary.items()
+                if entry.mode == "keep"
+                and not is_active_keep_glossary_term(entry, source_lang)
                 and raw_k.strip()
             }
             if style_profile is not None and style_profile.glossary
@@ -1158,6 +1259,7 @@ class BaseFreeTranslator:
                 for t in glossary_keep_terms
                 if t
                 and (cleaned := t.strip())
+                and cleaned.casefold() not in inactive_keep_cf
                 and (
                     source_lang != "en"
                     or cleaned.casefold() in exempt_keep_cf
@@ -1168,6 +1270,21 @@ class BaseFreeTranslator:
         self.pronoun_matrix_hash = pronoun_matrix_hash
         self.style_guide_hash = style_guide_hash
         self.style_profile = style_profile
+        self._free_unlocked_terms_cf: frozenset[str] = frozenset(
+            t.strip().casefold() for t in unlocked_actor_terms if t and t.strip()
+        )
+        profile_keep_cf = (
+            {
+                raw_k.strip().casefold()
+                for raw_k, entry in style_profile.glossary.items()
+                if is_active_keep_glossary_term(entry, source_lang) and raw_k.strip()
+            }
+            if style_profile is not None and style_profile.glossary
+            else set()
+        )
+        self._explicit_keep_terms_cf: frozenset[str] = frozenset(
+            profile_keep_cf | {t.casefold() for t in self._glossary_keep_terms}
+        )
         self.custom_tags: tuple[str, ...] = tuple(
             dict.fromkeys(
                 t.strip().lower() for t in custom_tags if isinstance(t, str) and t.strip()
@@ -1200,6 +1317,13 @@ class BaseFreeTranslator:
             if self._glossary_keep_terms
             else item.protected_terms
         )
+        if self._free_unlocked_terms_cf:
+            combined = tuple(
+                t
+                for t in combined
+                if (t_cf := t.strip().casefold()) not in self._free_unlocked_terms_cf
+                or t_cf in self._explicit_keep_terms_cf
+            )
         if self.style_profile is None or not self.style_profile.glossary:
             return combined
         translate_lower: set[str] = set()
@@ -1311,6 +1435,21 @@ class BaseFreeTranslator:
             source_lang=self.source_lang,
         )
 
+    def _restore_and_finalize(
+        self,
+        item: TranslationItem,
+        body: str,
+        state: NormalizationState,
+    ) -> str:
+        restored = restore_normalization(
+            body,
+            state,
+            postedit_fn=lambda b, cur=item, st=state: self._finalize_candidate(cur, b, state=st),
+        )
+        if self.source_lang == "ja":
+            return normalize_jp_ellipsis_runs_preserving_urls(restored)
+        return restored
+
     def _localize_expressive_vocalization(
         self,
         item: TranslationItem,
@@ -1347,13 +1486,7 @@ class BaseFreeTranslator:
                 else:
                     parts.append(payload.raw)
 
-        candidate = restore_normalization(
-            "".join(parts),
-            state,
-            postedit_fn=lambda body, cur=item, st=state: self._finalize_candidate(
-                cur, body, state=st
-            ),
-        )
+        candidate = self._restore_and_finalize(item, "".join(parts), state)
         if validate_translation(
             item.source_text, candidate, bucket=item.bucket, source_lang=self.source_lang
         ).valid:
@@ -1494,13 +1627,7 @@ class BaseFreeTranslator:
         if reassembled_body is None:
             return None, body_issues
 
-        final_text = restore_normalization(
-            reassembled_body,
-            state,
-            postedit_fn=lambda body, cur=item, st=state: self._finalize_candidate(
-                cur, body, state=st
-            ),
-        )
+        final_text = self._restore_and_finalize(item, reassembled_body, state)
         validation = validate_translation(
             item.source_text, final_text, bucket=item.bucket, source_lang=self.source_lang
         )
@@ -1595,13 +1722,7 @@ class BaseFreeTranslator:
                     raw_mt, unshielded, sub_state, source_lang=self.source_lang
                 ):
                     sub_item = rep.model_copy(update={"source_text": raw_line})
-                    sub_cand = restore_normalization(
-                        unshielded,
-                        sub_state,
-                        postedit_fn=lambda body, cur=sub_item, st=sub_state: (
-                            self._finalize_candidate(cur, body, state=st)
-                        ),
-                    )
+                    sub_cand = self._restore_and_finalize(sub_item, unshielded, sub_state)
                     if validate_translation(
                         raw_line, sub_cand, bucket=rep.bucket, source_lang=self.source_lang
                     ).valid:
@@ -1647,13 +1768,7 @@ class BaseFreeTranslator:
                         raw_mt, unshielded, sub_state, source_lang=self.source_lang
                     ):
                         sub_item = rep.model_copy(update={"source_text": raw_line})
-                        sub_cand = restore_normalization(
-                            unshielded,
-                            sub_state,
-                            postedit_fn=lambda body, cur=sub_item, st=sub_state: (
-                                self._finalize_candidate(cur, body, state=st)
-                            ),
-                        )
+                        sub_cand = self._restore_and_finalize(sub_item, unshielded, sub_state)
                         if validate_translation(
                             raw_line, sub_cand, bucket=rep.bucket, source_lang=self.source_lang
                         ).valid:
@@ -1703,13 +1818,7 @@ class BaseFreeTranslator:
                 member_state = states_by_unit[member.unit_id]
                 if all_ok:
                     joined_body = "\n".join(joined_parts)
-                    candidate = restore_normalization(
-                        joined_body,
-                        member_state,
-                        postedit_fn=lambda body, cur=member, st=member_state: (
-                            self._finalize_candidate(cur, body, state=st)
-                        ),
-                    )
+                    candidate = self._restore_and_finalize(member, joined_body, member_state)
                     validation = validate_translation(
                         member.source_text,
                         candidate,
@@ -1805,12 +1914,19 @@ class BaseFreeTranslator:
             )
             states_by_unit[item.unit_id] = state
             if state.skip_translation:
+                skipped_out = (
+                    _normalize_jp_skipped_ellipsis(item.source_text)
+                    if self.source_lang == "ja"
+                    else item.source_text
+                )
                 results_by_unit[item.unit_id] = TranslatedItemResult(
                     unit_id=item.unit_id,
                     source_text=item.source_text,
-                    translated_text=item.source_text,
+                    translated_text=skipped_out,
                     origin="draft_mt",
                 )
+                if skipped_out != item.source_text:
+                    nonverbal_items.append(item)
                 skip_count += 1
                 last_skip_file = item.file_name
             else:
@@ -1907,13 +2023,7 @@ class BaseFreeTranslator:
             ):
                 static_hit = None
             if static_hit is not None:
-                final_static = restore_normalization(
-                    static_hit,
-                    state,
-                    postedit_fn=lambda body, cur=item, st=state: self._finalize_candidate(
-                        cur, body, state=st
-                    ),
-                )
+                final_static = self._restore_and_finalize(item, static_hit, state)
                 stats["short_phrase_hits"] += 1
                 short_phrase_items.append(item)
                 results_by_unit[item.unit_id] = TranslatedItemResult(
@@ -2089,12 +2199,8 @@ class BaseFreeTranslator:
                             ),
                         )
                     else:
-                        candidate = restore_normalization(
-                            unshielded_body,
-                            member_state,
-                            postedit_fn=lambda body, cur=member, st=member_state: (
-                                self._finalize_candidate(cur, body, state=st)
-                            ),
+                        candidate = self._restore_and_finalize(
+                            member, unshielded_body, member_state
                         )
                         validation = validate_translation(
                             member.source_text,
@@ -2253,12 +2359,8 @@ class BaseFreeTranslator:
                                 ),
                             )
                         else:
-                            candidate = restore_normalization(
-                                unshielded_body,
-                                member_state,
-                                postedit_fn=lambda body, cur=member, st=member_state: (
-                                    self._finalize_candidate(cur, body, state=st)
-                                ),
+                            candidate = self._restore_and_finalize(
+                                member, unshielded_body, member_state
                             )
                             validation = validate_translation(
                                 member.source_text,
@@ -2318,13 +2420,7 @@ class BaseFreeTranslator:
                 last_issues = tier3_issues if tier3_issues else prev_issues
                 if tier3_body is not None:
                     member_state = states_by_unit[member.unit_id]
-                    candidate = restore_normalization(
-                        tier3_body,
-                        member_state,
-                        postedit_fn=lambda body, cur=member, st=member_state: (
-                            self._finalize_candidate(cur, body, state=st)
-                        ),
-                    )
+                    candidate = self._restore_and_finalize(member, tier3_body, member_state)
                     validation = validate_translation(
                         member.source_text,
                         candidate,
@@ -2461,6 +2557,7 @@ class FreeGoogleTranslator(BaseFreeTranslator):
         custom_tags: Sequence[str] = (),
         source_lang: str = "en",
         raise_on_breaker_exhausted: bool = False,
+        unlocked_actor_terms: Sequence[str] = (),
     ) -> None:
         super().__init__(
             cache=cache,
@@ -2482,6 +2579,7 @@ class FreeGoogleTranslator(BaseFreeTranslator):
             custom_tags=custom_tags,
             source_lang=source_lang,
             raise_on_breaker_exhausted=raise_on_breaker_exhausted,
+            unlocked_actor_terms=unlocked_actor_terms,
         )
         self._owns_client = client is None
         self._client = client or httpx.AsyncClient(

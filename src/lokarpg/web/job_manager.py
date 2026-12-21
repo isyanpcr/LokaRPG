@@ -93,6 +93,7 @@ from lokarpg.core.models import (
     WebPreviewSample,
     WebQAFlaggedItem,
     WebScanSummary,
+    is_active_keep_glossary_term,
     is_exempt_keep_category,
 )
 from lokarpg.core.qa import (
@@ -140,7 +141,12 @@ from lokarpg.translators.base import (
     TranslationBackendError,
 )
 from lokarpg.translators.chrome_bridge import ChromeBridgeTranslator, StaleClientBatchError
-from lokarpg.translators.free_google import BaseFreeTranslator, FreeGoogleTranslator
+from lokarpg.translators.free_google import (
+    BaseFreeTranslator,
+    FreeGoogleTranslator,
+    fold_unlocked_actors_into_rules_hash,
+    seed_free_ja_actor_profile,
+)
 from lokarpg.translators.profiler import GameStyleProfiler
 from lokarpg.web.security import MAX_RULES_YAML_BYTES, CredentialStore, safe_extract_zip
 
@@ -3613,21 +3619,33 @@ class JobManager:
                     job.chrome_bridge = None
                     job.bridge_ready_event.clear()
                     if job.mode in ("free", "hybrid"):
-                        free_glossary_hash = compute_free_rules_hash(
-                            job.style_profile, job.custom_qa_rules
+                        effective_free_profile = job.style_profile
+                        free_unlocked_actors: tuple[str, ...] = ()
+                        if job.mode == "free" and job.resolved_source_lang == "ja":
+                            effective_free_profile, free_unlocked_actors = (
+                                seed_free_ja_actor_profile(
+                                    effective_free_profile,
+                                    ws.profile.database.terms_by_table.get("Actors", ()),
+                                    source_lang=job.resolved_source_lang,
+                                    game_title=getattr(ws.profile, "game_title", ""),
+                                )
+                            )
+                        free_glossary_hash = fold_unlocked_actors_into_rules_hash(
+                            compute_free_rules_hash(effective_free_profile, job.custom_qa_rules),
+                            free_unlocked_actors,
                         )
                         free_keep_terms = (
                             tuple(
                                 term
-                                for term, entry in job.style_profile.glossary.items()
-                                if entry.mode == "keep"
+                                for term, entry in effective_free_profile.glossary.items()
+                                if is_active_keep_glossary_term(entry, job.resolved_source_lang)
                                 and (
                                     is_exempt_keep_category(entry.category)
                                     or job.resolved_source_lang == "ja"
                                     or not is_common_english_term(term)
                                 )
                             )
-                            if job.style_profile is not None
+                            if effective_free_profile is not None
                             else ()
                         )
                         free_post_editor = PostEditor(
@@ -3637,7 +3655,9 @@ class JobManager:
                             ),
                             source_lang=job.resolved_source_lang,
                         )
-                        free_style_hash = build_free_style_guide_hash(free_reg, job.style_profile)
+                        free_style_hash = build_free_style_guide_hash(
+                            free_reg, effective_free_profile
+                        )
                         if job.free_engine == "chrome_builtin":
                             bridge_tr = await stack.enter_async_context(
                                 ChromeBridgeTranslator(
@@ -3645,7 +3665,7 @@ class JobManager:
                                     post_editor=free_post_editor,
                                     glossary_hash=free_glossary_hash,
                                     glossary_keep_terms=free_keep_terms,
-                                    style_profile=job.style_profile,
+                                    style_profile=effective_free_profile,
                                     style_guide_hash=free_style_hash,
                                     telemetry=job.telemetry.free_telemetry,
                                     custom_tags=ws.parsed.profile.plugins.custom_text_macros,
@@ -3664,12 +3684,13 @@ class JobManager:
                                     post_editor=free_post_editor,
                                     glossary_hash=free_glossary_hash,
                                     glossary_keep_terms=free_keep_terms,
-                                    style_profile=job.style_profile,
+                                    style_profile=effective_free_profile,
                                     style_guide_hash=free_style_hash,
                                     telemetry=job.telemetry.free_telemetry,
                                     custom_tags=ws.parsed.profile.plugins.custom_text_macros,
                                     source_lang=job.resolved_source_lang,
                                     raise_on_breaker_exhausted=True,
+                                    unlocked_actor_terms=free_unlocked_actors,
                                 )
                             )
                     if job.mode in ("ai", "hybrid"):
