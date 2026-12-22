@@ -10351,3 +10351,95 @@ def test_w4a1_custom_tags_golden_cache_key_and_qa_rules_register(tmp_path: Path)
 
     assert asyncio.run(run_reg("santai")) == "Aku nggak tahu."
     assert asyncio.run(run_reg("formal")) == "Aku tidak tahu."
+
+
+def test_w4a2_jp_entity_mode_prereplace_golden_cache_keys_and_integration() -> None:
+    from lokarpg.core.cache import build_cache_key
+    from lokarpg.core.models import GlossaryTerm, apply_jp_entity_prereplace
+    from lokarpg.translators.free_google import FreeGoogleTranslator
+
+    # 1. Helper pads CJK boundaries without double-space and leaves MV escapes intact.
+    assert (
+        apply_jp_entity_prereplace(
+            r"\C[2]待って勇者だ\C[0]",
+            {"勇者": "Kaito", "勇": "X"},
+        )
+        == r"\C[2]待って Kaito だ\C[0]"
+    )
+    assert apply_jp_entity_prereplace("待って 勇者 だ", {"勇者": "Kaito"}) == "待って Kaito だ"
+
+    # 2. Golden cache-key checks.
+    cfg = AIProviderConfig(
+        provider="deepseek",
+        model_id="deepseek-chat",
+        api_key=SecretStr("sk-w4a2-key-12345"),
+        output_format="json_schema",
+    )
+    profile = GameStyleProfile(
+        genre_and_tone="fantasy",
+        glossary={"勇者": GlossaryTerm(target="Kaito", mode="translate", category="Actors")},
+    )
+    ja_item = TranslationItem(unit_id="j1", source_text="勇者が来た。", bucket="DIALOGUE")
+    en_item = TranslationItem(unit_id="e1", source_text="Hero arrived.", bucket="DIALOGUE")
+
+    tr_ja_def = AITranslator(cfg, style_profile=profile, source_lang="ja", jp_entity_mode="default")
+    tr_ja_pre = AITranslator(
+        cfg, style_profile=profile, source_lang="ja", jp_entity_mode="prereplace"
+    )
+    tr_en_pre = AITranslator(
+        cfg, style_profile=profile, source_lang="en", jp_entity_mode="prereplace"
+    )
+    assert tr_ja_def.effective_prompt_ver.endswith(":jp2")
+    assert tr_ja_pre.effective_prompt_ver.endswith(":jp2:prereplace")
+    assert ":prereplace" not in tr_en_pre.effective_prompt_ver
+    assert tr_ja_pre._build_key(ja_item) != tr_ja_def._build_key(ja_item)
+
+    gh, ph, sh = tr_en_pre._resolved_profile_hashes()
+    assert tr_en_pre._build_key(en_item) == build_cache_key(
+        mode="ai_cerdas",
+        provider=cfg.provider,
+        model_id=cfg.model_id,
+        prompt_ver=tr_en_pre.effective_prompt_ver,
+        glossary_hash=gh,
+        pronoun_matrix_hash=ph,
+        style_guide_hash=sh,
+        speaker_id=tr_en_pre._effective_speaker_id(en_item),
+        context_bucket=en_item.bucket,
+        normalized_source=en_item.source_text,
+        source_lang="en",
+    )
+
+    fg_ja_def = FreeGoogleTranslator(
+        style_profile=profile, source_lang="ja", jp_entity_mode="default"
+    )
+    fg_ja_pre = FreeGoogleTranslator(
+        style_profile=profile, source_lang="ja", jp_entity_mode="prereplace"
+    )
+    fg_ja_pre_jp2 = FreeGoogleTranslator(
+        style_profile=profile, source_lang="ja", prompt_ver="v1:jp2", jp_entity_mode="prereplace"
+    )
+    assert fg_ja_def._build_key(ja_item, "free_html") != fg_ja_pre._build_key(ja_item, "free_html")
+    assert fg_ja_pre_jp2._build_key(ja_item, "free_html") == build_cache_key(
+        mode="free_html",
+        provider=fg_ja_pre_jp2.provider_name,
+        model_id=fg_ja_pre_jp2.model_id,
+        prompt_ver="v1:jp2:prereplace",
+        glossary_hash=fg_ja_pre_jp2.glossary_hash,
+        pronoun_matrix_hash=fg_ja_pre_jp2.pronoun_matrix_hash,
+        style_guide_hash=fg_ja_pre_jp2.style_guide_hash,
+        speaker_id=ja_item.speaker,
+        context_bucket=ja_item.bucket,
+        normalized_source=ja_item.source_text,
+        source_lang="ja",
+    )
+
+    # 3. Shield helper for Free uses term_replacements=None when prereplace is active.
+    sh_payload = fg_ja_pre._shield_text_for_free(
+        "待って勇者だ",
+        mode="free_html",
+        protected_terms=(),
+        bucket="DIALOGUE",
+        ignore_case=False,
+    )
+    assert "勇者" not in sh_payload.masked_text
+    assert "Kaito" in sh_payload.name_map.values()

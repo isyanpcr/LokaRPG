@@ -844,6 +844,7 @@ async def _run_translate_async(
                         custom_tags=project_profile.plugins.custom_text_macros,
                         source_lang=resolved_source_lang,
                         unlocked_actor_terms=free_unlocked_actors,
+                        jp_entity_mode=str(getattr(args, "jp_entity_mode", "default") or "default"),  # type: ignore[arg-type]
                     ) as free_tr:
                         cfg_meta: dict[str, Any] = {
                             "mode": "free",
@@ -944,6 +945,9 @@ async def _run_translate_async(
                                     raise_on_breaker_exhausted=has_more,
                                     custom_tags=project_profile.plugins.custom_text_macros,
                                     source_lang=resolved_source_lang,
+                                    jp_entity_mode=str(
+                                        getattr(args, "jp_entity_mode", "default") or "default"
+                                    ),  # type: ignore[arg-type]
                                     script_leak_exempt_terms=(
                                         tuple(
                                             project_profile.database.terms_by_table.get(
@@ -1068,6 +1072,9 @@ async def _run_translate_async(
                                         ),
                                         custom_tags=project_profile.plugins.custom_text_macros,
                                         source_lang=resolved_source_lang,
+                                        jp_entity_mode=str(
+                                            getattr(args, "jp_entity_mode", "default") or "default"
+                                        ),  # type: ignore[arg-type]
                                     ) as free_tr,
                                     AITranslator(
                                         active_cfg,
@@ -1084,6 +1091,9 @@ async def _run_translate_async(
                                         raise_on_breaker_exhausted=has_more,
                                         custom_tags=project_profile.plugins.custom_text_macros,
                                         source_lang=resolved_source_lang,
+                                        jp_entity_mode=str(
+                                            getattr(args, "jp_entity_mode", "default") or "default"
+                                        ),  # type: ignore[arg-type]
                                         script_leak_exempt_terms=(
                                             tuple(
                                                 project_profile.database.terms_by_table.get(
@@ -1991,6 +2001,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("santai", "netral", "formal"),
         default=None,
         help="Gaya sapaan dialog: santai (Aku/Kamu), netral, atau formal (Saya/Anda)",
+    )
+    tr_ai.add_argument(
+        "--jp-entity-mode",
+        choices=("default", "prereplace"),
+        default="default",
+        help="Mode penggantian entitas JP: default (placeholder) atau prereplace (pra-substitusi)",
     )
     tr_ai.add_argument(
         "--billing-tier",

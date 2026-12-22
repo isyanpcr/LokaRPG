@@ -51,6 +51,7 @@ from lokarpg.core.models import (
     FallbackProviderEntry,
     FreeEngineKind,
     JobSnapshot,
+    JpEntityMode,
     OllamaStatusResponse,
     ProjectInspectionError,
     TranslationMode,
@@ -308,6 +309,7 @@ class _StartJobBody(BaseModel):
     custom_glossary_yaml: str | None = Field(default=None, max_length=524_288)
     custom_qa_rules_yaml: str | None = Field(default=None, max_length=524_288)
     source_lang: Literal["auto", "en", "ja"] = "auto"
+    jp_entity_mode: JpEntityMode = "default"
 
     @field_validator("profile_yaml", "custom_glossary_yaml", "custom_qa_rules_yaml")
     @classmethod
@@ -1114,6 +1116,7 @@ def create_app(
             custom_glossary_yaml=body.custom_glossary_yaml,
             custom_qa_rules_yaml=body.custom_qa_rules_yaml,
             source_lang=body.source_lang,
+            jp_entity_mode=body.jp_entity_mode,
         )
 
     @app.post("/api/jobs/{job_id}/pause", response_model=JobSnapshot)

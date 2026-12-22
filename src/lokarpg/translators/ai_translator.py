@@ -36,6 +36,7 @@ from lokarpg.core.models import (
     DatabaseTerms,
     GameStyleProfile,
     GlossaryTerm,
+    JpEntityMode,
     NormalizationState,
     ParsedProject,
     QAIssue,
@@ -47,6 +48,7 @@ from lokarpg.core.models import (
     UnitBucket,
     ValidationIssue,
     _normalize_speaker_lookup_keys,
+    apply_jp_entity_prereplace,
     canonical_json_sha256,
     is_active_keep_glossary_term,
     is_exempt_keep_category,
@@ -1530,8 +1532,10 @@ class AITranslator:
         custom_tags: Sequence[str] = (),
         source_lang: str = "en",
         script_leak_exempt_terms: Sequence[str] | None = None,
+        jp_entity_mode: JpEntityMode = "default",
     ) -> None:
         self.source_lang = source_lang
+        self.jp_entity_mode: JpEntityMode = jp_entity_mode
         self._script_leak_exempt_terms: tuple[str, ...] | None = (
             tuple(t.strip() for t in script_leak_exempt_terms if isinstance(t, str) and t.strip())
             if script_leak_exempt_terms is not None
@@ -1634,7 +1638,11 @@ class AITranslator:
     def effective_prompt_ver(self) -> str:
         """Return prompt version tag including register and JP-only revision suffixes."""
         ver = f"{self.prompt_ver}:{self.register}" if self.register else self.prompt_ver
-        return f"{ver}:jp2" if self.source_lang == "ja" else ver
+        if self.source_lang == "ja":
+            ver = f"{ver}:jp2"
+            if self.jp_entity_mode == "prereplace":
+                ver = f"{ver}:prereplace"
+        return ver
 
     @staticmethod
     def _effective_speaker_id(item: TranslationItem) -> str:
@@ -2569,24 +2577,37 @@ class AITranslator:
             )
             for prep in sub_prepared
         ]
-        payloads = [
-            shield_text(
-                prep.state.normalized_body,
-                mode="ai",
-                protected_terms=eff_terms,
-                term_replacements=_build_jp_term_replacements(
-                    self.style_profile,
-                    self.source_lang,
-                    bucket=prep.item.bucket,
-                ),
-                normalize=False,
-                ignore_case=prep.state.was_all_caps,
+        payloads = []
+        for prep, eff_terms in zip(sub_prepared, eff_terms_list):
+            jp_repl = _build_jp_term_replacements(
+                self.style_profile,
+                self.source_lang,
                 bucket=prep.item.bucket,
-                custom_tags=self.custom_tags,
-                source_lang=self.source_lang,
             )
-            for prep, eff_terms in zip(sub_prepared, eff_terms_list)
-        ]
+            body_for_shield = prep.state.normalized_body
+            shield_terms = eff_terms
+            shield_repl: Mapping[str, str] | None = jp_repl
+            if self.source_lang == "ja" and self.jp_entity_mode == "prereplace" and jp_repl:
+                body_for_shield = apply_jp_entity_prereplace(
+                    body_for_shield,
+                    jp_repl,
+                    custom_tags=self.custom_tags,
+                )
+                shield_terms = tuple(dict.fromkeys((*eff_terms, *jp_repl.values())))
+                shield_repl = None
+            payloads.append(
+                shield_text(
+                    body_for_shield,
+                    mode="ai",
+                    protected_terms=shield_terms,
+                    term_replacements=shield_repl,
+                    normalize=False,
+                    ignore_case=prep.state.was_all_caps,
+                    bucket=prep.item.bucket,
+                    custom_tags=self.custom_tags,
+                    source_lang=self.source_lang,
+                )
+            )
         system_prompt, user_prompt = self._build_prompts(
             sub_prepared,
             payloads,

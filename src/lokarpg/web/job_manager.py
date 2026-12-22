@@ -487,6 +487,7 @@ class _ManagedJob:
     custom_qa_rules_clear: bool = False
     source_lang: str = "auto"
     resolved_source_lang: str = "en"
+    jp_entity_mode: str = "default"
     profile_is_synthetic_custom: bool = False
     backend_dirty: bool = False
     source_lang_reset_pending: bool = False
@@ -1641,6 +1642,7 @@ class JobManager:
         custom_glossary_yaml: str | None = None,
         custom_qa_rules_yaml: str | None = None,
         source_lang: str = "auto",
+        jp_entity_mode: str = "default",
     ) -> JobSnapshot:
         """Register a non-blocking job in `preparing` phase and launch its daemon worker."""
         if self.is_shutting_down:
@@ -1865,6 +1867,7 @@ class JobManager:
                 custom_qa_rules_clear=clear_custom_qa_rules,
                 source_lang=source_lang,
                 resolved_source_lang=resolved_source_lang,
+                jp_entity_mode=jp_entity_mode,
                 worker=worker,
                 worker_thread=worker.thread,
                 loop=loop,
@@ -3692,6 +3695,7 @@ class JobManager:
                                     source_lang=job.resolved_source_lang,
                                     raise_on_breaker_exhausted=True,
                                     unlocked_actor_terms=free_unlocked_actors,
+                                    jp_entity_mode=job.jp_entity_mode,  # type: ignore[arg-type]
                                 )
                             )
                     if job.mode in ("ai", "hybrid"):
@@ -3720,6 +3724,7 @@ class JobManager:
                                 on_cooldown_wait=_on_ai_cooldown_wait,
                                 custom_tags=ws.parsed.profile.plugins.custom_text_macros,
                                 source_lang=job.resolved_source_lang,
+                                jp_entity_mode=job.jp_entity_mode,  # type: ignore[arg-type]
                                 script_leak_exempt_terms=(
                                     tuple(ws.profile.database.terms_by_table.get("Actors", ()))
                                     if job.resolved_source_lang == "ja"
