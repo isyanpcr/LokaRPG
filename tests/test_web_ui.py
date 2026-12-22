@@ -4199,3 +4199,49 @@ eval(code);
         check=False,
     )
     assert proc.returncode == 0, f"Node probe failed:\n{proc.stdout}\n{proc.stderr}"
+
+
+def test_w5b_glossary_drawer_markup_and_csp_hygiene() -> None:
+    """Wave 5B: static markup, a11y attributes, 0 inline styles, and 0 dangerous DOM sinks."""
+    html = (REPO_ROOT / "src" / "lokarpg" / "web" / "templates" / "index.html").read_text(
+        encoding="utf-8"
+    )
+    app_js = (REPO_ROOT / "src" / "lokarpg" / "web" / "static" / "app.js").read_text(
+        encoding="utf-8"
+    )
+    editor_js = (REPO_ROOT / "src" / "lokarpg" / "web" / "static" / "editor.js").read_text(
+        encoding="utf-8"
+    )
+
+    for token in (
+        'id="glossary-drawer-backdrop"',
+        'id="glossary-drawer"',
+        'role="dialog"',
+        'aria-modal="true"',
+        'id="glossary-drawer-dirty"',
+        'id="tab-glossary-terms"',
+        'id="tab-glossary-chars"',
+        'id="glossary-drawer-search"',
+        'id="btn-glossary-drawer-add"',
+        'id="glossary-drawer-context-note"',
+        'id="glossary-drawer-error"',
+        'id="btn-glossary-drawer-cancel"',
+        'id="btn-glossary-drawer-apply"',
+        'id="btn-open-glossary-drawer-rules"',
+        'id="btn-open-glossary-drawer-profile"',
+        'id="btn-open-glossary-drawer-step4"',
+        'id="btn-open-glossary-drawer-editor"',
+    ):
+        assert token in html, token
+
+    assert not re.search(r"<[a-z][^>]*\sstyle\s*=", html, re.IGNORECASE)
+    for src_js in (app_js, editor_js):
+        for sink in ("innerHTML", "outerHTML", "insertAdjacentHTML", ".style.", "cssText", "eval("):
+            assert sink not in src_js, sink
+
+    node_bin = shutil.which("node")
+    assert node_bin is not None
+    _run_wave_b_behavior_probe(
+        node_bin,
+        REPO_ROOT / "src" / "lokarpg" / "web" / "static" / "app.js",
+    )

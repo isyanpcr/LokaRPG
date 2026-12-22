@@ -240,6 +240,7 @@
     customGlossaryError: false,
     customQaRulesYaml: null,
     customQaRulesError: false,
+    glossaryDrawerDirty: false,
     extraParamsError: false,
     fallbackChain: [],
   };
@@ -6037,6 +6038,9 @@
     }
 
     function hasActiveEditorDirtyState() {
+      if (state.glossaryDrawerDirty) {
+        return true;
+      }
       const ed = typeof window !== "undefined" ? window.LokaEditor : null;
       if (!ed) {
         return false;
@@ -6193,7 +6197,8 @@
           state.jobStatus === "running" ||
           state.jobStatus === "queued" ||
           editorDirty ||
-          artifactsDirty
+          artifactsDirty ||
+          state.glossaryDrawerDirty
         ) {
           event.preventDefault();
           event.returnValue = "";
@@ -6206,6 +6211,574 @@
         clearSseReconnectTimer();
         clearSseFallbackPollTimer();
         destroyChromeTranslator();
+      });
+    }
+
+    // --- Glossary & Character Drawer (V042-GLOS-01) ---
+    const glossaryDrawerState = {
+      open: false,
+      activeTab: "terms",
+      terms: [],
+      chars: [],
+      meta: null,
+      termsDirty: false,
+      charsDirty: false,
+      search: "",
+      returnFocusEl: null,
+      abortCtrl: null,
+      busy: false,
+    };
+
+    function syncGlossaryDrawerDirtyUi() {
+      const isDirty = Boolean(glossaryDrawerState.termsDirty || glossaryDrawerState.charsDirty);
+      state.glossaryDrawerDirty = isDirty;
+      const badge = byId("glossary-drawer-dirty");
+      if (badge) {
+        badge.classList.toggle("hidden", !isDirty);
+      }
+    }
+
+    function setGlossaryDrawerError(message) {
+      const errEl = byId("glossary-drawer-error");
+      if (!errEl) {
+        return;
+      }
+      errEl.textContent = message || "";
+      errEl.classList.toggle("hidden", !message);
+    }
+
+    function setGlossaryDrawerTab(tab) {
+      const next = tab === "chars" ? "chars" : "terms";
+      glossaryDrawerState.activeTab = next;
+      const tabTerms = byId("tab-glossary-terms");
+      const tabChars = byId("tab-glossary-chars");
+      const panelTerms = byId("panel-glossary-terms");
+      const panelChars = byId("panel-glossary-chars");
+      if (tabTerms) {
+        tabTerms.setAttribute("aria-selected", next === "terms" ? "true" : "false");
+        tabTerms.setAttribute("tabindex", next === "terms" ? "0" : "-1");
+        tabTerms.classList.toggle("is-active", next === "terms");
+      }
+      if (tabChars) {
+        tabChars.setAttribute("aria-selected", next === "chars" ? "true" : "false");
+        tabChars.setAttribute("tabindex", next === "chars" ? "0" : "-1");
+        tabChars.classList.toggle("is-active", next === "chars");
+      }
+      if (panelTerms) {
+        panelTerms.classList.toggle("hidden", next !== "terms");
+      }
+      if (panelChars) {
+        panelChars.classList.toggle("hidden", next !== "chars");
+      }
+    }
+
+    function renderGlossaryTermsTable() {
+      const tbody = byId("glossary-terms-tbody");
+      const emptyEl = byId("glossary-terms-empty");
+      if (!tbody || typeof document.createElement !== "function") {
+        return;
+      }
+      while (tbody.firstChild) {
+        tbody.removeChild(tbody.firstChild);
+      }
+      const query = (glossaryDrawerState.search || "").trim().toLowerCase();
+      let shown = 0;
+      glossaryDrawerState.terms.forEach((entry, idx) => {
+        const hay = `${entry.source || ""} ${entry.target || ""} ${entry.category || ""}`.toLowerCase();
+        if (query && !hay.includes(query)) {
+          return;
+        }
+        shown += 1;
+        const tr = document.createElement("tr");
+
+        const tdSrc = document.createElement("td");
+        const inpSrc = document.createElement("input");
+        inpSrc.type = "text";
+        inpSrc.value = entry.source || "";
+        inpSrc.setAttribute("aria-label", "Istilah sumber");
+        inpSrc.addEventListener("input", () => {
+          entry.source = inpSrc.value;
+          entry.edited = true;
+          glossaryDrawerState.termsDirty = true;
+          syncGlossaryDrawerDirtyUi();
+        });
+        tdSrc.appendChild(inpSrc);
+
+        const tdTgt = document.createElement("td");
+        const inpTgt = document.createElement("input");
+        inpTgt.type = "text";
+        inpTgt.value = entry.target || "";
+        inpTgt.setAttribute("aria-label", "Terjemahan target");
+        inpTgt.addEventListener("input", () => {
+          entry.target = inpTgt.value;
+          entry.edited = true;
+          glossaryDrawerState.termsDirty = true;
+          syncGlossaryDrawerDirtyUi();
+        });
+        tdTgt.appendChild(inpTgt);
+
+        const tdMode = document.createElement("td");
+        const selMode = document.createElement("select");
+        selMode.setAttribute("aria-label", "Mode istilah");
+        [
+          ["keep", "Biarkan (keep)"],
+          ["translate", "Terjemahkan"],
+        ].forEach(([val, label]) => {
+          const opt = document.createElement("option");
+          opt.value = val;
+          opt.textContent = label;
+          selMode.appendChild(opt);
+        });
+        selMode.value = entry.mode === "translate" ? "translate" : "keep";
+        selMode.addEventListener("change", () => {
+          entry.mode = selMode.value === "translate" ? "translate" : "keep";
+          entry.edited = true;
+          glossaryDrawerState.termsDirty = true;
+          syncGlossaryDrawerDirtyUi();
+        });
+        tdMode.appendChild(selMode);
+
+        const tdCat = document.createElement("td");
+        const inpCat = document.createElement("input");
+        inpCat.type = "text";
+        inpCat.value = entry.category || "";
+        inpCat.setAttribute("aria-label", "Kategori");
+        inpCat.addEventListener("input", () => {
+          entry.category = inpCat.value;
+          entry.edited = true;
+          glossaryDrawerState.termsDirty = true;
+          syncGlossaryDrawerDirtyUi();
+        });
+        tdCat.appendChild(inpCat);
+
+        const tdAct = document.createElement("td");
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "btn btn-text-danger btn-compact";
+        delBtn.textContent = "Hapus";
+        delBtn.addEventListener("click", () => {
+          glossaryDrawerState.terms.splice(idx, 1);
+          glossaryDrawerState.termsDirty = true;
+          syncGlossaryDrawerDirtyUi();
+          renderGlossaryTermsTable();
+        });
+        tdAct.appendChild(delBtn);
+
+        tr.appendChild(tdSrc);
+        tr.appendChild(tdTgt);
+        tr.appendChild(tdMode);
+        tr.appendChild(tdCat);
+        tr.appendChild(tdAct);
+        tbody.appendChild(tr);
+      });
+      if (emptyEl) {
+        emptyEl.classList.toggle("hidden", shown > 0);
+      }
+    }
+
+    function renderGlossaryCharsTable() {
+      const tbody = byId("glossary-chars-tbody");
+      const emptyEl = byId("glossary-chars-empty");
+      if (!tbody || typeof document.createElement !== "function") {
+        return;
+      }
+      while (tbody.firstChild) {
+        tbody.removeChild(tbody.firstChild);
+      }
+      const query = (glossaryDrawerState.search || "").trim().toLowerCase();
+      let shown = 0;
+      glossaryDrawerState.chars.forEach((ch, idx) => {
+        const hay = `${ch.speaker || ""} ${ch.self_pronoun || ""} ${ch.other_pronoun || ""} ${ch.tone || ""}`.toLowerCase();
+        if (query && !hay.includes(query)) {
+          return;
+        }
+        shown += 1;
+        const tr = document.createElement("tr");
+
+        const makeTextCell = (val, label, onChange) => {
+          const td = document.createElement("td");
+          const inp = document.createElement("input");
+          inp.type = "text";
+          inp.value = val || "";
+          inp.setAttribute("aria-label", label);
+          inp.addEventListener("input", () => {
+            onChange(inp.value);
+            glossaryDrawerState.charsDirty = true;
+            syncGlossaryDrawerDirtyUi();
+          });
+          td.appendChild(inp);
+          return td;
+        };
+
+        tr.appendChild(makeTextCell(ch.speaker, "Nama tokoh", (v) => { ch.speaker = v; }));
+        tr.appendChild(makeTextCell(ch.self_pronoun, "Kata ganti diri", (v) => { ch.self_pronoun = v; }));
+        tr.appendChild(makeTextCell(ch.other_pronoun, "Sapaan lawan", (v) => { ch.other_pronoun = v; }));
+        tr.appendChild(makeTextCell(ch.tone, "Nada bicara", (v) => { ch.tone = v; }));
+
+        const tdAct = document.createElement("td");
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "btn btn-text-danger btn-compact";
+        delBtn.textContent = "Hapus";
+        delBtn.addEventListener("click", () => {
+          glossaryDrawerState.chars.splice(idx, 1);
+          glossaryDrawerState.charsDirty = true;
+          syncGlossaryDrawerDirtyUi();
+          renderGlossaryCharsTable();
+        });
+        tdAct.appendChild(delBtn);
+        tr.appendChild(tdAct);
+        tbody.appendChild(tr);
+      });
+      if (emptyEl) {
+        emptyEl.classList.toggle("hidden", shown > 0);
+      }
+    }
+
+    function renderGlossaryDrawerTables() {
+      renderGlossaryTermsTable();
+      renderGlossaryCharsTable();
+    }
+
+    function closeGlossaryDrawer() {
+      if (glossaryDrawerState.abortCtrl && typeof glossaryDrawerState.abortCtrl.abort === "function") {
+        glossaryDrawerState.abortCtrl.abort();
+      }
+      glossaryDrawerState.abortCtrl = null;
+      glossaryDrawerState.open = false;
+      glossaryDrawerState.termsDirty = false;
+      glossaryDrawerState.charsDirty = false;
+      syncGlossaryDrawerDirtyUi();
+      setGlossaryDrawerError("");
+      const backdrop = byId("glossary-drawer-backdrop");
+      const drawer = byId("glossary-drawer");
+      if (backdrop) {
+        backdrop.classList.remove("is-open");
+        backdrop.classList.add("hidden");
+      }
+      if (drawer) {
+        drawer.classList.remove("is-open");
+        drawer.classList.add("hidden");
+      }
+      if (document.body && document.body.classList) {
+        document.body.classList.remove("glossary-drawer-open");
+      }
+      const prev = glossaryDrawerState.returnFocusEl;
+      glossaryDrawerState.returnFocusEl = null;
+      if (prev && typeof prev.focus === "function") {
+        prev.focus();
+      }
+    }
+
+    async function openGlossaryDrawer(triggerEl) {
+      const drawer = byId("glossary-drawer");
+      const backdrop = byId("glossary-drawer-backdrop");
+      if (!drawer || !backdrop) {
+        return;
+      }
+      glossaryDrawerState.returnFocusEl = triggerEl || document.activeElement || null;
+      glossaryDrawerState.open = true;
+      glossaryDrawerState.termsDirty = false;
+      glossaryDrawerState.charsDirty = false;
+      glossaryDrawerState.search = "";
+      const searchEl = byId("glossary-drawer-search");
+      if (searchEl) {
+        searchEl.value = "";
+      }
+      setGlossaryDrawerError("");
+      syncGlossaryDrawerDirtyUi();
+      const noteEl = byId("glossary-drawer-context-note");
+      if (noteEl) {
+        const hasJobContext = Boolean(state.jobId);
+        noteEl.classList.toggle("hidden", !hasJobContext);
+      }
+      backdrop.classList.remove("hidden");
+      backdrop.classList.add("is-open");
+      drawer.classList.remove("hidden");
+      drawer.classList.add("is-open");
+      if (document.body && document.body.classList) {
+        document.body.classList.add("glossary-drawer-open");
+      }
+      if (typeof drawer.focus === "function") {
+        drawer.focus();
+      }
+      setGlossaryDrawerTab(
+        triggerEl && triggerEl.id === "btn-open-glossary-drawer-profile" ? "chars" : "terms"
+      );
+
+      if (glossaryDrawerState.abortCtrl && typeof glossaryDrawerState.abortCtrl.abort === "function") {
+        glossaryDrawerState.abortCtrl.abort();
+      }
+      const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+      glossaryDrawerState.abortCtrl = ctrl;
+      const profileEl = byId("profile-yaml");
+      const payload = {
+        profile_yaml: profileEl && typeof profileEl.value === "string" ? profileEl.value : "",
+        custom_glossary_yaml:
+          state.customGlossaryYaml !== null ? state.customGlossaryYaml : "",
+      };
+      try {
+        const opts = {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        };
+        if (ctrl) {
+          opts.signal = ctrl.signal;
+        }
+        const resp = await apiFetch("/api/glossary/parse", opts);
+        const data = await resp.json();
+        if (!resp.ok) {
+          setGlossaryDrawerError(data.detail || "Gagal memuat data kamus & tokoh.");
+          return;
+        }
+        glossaryDrawerState.terms = Array.isArray(data.glossary)
+          ? data.glossary.map((item) => Object.assign({ edited: false }, item))
+          : [];
+        glossaryDrawerState.chars = Array.isArray(data.characters)
+          ? data.characters.map((ch) => Object.assign({}, ch))
+          : [];
+        glossaryDrawerState.meta = data.meta || null;
+        renderGlossaryDrawerTables();
+      } catch (err) {
+        if (err && err.name === "AbortError") {
+          return;
+        }
+        setGlossaryDrawerError("Gagal memuat data kamus & tokoh.");
+      } finally {
+        if (glossaryDrawerState.abortCtrl === ctrl) {
+          glossaryDrawerState.abortCtrl = null;
+        }
+      }
+    }
+
+    async function applyGlossaryDrawer() {
+      if (glossaryDrawerState.busy) {
+        return;
+      }
+      if (!glossaryDrawerState.termsDirty && !glossaryDrawerState.charsDirty) {
+        closeGlossaryDrawer();
+        return;
+      }
+      glossaryDrawerState.busy = true;
+      setGlossaryDrawerError("");
+      const applyBtn = byId("btn-glossary-drawer-apply");
+      if (applyBtn) {
+        applyBtn.disabled = true;
+      }
+      try {
+        if (glossaryDrawerState.termsDirty) {
+          const resp = await apiFetch("/api/glossary/serialize", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              target: "custom_glossary",
+              base_yaml: state.customGlossaryYaml !== null ? state.customGlossaryYaml : "",
+              glossary: glossaryDrawerState.terms.map((item) => ({
+                source: String(item.source || ""),
+                target: String(item.target || ""),
+                mode: item.mode === "translate" ? "translate" : "keep",
+                confidence: item.confidence || "high",
+                category: String(item.category || ""),
+                buckets: Array.isArray(item.buckets) ? item.buckets : [],
+                origin: item.origin === "profile" ? "profile" : "custom",
+                edited: Boolean(item.edited),
+              })),
+              dirty: true,
+            }),
+          });
+          const data = await resp.json();
+          if (!resp.ok) {
+            setGlossaryDrawerError(data.detail || "Gagal menyimpan kamus istilah.");
+            return;
+          }
+          if (data.changed) {
+            state.customGlossaryYaml = data.yaml;
+            state.customGlossaryError = false;
+            const customCount = glossaryDrawerState.terms.filter(
+              (item) => item.origin === "custom" || item.edited
+            ).length;
+            setCustomRulesUi("glossary", { badgeText: `${customCount} istilah` });
+          }
+        }
+        if (glossaryDrawerState.charsDirty) {
+          const profileEl = byId("profile-yaml");
+          const resp = await apiFetch("/api/glossary/serialize", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              target: "profile",
+              base_yaml: profileEl && typeof profileEl.value === "string" ? profileEl.value : "",
+              glossary: glossaryDrawerState.terms.map((item) => ({
+                source: String(item.source || ""),
+                target: String(item.target || ""),
+                mode: item.mode === "translate" ? "translate" : "keep",
+                confidence: item.confidence || "high",
+                category: String(item.category || ""),
+                buckets: Array.isArray(item.buckets) ? item.buckets : [],
+                origin: item.origin === "profile" ? "profile" : "custom",
+                edited: Boolean(item.edited),
+              })),
+              characters: glossaryDrawerState.chars.map((ch) => ({
+                speaker: String(ch.speaker || ""),
+                self_pronoun: String(ch.self_pronoun || ""),
+                other_pronoun: String(ch.other_pronoun || ""),
+                tone: String(ch.tone || ""),
+                casualness_tier: ch.casualness_tier || "tier_2_santai_natural",
+                emotional_style_shifts: String(ch.emotional_style_shifts || ""),
+                addressee_overrides: ch.addressee_overrides || {},
+              })),
+              meta: glossaryDrawerState.meta || null,
+              dirty: true,
+            }),
+          });
+          const data = await resp.json();
+          if (!resp.ok) {
+            setGlossaryDrawerError(data.detail || "Gagal menyimpan aturan tokoh.");
+            return;
+          }
+          if (data.changed && profileEl) {
+            profileEl.value = data.yaml;
+          }
+        }
+        closeGlossaryDrawer();
+      } catch (_err) {
+        setGlossaryDrawerError("Gagal menghubungi server saat menyimpan perubahan.");
+      } finally {
+        glossaryDrawerState.busy = false;
+        if (applyBtn) {
+          applyBtn.disabled = false;
+        }
+      }
+    }
+
+    document.querySelectorAll(".btn-open-glossary-drawer").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        openGlossaryDrawer(btn);
+      });
+    });
+    const drawerBackdropEl = byId("glossary-drawer-backdrop");
+    if (drawerBackdropEl) {
+      drawerBackdropEl.addEventListener("click", () => closeGlossaryDrawer());
+    }
+    const drawerCloseBtn = byId("btn-glossary-drawer-close");
+    if (drawerCloseBtn) {
+      drawerCloseBtn.addEventListener("click", () => closeGlossaryDrawer());
+    }
+    const drawerCancelBtn = byId("btn-glossary-drawer-cancel");
+    if (drawerCancelBtn) {
+      drawerCancelBtn.addEventListener("click", () => closeGlossaryDrawer());
+    }
+    const drawerApplyBtn = byId("btn-glossary-drawer-apply");
+    if (drawerApplyBtn) {
+      drawerApplyBtn.addEventListener("click", () => {
+        applyGlossaryDrawer();
+      });
+    }
+    const drawerSearchEl = byId("glossary-drawer-search");
+    if (drawerSearchEl) {
+      drawerSearchEl.addEventListener("input", () => {
+        glossaryDrawerState.search = drawerSearchEl.value || "";
+        renderGlossaryDrawerTables();
+      });
+    }
+    const drawerAddBtn = byId("btn-glossary-drawer-add");
+    if (drawerAddBtn) {
+      drawerAddBtn.addEventListener("click", () => {
+        if (glossaryDrawerState.activeTab === "chars") {
+          glossaryDrawerState.chars.push({
+            speaker: "",
+            self_pronoun: "aku",
+            other_pronoun: "kamu",
+            tone: "",
+            casualness_tier: "tier_2_santai_natural",
+            emotional_style_shifts: "",
+            addressee_overrides: {},
+          });
+          glossaryDrawerState.charsDirty = true;
+          syncGlossaryDrawerDirtyUi();
+          renderGlossaryCharsTable();
+        } else {
+          glossaryDrawerState.terms.push({
+            source: "",
+            target: "",
+            mode: "keep",
+            confidence: "high",
+            category: "Custom",
+            buckets: [],
+            origin: "custom",
+            edited: true,
+          });
+          glossaryDrawerState.termsDirty = true;
+          syncGlossaryDrawerDirtyUi();
+          renderGlossaryTermsTable();
+        }
+      });
+    }
+    const tabTermsBtn = byId("tab-glossary-terms");
+    const tabCharsBtn = byId("tab-glossary-chars");
+    if (tabTermsBtn) {
+      tabTermsBtn.addEventListener("click", () => setGlossaryDrawerTab("terms"));
+      tabTermsBtn.addEventListener("keydown", (ev) => {
+        if (ev && (ev.key === "ArrowRight" || ev.key === "ArrowLeft")) {
+          if (typeof ev.preventDefault === "function") ev.preventDefault();
+          setGlossaryDrawerTab("chars");
+          if (tabCharsBtn && typeof tabCharsBtn.focus === "function") tabCharsBtn.focus();
+        }
+      });
+    }
+    if (tabCharsBtn) {
+      tabCharsBtn.addEventListener("click", () => setGlossaryDrawerTab("chars"));
+      tabCharsBtn.addEventListener("keydown", (ev) => {
+        if (ev && (ev.key === "ArrowRight" || ev.key === "ArrowLeft")) {
+          if (typeof ev.preventDefault === "function") ev.preventDefault();
+          setGlossaryDrawerTab("terms");
+          if (tabTermsBtn && typeof tabTermsBtn.focus === "function") tabTermsBtn.focus();
+        }
+      });
+    }
+    if (document && typeof document.addEventListener === "function") {
+      document.addEventListener("keydown", (ev) => {
+        if (!glossaryDrawerState.open || !ev) {
+          return;
+        }
+        if (ev.isComposing || ev.keyCode === 229) {
+          return;
+        }
+        if (ev.key === "Escape") {
+          if (openCustomSelectEntry) {
+            return;
+          }
+          if (typeof ev.preventDefault === "function") ev.preventDefault();
+          closeGlossaryDrawer();
+          return;
+        }
+        if (ev.key === "Tab") {
+          const drawer = byId("glossary-drawer");
+          if (!drawer || typeof drawer.querySelectorAll !== "function") {
+            return;
+          }
+          const focusables = Array.from(
+            drawer.querySelectorAll("button, input, select, textarea, [tabindex]")
+          ).filter((el) => el && !el.disabled && el.getAttribute("tabindex") !== "-1");
+          if (!focusables.length) {
+            return;
+          }
+          const first = focusables[0];
+          const last = focusables[focusables.length - 1];
+          const active = document.activeElement;
+          const inside = typeof drawer.contains === "function" ? drawer.contains(active) : false;
+          if (!inside) {
+            if (typeof ev.preventDefault === "function") ev.preventDefault();
+            if (typeof first.focus === "function") first.focus();
+          } else if (ev.shiftKey && active === first) {
+            if (typeof ev.preventDefault === "function") ev.preventDefault();
+            if (typeof last.focus === "function") last.focus();
+          } else if (!ev.shiftKey && active === last) {
+            if (typeof ev.preventDefault === "function") ev.preventDefault();
+            if (typeof first.focus === "function") first.focus();
+          }
+        }
       });
     }
 

@@ -449,6 +449,7 @@
                     <div class="band-head">
                       <label class="field-label" for="input-custom-glossary">Kamus Istilah Game</label>
                       <span id="custom-glossary-badge" class="status-tag status-tag-muted">Opsional</span>
+                      <button id="btn-open-glossary-drawer-rules" type="button" class="btn btn-soft btn-compact btn-open-glossary-drawer">Kamus &amp; Tokoh</button>
                     </div>
                     <div class="custom-rule-controls">
                       <input id="input-custom-glossary" type="file" accept=".yaml,.yml,.json" />
@@ -513,7 +514,10 @@
                 <div class="disclosure-body">
                   <div class="band-head">
                     <label class="field-label" for="profile-yaml">Daftar Sapaan Tokoh &amp; Gaya Bahasa (YAML)</label>
-                    <button id="btn-run-profiler" type="button" class="btn btn-soft">Analisis Gaya &amp; Tokoh</button>
+                    <div class="custom-rule-actions">
+                      <button id="btn-open-glossary-drawer-profile" type="button" class="btn btn-soft btn-compact btn-open-glossary-drawer">Kamus &amp; Tokoh</button>
+                      <button id="btn-run-profiler" type="button" class="btn btn-soft">Analisis Gaya &amp; Tokoh</button>
+                    </div>
                   </div>
                   <textarea id="profile-yaml" rows="7" placeholder="Klik Analisis Gaya &amp; Tokoh atau tempel aturan YAML sapaan tokoh dan glosarium..."></textarea>
                 </div>
@@ -796,6 +800,9 @@
             <button id="btn-open-editor" type="button" class="btn btn-soft btn-lg">
               Edit Terjemahan
             </button>
+            <button id="btn-open-glossary-drawer-step4" type="button" class="btn btn-soft btn-lg btn-open-glossary-drawer">
+              Kamus &amp; Tokoh
+            </button>
           </div>
           <p id="install-guide-box" class="quiet-note">Panduan pasang: cadangkan folder data asli, lalu ekstrak patch-id.zip ke folder utama game.</p>
 
@@ -863,6 +870,9 @@
                 <span id="editor-dirty-badge" class="status-tag" role="status" aria-live="polite">Tersimpan</span>
               </div>
               <div class="editor-topbar-right">
+                <button id="btn-open-glossary-drawer-editor" type="button" class="btn btn-soft btn-compact btn-open-glossary-drawer">
+                  Kamus &amp; Tokoh
+                </button>
                 <button id="btn-editor-rebuild-download" type="button" class="btn btn-primary btn-compact">
                   Simpan &amp; Unduh Patch
                 </button>
@@ -1014,5 +1024,102 @@
         </section>
       </div>
     </main>
+
+    <div id="glossary-drawer-backdrop" class="drawer-backdrop hidden" aria-hidden="true"></div>
+    <aside
+      id="glossary-drawer"
+      class="glossary-drawer hidden"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="glossary-drawer-title"
+      tabindex="-1"
+    >
+      <div class="glossary-drawer-header">
+        <div class="glossary-drawer-heading">
+          <h2 id="glossary-drawer-title" class="glossary-drawer-title">Kamus &amp; Tokoh</h2>
+          <span id="glossary-drawer-dirty" class="status-tag status-tag-muted hidden" role="status" aria-live="polite">Belum diterapkan</span>
+        </div>
+        <button id="btn-glossary-drawer-close" type="button" class="btn btn-soft btn-compact" aria-label="Tutup drawer Kamus dan Tokoh">Tutup</button>
+      </div>
+
+      <div class="glossary-drawer-tabs" role="tablist" aria-label="Tab Kamus dan Tokoh">
+        <button
+          id="tab-glossary-terms"
+          type="button"
+          class="glossary-drawer-tab is-active"
+          role="tab"
+          aria-selected="true"
+          aria-controls="panel-glossary-terms"
+          tabindex="0"
+        >
+          Kamus Istilah
+        </button>
+        <button
+          id="tab-glossary-chars"
+          type="button"
+          class="glossary-drawer-tab"
+          role="tab"
+          aria-selected="false"
+          aria-controls="panel-glossary-chars"
+          tabindex="-1"
+        >
+          Tokoh
+        </button>
+      </div>
+
+      <div class="glossary-drawer-toolbar">
+        <input
+          id="glossary-drawer-search"
+          type="search"
+          class="glossary-drawer-search"
+          placeholder="Cari istilah, terjemahan, atau nama tokoh..."
+          aria-label="Cari di drawer Kamus dan Tokoh"
+        />
+        <button id="btn-glossary-drawer-add" type="button" class="btn btn-soft btn-compact">Tambah Baris</button>
+      </div>
+
+      <div class="glossary-drawer-body">
+        <div id="panel-glossary-terms" class="glossary-drawer-panel" role="tabpanel" aria-labelledby="tab-glossary-terms">
+          <table class="glossary-drawer-table">
+            <thead>
+              <tr>
+                <th>Istilah Sumber</th>
+                <th>Terjemahan / Target</th>
+                <th>Mode</th>
+                <th>Kategori</th>
+                <th>Aksi</th>
+              </tr>
+            </thead>
+            <tbody id="glossary-terms-tbody"></tbody>
+          </table>
+          <p id="glossary-terms-empty" class="glossary-drawer-empty hidden">Belum ada istilah kamus.</p>
+        </div>
+
+        <div id="panel-glossary-chars" class="glossary-drawer-panel hidden" role="tabpanel" aria-labelledby="tab-glossary-chars">
+          <table class="glossary-drawer-table">
+            <thead>
+              <tr>
+                <th>Tokoh / Pembicara</th>
+                <th>Kata Ganti Diri</th>
+                <th>Sapaan Lawan</th>
+                <th>Nada Bicara</th>
+                <th>Aksi</th>
+              </tr>
+            </thead>
+            <tbody id="glossary-chars-tbody"></tbody>
+          </table>
+          <p id="glossary-chars-empty" class="glossary-drawer-empty hidden">Belum ada aturan tokoh.</p>
+        </div>
+      </div>
+
+      <div class="glossary-drawer-footer">
+        <p id="glossary-drawer-context-note" class="glossary-drawer-note hidden">Perubahan berlaku untuk terjemahan berikutnya.</p>
+        <p id="glossary-drawer-error" class="field-error hidden" role="alert"></p>
+        <div class="glossary-drawer-actions">
+          <button id="btn-glossary-drawer-cancel" type="button" class="btn btn-soft">Batal</button>
+          <button id="btn-glossary-drawer-apply" type="button" class="btn btn-primary">Terapkan ke YAML</button>
+        </div>
+      </div>
+    </aside>
   </body>
 </html>
