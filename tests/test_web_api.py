@@ -3468,3 +3468,64 @@ async def test_w5a_glossary_parse_and_serialize_contract() -> None:
             },
         )
         assert too_many.status_code == 422
+
+        # 6. Target=profile ignores origin=custom and keeps low-confidence base glossary hash.
+        isolated_prof = await client.post(
+            "/api/glossary/serialize",
+            headers=headers,
+            json={
+                "target": "profile",
+                "base_yaml": profile_yaml,
+                "glossary": [
+                    {
+                        "source": "CustomOnly",
+                        "target": "HanyaKustom",
+                        "mode": "translate",
+                        "confidence": "high",
+                        "category": "Custom",
+                        "origin": "custom",
+                        "edited": True,
+                    },
+                    {
+                        "source": "Kuro",
+                        "target": "KuroEditedIgnore",
+                        "mode": "translate",
+                        "confidence": "high",
+                        "category": "Actors",
+                        "origin": "profile",
+                        "edited": False,
+                    },
+                ],
+                "dirty": True,
+            },
+        )
+        assert isolated_prof.status_code == 200
+        iso_data = isolated_prof.json()
+        assert iso_data["changed"] is False
+        assert "CustomOnly" not in iso_data["yaml"]
+        assert "KuroEditedIgnore" not in iso_data["yaml"]
+        assert iso_data["glossary_hash"] == no_dirty.json()["glossary_hash"]
+
+        # 7. _GlossarySerializeMeta enforces max_length bounds.
+        bad_meta = await client.post(
+            "/api/glossary/serialize",
+            headers=headers,
+            json={
+                "target": "profile",
+                "base_yaml": profile_yaml,
+                "meta": {"prompt_avoid_words": ["x" * 201]},
+            },
+        )
+        assert bad_meta.status_code == 422
+
+
+def test_import_xlsx_for_job_rejects_oversized_bytes() -> None:
+    """import_xlsx_for_job raises UploadTooLargeError when bytes exceed MAX_XLSX_BYTES."""
+    import asyncio
+
+    from lokarpg.web.job_manager import JobManager
+    from lokarpg.web.security import MAX_XLSX_BYTES, UploadTooLargeError
+
+    mgr = JobManager()
+    with pytest.raises(UploadTooLargeError):
+        asyncio.run(mgr.import_xlsx_for_job("job-any", b"x" * (MAX_XLSX_BYTES + 1)))

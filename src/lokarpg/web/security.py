@@ -721,6 +721,10 @@ def _validate_zip_member_path(raw_name: str) -> PurePosixPath | None:
     return posix
 
 
+class UploadTooLargeError(ValueError):
+    """Raised when an uploaded stream or payload exceeds the configured byte cap."""
+
+
 async def read_upload_bounded(
     upload: UploadFile,
     *,
@@ -733,7 +737,7 @@ async def read_upload_bounded(
     while chunk := await upload.read(65536):
         total += len(chunk)
         if total > max_bytes:
-            raise ValueError(f"{label} exceeds max allowed size ({max_bytes} bytes)")
+            raise UploadTooLargeError(f"{label} exceeds max allowed size ({max_bytes} bytes)")
         chunks.append(chunk)
     return b"".join(chunks)
 

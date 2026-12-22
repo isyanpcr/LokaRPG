@@ -149,7 +149,13 @@ from lokarpg.translators.free_google import (
     seed_free_ja_actor_profile,
 )
 from lokarpg.translators.profiler import GameStyleProfiler
-from lokarpg.web.security import MAX_RULES_YAML_BYTES, CredentialStore, safe_extract_zip
+from lokarpg.web.security import (
+    MAX_RULES_YAML_BYTES,
+    MAX_XLSX_BYTES,
+    CredentialStore,
+    UploadTooLargeError,
+    safe_extract_zip,
+)
 
 ArtifactKind = Literal["zip", "delta", "xlsx", "report", "mtool"]
 logger = logging.getLogger(__name__)
@@ -4627,6 +4633,10 @@ class JobManager:
 
     async def import_xlsx_for_job(self, job_id: str, xlsx_bytes: bytes) -> int:
         """Import edited `.xlsx` rows as `human_edit` and invalidate cached export artifacts."""
+        if len(xlsx_bytes) > MAX_XLSX_BYTES:
+            raise UploadTooLargeError(
+                f"Uploaded XLSX file exceeds max allowed size ({MAX_XLSX_BYTES} bytes)"
+            )
         job = self._get_job(job_id)
         if job.snapshot.status in _ACTIVE_STATUSES or job.snapshot.status == "failed":
             raise JobConflictError(

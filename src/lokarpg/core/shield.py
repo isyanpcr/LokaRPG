@@ -5257,6 +5257,7 @@ def _restore_ai_tags_with_spacing(
             is_entity_tag
             and prev_txt
             and prev_txt[-1].isalnum()
+            and _JP_SCRIPT_RE.search(prev_txt[-1]) is None
             and not _is_tight_prefix_escape(orig)
         ):
             rebuilt.append(" ")
@@ -5320,6 +5321,7 @@ def _restore_ai_tags_with_spacing(
             is_entity_tag
             and next_part
             and next_part[0].isalnum()
+            and _JP_SCRIPT_RE.search(next_part[0]) is None
             and _AI_MIDWORD_CLITIC_RE.match(next_part) is None
             and not (
                 tag_id.startswith("<T")
@@ -5599,7 +5601,12 @@ _ID_COLLISION_PRECEDING_RE = re.compile(
 )
 
 
-def _restore_name_map(body: str, name_map: Mapping[str, str]) -> str:
+def _restore_name_map(
+    body: str,
+    name_map: Mapping[str, str],
+    *,
+    strip_jp_dummy_pad: bool = False,
+) -> str:
     """Restore dummy proper-noun placeholders in one single regex pass without chaining."""
     if not name_map:
         return body
@@ -5626,21 +5633,55 @@ def _restore_name_map(body: str, name_map: Mapping[str, str]) -> str:
         re.IGNORECASE,
     )
 
-    def _replace(m: re.Match[str]) -> str:
+    def _is_jp_pad_char(ch: str) -> bool:
+        return (
+            bool(ch)
+            and ch not in _JP_DUMMY_PAD_EXCLUDED_CHARS
+            and _JP_SCRIPT_RE.search(ch) is not None
+        )
+
+    def _resolve_token(m: re.Match[str]) -> tuple[str, bool]:
         tok = m.group(0)
         folded = tok.casefold()
         if folded in _ID_COLLISION_DUMMY_NAMES_LOWER:
             if _ID_CLITIC_SUFFIX_RE.match(body, m.end()) is not None:
-                return tok
+                return tok, False
             if tok.islower() and _ID_COLLISION_PRECEDING_RE.search(body[: m.start()]) is not None:
-                return tok
+                return tok, False
         if tok in exact_lookup:
-            return exact_lookup[tok]
+            return exact_lookup[tok], True
         if folded in ci_lookup:
-            return ci_lookup[folded]
-        return tok
+            return ci_lookup[folded], True
+        return tok, False
 
-    return pat.sub(_replace, body)
+    if not strip_jp_dummy_pad:
+        return pat.sub(lambda m: _resolve_token(m)[0], body)
+
+    parts: list[str] = []
+    pos = 0
+    body_len = len(body)
+    for m in pat.finditer(body):
+        rep, replaced = _resolve_token(m)
+        seg_start = m.start()
+        seg_end = m.end()
+        if replaced:
+            if (
+                seg_start - 1 > pos
+                and body[seg_start - 1] == " "
+                and _is_jp_pad_char(body[seg_start - 2])
+            ):
+                seg_start -= 1
+            if (
+                seg_end + 1 < body_len
+                and body[seg_end] == " "
+                and _is_jp_pad_char(body[seg_end + 1])
+            ):
+                seg_end += 1
+        parts.append(body[pos:seg_start])
+        parts.append(rep)
+        pos = seg_end
+    parts.append(body[pos:])
+    return "".join(parts)
 
 
 _ESCAPED_FREE_HTML_TAG_RE = re.compile(
@@ -5739,7 +5780,12 @@ def unshield_text(
         body = html.unescape(body)
         if amp_tok is not None:
             body = body.replace(amp_tok, "&")
-        body = _restore_name_map(body, payload.name_map)
+        has_jp_source = bool(_JP_SCRIPT_RE.search(payload.normalization.normalized_body))
+        body = _restore_name_map(
+            body,
+            payload.name_map,
+            strip_jp_dummy_pad=has_jp_source,
+        )
     elif payload.mode == "free_plain":
         # Restore ZXC and sentinel digits before dummy names so adjacent tokens get word bounds.
         opaque_items = [(k, v) for k, v in payload.inline_map.items() if k.startswith("ZXC")]
@@ -5831,7 +5877,12 @@ def unshield_text(
             body = pat.sub(lambda _m, rep=original: rep, body)
 
         merged_name_map = {**legacy_name_map, **payload.name_map}
-        body = _restore_name_map(body, merged_name_map)
+        has_jp_source = bool(_JP_SCRIPT_RE.search(payload.normalization.normalized_body))
+        body = _restore_name_map(
+            body,
+            merged_name_map,
+            strip_jp_dummy_pad=has_jp_source,
+        )
         if payload.leading_tags or payload.trailing_tags:
             if payload.leading_tags.endswith((" ", "\t")):
                 body = body.lstrip(" \t")

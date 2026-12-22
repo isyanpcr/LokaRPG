@@ -6609,16 +6609,18 @@
             body: JSON.stringify({
               target: "profile",
               base_yaml: profileEl && typeof profileEl.value === "string" ? profileEl.value : "",
-              glossary: glossaryDrawerState.terms.map((item) => ({
-                source: String(item.source || ""),
-                target: String(item.target || ""),
-                mode: item.mode === "translate" ? "translate" : "keep",
-                confidence: item.confidence || "high",
-                category: String(item.category || ""),
-                buckets: Array.isArray(item.buckets) ? item.buckets : [],
-                origin: item.origin === "profile" ? "profile" : "custom",
-                edited: Boolean(item.edited),
-              })),
+              glossary: glossaryDrawerState.terms
+                .filter((item) => item.origin === "profile")
+                .map((item) => ({
+                  source: String(item.source || ""),
+                  target: String(item.target || ""),
+                  mode: item.mode === "translate" ? "translate" : "keep",
+                  confidence: item.confidence || "high",
+                  category: String(item.category || ""),
+                  buckets: Array.isArray(item.buckets) ? item.buckets : [],
+                  origin: "profile",
+                  edited: Boolean(item.edited),
+                })),
               characters: glossaryDrawerState.chars.map((ch) => ({
                 speaker: String(ch.speaker || ""),
                 self_pronoun: String(ch.self_pronoun || ""),

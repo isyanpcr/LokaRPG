@@ -98,6 +98,7 @@ from lokarpg.web.security import (
     CredentialStore,
     LocalSecurityMiddleware,
     UnsafeArchiveError,
+    UploadTooLargeError,
     build_static_asset_allowlist,
     read_upload_bounded,
     resolve_static_asset_path,
@@ -364,11 +365,14 @@ class _GlossarySerializeCharacter(BaseModel):
 
 class _GlossarySerializeMeta(BaseModel):
     version: int | None = None
-    game_title: str | None = None
-    genre_and_tone: str | None = None
+    game_title: str | None = Field(default=None, max_length=256)
+    genre_and_tone: str | None = Field(default=None, max_length=2048)
     default_casualness_tier: CasualnessTier | None = None
-    genre_guard: str | None = None
-    prompt_avoid_words: list[str] | None = None
+    genre_guard: str | None = Field(default=None, max_length=1024)
+    prompt_avoid_words: list[Annotated[str, Field(max_length=200)]] | None = Field(
+        default=None,
+        max_length=500,
+    )
 
 
 class _GlossarySerializeBody(BaseModel):
@@ -970,11 +974,14 @@ def create_app(
                     source_lang = "en"
                 elif cleaned_source == "ja":
                     source_lang = "ja"
-                zip_bytes = await read_upload_bounded(
-                    upload,  # type: ignore[arg-type]
-                    max_bytes=MAX_ZIP_BYTES,
-                    label="Uploaded ZIP archive",
-                )
+                try:
+                    zip_bytes = await read_upload_bounded(
+                        upload,  # type: ignore[arg-type]
+                        max_bytes=MAX_ZIP_BYTES,
+                        label="Uploaded ZIP archive",
+                    )
+                except UploadTooLargeError as exc:
+                    raise HTTPException(status_code=413, detail=str(exc)) from exc
                 return await manager.register_scan(
                     zip_bytes=zip_bytes,
                     provider=provider,
@@ -1410,23 +1417,30 @@ def create_app(
                     }
                 )
 
-            new_glossary: dict[str, GlossaryTerm] = {}
-            for item in body.glossary:
-                src = item.source.strip()
-                if not src:
-                    continue
-                target = item.target.strip()
-                if item.mode == "keep" and not target:
-                    target = src
-                if not target:
-                    raise ValueError(f"Profile glossary entry {src!r} requires a non-empty target")
-                new_glossary[src] = GlossaryTerm(
-                    target=target,
-                    mode=item.mode,
-                    confidence=item.confidence,
-                    category=item.category.strip(),
-                    buckets=tuple(item.buckets),
-                )
+            profile_items = [item for item in body.glossary if item.origin == "profile"]
+            has_edited_profile_term = any(item.edited for item in profile_items)
+            if base_profile is not None and not has_edited_profile_term:
+                new_glossary: dict[str, GlossaryTerm] = dict(base_profile.glossary)
+            else:
+                new_glossary = {}
+                for item in profile_items:
+                    src = item.source.strip()
+                    if not src:
+                        continue
+                    target = item.target.strip()
+                    if item.mode == "keep" and not target:
+                        target = src
+                    if not target:
+                        raise ValueError(
+                            f"Profile glossary entry {src!r} requires a non-empty target"
+                        )
+                    new_glossary[src] = GlossaryTerm(
+                        target=target,
+                        mode=item.mode,
+                        confidence=item.confidence,
+                        category=item.category.strip(),
+                        buckets=tuple(item.buckets),
+                    )
 
             if body.characters is not None:
                 new_matrix: dict[str, PronounRule] = {}
@@ -1787,11 +1801,14 @@ def create_app(
                     status_code=400,
                     detail="File Excel (.xlsx) belum dipilih atau tidak ditemukan pada formulir.",
                 )
-            raw_bytes = await read_upload_bounded(
-                file,
-                max_bytes=MAX_XLSX_BYTES,
-                label="Uploaded XLSX file",
-            )
+            try:
+                raw_bytes = await read_upload_bounded(
+                    file,
+                    max_bytes=MAX_XLSX_BYTES,
+                    label="Uploaded XLSX file",
+                )
+            except UploadTooLargeError as exc:
+                raise HTTPException(status_code=413, detail=str(exc)) from exc
         finally:
             await form.close()
         if not raw_bytes:
