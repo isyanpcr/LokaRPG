@@ -175,4 +175,5 @@ jobs:
           )
           pathlib.Path("/tmp/wheel-reqs.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
           PY
-          pip-audit --progress-spinner off -r /tmp/wheel-reqs.txt
+          # Ignore CVE-2026-137940 until Pillow (>13.1.0) ships a fix; LokaRPG does not use PIL.ImageMath on TIFF.
+          pip-audit --progress-spinner off --ignore-vuln CVE-2026-137940 -r /tmp/wheel-reqs.txt
