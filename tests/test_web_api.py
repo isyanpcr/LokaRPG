@@ -3249,3 +3249,222 @@ async def test_web_api_conflict_409_guards_while_job_running(
         running_job = jm._get_job(running_job_id)
         assert running_job.task is not None
         await asyncio.wait_for(running_job.task, timeout=5.0)
+
+
+@pytest.mark.anyio
+async def test_w5a_glossary_parse_and_serialize_contract() -> None:
+    """Wave 5A: /api/glossary/parse & /api/glossary/serialize security, origin, and hash guards."""
+    from lokarpg.web.security import MAX_RULES_YAML_BYTES
+
+    store = CredentialStore(keyring_backend=_FakeKeyring(), environ={})
+    app = create_app(port=18470, session_token="glos-tok", credential_store=store)
+    headers = _auth_headers("glos-tok")
+
+    profile_yaml = (
+        "# Komentar profil\n"
+        "version: 1\n"
+        "game_title: TestQuest\n"
+        "genre_and_tone: Fantasi hangat\n"
+        "pronoun_matrix:\n"
+        "  ALDRIC:\n"
+        "    self_pronoun: aku\n"
+        "    other_pronoun: kamu\n"
+        "    tone: tenang\n"
+        "glossary:\n"
+        "  Zephyria:\n"
+        "    target: Zephyria\n"
+        "    mode: keep\n"
+        "    confidence: high\n"
+        "    category: Locations\n"
+        "  Kuro:\n"
+        "    target: Kuro\n"
+        "    mode: keep\n"
+        "    confidence: low\n"
+        "    category: Actors\n"
+    )
+    custom_yaml = "glossary:\n  Aether:\n    target: Aether\n    mode: keep\n    category: Custom\n"
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:18470",
+        ) as client,
+    ):
+        # 1. Parse combined profile + custom glossary with origin & comment detection.
+        parse_resp = await client.post(
+            "/api/glossary/parse",
+            headers=headers,
+            json={"profile_yaml": profile_yaml, "custom_glossary_yaml": custom_yaml},
+        )
+        assert parse_resp.status_code == 200
+        parsed = parse_resp.json()
+        assert parsed["source_type"] == "both"
+        assert parsed["has_comments"] is True
+        by_src = {e["source"]: e for e in parsed["glossary"]}
+        assert by_src["Zephyria"]["origin"] == "profile"
+        assert by_src["Kuro"]["origin"] == "profile"
+        assert by_src["Kuro"]["confidence"] == "low"
+        assert by_src["Aether"]["origin"] == "custom"
+        assert parsed["characters"][0]["speaker"] == "ALDRIC"
+        assert parsed["meta"]["game_title"] == "TestQuest"
+
+        # 2. Serialize custom_glossary: unedited profile low-conf entry NOT written; edited IS.
+        ser_custom = await client.post(
+            "/api/glossary/serialize",
+            headers=headers,
+            json={
+                "target": "custom_glossary",
+                "base_yaml": custom_yaml,
+                "glossary": [
+                    {
+                        "source": "Kuro",
+                        "target": "Kuro",
+                        "mode": "keep",
+                        "confidence": "low",
+                        "category": "Actors",
+                        "origin": "profile",
+                        "edited": False,
+                    },
+                    {
+                        "source": "Zephyria",
+                        "target": "Zefiria",
+                        "mode": "translate",
+                        "confidence": "high",
+                        "category": "Locations",
+                        "origin": "profile",
+                        "edited": True,
+                    },
+                    {
+                        "source": "Aether",
+                        "target": "Aether",
+                        "mode": "keep",
+                        "confidence": "high",
+                        "category": "Custom",
+                        "origin": "custom",
+                        "edited": False,
+                    },
+                ],
+                "dirty": True,
+            },
+        )
+        assert ser_custom.status_code == 200
+        sc_data = ser_custom.json()
+        assert sc_data["changed"] is True
+        assert "Kuro" not in sc_data["yaml"]
+        assert "Zephyria" in sc_data["yaml"]
+        assert "Zefiria" in sc_data["yaml"]
+        assert "Aether" in sc_data["yaml"]
+
+        # 3. Serialize profile: preserves characters, meta, and confidence.
+        ser_prof = await client.post(
+            "/api/glossary/serialize",
+            headers=headers,
+            json={
+                "target": "profile",
+                "base_yaml": profile_yaml,
+                "glossary": [
+                    {
+                        "source": "Zephyria",
+                        "target": "Zefiria",
+                        "mode": "translate",
+                        "confidence": "high",
+                        "category": "Locations",
+                        "origin": "profile",
+                        "edited": True,
+                    },
+                    {
+                        "source": "Kuro",
+                        "target": "Kuro",
+                        "mode": "keep",
+                        "confidence": "low",
+                        "category": "Actors",
+                        "origin": "profile",
+                        "edited": False,
+                    },
+                ],
+                "dirty": True,
+            },
+        )
+        assert ser_prof.status_code == 200
+        sp_data = ser_prof.json()
+        assert sp_data["changed"] is True
+        assert "ALDRIC" in sp_data["yaml"]
+        assert "TestQuest" in sp_data["yaml"]
+        assert "confidence: low" in sp_data["yaml"]
+
+        # 4. Short-circuit when !dirty or hashes match -> base_yaml verbatim, changed=False.
+        no_dirty = await client.post(
+            "/api/glossary/serialize",
+            headers=headers,
+            json={
+                "target": "profile",
+                "base_yaml": profile_yaml,
+                "glossary": [],
+                "dirty": False,
+            },
+        )
+        assert no_dirty.status_code == 200
+        assert no_dirty.json()["changed"] is False
+        assert no_dirty.json()["yaml"] == profile_yaml
+
+        same_hash = await client.post(
+            "/api/glossary/serialize",
+            headers=headers,
+            json={
+                "target": "profile",
+                "base_yaml": profile_yaml,
+                "glossary": [
+                    {
+                        "source": "Zephyria",
+                        "target": "Zephyria",
+                        "mode": "keep",
+                        "confidence": "high",
+                        "category": "Locations",
+                    },
+                    {
+                        "source": "Kuro",
+                        "target": "Kuro",
+                        "mode": "keep",
+                        "confidence": "low",
+                        "category": "Actors",
+                    },
+                ],
+                "dirty": True,
+            },
+        )
+        assert same_hash.status_code == 200
+        assert same_hash.json()["changed"] is False
+        assert same_hash.json()["yaml"] == profile_yaml
+
+        # 5. Errors: 400 (broken YAML & alias), 413 (> 512 KB), 422 (max_length > 5000).
+        bad_yaml = await client.post(
+            "/api/glossary/parse",
+            headers=headers,
+            json={"custom_glossary_yaml": "glossary: [unclosed"},
+        )
+        assert bad_yaml.status_code == 400
+
+        alias_yaml = await client.post(
+            "/api/glossary/parse",
+            headers=headers,
+            json={"custom_glossary_yaml": "a: &x\n  target: A\nb: *x\n"},
+        )
+        assert alias_yaml.status_code == 400
+
+        oversized = await client.post(
+            "/api/glossary/parse",
+            headers=headers,
+            json={"custom_glossary_yaml": "x: " + ("a" * (MAX_RULES_YAML_BYTES + 16))},
+        )
+        assert oversized.status_code == 413
+
+        too_many = await client.post(
+            "/api/glossary/serialize",
+            headers=headers,
+            json={
+                "target": "custom_glossary",
+                "glossary": [{"source": f"t{i}", "target": f"v{i}"} for i in range(5001)],
+            },
+        )
+        assert too_many.status_code == 422

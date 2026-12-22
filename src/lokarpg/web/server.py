@@ -40,8 +40,10 @@ from lokarpg.core.models import (
     MAX_FALLBACK_CHAIN,
     AIProviderKind,
     BillingTier,
+    CasualnessTier,
     CostEstimate,
     CredentialStatus,
+    DirectedPronounRule,
     EditorBatchMutationResponse,
     EditorRebuildResponse,
     EditorReplaceApplyResponse,
@@ -51,11 +53,17 @@ from lokarpg.core.models import (
     EditorUnitsResponse,
     FallbackProviderEntry,
     FreeEngineKind,
+    GameStyleProfile,
+    GlossaryConfidence,
+    GlossaryMode,
+    GlossaryTerm,
     JobSnapshot,
     JpEntityMode,
     OllamaStatusResponse,
     ProjectInspectionError,
+    PronounRule,
     TranslationMode,
+    UnitBucket,
     WebJobSummary,
     WebScanSummary,
 )
@@ -328,6 +336,50 @@ class _CustomRulesValidateBody(BaseModel):
     content: str
 
 
+class _GlossaryParseBody(BaseModel):
+    profile_yaml: str | None = None
+    custom_glossary_yaml: str | None = None
+
+
+class _GlossarySerializeEntry(BaseModel):
+    source: str = Field(min_length=1, max_length=512)
+    target: str = Field(default="", max_length=512)
+    mode: GlossaryMode = "keep"
+    confidence: GlossaryConfidence = "high"
+    category: str = Field(default="", max_length=128)
+    buckets: list[UnitBucket] = Field(default_factory=list, max_length=16)
+    origin: Literal["profile", "custom"] = "custom"
+    edited: bool = False
+
+
+class _GlossarySerializeCharacter(BaseModel):
+    speaker: str = Field(min_length=1, max_length=256)
+    self_pronoun: str = Field(max_length=128)
+    other_pronoun: str = Field(max_length=128)
+    tone: str = Field(default="", max_length=512)
+    casualness_tier: CasualnessTier = "tier_2_santai_natural"
+    emotional_style_shifts: str = Field(default="", max_length=1024)
+    addressee_overrides: dict[str, DirectedPronounRule] = Field(default_factory=dict)
+
+
+class _GlossarySerializeMeta(BaseModel):
+    version: int | None = None
+    game_title: str | None = None
+    genre_and_tone: str | None = None
+    default_casualness_tier: CasualnessTier | None = None
+    genre_guard: str | None = None
+    prompt_avoid_words: list[str] | None = None
+
+
+class _GlossarySerializeBody(BaseModel):
+    target: Literal["profile", "custom_glossary"]
+    base_yaml: str | None = None
+    glossary: list[_GlossarySerializeEntry] = Field(default_factory=list, max_length=5000)
+    characters: list[_GlossarySerializeCharacter] | None = Field(default=None, max_length=5000)
+    meta: _GlossarySerializeMeta | None = None
+    dirty: bool = True
+
+
 class _ResumeJobBody(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
@@ -505,7 +557,12 @@ class _JsonBodySizeMiddleware:
 
         limit = (
             MAX_CUSTOM_RULES_BODY_BYTES
-            if path == "/api/custom-rules/validate"
+            if path
+            in {
+                "/api/custom-rules/validate",
+                "/api/glossary/parse",
+                "/api/glossary/serialize",
+            }
             else MAX_JSON_BODY_BYTES
         )
         raw_cl = raw_headers.get(b"content-length")
@@ -1100,6 +1157,400 @@ def create_app(
                 "serta pola regex yang dimasukkan."
             )
             return JSONResponse({"detail": detail}, status_code=400)
+
+    def _has_yaml_comments(raw_text: str | None) -> bool:
+        if not raw_text:
+            return False
+        return any(line.lstrip().startswith("#") for line in raw_text.splitlines())
+
+    def _build_custom_glossary_digest_profile(
+        terms: dict[str, GlossaryTerm],
+    ) -> GameStyleProfile:
+        return GameStyleProfile(genre_and_tone="", glossary=terms)
+
+    def _serialize_custom_glossary_yaml(terms: dict[str, GlossaryTerm]) -> str:
+        payload: dict[str, dict[str, Any]] = {}
+        for src, term in terms.items():
+            entry: dict[str, Any] = {
+                "target": term.target,
+                "mode": term.mode,
+            }
+            if term.category:
+                entry["category"] = term.category
+            if term.buckets:
+                entry["buckets"] = list(term.buckets)
+            payload[src] = entry
+        return yaml.safe_dump({"glossary": payload}, sort_keys=False, allow_unicode=True)
+
+    @app.post("/api/glossary/parse")
+    async def parse_glossary_drawer(body: _GlossaryParseBody) -> JSONResponse:
+        for raw_field in (body.profile_yaml, body.custom_glossary_yaml):
+            if raw_field is not None and len(raw_field.encode("utf-8")) > MAX_RULES_YAML_BYTES:
+                return JSONResponse(
+                    {"detail": "YAML payload exceeds 512 KB limit"},
+                    status_code=413,
+                )
+        raw_profile = (body.profile_yaml or "").strip()
+        raw_custom = (body.custom_glossary_yaml or "").strip()
+        warnings: list[str] = []
+
+        try:
+            profile: GameStyleProfile | None = None
+            if raw_profile:
+                profile = await asyncio.to_thread(GameStyleProfile.from_yaml, raw_profile)
+            custom_terms: dict[str, GlossaryTerm] = {}
+            if raw_custom:
+                custom_terms = await asyncio.to_thread(parse_custom_glossary_text, raw_custom)
+        except yaml.YAMLError as exc:
+            logger.warning(
+                "Parsing glosarium gagal karena YAML tidak valid: %s",
+                sanitize_error_text(str(exc), extra_secrets=store.iter_active_secrets()),
+            )
+            return JSONResponse(
+                {
+                    "detail": (
+                        "Format YAML/JSON tidak valid. Periksa kembali penulisan "
+                        "tanda kutip, titik dua, alias, dan indentasi."
+                    )
+                },
+                status_code=400,
+            )
+        except (ValueError, TypeError) as exc:
+            logger.warning(
+                "Parsing glosarium ditolak (%s): %s",
+                type(exc).__name__,
+                sanitize_error_text(str(exc), extra_secrets=store.iter_active_secrets()),
+            )
+            return JSONResponse(
+                {
+                    "detail": (
+                        "Format glosarium atau profil tidak valid. Pastikan struktur YAML "
+                        "sesuai skema LokaRPG."
+                    )
+                },
+                status_code=400,
+            )
+
+        if raw_profile and raw_custom:
+            source_type = "both"
+        elif raw_profile:
+            source_type = "profile"
+        elif raw_custom:
+            source_type = "custom_glossary"
+        else:
+            source_type = "empty"
+
+        merged_entries: dict[str, dict[str, Any]] = {}
+        if profile is not None:
+            for src, term in profile.glossary.items():
+                merged_entries[src] = {
+                    "source": src,
+                    "target": term.target,
+                    "mode": term.mode,
+                    "confidence": term.confidence,
+                    "category": term.category,
+                    "buckets": list(term.buckets),
+                    "origin": "profile",
+                }
+        for src, term in custom_terms.items():
+            if src in merged_entries:
+                warnings.append(f"Istilah '{src}' dari custom glossary menimpa entri profil.")
+            merged_entries[src] = {
+                "source": src,
+                "target": term.target,
+                "mode": term.mode,
+                "confidence": "high",
+                "category": term.category,
+                "buckets": list(term.buckets),
+                "origin": "custom",
+            }
+
+        characters: list[dict[str, Any]] = []
+        meta: dict[str, Any] | None = None
+        if profile is not None:
+            for speaker, rule in profile.pronoun_matrix.items():
+                characters.append(
+                    {
+                        "speaker": speaker,
+                        "self_pronoun": rule.self_pronoun,
+                        "other_pronoun": rule.other_pronoun,
+                        "tone": rule.tone,
+                        "casualness_tier": rule.casualness_tier,
+                        "emotional_style_shifts": rule.emotional_style_shifts,
+                        "addressee_overrides": {
+                            addr: ov.model_dump(mode="json")
+                            for addr, ov in rule.addressee_overrides.items()
+                        },
+                    }
+                )
+            meta = {
+                "version": profile.version,
+                "game_title": profile.game_title,
+                "genre_and_tone": profile.genre_and_tone,
+                "default_casualness_tier": profile.default_casualness_tier,
+                "genre_guard": profile.genre_guard,
+                "prompt_avoid_words": list(profile.prompt_avoid_words),
+            }
+
+        has_comments = _has_yaml_comments(body.profile_yaml) or _has_yaml_comments(
+            body.custom_glossary_yaml
+        )
+        return JSONResponse(
+            {
+                "source_type": source_type,
+                "glossary": list(merged_entries.values()),
+                "characters": characters,
+                "meta": meta,
+                "has_comments": has_comments,
+                "warnings": warnings,
+            }
+        )
+
+    @app.post("/api/glossary/serialize")
+    async def serialize_glossary_drawer(body: _GlossarySerializeBody) -> JSONResponse:
+        if (
+            body.base_yaml is not None
+            and len(body.base_yaml.encode("utf-8")) > MAX_RULES_YAML_BYTES
+        ):
+            return JSONResponse(
+                {"detail": "YAML payload exceeds 512 KB limit"},
+                status_code=413,
+            )
+
+        raw_base = body.base_yaml if body.base_yaml is not None else ""
+        base_stripped = raw_base.strip()
+
+        try:
+            if body.target == "custom_glossary":
+                base_terms: dict[str, GlossaryTerm] = {}
+                if base_stripped:
+                    base_terms = await asyncio.to_thread(parse_custom_glossary_text, base_stripped)
+                base_hash_profile = _build_custom_glossary_digest_profile(base_terms)
+                if not body.dirty:
+                    return JSONResponse(
+                        {
+                            "yaml": raw_base,
+                            "glossary_hash": base_hash_profile.glossary_hash(),
+                            "pronoun_matrix_hash": base_hash_profile.pronoun_matrix_hash(),
+                            "style_guide_hash": base_hash_profile.style_guide_hash(),
+                            "changed": False,
+                        }
+                    )
+
+                new_terms: dict[str, GlossaryTerm] = {}
+                for item in body.glossary:
+                    if item.origin == "profile" and not item.edited:
+                        continue
+                    src = item.source.strip()
+                    if not src:
+                        continue
+                    target = item.target.strip()
+                    if item.mode == "keep" and not target:
+                        target = src
+                    if not target:
+                        raise ValueError(
+                            f"Custom glossary entry {src!r} requires a non-empty target"
+                        )
+                    category = item.category.strip() or "Custom"
+                    new_terms[src] = GlossaryTerm(
+                        target=target,
+                        mode=item.mode,
+                        confidence="high",
+                        category=category,
+                        buckets=tuple(item.buckets),
+                    )
+
+                new_hash_profile = _build_custom_glossary_digest_profile(new_terms)
+                if (
+                    body.base_yaml is not None
+                    and new_hash_profile.glossary_hash() == base_hash_profile.glossary_hash()
+                    and new_hash_profile.pronoun_matrix_hash()
+                    == base_hash_profile.pronoun_matrix_hash()
+                    and new_hash_profile.style_guide_hash() == base_hash_profile.style_guide_hash()
+                ):
+                    return JSONResponse(
+                        {
+                            "yaml": raw_base,
+                            "glossary_hash": base_hash_profile.glossary_hash(),
+                            "pronoun_matrix_hash": base_hash_profile.pronoun_matrix_hash(),
+                            "style_guide_hash": base_hash_profile.style_guide_hash(),
+                            "changed": False,
+                        }
+                    )
+
+                out_yaml = await asyncio.to_thread(_serialize_custom_glossary_yaml, new_terms)
+                if len(out_yaml.encode("utf-8")) > MAX_RULES_YAML_BYTES:
+                    return JSONResponse(
+                        {"detail": "Serialized YAML payload exceeds 512 KB limit"},
+                        status_code=413,
+                    )
+                return JSONResponse(
+                    {
+                        "yaml": out_yaml,
+                        "glossary_hash": new_hash_profile.glossary_hash(),
+                        "pronoun_matrix_hash": new_hash_profile.pronoun_matrix_hash(),
+                        "style_guide_hash": new_hash_profile.style_guide_hash(),
+                        "changed": True,
+                    }
+                )
+
+            base_profile: GameStyleProfile | None = None
+            if base_stripped:
+                base_profile = await asyncio.to_thread(GameStyleProfile.from_yaml, base_stripped)
+
+            if not body.dirty:
+                hash_src = base_profile or GameStyleProfile(genre_and_tone="")
+                return JSONResponse(
+                    {
+                        "yaml": raw_base,
+                        "glossary_hash": hash_src.glossary_hash(),
+                        "pronoun_matrix_hash": hash_src.pronoun_matrix_hash(),
+                        "style_guide_hash": hash_src.style_guide_hash(),
+                        "changed": False,
+                    }
+                )
+
+            new_glossary: dict[str, GlossaryTerm] = {}
+            for item in body.glossary:
+                src = item.source.strip()
+                if not src:
+                    continue
+                target = item.target.strip()
+                if item.mode == "keep" and not target:
+                    target = src
+                if not target:
+                    raise ValueError(f"Profile glossary entry {src!r} requires a non-empty target")
+                new_glossary[src] = GlossaryTerm(
+                    target=target,
+                    mode=item.mode,
+                    confidence=item.confidence,
+                    category=item.category.strip(),
+                    buckets=tuple(item.buckets),
+                )
+
+            if body.characters is not None:
+                new_matrix: dict[str, PronounRule] = {}
+                for ch in body.characters:
+                    spk = ch.speaker.strip()
+                    if not spk:
+                        continue
+                    new_matrix[spk] = PronounRule(
+                        self_pronoun=ch.self_pronoun,
+                        other_pronoun=ch.other_pronoun,
+                        tone=ch.tone,
+                        casualness_tier=ch.casualness_tier,
+                        emotional_style_shifts=ch.emotional_style_shifts,
+                        addressee_overrides=dict(ch.addressee_overrides),
+                    )
+            elif base_profile is not None:
+                new_matrix = dict(base_profile.pronoun_matrix)
+            else:
+                new_matrix = {}
+
+            meta_in = body.meta
+            version = (
+                meta_in.version
+                if meta_in is not None and meta_in.version is not None
+                else (base_profile.version if base_profile is not None else 1)
+            )
+            game_title = (
+                meta_in.game_title
+                if meta_in is not None and meta_in.game_title is not None
+                else (base_profile.game_title if base_profile is not None else "")
+            )
+            genre_and_tone = (
+                meta_in.genre_and_tone
+                if meta_in is not None and meta_in.genre_and_tone is not None
+                else (base_profile.genre_and_tone if base_profile is not None else "")
+            )
+            default_tier = (
+                meta_in.default_casualness_tier
+                if meta_in is not None and meta_in.default_casualness_tier is not None
+                else (
+                    base_profile.default_casualness_tier
+                    if base_profile is not None
+                    else "tier_2_santai_natural"
+                )
+            )
+            genre_guard = (
+                meta_in.genre_guard
+                if meta_in is not None and meta_in.genre_guard is not None
+                else (base_profile.genre_guard if base_profile is not None else "")
+            )
+            prompt_avoid_words = (
+                tuple(meta_in.prompt_avoid_words)
+                if meta_in is not None and meta_in.prompt_avoid_words is not None
+                else (base_profile.prompt_avoid_words if base_profile is not None else ())
+            )
+
+            new_profile = GameStyleProfile(
+                version=version,
+                game_title=game_title,
+                genre_and_tone=genre_and_tone,
+                default_casualness_tier=default_tier,
+                genre_guard=genre_guard,
+                pronoun_matrix=new_matrix,
+                glossary=new_glossary,
+                prompt_avoid_words=prompt_avoid_words,
+            )
+
+            if (
+                base_profile is not None
+                and new_profile.glossary_hash() == base_profile.glossary_hash()
+                and new_profile.pronoun_matrix_hash() == base_profile.pronoun_matrix_hash()
+                and new_profile.style_guide_hash() == base_profile.style_guide_hash()
+            ):
+                return JSONResponse(
+                    {
+                        "yaml": raw_base,
+                        "glossary_hash": base_profile.glossary_hash(),
+                        "pronoun_matrix_hash": base_profile.pronoun_matrix_hash(),
+                        "style_guide_hash": base_profile.style_guide_hash(),
+                        "changed": False,
+                    }
+                )
+
+            out_yaml = await asyncio.to_thread(new_profile.to_yaml)
+            if len(out_yaml.encode("utf-8")) > MAX_RULES_YAML_BYTES:
+                return JSONResponse(
+                    {"detail": "Serialized YAML payload exceeds 512 KB limit"},
+                    status_code=413,
+                )
+            return JSONResponse(
+                {
+                    "yaml": out_yaml,
+                    "glossary_hash": new_profile.glossary_hash(),
+                    "pronoun_matrix_hash": new_profile.pronoun_matrix_hash(),
+                    "style_guide_hash": new_profile.style_guide_hash(),
+                    "changed": True,
+                }
+            )
+        except yaml.YAMLError as exc:
+            logger.warning(
+                "Serialisasi glosarium (%s) gagal karena YAML tidak valid: %s",
+                body.target,
+                sanitize_error_text(str(exc), extra_secrets=store.iter_active_secrets()),
+            )
+            return JSONResponse(
+                {
+                    "detail": (
+                        "Format YAML/JSON tidak valid. Periksa kembali penulisan "
+                        "tanda kutip, titik dua, alias, dan indentasi."
+                    )
+                },
+                status_code=400,
+            )
+        except (ValueError, TypeError) as exc:
+            logger.warning(
+                "Serialisasi glosarium (%s) ditolak (%s): %s",
+                body.target,
+                type(exc).__name__,
+                sanitize_error_text(str(exc), extra_secrets=store.iter_active_secrets()),
+            )
+            return JSONResponse(
+                {"detail": ("Data glosarium atau profil tidak valid untuk diserialisasi ke YAML.")},
+                status_code=400,
+            )
 
     @app.post("/api/jobs", response_model=JobSnapshot)
     async def start_translation_job(body: _StartJobBody) -> JobSnapshot:
