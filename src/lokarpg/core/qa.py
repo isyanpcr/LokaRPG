@@ -721,7 +721,8 @@ _NO_ONE_PREFIX_RE = re.compile(r"\bno\s+$", re.IGNORECASE)
 _CLITIC_SUFFIX_RE = re.compile(r"(?:ku|mu|nya|lah|kah|pun)$")
 _VALID_ID_CLITICS: frozenset[str] = frozenset({"ku", "mu", "nya", "lah", "kah", "pun"})
 _TRAILING_ALPHA_RE = re.compile(r"[A-Za-z]+$")
-_CAMEL_GLUE_RE = re.compile(r"\b[A-Za-z]*[a-z]{2,}[A-Z][a-z]{2,}[A-Za-z]*\b")
+_CAMEL_GLUE_RE = re.compile(r"\b[a-z]{2,}[A-Z][a-z]{2,}[A-Za-z]*\b")
+_DUP_ENTITY_GLUE_RE = re.compile(r"\b([A-Z][a-z]{2,})\1\b")
 _TRANSLATED_CHOICE_COND_RE = re.compile(
     r"(?:jika|apabila|kalau|bila|aktifkan|nyalakan)\s*\(\s*!?\s*(?:[svap]\s*\[|\$game|\$data)",
     re.IGNORECASE,
@@ -2875,6 +2876,15 @@ def _find_glued_entities(
             continue
         hits.append(tok)
 
+    for match in _DUP_ENTITY_GLUE_RE.finditer(plain_dst):
+        tok = match.group(0)
+        tok_lower = tok.lower()
+        if (plain_src_lower and tok_lower in plain_src_lower) or (
+            tok_lower in protected_words_lower
+        ):
+            continue
+        hits.append(tok)
+
     return list(dict.fromkeys(hits))
 
 
@@ -4066,7 +4076,10 @@ def check_unit_qa(
                     break
                 continue
             if rule_name == "digit_2_reduplication":
-                src_digit2_terms = {m.group(0).lower() for m in pat.finditer(plain_src)}
+                src_digit2_terms = {
+                    m.group(0).lower()
+                    for m in pat.finditer(plain_src.translate(_FULLWIDTH_NUM_TRANS))
+                }
                 for hit in pat.finditer(dst_masked):
                     matched = hit.group(0)
                     lowered = matched.lower()

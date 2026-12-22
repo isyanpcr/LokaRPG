@@ -1461,6 +1461,64 @@ def test_qa_glued_entity_and_broken_camelcase_merges() -> None:
         )
         == []
     )
+    # Lowercase prefix glued to capitalized entity is still flagged; standalone PascalCase is not.
+    assert _find_glued_entities(
+        "The hero walked outside the city.",
+        "Pahlawan berjalan di luarKota itu.",
+        (),
+        None,
+    ) == ["luarKota"]
+    assert (
+        _find_glued_entities(
+            "Testing a standalone console name.",
+            "Menguji nama konsol PlayStation di sini.",
+            (),
+            None,
+        )
+        == []
+    )
+    assert _find_glued_entities(
+        "Watch out, Rina!",
+        "Awas, RinaRina!",
+        (),
+        None,
+    ) == ["RinaRina"]
+
+
+def test_qa_digit_2_reduplication_normalizes_fullwidth_source_digits() -> None:
+    """Fullwidth source digits exempt matching ASCII-2 labels without blanket-allowing targets."""
+    u_stage = _make_unit("fw_stage", "STAGE２", bucket="UI_MENU")
+    stage_same = check_unit_qa(
+        u_stage,
+        "STAGE2",
+        source_lang="ja",
+        only_codes=frozenset({"qa_forbidden_format"}),
+    )
+    assert stage_same == []
+
+    stage_translated = check_unit_qa(
+        u_stage,
+        "TAHAP2",
+        source_lang="ja",
+        only_codes=frozenset({"qa_forbidden_format"}),
+    )
+    assert [i.code for i in stage_translated] == ["qa_forbidden_format"]
+
+    u_plain = _make_unit("fw_plain", "The children are playing.", bucket="DIALOGUE")
+    anak2_issues = check_unit_qa(
+        u_plain,
+        "anak2 sedang bermain.",
+        only_codes=frozenset({"qa_forbidden_format"}),
+    )
+    assert [i.code for i in anak2_issues] == ["qa_forbidden_format"]
+
+    u_non_label = _make_unit("fw_nonlabel", "Do not do that.", bucket="DIALOGUE")
+    upper2_issues = check_unit_qa(
+        u_non_label,
+        "JANGAN2 itu jebakan.",
+        only_codes=frozenset({"qa_forbidden_format"}),
+    )
+    assert [i.code for i in upper2_issues] == ["qa_forbidden_format"]
 
 
 def test_qa_lowercase_pronoun_boundary_flags_sentence_and_speaker_allows_ellipsis() -> None:
