@@ -1442,6 +1442,9 @@ class MaskedKeyInfo(BaseModel):
     label: str = ""
 
 
+MAX_FALLBACK_CHAIN = 5
+
+
 class FallbackProviderEntry(BaseModel):
     """Validated fallback provider target used when primary quota or auth fails."""
 

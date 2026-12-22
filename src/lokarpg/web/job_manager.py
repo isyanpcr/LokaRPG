@@ -1658,6 +1658,12 @@ class JobManager:
         self._loop = loop
 
         normalized_chain = list(fallback_chain)
+        from lokarpg.core.models import MAX_FALLBACK_CHAIN
+
+        if len(normalized_chain) > MAX_FALLBACK_CHAIN:
+            raise ValueError(
+                f"Maksimal {MAX_FALLBACK_CHAIN} penyedia cadangan dalam rantai failover."
+            )
         eff_temperature = 0.2 if temperature is None else float(temperature)
         eff_extra_params = dict(extra_params or {})
         if profile_yaml is not None and len(profile_yaml.encode("utf-8")) > MAX_RULES_YAML_BYTES:

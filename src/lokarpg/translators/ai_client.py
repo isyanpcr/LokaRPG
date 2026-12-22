@@ -23,6 +23,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationInfo, field_validator
 
 from lokarpg.core.models import (
+    MAX_FALLBACK_CHAIN,
     AIProviderKind,
     BillingTier,
     CostEstimate,
@@ -397,7 +398,11 @@ def get_provider_catalog_payload() -> dict[str, Any]:
         if "base_url_presets" in entry:
             entry["base_url_presets"] = [dict(p) for p in entry["base_url_presets"]]
         providers[prov_id] = entry
-    return {"default_provider": "gemini", "providers": providers}
+    return {
+        "default_provider": "gemini",
+        "max_fallback_chain": MAX_FALLBACK_CHAIN,
+        "providers": providers,
+    }
 
 
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)

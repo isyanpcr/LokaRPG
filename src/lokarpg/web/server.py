@@ -37,6 +37,7 @@ from lokarpg.core.custom_rules import (
     parse_custom_qa_rules_text,
 )
 from lokarpg.core.models import (
+    MAX_FALLBACK_CHAIN,
     AIProviderKind,
     BillingTier,
     CostEstimate,
@@ -304,7 +305,9 @@ class _StartJobBody(BaseModel):
     billing_tier: BillingTier = "free"
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
     extra_params: dict[str, Any] = Field(default_factory=dict)
-    fallback_chain: list[FallbackProviderEntry] = Field(default_factory=list, max_length=5)
+    fallback_chain: list[FallbackProviderEntry] = Field(
+        default_factory=list, max_length=MAX_FALLBACK_CHAIN
+    )
     profile_yaml: str | None = Field(default=None, max_length=524_288)
     custom_glossary_yaml: str | None = Field(default=None, max_length=524_288)
     custom_qa_rules_yaml: str | None = Field(default=None, max_length=524_288)

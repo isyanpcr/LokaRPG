@@ -680,7 +680,15 @@ async def _run_translate_async(
                     temperature=eff_temp_value,
                     extra_params=eff_extra_params,
                 )
-                for fb_raw in getattr(args, "fallback", ()) or ():
+                from lokarpg.core.models import MAX_FALLBACK_CHAIN
+
+                raw_fallbacks = list(getattr(args, "fallback", ()) or ())
+                if len(raw_fallbacks) > MAX_FALLBACK_CHAIN:
+                    raise ValueError(
+                        f"Maksimal {MAX_FALLBACK_CHAIN} penyedia cadangan (--fallback) "
+                        "yang diizinkan."
+                    )
+                for fb_raw in raw_fallbacks:
                     fb_prov, fb_model = _parse_fallback_spec(fb_raw)
                     fb_keys = _resolve_api_keys(fb_prov, store=cred_store)
                     fb_key = fb_keys[0] if fb_keys else None

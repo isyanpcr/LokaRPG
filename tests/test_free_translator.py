@@ -4204,7 +4204,7 @@ def test_w22_free_google_capitalizes_jp_speaker_box_single_and_multiline() -> No
             return [r.translated_text for r in res.results], tag_cand
 
     got, tag_cand = asyncio.run(_run())
-    assert got == ["Bos", "Logres", "bos"]
+    assert got == ["Bos", "Logres", "Bos"]
     assert tag_cand == r"\c[2]Bos\c[0]"
 
 

@@ -207,6 +207,7 @@
     geminiBillingTier: "free",
     sseController: null,
     sseReconnectTimer: null,
+    sseFallbackPollTimer: null,
     sseRetries: 0,
     isScanning: false,
     isHydrating: true,
@@ -231,6 +232,10 @@
     jobEtaBase: null,
     lastJobSnap: null,
     lastJobRequestBody: null,
+    pendingBroadcastJobId: null,
+    hybridRegister: "",
+    providerParams: {},
+    maxFallbackChain: 5,
     customGlossaryYaml: null,
     customGlossaryError: false,
     customQaRulesYaml: null,
@@ -536,19 +541,31 @@
 
   function persistSessionState() {
     try {
+      const provEl = byId("ai-provider");
+      const prov = provEl ? provEl.value || "gemini" : "gemini";
       const tempEl = byId("ai-temperature");
       const extraEl = byId("ai-extra-params");
-      window.sessionStorage.setItem(
-        "rpgmv_id_session",
-        JSON.stringify({
-          scanId: state.scanId,
-          jobId: state.jobId,
-          sourceLang: state.sourceLang,
-          sourceLangTouched: Boolean(state.sourceLangTouched),
+      const extraVal = extraEl ? extraEl.value : "";
+      if (!state.providerParams || typeof state.providerParams !== "object") {
+        state.providerParams = {};
+      }
+      if (extraVal.length < 8192) {
+        state.providerParams[prov] = {
           temperature: tempEl ? tempEl.value : "0.2",
-          extraParamsText: extraEl ? extraEl.value : "",
-        })
-      );
+          extraParamsText: extraVal,
+        };
+      }
+      const payloadStr = JSON.stringify({
+        scanId: state.scanId,
+        jobId: state.jobId,
+        sourceLang: state.sourceLang,
+        sourceLangTouched: Boolean(state.sourceLangTouched),
+        provider: prov,
+        providerParams: state.providerParams,
+      });
+      if (payloadStr.length < 8192) {
+        window.sessionStorage.setItem("rpgmv_id_session", payloadStr);
+      }
     } catch (_err) {
       // Ignore storage access failures.
     }
@@ -2009,6 +2026,10 @@
     if (hybridFreeGroup) {
       hybridFreeGroup.classList.toggle("hidden", !isHybrid);
     }
+    const hybridRegGroup = byId("hybrid-register-group");
+    if (hybridRegGroup) {
+      hybridRegGroup.classList.toggle("hidden", !isHybrid);
+    }
     const aiBtnLabel = byId("btn-start-ai-label");
     if (aiBtnLabel && !state.isStartingJob) {
       aiBtnLabel.textContent = getAiStartIdleLabel(normalized);
@@ -3308,11 +3329,53 @@
     }
   }
 
+  function clearSseFallbackPollTimer() {
+    if (state.sseFallbackPollTimer !== null) {
+      clearTimeout(state.sseFallbackPollTimer);
+      state.sseFallbackPollTimer = null;
+    }
+  }
+
   function clearSseReconnectTimer() {
+    clearSseFallbackPollTimer();
     if (state.sseReconnectTimer !== null) {
       clearTimeout(state.sseReconnectTimer);
       state.sseReconnectTimer = null;
     }
+  }
+
+  function startSseFallbackPolling(jobId) {
+    clearSseFallbackPollTimer();
+    const tick = async () => {
+      state.sseFallbackPollTimer = null;
+      if (state.jobId !== jobId || state.sseController) {
+        return;
+      }
+      try {
+        const resp = await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}`);
+        const snap = await resp.json();
+        if (state.jobId !== jobId) {
+          return;
+        }
+        applyJobSnapshot(snap);
+        if (
+          snap.status === "completed" ||
+          snap.status === "cancelled" ||
+          snap.status === "failed"
+        ) {
+          clearSseFallbackPollTimer();
+          return;
+        }
+      } catch (_err) {
+        if (state.jobId !== jobId) {
+          return;
+        }
+      }
+      if (state.jobId === jobId && !state.sseController) {
+        state.sseFallbackPollTimer = setTimeout(tick, 3000);
+      }
+    };
+    state.sseFallbackPollTimer = setTimeout(tick, 3000);
   }
 
   function hideSseReconnectButton() {
@@ -3548,6 +3611,13 @@
         clearSseReconnectTimer();
         if (state.sseController === ctrl) {
           state.sseController = null;
+        }
+        if (err.status === 409) {
+          byId("status-connection").textContent = "Mode hemat (polling)";
+          showReconnectButton();
+          showAlert("Batas pemantauan langsung tercapai; beralih ke pembaruan berkala.", "info");
+          startSseFallbackPolling(jobId);
+          return;
         }
         if (err.status === 404) {
           stopJobTicker();
@@ -3824,6 +3894,9 @@
     if (mode === "free") {
       body.register = state.freeRegister;
     } else {
+      if (mode === "hybrid" && state.hybridRegister) {
+        body.register = state.hybridRegister;
+      }
       const extraParams = validateExtraParamsInput();
       if (extraParams === null) {
         const advDisc = byId("advanced-settings-disclosure");
@@ -3929,11 +4002,12 @@
     setBusy(triggerBtn, true);
     try {
       const editorApi = typeof window !== "undefined" ? window.LokaEditor : null;
-      const dirtyArtifacts =
-        kind === "zip" &&
+      const wasDirty = Boolean(
         editorApi &&
-        typeof editorApi.hasDirtyArtifacts === "function" &&
-        editorApi.hasDirtyArtifacts();
+          typeof editorApi.hasDirtyArtifacts === "function" &&
+          editorApi.hasDirtyArtifacts()
+      );
+      const dirtyArtifacts = kind === "zip" && wasDirty;
       if (dirtyArtifacts) {
         const rebuildResp = await apiFetch(
           `/api/jobs/${encodeURIComponent(targetJobId)}/rebuild`,
@@ -3959,6 +4033,20 @@
       const blob = await resp.blob();
       if (state.jobId !== targetJobId) {
         return;
+      }
+      if (kind !== "zip" && wasDirty) {
+        try {
+          const snapResp = await apiFetch(`/api/jobs/${encodeURIComponent(targetJobId)}`);
+          const latestSnap = await snapResp.json();
+          if (state.jobId === targetJobId && !latestSnap.artifacts_dirty) {
+            if (typeof editorApi.markArtifactsClean === "function") {
+              editorApi.markArtifactsClean(null);
+            }
+            loadJobSummary(targetJobId);
+          }
+        } catch (_err) {
+          // Keep current dirty indicator when server status cannot be refreshed.
+        }
       }
       const fallbackNames = {
         zip: "patch-id.zip",
@@ -4410,6 +4498,9 @@
     try {
       const resp = await apiFetch("/api/providers");
       const data = await resp.json();
+      if (typeof data.max_fallback_chain === "number" && data.max_fallback_chain > 0) {
+        state.maxFallbackChain = Math.floor(data.max_fallback_chain);
+      }
       if (data && data.providers) {
         state.providerCatalog = data.providers;
         const aiProvSel = byId("ai-provider");
@@ -4823,6 +4914,18 @@
       });
     });
 
+    document.querySelectorAll(".hybrid-register-pill").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (isMutationLocked()) {
+          return;
+        }
+        state.hybridRegister = btn.dataset.hybridRegister || "";
+        document.querySelectorAll(".hybrid-register-pill").forEach((p) => {
+          p.setAttribute("aria-pressed", p === btn ? "true" : "false");
+        });
+      });
+    });
+
     document.querySelectorAll(".free-engine-pill").forEach((btn) => {
       btn.addEventListener("click", () => {
         if (isMutationLocked() || btn.getAttribute("aria-disabled") === "true" || btn.disabled) {
@@ -4916,12 +5019,33 @@
       });
     });
 
-    byId("ai-provider").addEventListener("change", () => {
+    const aiProviderSelect = byId("ai-provider");
+    let prevAiProvider = aiProviderSelect ? aiProviderSelect.value || "gemini" : "gemini";
+    aiProviderSelect.addEventListener("change", () => {
       const prov = byId("ai-provider").value;
+      const tempEl = byId("ai-temperature");
+      const extraEl = byId("ai-extra-params");
+      if (!state.providerParams || typeof state.providerParams !== "object") {
+        state.providerParams = {};
+      }
+      state.providerParams[prevAiProvider] = {
+        temperature: tempEl ? tempEl.value : "0.2",
+        extraParamsText: extraEl ? extraEl.value : "",
+      };
+      const nextSlot = state.providerParams[prov];
+      if (tempEl) {
+        tempEl.value = nextSlot && typeof nextSlot.temperature === "string" ? nextSlot.temperature : "0.2";
+      }
+      if (extraEl) {
+        extraEl.value = nextSlot && typeof nextSlot.extraParamsText === "string" ? nextSlot.extraParamsText : "";
+        validateExtraParamsInput();
+      }
+      prevAiProvider = prov;
       setCredTestBadge("", "muted");
       applyProviderPresets(prov);
       refreshCredentials();
       refreshEstimate();
+      persistSessionState();
       if (prov === "ollama") {
         checkOllamaStatus();
       } else {
@@ -5078,8 +5202,9 @@
           return;
         }
         hideAlert();
-        if (state.fallbackChain.length >= 3) {
-          showAlert("Maksimal 3 provider cadangan dalam rantai failover.");
+        const maxFallback = Number(state.maxFallbackChain || 5);
+        if (state.fallbackChain.length >= maxFallback) {
+          showAlert(`Maksimal ${maxFallback} provider cadangan dalam rantai failover.`);
           return;
         }
         const prov = byId("fallback-provider-select").value;
@@ -5856,14 +5981,23 @@
               saved.sourceLangTouched && (saved.sourceLang === "en" || saved.sourceLang === "ja")
             );
           }
-          const tempEl = byId("ai-temperature");
-          if (tempEl && typeof saved.temperature === "string" && saved.temperature.trim() !== "") {
-            tempEl.value = saved.temperature;
-          }
-          const extraEl = byId("ai-extra-params");
-          if (extraEl && typeof saved.extraParamsText === "string" && saved.extraParamsText) {
-            extraEl.value = saved.extraParamsText;
-            validateExtraParamsInput();
+          const provEl = byId("ai-provider");
+          const curProv = provEl ? provEl.value || "gemini" : "gemini";
+          if (saved.providerParams && typeof saved.providerParams === "object") {
+            state.providerParams = saved.providerParams;
+            const slot =
+              typeof saved.provider === "string" && saved.provider === curProv
+                ? saved.providerParams[curProv]
+                : null;
+            const tempEl = byId("ai-temperature");
+            if (tempEl && slot && typeof slot.temperature === "string" && slot.temperature.trim() !== "") {
+              tempEl.value = slot.temperature;
+            }
+            const extraEl = byId("ai-extra-params");
+            if (extraEl && slot && typeof slot.extraParamsText === "string" && slot.extraParamsText) {
+              extraEl.value = slot.extraParamsText;
+              validateExtraParamsInput();
+            }
           }
         }
         if (saved && saved.jobId) {
@@ -5902,6 +6036,77 @@
       }
     }
 
+    function hasActiveEditorDirtyState() {
+      const ed = typeof window !== "undefined" ? window.LokaEditor : null;
+      if (!ed) {
+        return false;
+      }
+      const unsaved = typeof ed.hasUnsavedChanges === "function" && ed.hasUnsavedChanges();
+      const dirty = typeof ed.hasDirtyArtifacts === "function" && ed.hasDirtyArtifacts();
+      return Boolean(unsaved || dirty);
+    }
+
+    function hideBroadcastJobSwitchBanner() {
+      const banner = byId("bc-sync-banner");
+      if (banner) {
+        banner.classList.add("hidden");
+      }
+    }
+
+    function showBroadcastJobSwitchBanner(nextJobId) {
+      const container = byId("global-alert");
+      if (!container || typeof document.createElement !== "function") {
+        return;
+      }
+      let banner = byId("bc-sync-banner");
+      if (!banner) {
+        banner = document.createElement("div");
+        banner.id = "bc-sync-banner";
+        banner.className = "alert";
+        banner.setAttribute("role", "status");
+        const textEl = document.createElement("span");
+        textEl.id = "bc-sync-banner-text";
+        const loadBtn = document.createElement("button");
+        loadBtn.id = "btn-bc-load-job";
+        loadBtn.type = "button";
+        loadBtn.className = "btn btn-primary btn-compact";
+        loadBtn.textContent = "Muat Tugas Baru";
+        loadBtn.addEventListener("click", async () => {
+          const targetId = state.pendingBroadcastJobId;
+          state.pendingBroadcastJobId = null;
+          hideBroadcastJobSwitchBanner();
+          if (targetId) {
+            try {
+              await attachJob(targetId);
+            } catch (_err) {
+              // Ignore stale cross-tab job references.
+            }
+          }
+        });
+        const dismissBtn = document.createElement("button");
+        dismissBtn.id = "btn-bc-dismiss-job";
+        dismissBtn.type = "button";
+        dismissBtn.className = "btn btn-soft btn-compact";
+        dismissBtn.textContent = "Abaikan";
+        dismissBtn.addEventListener("click", () => {
+          state.pendingBroadcastJobId = null;
+          hideBroadcastJobSwitchBanner();
+        });
+        banner.appendChild(textEl);
+        banner.appendChild(loadBtn);
+        banner.appendChild(dismissBtn);
+        if (container.parentNode && typeof container.parentNode.insertBefore === "function") {
+          container.parentNode.insertBefore(banner, container.nextSibling);
+        }
+      }
+      const msgEl = byId("bc-sync-banner-text");
+      if (msgEl) {
+        msgEl.textContent = "Tab lain memulai tugas terjemahan baru. Draft editor Anda belum disimpan.";
+      }
+      banner.dataset.jobId = nextJobId;
+      banner.classList.remove("hidden");
+    }
+
     if (bc) {
       bc.addEventListener("message", async (evt) => {
         const msg = evt.data;
@@ -5915,6 +6120,14 @@
           return;
         }
         if ((msg.type === "job" || msg.type === "sync") && msg.jobId && msg.jobId !== state.jobId) {
+          if (hasActiveEditorDirtyState()) {
+            if (state.pendingBroadcastJobId === msg.jobId) {
+              return;
+            }
+            state.pendingBroadcastJobId = msg.jobId;
+            showBroadcastJobSwitchBanner(msg.jobId);
+            return;
+          }
           try {
             await attachJob(msg.jobId);
           } catch (_err) {
@@ -5984,9 +6197,14 @@
         ) {
           event.preventDefault();
           event.returnValue = "";
+        } else {
+          clearSseReconnectTimer();
+          clearSseFallbackPollTimer();
         }
       });
       window.addEventListener("pagehide", () => {
+        clearSseReconnectTimer();
+        clearSseFallbackPollTimer();
         destroyChromeTranslator();
       });
     }
