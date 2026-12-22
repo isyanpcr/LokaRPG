@@ -14,6 +14,7 @@ from urllib.parse import parse_qs
 
 import httpx
 import pytest
+from conftest import require_node
 
 import lokarpg
 from lokarpg.core.models import GameStyleProfile
@@ -690,6 +691,7 @@ eval(code);
         [node_bin, "-e", script, str(app_js_path)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=15,
         check=False,
     )
@@ -816,9 +818,8 @@ async def test_web_ui_ollama_status_card_presets_and_error_recovery() -> None:
             js,
         )
 
-        node_bin = shutil.which("node")
-        if node_bin:
-            _run_app_js_behavior_probe(node_bin, REPO_ROOT / "src/lokarpg/web/static/app.js")
+        node_bin = require_node()
+        _run_app_js_behavior_probe(node_bin, REPO_ROOT / "src/lokarpg/web/static/app.js")
 
 
 def _run_app_js_behavior_probe(node_bin: str, app_js_path: Path) -> None:
@@ -1719,6 +1720,7 @@ eval(code);
             [node_bin, str(probe_path), str(app_js_path)],
             capture_output=True,
             text=True,
+            encoding="utf-8",
             timeout=15,
             check=False,
         )
@@ -2216,6 +2218,7 @@ assert.strictEqual(docEl.dataset.theme, "dark");
         [node_bin, "-e", probe_script, str(app_js_path)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=15,
         check=False,
     )
@@ -2569,6 +2572,7 @@ eval(code);
         [node_bin, "-e", probe_script, str(app_js_path)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=15,
         check=False,
     )
@@ -2931,6 +2935,7 @@ eval(code);
         [node_bin, "-e", probe_script, str(app_js_path)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=15,
         check=False,
     )
@@ -3198,6 +3203,7 @@ eval(code);
         [node_bin, "-e", probe_script, str(app_js_path)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=15,
         check=False,
     )
@@ -3392,6 +3398,7 @@ eval(code);
         [node_bin, "-e", probe_script, str(app_js_path)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=15,
         check=False,
     )
@@ -3533,6 +3540,7 @@ eval(code);
         [node_bin, "-e", probe_script, str(app_js_path)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=15,
         check=False,
     )
@@ -3876,6 +3884,7 @@ def test_web_ui_editor_js_syntax_and_init_probe() -> None:
         [node_bin, "--check", str(editor_js_path)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=15,
         check=False,
     )
@@ -3989,6 +3998,7 @@ eval(code);
         [node_bin, "-e", probe, str(editor_js_path)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=15,
         check=False,
     )
@@ -4184,7 +4194,99 @@ eval(code);
         [node_bin, "-e", probe_script, str(app_js_path)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=15,
         check=False,
     )
     assert proc.returncode == 0, f"Node probe failed:\n{proc.stdout}\n{proc.stderr}"
+
+
+def test_w5b_glossary_drawer_markup_and_csp_hygiene() -> None:
+    """Wave 5B: static markup, a11y attributes, 0 inline styles, and 0 dangerous DOM sinks."""
+    html = (REPO_ROOT / "src" / "lokarpg" / "web" / "templates" / "index.html").read_text(
+        encoding="utf-8"
+    )
+    app_js = (REPO_ROOT / "src" / "lokarpg" / "web" / "static" / "app.js").read_text(
+        encoding="utf-8"
+    )
+    editor_js = (REPO_ROOT / "src" / "lokarpg" / "web" / "static" / "editor.js").read_text(
+        encoding="utf-8"
+    )
+
+    for token in (
+        'id="glossary-drawer-backdrop"',
+        'id="glossary-drawer"',
+        'role="dialog"',
+        'aria-modal="true"',
+        'id="glossary-drawer-dirty"',
+        'id="tab-glossary-terms"',
+        'id="tab-glossary-chars"',
+        'id="glossary-drawer-search"',
+        'id="btn-glossary-drawer-add"',
+        'id="glossary-drawer-context-note"',
+        'id="glossary-drawer-error"',
+        'id="btn-glossary-drawer-cancel"',
+        'id="btn-glossary-drawer-apply"',
+        'id="btn-open-glossary-drawer-rules"',
+        'id="btn-open-glossary-drawer-profile"',
+        'id="btn-open-glossary-drawer-step4"',
+        'id="btn-open-glossary-drawer-editor"',
+    ):
+        assert token in html, token
+
+    assert not re.search(r"<[a-z][^>]*\sstyle\s*=", html, re.IGNORECASE)
+    for src_js in (app_js, editor_js):
+        for sink in ("innerHTML", "outerHTML", "insertAdjacentHTML", ".style.", "cssText", "eval("):
+            assert sink not in src_js, sink
+
+    node_bin = shutil.which("node")
+    assert node_bin is not None
+    _run_wave_b_behavior_probe(
+        node_bin,
+        REPO_ROOT / "src" / "lokarpg" / "web" / "static" / "app.js",
+    )
+
+
+def test_active_config_bar_editorial_two_row_markup_and_css() -> None:
+    """Verify 2-row #active-config-bar markup, non-truncating CSS, and CSP hygiene."""
+    html = (REPO_ROOT / "src" / "lokarpg" / "web" / "templates" / "index.html").read_text(
+        encoding="utf-8"
+    )
+    css = (REPO_ROOT / "src" / "lokarpg" / "web" / "static" / "styles.css").read_text(
+        encoding="utf-8"
+    )
+    app_js = (REPO_ROOT / "src" / "lokarpg" / "web" / "static" / "app.js").read_text(
+        encoding="utf-8"
+    )
+
+    for token in (
+        'id="active-config-bar"',
+        'class="active-config-head"',
+        'id="active-config-game"',
+        'id="active-config-engine"',
+        'class="active-config-meta"',
+        'id="active-config-target"',
+        'id="active-config-mode"',
+        'id="active-config-model"',
+    ):
+        assert token in html, token
+
+    assert not re.search(r"<[a-z][^>]*\sstyle\s*=", html, re.IGNORECASE)
+    for sink in ("innerHTML", "outerHTML", "insertAdjacentHTML", ".style.", "cssText", "eval("):
+        assert sink not in app_js, sink
+
+    bar_block = re.search(r"(?m)^\.active-config-bar\s*\{([^}]*)\}", css)
+    assert bar_block is not None
+    assert "grid-template-columns" not in bar_block.group(1)
+
+    meta_block = re.search(r"(?m)^\.active-config-meta\s*\{([^}]*)\}", css)
+    assert meta_block is not None
+    assert "border-top: 1px solid var(--border-hairline)" in meta_block.group(1)
+
+    for selector in (r"\.active-config-title", r"\.active-config-model-chip"):
+        m = re.search(rf"(?m)^{selector}\s*\{{([^}}]*)\}}", css)
+        assert m is not None, selector
+        block = m.group(1)
+        assert "text-overflow: ellipsis" not in block, selector
+        assert "white-space: nowrap" not in block, selector
+        assert "overflow-wrap: anywhere" in block, selector

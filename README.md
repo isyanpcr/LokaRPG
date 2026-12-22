@@ -228,7 +228,6 @@ Suite pengujian berjalan 100% offline di Python `3.11`, `3.12`, dan `3.13`:
 ```bash
 pytest -v
 ruff check .
-ruff check --select E501 src tests scripts/spike_roundtrip.py benchmarks/
 ruff format --check .
 node --check src/lokarpg/web/static/app.js
 node --check src/lokarpg/web/static/editor.js

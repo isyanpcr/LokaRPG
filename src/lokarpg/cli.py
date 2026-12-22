@@ -680,7 +680,15 @@ async def _run_translate_async(
                     temperature=eff_temp_value,
                     extra_params=eff_extra_params,
                 )
-                for fb_raw in getattr(args, "fallback", ()) or ():
+                from lokarpg.core.models import MAX_FALLBACK_CHAIN
+
+                raw_fallbacks = list(getattr(args, "fallback", ()) or ())
+                if len(raw_fallbacks) > MAX_FALLBACK_CHAIN:
+                    raise ValueError(
+                        f"Maksimal {MAX_FALLBACK_CHAIN} penyedia cadangan (--fallback) "
+                        "yang diizinkan."
+                    )
+                for fb_raw in raw_fallbacks:
                     fb_prov, fb_model = _parse_fallback_spec(fb_raw)
                     fb_keys = _resolve_api_keys(fb_prov, store=cred_store)
                     fb_key = fb_keys[0] if fb_keys else None
@@ -844,6 +852,7 @@ async def _run_translate_async(
                         custom_tags=project_profile.plugins.custom_text_macros,
                         source_lang=resolved_source_lang,
                         unlocked_actor_terms=free_unlocked_actors,
+                        jp_entity_mode=str(getattr(args, "jp_entity_mode", "default") or "default"),  # type: ignore[arg-type]
                     ) as free_tr:
                         cfg_meta: dict[str, Any] = {
                             "mode": "free",
@@ -944,6 +953,9 @@ async def _run_translate_async(
                                     raise_on_breaker_exhausted=has_more,
                                     custom_tags=project_profile.plugins.custom_text_macros,
                                     source_lang=resolved_source_lang,
+                                    jp_entity_mode=str(
+                                        getattr(args, "jp_entity_mode", "default") or "default"
+                                    ),  # type: ignore[arg-type]
                                     script_leak_exempt_terms=(
                                         tuple(
                                             project_profile.database.terms_by_table.get(
@@ -1068,6 +1080,9 @@ async def _run_translate_async(
                                         ),
                                         custom_tags=project_profile.plugins.custom_text_macros,
                                         source_lang=resolved_source_lang,
+                                        jp_entity_mode=str(
+                                            getattr(args, "jp_entity_mode", "default") or "default"
+                                        ),  # type: ignore[arg-type]
                                     ) as free_tr,
                                     AITranslator(
                                         active_cfg,
@@ -1084,6 +1099,9 @@ async def _run_translate_async(
                                         raise_on_breaker_exhausted=has_more,
                                         custom_tags=project_profile.plugins.custom_text_macros,
                                         source_lang=resolved_source_lang,
+                                        jp_entity_mode=str(
+                                            getattr(args, "jp_entity_mode", "default") or "default"
+                                        ),  # type: ignore[arg-type]
                                         script_leak_exempt_terms=(
                                             tuple(
                                                 project_profile.database.terms_by_table.get(
@@ -1355,7 +1373,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
     from lokarpg.core.cache import TranslationCache
     from lokarpg.core.custom_rules import load_custom_qa_rules
     from lokarpg.core.layout import apply_layout
-    from lokarpg.core.models import SystemTranslationReport
+    from lokarpg.core.models import ProjectInspectionError, SystemTranslationReport
     from lokarpg.core.qa import run_qa
     from lokarpg.engines.rm_json.inspector import inspect_project
     from lokarpg.engines.rm_json.parser import (
@@ -1381,13 +1399,28 @@ def _cmd_export(args: argparse.Namespace) -> int:
     profile_path = Path(args.profile) if args.profile else work_dir / "style_profile.yaml"
 
     written_template: tuple[str, str] | None = None
+    _cached_project_profile = None
+    _cached_parsed = None
     if glossary_template_arg:
         from lokarpg.core.custom_rules import render_glossary_template_yaml
 
         template_path = Path(glossary_template_arg)
         tpl_profile = _load_style_profile(profile_path)
         req_tpl_lang = str(getattr(args, "source", "auto") or "auto")
-        tpl_source_lang = "ja" if req_tpl_lang == "auto" else req_tpl_lang
+        if req_tpl_lang == "auto":
+            tpl_source_lang = "en"
+            try:
+                _cached_project_profile = inspect_project(game_dir, source_lang="auto")
+                _cached_parsed = extract_project(_cached_project_profile, source_lang="auto")
+                detected_tpl = _resolve_project_source_lang(_cached_parsed, "auto")
+                if detected_tpl in ("en", "ja"):
+                    tpl_source_lang = detected_tpl
+            except (OSError, ValueError, ProjectInspectionError):
+                _cached_project_profile = None
+                _cached_parsed = None
+                tpl_source_lang = "en"
+        else:
+            tpl_source_lang = req_tpl_lang if req_tpl_lang in ("en", "ja") else "en"
         template_yaml = render_glossary_template_yaml(
             tpl_profile,
             source_lang=tpl_source_lang,
@@ -1423,8 +1456,12 @@ def _cmd_export(args: argparse.Namespace) -> int:
     with CliProgress(console) as progress:
         progress.start_stage(1, "Pindai Game")
         req_source_lang = str(getattr(args, "source", "auto") or "auto")
-        project_profile = inspect_project(game_dir, source_lang=req_source_lang)
-        parsed = extract_project(project_profile, source_lang="auto")
+        if _cached_project_profile is not None and _cached_parsed is not None:
+            project_profile = _cached_project_profile
+            parsed = _cached_parsed
+        else:
+            project_profile = inspect_project(game_dir, source_lang=req_source_lang)
+            parsed = extract_project(project_profile, source_lang="auto")
         export_source_lang = _resolve_project_source_lang(parsed, req_source_lang)
         style_profile = _load_style_profile(profile_path)
 
@@ -1972,6 +2009,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("santai", "netral", "formal"),
         default=None,
         help="Gaya sapaan dialog: santai (Aku/Kamu), netral, atau formal (Saya/Anda)",
+    )
+    tr_ai.add_argument(
+        "--jp-entity-mode",
+        choices=("default", "prereplace"),
+        default="default",
+        help="Mode penggantian entitas JP: default (placeholder) atau prereplace (pra-substitusi)",
     )
     tr_ai.add_argument(
         "--billing-tier",

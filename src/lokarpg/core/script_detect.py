@@ -14,7 +14,7 @@ _JP_KANA_RE = re.compile(r"[\u3040-\u309F\u30A1-\u30FA\u30FD-\u30FF\u31F0-\u31FF
 _JP_KANJI_RE = re.compile(r"[\u3005\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]")
 # Simplified Chinese characters absent from standard Japanese Joyo kanji.
 _ZH_SIMPLIFIED_RE = re.compile(
-    r"[你您们这谁怎什吗呢吧还给让过么个为说欢戏开请谢"
+    r"[你您们这谁吗呢吧还给让过么为说欢戏开请谢"
     r"发时话样动关电认读设单确继续选隐购买卖奖击级经验币银药务获败胜错误]"
 )
 _JP_SCRIPT_RE = re.compile(

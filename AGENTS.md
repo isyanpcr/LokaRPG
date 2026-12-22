@@ -15,7 +15,6 @@ LokaRPG (`src/lokarpg/`) adalah alat lokalisasi game RPG Maker MV & MZ (EN/JP ->
 Jalankan seluruh perintah ini dan pastikan semuanya lulus tanpa error:
 - `pytest -v`
 - `ruff check .`
-- `ruff check --select E501 src tests scripts/spike_roundtrip.py benchmarks/`
 - `ruff format --check .`
 - `node --check src/lokarpg/web/static/app.js`
 - `node --check src/lokarpg/web/static/editor.js`

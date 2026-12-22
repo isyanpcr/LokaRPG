@@ -1328,11 +1328,19 @@ def _source_ends_with_three_dots(
     return False
 
 
+_JP_LATEX_QUOTE_OPEN_RE = re.compile(r"(?<!`)``(?!`)")
+_JP_LATEX_QUOTE_CLOSE_RE = re.compile(r"(?<!')''(?!')")
+
+
 def _normalize_jp_segment(seg: str) -> str:
     work = _JP_CHOONPU_DASH_RE.sub("\u2014", seg)
     work = _JP_ELLIPSIS_RUN_RE.sub("...", work)
     work = _JP_ASCII_ELLIPSIS_RUN_RE.sub("...", work).translate(_JP_FULLWIDTH_ALNUM_TRANS)
     work = _JP_PUNCT_BEFORE_LATIN_RE.sub(r"\1 ", work).translate(_JP_FULLWIDTH_PUNCT_TRANS)
+    if "``" in work:
+        work = _JP_LATEX_QUOTE_OPEN_RE.sub("'", work)
+    if "''" in work:
+        work = _JP_LATEX_QUOTE_CLOSE_RE.sub("'", work)
     work = _JP_TRAILING_CHOONPU_RE.sub("", work)
     return _JP_ELLIPSIS_COMMA_RE.sub("...", work)
 
@@ -1947,6 +1955,30 @@ def _source_body_starts_upper(
     return False
 
 
+_JP_NON_CAP_PREFIXES: tuple[str, ...] = ("...", "\u2026", "\u2014", "\u2015", "\u30fb", "\u2025")
+
+
+def _jp_source_allows_cap_start(
+    source_text: str | None,
+    *,
+    bucket_key: str,
+    source_tokens: Sequence[EscapeToken] | None,
+) -> bool:
+    if bucket_key == "BATTLE_LOG" or not source_text:
+        return False
+    resolved = source_tokens if source_tokens is not None else tokenize_mv_escapes(source_text)
+    for tok in resolved:
+        if tok.kind != "TEXT":
+            if tok.kind in _PRINTING_ESCAPE_KINDS and not _ICON_ESCAPE_PREFIX_RE.match(tok.raw):
+                return False
+            continue
+        rem = tok.raw.lstrip(" \t\r\n「『\"'“‘(")
+        if not rem:
+            continue
+        return not rem.startswith(_JP_NON_CAP_PREFIXES)
+    return False
+
+
 def _capitalize_leading_prose_alpha(text: str) -> tuple[str, bool]:
     """Capitalize first non-opener alpha if safe; return (updated, resolved)."""
     lead_len, rem = _strip_leading_prose_openers(text)
@@ -2538,6 +2570,7 @@ class PostEditor:
         source_text: str | None = None,
         style_profile: Any | None = None,
         source_lang: str | None = None,
+        custom_tags: Sequence[str] = (),
     ) -> str:
         """Post-edit unprotected text spans without altering MV escape codes or DB terms."""
         if not text:
@@ -2549,7 +2582,11 @@ class PostEditor:
                 (source_text,) if source_text is not None else (text,)
             )
         is_en_source = eff_source_lang == "en"
-        src_tokens = tokenize_mv_escapes(source_text) if source_text is not None else None
+        src_tokens = (
+            tokenize_mv_escapes(source_text, custom_tags=custom_tags)
+            if source_text is not None
+            else None
+        )
         source_all_caps = (
             _is_source_all_caps(source_text, source_tokens=src_tokens) if is_en_source else None
         )
@@ -2599,7 +2636,7 @@ class PostEditor:
                 out.append(re.sub(r"[ \t]{2,}", " ", sp_prefix))
                 work_text = work_text[len(sp_prefix) :].lstrip(" \t")
 
-        tokens = tokenize_mv_escapes(work_text)
+        tokens = tokenize_mv_escapes(work_text, custom_tags=custom_tags)
         has_deity_context = bool(work_text) and (
             _DEITY_CONTEXT_RE.search(" ".join(tok.raw for tok in tokens if tok.kind == "TEXT"))
             is not None
@@ -2637,7 +2674,15 @@ class PostEditor:
         cap_unit_start = (
             _source_body_starts_upper(source_text, bucket=bucket, source_tokens=src_tokens)
             if is_en_source
-            else False
+            else (
+                _jp_source_allows_cap_start(
+                    source_text,
+                    bucket_key=bucket_key,
+                    source_tokens=src_tokens,
+                )
+                if eff_source_lang == "ja"
+                else False
+            )
         )
         lower_mv_battle_start = (
             is_en_source
@@ -2699,7 +2744,7 @@ class PostEditor:
                 if ("..." in payload.raw or "…" in payload.raw)
                 else payload.raw
             )
-            if self._leetspeak_stems:
+            if is_en_source and self._leetspeak_stems:
                 span = _apply_leetspeak_stems(span, self._leetspeak_stems)
             if register == "santai" and bucket_key in _STUTTER_PRONOUN_BUCKETS:
                 span = _apply_stutter_pronouns(

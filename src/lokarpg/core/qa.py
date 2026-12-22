@@ -7,6 +7,7 @@ import unicodedata
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from functools import lru_cache
 from itertools import pairwise
 from pathlib import Path
@@ -415,6 +416,7 @@ _NARRATOR_SLANG_RE = re.compile(
 )
 _QUOTED_SPAN_RE = re.compile(r'"[^"\r\n]*"|“[^”\r\n]*”')
 _SINGLE_QUOTED_SPAN_RE = re.compile(r"(?<![A-Za-z])(?:'[^'\r\n]*'|‘[^’\r\n]*’)(?![A-Za-z])")
+_JP_QUOTED_SPAN_RE = re.compile(r"「[^」\r\n]*」|『[^』\r\n]*』")
 _INTERNAL_SENT_END_RE = re.compile(r"[.!?]")
 _ID_FRAME_WORDS: frozenset[str] = frozenset(
     {
@@ -719,7 +721,8 @@ _NO_ONE_PREFIX_RE = re.compile(r"\bno\s+$", re.IGNORECASE)
 _CLITIC_SUFFIX_RE = re.compile(r"(?:ku|mu|nya|lah|kah|pun)$")
 _VALID_ID_CLITICS: frozenset[str] = frozenset({"ku", "mu", "nya", "lah", "kah", "pun"})
 _TRAILING_ALPHA_RE = re.compile(r"[A-Za-z]+$")
-_CAMEL_GLUE_RE = re.compile(r"\b[A-Za-z]*[a-z]{2,}[A-Z][a-z]{2,}[A-Za-z]*\b")
+_CAMEL_GLUE_RE = re.compile(r"\b[a-z]{2,}[A-Z][a-z]{2,}[A-Za-z]*\b")
+_DUP_ENTITY_GLUE_RE = re.compile(r"\b([A-Z][a-z]{2,})\1\b")
 _TRANSLATED_CHOICE_COND_RE = re.compile(
     r"(?:jika|apabila|kalau|bila|aktifkan|nyalakan)\s*\(\s*!?\s*(?:[svap]\s*\[|\$game|\$data)",
     re.IGNORECASE,
@@ -913,6 +916,35 @@ _JP_TIME_RE = re.compile(
     r"(午前|午後)?\s*(\d{1,2}|[〇零一二三四五六七八九十]{1,3})\s*時"
     r"(?:\s*(半)|(?:\s*(\d{1,2}|[〇零一二三四五六七八九十]{1,3})\s*分))?"
 )
+_ID_SCALE_WORDS: dict[str, int] = {
+    "ribu": 1_000,
+    "juta": 1_000_000,
+    "miliar": 1_000_000_000,
+    "milyar": 1_000_000_000,
+    "triliun": 1_000_000_000_000,
+}
+_JP_SCALED_NUM_RE = re.compile(
+    r"(?<![.\d])(\d+(?:\.\d+)?|[〇零一二三四五六七八九十百千]+)\s*([万億兆])"
+    r"(?:\s*(\d+(?:\.\d+)?|[〇零一二三四五六七八九十百千]+)\s*([万億]))?"
+)
+_ID_SCALED_NUM_RE = re.compile(
+    r"(?<!\w)(\d+(?:[.,]\d+)?)\s*(ribu|juta|miliar|milyar|triliun)\b",
+    re.IGNORECASE,
+)
+_JP_ITEM_COUNTER_RE = re.compile(r"(?<!\d)(10|[1-9])[つ個]")
+_JP_ITEM_COUNTER_ID_RE: dict[str, re.Pattern[str]] = {
+    "1": re.compile(r"\b(?:satu|sebuah|sebiji|sebutir)\b", re.IGNORECASE),
+    "2": re.compile(r"\bdua\b", re.IGNORECASE),
+    "3": re.compile(r"\btiga\b", re.IGNORECASE),
+    "4": re.compile(r"\bempat\b", re.IGNORECASE),
+    "5": re.compile(r"\blima\b", re.IGNORECASE),
+    "6": re.compile(r"\benam\b", re.IGNORECASE),
+    "7": re.compile(r"\btujuh\b", re.IGNORECASE),
+    "8": re.compile(r"\bdelapan\b", re.IGNORECASE),
+    "9": re.compile(r"\bsembilan\b", re.IGNORECASE),
+    "10": re.compile(r"\bsepuluh\b", re.IGNORECASE),
+}
+_MULTI_Q_RE = re.compile(r"\?{2,}")
 _JP_PEOPLE_COUNTER_RE = re.compile(r"(?<!\d)(10|[1-9])人")
 _JP_PEOPLE_COLLECTIVE_ID_RE: dict[str, re.Pattern[str]] = {
     "1": re.compile(r"\b(?:sendiri(?:an)?|seorang|satu\s+orang)\b", re.IGNORECASE),
@@ -1213,8 +1245,8 @@ def _extract_end_punctuation_from_tokens(
     normalize_jp: bool = False,
 ) -> str:
     tokens = list(tokens_seq)
-    strip_empty_chars = " \t\r\n\"'\u201d\u2019\ufeff" + ("「」『』（）()" if normalize_jp else "")
-    strip_quote_chars = "\"'”’ \t" + ("「」『』（）()" if normalize_jp else "")
+    strip_empty_chars = " \t\r\n\"'\u201d\u2019\ufeff" + ("「」『』（）()»" if normalize_jp else "")
+    strip_quote_chars = "\"'”’ \t" + ("「」『』（）()»" if normalize_jp else "")
     while tokens:
         last = tokens[-1]
         if last.kind == "TEXT" and not last.raw.strip(strip_empty_chars):
@@ -1289,6 +1321,13 @@ def _is_compatible_end_punctuation(
             return True
         if (src_punct, dst_punct) in {("!", "?!"), ("!", "!?")}:
             return bool(source_text and _JP_QUESTION_CUE_RE.search(source_text))
+        if (
+            src_punct == "bare"
+            and _MULTI_Q_RE.fullmatch(dst_punct) is not None
+            and source_text
+            and _MULTI_Q_RE.search(source_text.translate(_JP_PUNCT_NORM_TRANS)) is not None
+        ):
+            return True
     return (src_punct, dst_punct) in {
         ("..?", "...?"),
         ("..!", "...!"),
@@ -1342,6 +1381,10 @@ _LOANWORDS: frozenset[str] = frozenset(
         "rank",
         "stretching",
         "korsleting",
+        "korslet",
+        "matcha",
+        "pvp",
+        "pve",
         "castle",
         "flame",
         "witch",
@@ -1552,9 +1595,9 @@ def _strip_escapes_from_tokens(tokens: Sequence[Any]) -> str:
     return _WHITESPACE_RE.sub(" ", "".join(pieces)).strip()
 
 
-def strip_escapes_to_plain(text: str) -> str:
+def strip_escapes_to_plain(text: str, *, custom_tags: Sequence[str] = ()) -> str:
     """Extract only visible prose TEXT spans without MV escape sequences."""
-    return _strip_escapes_from_tokens(tokenize_mv_escapes(text))
+    return _strip_escapes_from_tokens(tokenize_mv_escapes(text, custom_tags=custom_tags))
 
 
 def _normalize_number_token(raw: str) -> str:
@@ -1697,6 +1740,40 @@ def _parse_jp_kanji_number(token: str) -> int | None:
     return total + section + current
 
 
+def _parse_jp_scaled_part(raw: str, unit_ch: str) -> int | None:
+    scale = _JP_KANJI_LARGE_UNITS.get(unit_ch)
+    if scale is None:
+        return None
+    if raw and (raw[0].isdigit() or "." in raw):
+        try:
+            val = Decimal(raw) * Decimal(scale)
+        except InvalidOperation:
+            return None
+        if val != int(val):
+            return None
+        return int(val)
+    parsed = _parse_jp_kanji_number(raw)
+    return parsed * scale if parsed is not None else None
+
+
+def _parse_id_scaled_value(raw_num: str, unit_word: str) -> int | None:
+    scale = _ID_SCALE_WORDS.get(unit_word.lower())
+    if scale is None:
+        return None
+    sep_match = re.search(r"[.,](\d+)$", raw_num)
+    if sep_match is not None and len(sep_match.group(1)) == 3:
+        norm = raw_num.replace(".", "").replace(",", "")
+    else:
+        norm = raw_num.replace(",", ".")
+    try:
+        val = Decimal(norm) * Decimal(scale)
+    except InvalidOperation:
+        return None
+    if val != int(val):
+        return None
+    return int(val)
+
+
 def _reconcile_jp_numbers(
     plain_src: str,
     src_nums: Counter[str],
@@ -1704,11 +1781,12 @@ def _reconcile_jp_numbers(
     *,
     plain_dst: str = "",
 ) -> tuple[Counter[str], Counter[str]]:
-    """Reconcile JP time expressions (午前/午後/時/半/分) and kanji numerals."""
+    """Reconcile JP time expressions, scaled units (万/億/兆), kanji numerals, and counters."""
     rem_src = Counter(src_nums)
     rem_dst = Counter(dst_nums)
     norm_src = plain_src.translate(_FULLWIDTH_NUM_TRANS)
     time_spans: list[tuple[int, int]] = []
+    scaled_spans: list[tuple[int, int]] = []
 
     for match in _JP_TIME_RE.finditer(norm_src):
         meridiem, raw_h, half, raw_m = match.groups()
@@ -1778,10 +1856,57 @@ def _reconcile_jp_numbers(
                 _consume_counter(rem_dst, matched_alt)
                 time_spans.append(match.span())
 
+    if plain_dst and rem_dst:
+        dst_scaled_entries: list[tuple[int, str]] = []
+        for dm in _ID_SCALED_NUM_RE.finditer(plain_dst):
+            d_val = _parse_id_scaled_value(dm.group(1), dm.group(2))
+            if d_val is not None:
+                dst_scaled_entries.append((d_val, _normalize_number_token(dm.group(1))))
+        for sm in _JP_SCALED_NUM_RE.finditer(norm_src):
+            s_start, s_end = sm.span()
+            if any(s_start < te and s_end > ts for ts, te in time_spans):
+                continue
+            hi_raw, hi_unit, lo_raw, lo_unit = sm.groups()
+            hi_val = _parse_jp_scaled_part(hi_raw, hi_unit)
+            if hi_val is None:
+                continue
+            total_val = hi_val
+            if lo_raw and lo_unit:
+                lo_val = _parse_jp_scaled_part(lo_raw, lo_unit)
+                if lo_val is None or lo_val >= _JP_KANJI_LARGE_UNITS[hi_unit]:
+                    continue
+                total_val += lo_val
+            matched_dst_tok: str | None = None
+            match_idx = -1
+            for d_idx, (d_val, d_tok) in enumerate(dst_scaled_entries):
+                if d_val == total_val and rem_dst.get(d_tok, 0) > 0:
+                    matched_dst_tok = d_tok
+                    match_idx = d_idx
+                    break
+            if matched_dst_tok is None:
+                exact_key = str(total_val)
+                if rem_dst.get(exact_key, 0) <= 0:
+                    continue
+                matched_dst_tok = exact_key
+            else:
+                dst_scaled_entries.pop(match_idx)
+            embedded_src = Counter(
+                _normalize_number_token(m.group(0)) for m in _NUM_RE.finditer(sm.group(0))
+            )
+            if embedded_src and any(rem_src.get(tok, 0) < cnt for tok, cnt in embedded_src.items()):
+                continue
+            for tok, cnt in embedded_src.items():
+                for _ in range(cnt):
+                    _consume_counter(rem_src, tok)
+            _consume_counter(rem_dst, matched_dst_tok)
+            scaled_spans.append((s_start, s_end))
+
     if rem_dst:
         for match in _JP_KANJI_NUM_RE.finditer(norm_src):
             start, end = match.span()
             if any(start < te and end > ts for ts, te in time_spans):
+                continue
+            if any(start < se and end > ss for ss, se in scaled_spans):
                 continue
             token = match.group(0)
             if token.isascii():
@@ -1812,6 +1937,16 @@ def _reconcile_jp_numbers(
                 matched_dst_counts[key] = len(_JP_PEOPLE_COLLECTIVE_ID_RE[key].findall(plain_dst))
             if matched_dst_counts[key] > 0:
                 matched_dst_counts[key] -= 1
+                _consume_counter(rem_src, key)
+        matched_item_counts: dict[str, int] = {}
+        for match in _JP_ITEM_COUNTER_RE.finditer(norm_src):
+            key = match.group(1)
+            if rem_src.get(key, 0) <= rem_dst.get(key, 0):
+                continue
+            if key not in matched_item_counts:
+                matched_item_counts[key] = len(_JP_ITEM_COUNTER_ID_RE[key].findall(plain_dst))
+            if matched_item_counts[key] > 0:
+                matched_item_counts[key] -= 1
                 _consume_counter(rem_src, key)
 
     return rem_src, rem_dst
@@ -2741,6 +2876,15 @@ def _find_glued_entities(
             continue
         hits.append(tok)
 
+    for match in _DUP_ENTITY_GLUE_RE.finditer(plain_dst):
+        tok = match.group(0)
+        tok_lower = tok.lower()
+        if (plain_src_lower and tok_lower in plain_src_lower) or (
+            tok_lower in protected_words_lower
+        ):
+            continue
+        hits.append(tok)
+
     return list(dict.fromkeys(hits))
 
 
@@ -3209,6 +3353,7 @@ def check_unit_qa(
     only_codes: frozenset[str] | None = None,
     extra_forbidden_words: Sequence[str | Mapping[str, Any]] = (),
     source_lang: str = "en",
+    custom_tags: Sequence[str] = (),
 ) -> list[QAIssue]:
     """Run deterministic EN->ID QA checks on one unit and return any issues."""
     if source_lang == "auto":
@@ -3221,9 +3366,10 @@ def check_unit_qa(
         unit.source_text.replace("\ufeff", "") if "\ufeff" in unit.source_text else unit.source_text
     )
     src_tokens = tokenize_mv_escapes(
-        strip_ruby_tags(source_text_eval) if source_lang == "ja" else source_text_eval
+        strip_ruby_tags(source_text_eval) if source_lang == "ja" else source_text_eval,
+        custom_tags=custom_tags,
     )
-    dst_tokens = tokenize_mv_escapes(translated_text)
+    dst_tokens = tokenize_mv_escapes(translated_text, custom_tags=custom_tags)
     plain_src = _strip_escapes_from_tokens(src_tokens)
     choice_cond_issue = (
         _check_choice_condition_leak(unit, translated_text, source_text=source_text_eval)
@@ -3460,14 +3606,15 @@ def check_unit_qa(
 
     if source_lang == "ja":
         if _want("qa_untranslated_exact") and not is_nonverbal:
-            src_ja_norm = _WHITESPACE_RE.sub(" ", src_body_eval).strip().casefold()
-            dst_ja_norm = _WHITESPACE_RE.sub(" ", dst_body_clean).strip().casefold()
-            if _JP_LEAK_RE.search(src_ja_norm) is not None:
-                if src_ja_norm and src_ja_norm == dst_ja_norm:
-                    add("qa_untranslated_exact", "Translation matches Japanese source verbatim")
-            elif _matches_strict_en_passthrough(src_body_eval, dst_body_clean, raw_src_words):
-                # Keep qa_still_english/overlap off in ja mode so short acronyms stay clean.
-                add("qa_untranslated_exact", "Translation matches English source verbatim")
+            src_ja_norm = _WHITESPACE_RE.sub(" ", src_check_eval).strip().casefold()
+            dst_ja_norm = _WHITESPACE_RE.sub(" ", dst_check_eval).strip().casefold()
+            if src_ja_norm:
+                if _JP_LEAK_RE.search(src_ja_norm) is not None:
+                    if src_ja_norm == dst_ja_norm:
+                        add("qa_untranslated_exact", "Translation matches Japanese source verbatim")
+                elif _matches_strict_en_passthrough(src_check_eval, dst_check_eval, raw_src_words):
+                    # Keep qa_still_english/overlap off in ja mode so short acronyms stay clean.
+                    add("qa_untranslated_exact", "Translation matches English source verbatim")
     elif want_lang and not is_nonverbal:
         if _matches_strict_en_passthrough(src_body_eval, dst_body_clean, raw_src_words):
             add("qa_untranslated_exact", "Translation matches English source verbatim")
@@ -3893,6 +4040,9 @@ def check_unit_qa(
 
     if want_narrator_slang and is_standard_narrator:
         unquoted_narr = _QUOTED_SPAN_RE.sub(" ", dst_body_clean)
+        if source_lang == "ja":
+            unquoted_narr = _JP_QUOTED_SPAN_RE.sub(" ", unquoted_narr)
+            unquoted_narr = _SINGLE_QUOTED_SPAN_RE.sub(" ", unquoted_narr)
         narr_hit = _NARRATOR_SLANG_RE.search(unquoted_narr)
         if narr_hit is not None:
             add(
@@ -3926,7 +4076,10 @@ def check_unit_qa(
                     break
                 continue
             if rule_name == "digit_2_reduplication":
-                src_digit2_terms = {m.group(0).lower() for m in pat.finditer(plain_src)}
+                src_digit2_terms = {
+                    m.group(0).lower()
+                    for m in pat.finditer(plain_src.translate(_FULLWIDTH_NUM_TRANS))
+                }
                 for hit in pat.finditer(dst_masked):
                     matched = hit.group(0)
                     lowered = matched.lower()
@@ -4074,6 +4227,7 @@ def audit_hapax_legomena(
     protected_terms: Sequence[str] = (),
     _precomputed_plain_dst: Mapping[str, str] | None = None,
     source_lang: str = "en",
+    custom_tags: Sequence[str] = (),
 ) -> list[QAIssue]:
     """Flag corpus-wide hapax words that contain non-Indonesian 3+ consonant clusters."""
     global_protected_words: set[str] = set(_LOANWORDS)
@@ -4119,7 +4273,7 @@ def audit_hapax_legomena(
         if _precomputed_plain_dst is not None and unit.unit_id in _precomputed_plain_dst:
             plain_dst = _precomputed_plain_dst[unit.unit_id]
         else:
-            plain_dst = strip_escapes_to_plain(translated_text)
+            plain_dst = strip_escapes_to_plain(translated_text, custom_tags=custom_tags)
         if not plain_dst:
             continue
         masked_dst = _mask_kaomoji(plain_dst)
@@ -4202,8 +4356,12 @@ def run_qa(
     register: RegisterKind | None = None,
     extra_forbidden_words: Sequence[str | Mapping[str, Any]] = (),
     source_lang: str = "en",
+    custom_tags: Sequence[str] | None = None,
 ) -> QAReport:
     """Evaluate all translated eligible units and summarize unit/global QA flags."""
+    eff_custom_tags: Sequence[str] = (
+        parsed.profile.plugins.custom_text_macros if custom_tags is None else tuple(custom_tags)
+    )
     if source_lang == "auto":
         source_lang, _ = detect_project_source_lang(
             u.source_text for u in parsed.units if not u.protected_logic and not u.unsupported
@@ -4266,6 +4424,7 @@ def run_qa(
                 _plain_dst_out=plain_dst_cache,
                 extra_forbidden_words=extra_forbidden_words,
                 source_lang=source_lang,
+                custom_tags=eff_custom_tags,
             )
             qa_unit_cache[cache_key] = (
                 list(unit_issues),
@@ -4286,6 +4445,7 @@ def run_qa(
         protected_terms=protected_db,
         _precomputed_plain_dst=plain_dst_cache,
         source_lang=source_lang,
+        custom_tags=eff_custom_tags,
     )
     for issue in hapax_issues:
         all_issues.append(issue)

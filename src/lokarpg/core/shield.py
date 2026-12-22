@@ -4599,12 +4599,77 @@ class _DummyNameAllocator:
         return chosen
 
 
+_JP_DUMMY_PAD_EXCLUDED_CHARS: frozenset[str] = frozenset("「」『』。、！？")
+_JP_ELLIPSIS_ONLY_RE = re.compile(r"^[\u30fb\u2026\s]+$")
+
+
+def is_jp_ellipsis_only_unit(text: str, *, source_lang: str) -> bool:
+    """Return True strictly for JP-source units consisting only of middle-dot/ellipsis/space."""
+    return (
+        source_lang == "ja"
+        and bool(text)
+        and _JP_ELLIPSIS_ONLY_RE.fullmatch(text) is not None
+        and any(ch in ("\u30fb", "\u2026") for ch in text)
+    )
+
+
+def resolve_skipped_unit_text(
+    source_text: str,
+    *,
+    source_lang: str,
+    job_entry_text: str | None = None,
+) -> str:
+    """Resolve display/export text for skipped units, checking JP ellipsis-only first."""
+    if source_lang == "ja":
+        if is_jp_ellipsis_only_unit(source_text, source_lang=source_lang):
+            return "..."
+        if job_entry_text and job_entry_text != source_text:
+            return job_entry_text
+    return source_text
+
+
+def _emit_free_dummy(
+    out: list[str],
+    dummy: str,
+    items: Sequence[tuple[bool, EscapeToken | str]],
+    idx: int,
+    *,
+    source_lang: str,
+) -> None:
+    """Append a GT dummy name, padding JP script boundaries strictly for source_lang='ja'."""
+    if source_lang == "ja":
+        if idx > 0 and out and out[-1] and not out[-1][-1].isspace():
+            prev_is_term, prev_tok = items[idx - 1]
+            if not prev_is_term and isinstance(prev_tok, EscapeToken) and prev_tok.kind == "TEXT":
+                prev_ch = prev_tok.raw[-1:] if prev_tok.raw else ""
+                if (
+                    prev_ch
+                    and prev_ch not in _JP_DUMMY_PAD_EXCLUDED_CHARS
+                    and _JP_SCRIPT_RE.search(prev_ch) is not None
+                ):
+                    out.append(" ")
+        out.append(dummy)
+        if idx + 1 < len(items):
+            next_is_term, next_tok = items[idx + 1]
+            if not next_is_term and isinstance(next_tok, EscapeToken) and next_tok.kind == "TEXT":
+                next_ch = next_tok.raw[:1] if next_tok.raw else ""
+                if (
+                    next_ch
+                    and next_ch not in _JP_DUMMY_PAD_EXCLUDED_CHARS
+                    and _JP_SCRIPT_RE.search(next_ch) is not None
+                ):
+                    out.append(" ")
+        return
+    out.append(dummy)
+
+
 def _mask_free_html(
     items: Sequence[tuple[bool, EscapeToken | str]],
     source_text: str,
     *,
     bucket: UnitBucket = "DIALOGUE",
     term_replacements: Mapping[str, str] | None = None,
+    source_lang: str = "en",
 ) -> tuple[
     str,
     dict[str, str],
@@ -4654,7 +4719,7 @@ def _mask_free_html(
                 restore_value=resolved,
             )
             if dummy is not None:
-                out.append(dummy)
+                _emit_free_dummy(out, dummy, items, idx, source_lang=source_lang)
             else:
                 emit_void(idx, resolved)
             continue
@@ -4677,7 +4742,7 @@ def _mask_free_html(
                 prefer_s_ending=payload.raw in possessive_targets,
             )
             if dummy is not None:
-                out.append(dummy)
+                _emit_free_dummy(out, dummy, items, idx, source_lang=source_lang)
             else:
                 emit_void(idx, payload.raw)
             continue
@@ -4784,6 +4849,7 @@ def _mask_free_plain(
     *,
     bucket: UnitBucket = "DIALOGUE",
     term_replacements: Mapping[str, str] | None = None,
+    source_lang: str = "en",
 ) -> tuple[str, dict[str, str], dict[str, str], dict[str, tuple[bool, bool]]]:
     inline_map: dict[str, str] = {}
     void_spacing: dict[str, tuple[bool, bool]] = {}
@@ -4835,7 +4901,7 @@ def _mask_free_plain(
                 restore_value=resolved,
             )
             if dummy is not None:
-                out.append(dummy)
+                _emit_free_dummy(out, dummy, items, idx, source_lang=source_lang)
             else:
                 emit_opaque(idx, resolved)
             continue
@@ -4852,7 +4918,7 @@ def _mask_free_plain(
                 prefer_s_ending=payload.raw in possessive_targets,
             )
             if dummy is not None:
-                out.append(dummy)
+                _emit_free_dummy(out, dummy, items, idx, source_lang=source_lang)
             else:
                 emit_opaque(idx, payload.raw)
         elif lower.startswith("\\v[") or payload.kind == "ESCAPE_PRINTF":
@@ -4904,6 +4970,7 @@ def _ai_tag_prefix(tok: EscapeToken) -> str:
 
 
 _AI_SPACE_RESTORE_KEYS: frozenset[str] = frozenset({"\\fi", "\\fb"})
+_AI_ENTITY_TAG_PREFIXES: tuple[str, ...] = ("<T", "<N", "<P")
 _AI_MIDWORD_CLITIC_RE = re.compile(r"^(?:ku|mu|nya|lah|kah|tah|pun)(?![A-Za-z])", re.IGNORECASE)
 
 
@@ -5124,6 +5191,7 @@ def shield_text(
             state.normalized_body,
             bucket=bucket,
             term_replacements=resolved_replacements,
+            source_lang=source_lang,
         )
     elif mode == "free_plain":
         masked, inline_map, name_map, void_spacing = _mask_free_plain(
@@ -5131,6 +5199,7 @@ def shield_text(
             state.normalized_body,
             bucket=bucket,
             term_replacements=resolved_replacements,
+            source_lang=source_lang,
         )
     elif mode == "ai":
         masked, inline_map = _mask_ai(
@@ -5182,8 +5251,15 @@ def _restore_ai_tags_with_spacing(
             continue
 
         had_before, had_after = spacing_lookup.get(tag_id, (False, False))
+        is_entity_tag = tag_id.startswith(_AI_ENTITY_TAG_PREFIXES)
         prev_txt = "".join(rebuilt)
-        if had_before and _needs_leading_space(prev_txt, had_before):
+        if (had_before and _needs_leading_space(prev_txt, had_before)) or (
+            is_entity_tag
+            and prev_txt
+            and prev_txt[-1].isalnum()
+            and _JP_SCRIPT_RE.search(prev_txt[-1]) is None
+            and not _is_tight_prefix_escape(orig)
+        ):
             rebuilt.append(" ")
 
         next_end = matches[m_idx + 1].start() if m_idx + 1 < len(matches) else len(body)
@@ -5240,6 +5316,17 @@ def _restore_ai_tags_with_spacing(
                 bool(prev_txt)
                 and prev_txt[-1].isalpha()
                 and bool(_AI_MIDWORD_CLITIC_RE.match(next_part))
+            )
+        ) or (
+            is_entity_tag
+            and next_part
+            and next_part[0].isalnum()
+            and _JP_SCRIPT_RE.search(next_part[0]) is None
+            and _AI_MIDWORD_CLITIC_RE.match(next_part) is None
+            and not (
+                tag_id.startswith("<T")
+                and next_part[0] in ("s", "S")
+                and (len(next_part) == 1 or not next_part[1].isalpha())
             )
         ):
             rebuilt.append(" ")
@@ -5514,7 +5601,12 @@ _ID_COLLISION_PRECEDING_RE = re.compile(
 )
 
 
-def _restore_name_map(body: str, name_map: Mapping[str, str]) -> str:
+def _restore_name_map(
+    body: str,
+    name_map: Mapping[str, str],
+    *,
+    strip_jp_dummy_pad: bool = False,
+) -> str:
     """Restore dummy proper-noun placeholders in one single regex pass without chaining."""
     if not name_map:
         return body
@@ -5541,21 +5633,55 @@ def _restore_name_map(body: str, name_map: Mapping[str, str]) -> str:
         re.IGNORECASE,
     )
 
-    def _replace(m: re.Match[str]) -> str:
+    def _is_jp_pad_char(ch: str) -> bool:
+        return (
+            bool(ch)
+            and ch not in _JP_DUMMY_PAD_EXCLUDED_CHARS
+            and _JP_SCRIPT_RE.search(ch) is not None
+        )
+
+    def _resolve_token(m: re.Match[str]) -> tuple[str, bool]:
         tok = m.group(0)
         folded = tok.casefold()
         if folded in _ID_COLLISION_DUMMY_NAMES_LOWER:
             if _ID_CLITIC_SUFFIX_RE.match(body, m.end()) is not None:
-                return tok
+                return tok, False
             if tok.islower() and _ID_COLLISION_PRECEDING_RE.search(body[: m.start()]) is not None:
-                return tok
+                return tok, False
         if tok in exact_lookup:
-            return exact_lookup[tok]
+            return exact_lookup[tok], True
         if folded in ci_lookup:
-            return ci_lookup[folded]
-        return tok
+            return ci_lookup[folded], True
+        return tok, False
 
-    return pat.sub(_replace, body)
+    if not strip_jp_dummy_pad:
+        return pat.sub(lambda m: _resolve_token(m)[0], body)
+
+    parts: list[str] = []
+    pos = 0
+    body_len = len(body)
+    for m in pat.finditer(body):
+        rep, replaced = _resolve_token(m)
+        seg_start = m.start()
+        seg_end = m.end()
+        if replaced:
+            if (
+                seg_start - 1 > pos
+                and body[seg_start - 1] == " "
+                and _is_jp_pad_char(body[seg_start - 2])
+            ):
+                seg_start -= 1
+            if (
+                seg_end + 1 < body_len
+                and body[seg_end] == " "
+                and _is_jp_pad_char(body[seg_end + 1])
+            ):
+                seg_end += 1
+        parts.append(body[pos:seg_start])
+        parts.append(rep)
+        pos = seg_end
+    parts.append(body[pos:])
+    return "".join(parts)
 
 
 _ESCAPED_FREE_HTML_TAG_RE = re.compile(
@@ -5654,7 +5780,12 @@ def unshield_text(
         body = html.unescape(body)
         if amp_tok is not None:
             body = body.replace(amp_tok, "&")
-        body = _restore_name_map(body, payload.name_map)
+        has_jp_source = bool(_JP_SCRIPT_RE.search(payload.normalization.normalized_body))
+        body = _restore_name_map(
+            body,
+            payload.name_map,
+            strip_jp_dummy_pad=has_jp_source,
+        )
     elif payload.mode == "free_plain":
         # Restore ZXC and sentinel digits before dummy names so adjacent tokens get word bounds.
         opaque_items = [(k, v) for k, v in payload.inline_map.items() if k.startswith("ZXC")]
@@ -5746,7 +5877,12 @@ def unshield_text(
             body = pat.sub(lambda _m, rep=original: rep, body)
 
         merged_name_map = {**legacy_name_map, **payload.name_map}
-        body = _restore_name_map(body, merged_name_map)
+        has_jp_source = bool(_JP_SCRIPT_RE.search(payload.normalization.normalized_body))
+        body = _restore_name_map(
+            body,
+            merged_name_map,
+            strip_jp_dummy_pad=has_jp_source,
+        )
         if payload.leading_tags or payload.trailing_tags:
             if payload.leading_tags.endswith((" ", "\t")):
                 body = body.lstrip(" \t")
@@ -5755,7 +5891,7 @@ def unshield_text(
             body = f"{payload.leading_tags}{body}{payload.trailing_tags}"
     elif payload.mode == "ai":
         lookup = {k.upper(): v for k, v in payload.inline_map.items()}
-        if payload.void_spacing:
+        if payload.void_spacing or any(k.startswith(_AI_ENTITY_TAG_PREFIXES) for k in lookup):
             spacing_lookup = {k.upper(): v for k, v in payload.void_spacing.items()}
             body = _restore_ai_tags_with_spacing(body, lookup, spacing_lookup)
         else:

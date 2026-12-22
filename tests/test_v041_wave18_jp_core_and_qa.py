@@ -557,3 +557,53 @@ def test_w21_jp_label_rejects_uppercase_digit_code_labels() -> None:
         ok, plain = _is_extractable_jp_label(allowed, "ja")
         assert ok is True, allowed
         assert plain == allowed
+
+
+def test_w3b_speaker_ruby_ellipsis_csv_script_and_js_quote_guards() -> None:
+    from lokarpg.core.script_detect import detect_project_source_lang
+    from lokarpg.core.shield import is_jp_ellipsis_only_unit, resolve_skipped_unit_text
+    from lokarpg.engines.rm_json.external_l10n import _should_insert_csv_page_pauses
+    from lokarpg.engines.rm_json.logic_scanner import extract_js_string_literals
+    from lokarpg.engines.rm_json.parser import _canonicalize_mz_speaker_name
+
+    # 1. MZ speaker ruby stripping (MPP + fullwidth backslash).
+    assert _canonicalize_mz_speaker_name("{勇者|ゆうしゃ}", {}) == "勇者"
+    assert _canonicalize_mz_speaker_name("＼r[勇者,ゆうしゃ]", {}) == "勇者"
+
+    # 2. Ellipsis-only predicate checked before job_entry_text; EN->ID stays untouched.
+    assert is_jp_ellipsis_only_unit("・・・・・・", source_lang="ja") is True
+    assert is_jp_ellipsis_only_unit("   ", source_lang="ja") is False
+    assert is_jp_ellipsis_only_unit("・・・・・・", source_lang="en") is False
+    assert (
+        resolve_skipped_unit_text("・・・・・・", source_lang="ja", job_entry_text="stale") == "..."
+    )
+    assert (
+        resolve_skipped_unit_text("・・・・・・！", source_lang="ja", job_entry_text="...!")
+        == "...!"
+    )
+    assert (
+        resolve_skipped_unit_text("・・・・・・", source_lang="en", job_entry_text="...")
+        == "・・・・・・"
+    )
+
+    # 3. Hendrix CSV pause guard skips short EN labels, does not apply split<=3 heuristic to JP.
+    assert _should_insert_csv_page_pauses("Save Complete!", "Save Complete!", source_lang="en") is (
+        False
+    )
+    assert _should_insert_csv_page_pauses("これはテストです。", "Ini tes.", source_lang="ja") is (
+        True
+    )
+
+    # 4. Shift-JIS/CP932-encodable kanji do not trigger false ZH classification.
+    ja_lang, _ = detect_project_source_lang(["攻撃", "防御", "装備", "什器", "回復"])
+    assert ja_lang == "ja"
+    zh_lang, _ = detect_project_source_lang(["你好世界", "欢迎来到这个游戏", "开始游戏"])
+    assert zh_lang == "zh"
+
+    # 5. Minified JS keyword+single-quote extracted; contractions & 'do' remain prose.
+    assert extract_js_string_literals("return'Sword'; case'Boss': typeof'x';") == [
+        "Sword",
+        "Boss",
+        "x",
+    ]
+    assert extract_js_string_literals("don't it's Player's Jum'at Al-Qur'an myreturn'x' do't") == []

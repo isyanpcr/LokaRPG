@@ -259,6 +259,7 @@ def test_cli_module_import_stays_lazy_without_heavy_web_or_xlsx_modules() -> Non
         check=False,
         capture_output=True,
         text=True,
+        encoding="utf-8",
     )
     assert res.returncode == 0, res.stderr
 

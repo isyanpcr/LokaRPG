@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import gc
 import threading
-import time
 from collections.abc import Sequence
 from pathlib import Path
 from types import SimpleNamespace
@@ -34,6 +33,7 @@ from lokarpg.web.job_manager import (
     JobConflictError,
     JobManager,
     _DaemonJobWorker,
+    _JobCancelledError,
     _JobProgressState,
     _ManagedJob,
     _WorkspaceEntry,
@@ -394,36 +394,52 @@ async def test_resume_job_en_ja_switch_rebuilds_items_and_resets_counters(
 @pytest.mark.anyio
 async def test_daemon_worker_stop_race_never_runs_enqueued_work_after_stop() -> None:
     worker = _DaemonJobWorker("test-w23-worker")
-    executed_after_stop: list[int] = []
-    stopped_flag = threading.Event()
+    first_started = threading.Event()
+    release_first = threading.Event()
+    post_stop_ran = threading.Event()
+    post_stop_bf_ran = threading.Event()
+    pre_stop_done: list[int] = []
 
-    def _job(idx: int) -> int:
-        if stopped_flag.is_set():
-            executed_after_stop.append(idx)
-        time.sleep(0.002)
-        return idx
+    def _job0() -> int:
+        first_started.set()
+        assert release_first.wait(5.0)
+        pre_stop_done.append(0)
+        return 0
+
+    def _job1() -> int:
+        pre_stop_done.append(1)
+        return 1
 
     worker.start()
-    loop = asyncio.get_running_loop()
-    tasks = [asyncio.create_task(worker.run(_job, i)) for i in range(10)]
+    try:
+        t0 = asyncio.create_task(worker.run(_job0))
+        assert await asyncio.to_thread(first_started.wait, 5.0)
 
-    def _stopper() -> None:
-        time.sleep(0.005)
+        t1 = asyncio.create_task(worker.run(_job1))
+        await asyncio.sleep(0)
+        assert not worker.is_queue_empty
+        assert worker.submit_best_effort(lambda: pre_stop_done.append(10)) is True
+
         worker.stop()
-        stopped_flag.set()
+        with pytest.raises(_JobCancelledError, match="stopped"):
+            await worker.run(lambda: post_stop_ran.set())
+        assert worker.submit_best_effort(lambda: post_stop_bf_ran.set()) is False
+        assert not post_stop_ran.is_set()
+        assert not post_stop_bf_ran.is_set()
 
-    stopper_t = threading.Thread(target=_stopper)
-    stopper_t.start()
-    results = await asyncio.gather(*tasks, return_exceptions=True)
-    stopper_t.join(timeout=2.0)
-    worker.thread.join(timeout=2.0)
+        release_first.set()
+        assert await asyncio.gather(t0, t1) == [0, 1]
+    finally:
+        release_first.set()
+        worker.stop()
+        if worker.thread.is_alive():
+            worker.thread.join(timeout=2.0)
 
     assert not worker.thread.is_alive()
-    with pytest.raises(Exception, match="stopped"):
-        await worker.run(lambda: 123)
-    # Any task accepted before stop() may finish before sentinel; none may be queued post-stop.
-    assert loop.is_running()
-    assert all(isinstance(r, (int, Exception)) for r in results)
+    assert worker.is_stopped is True
+    assert pre_stop_done == [0, 1, 10]
+    assert not post_stop_ran.is_set()
+    assert not post_stop_bf_ran.is_set()
 
 
 @pytest.mark.anyio

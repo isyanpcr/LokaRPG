@@ -136,3 +136,58 @@ def test_jp_escaped_dots_stay_intact() -> None:
     edited = editor.postedit(raw, source_text=r"待って\.\.\.\. 少しーー")
     assert r"\.\.\.\." in edited
     assert edited.endswith("sebentar\u2014")
+
+
+def test_w3a_jp_latex_quotes_cap_start_and_en_control() -> None:
+    ja_editor = PostEditor(source_lang="ja")
+    assert (
+        ja_editor.postedit("``halo'' dunia", source_text="『こんにちは』世界", bucket="DIALOGUE")
+        == "'Halo' dunia"
+    )
+    assert (
+        ja_editor.postedit("``kata baru", source_text="『新しい言葉", bucket="DIALOGUE")
+        == "'Kata baru"
+    )
+    assert (
+        ja_editor.postedit("mulai sekarang", source_text="今から始める", bucket="DIALOGUE")
+        == "Mulai sekarang"
+    )
+    assert (
+        ja_editor.postedit("mulai sekarang", source_text="…今から始める", bucket="DIALOGUE")
+        == "mulai sekarang"
+    )
+    assert (
+        ja_editor.postedit("mulai sekarang", source_text="—今から始める", bucket="DIALOGUE")
+        == "mulai sekarang"
+    )
+    assert (
+        ja_editor.postedit("mulai sekarang", source_text="・今から始める", bucket="DIALOGUE")
+        == "mulai sekarang"
+    )
+    assert (
+        ja_editor.postedit("mulai sekarang", source_text="今から始める", bucket="BATTLE_LOG")
+        == "mulai sekarang"
+    )
+    assert (
+        ja_editor.postedit(
+            "lumen naik",
+            source_text="lumenが上がる",
+            bucket="DIALOGUE",
+            protected_terms=("lumen",),
+        )
+        == "lumen naik"
+    )
+    # Control EN->ID behavior must stay unchanged.
+    assert (
+        postedit_indonesian("``hello'' world", source_text="hello world", source_lang="en")
+        == "``hello'' world"
+    )
+    assert (
+        postedit_indonesian(
+            "starts lower",
+            source_text="starts lower",
+            source_lang="en",
+            bucket="DIALOGUE",
+        )
+        == "starts lower"
+    )

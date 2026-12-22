@@ -944,3 +944,113 @@ def test_w22_sanitize_error_text_userinfo_socks_and_fragment() -> None:
         sanitize_error_text("https://example.com/cb%23api_key%3Dabc999xyz")
         == "https://example.com/cb%23api_key%3D[REDACTED]"
     )
+
+
+def test_429_rpm_quota_violation_is_not_payment_required() -> None:
+    """429 PerMinute QuotaFailure retries/throttles; limit:0 and PerDay classify separately."""
+    from lokarpg.translators.ai_client import (
+        AIClient,
+        _is_daily_quota_exhausted,
+        _is_payment_or_quota_exhausted,
+    )
+    from lokarpg.translators.base import PaymentRequiredError
+
+    rpm_resp = httpx.Response(
+        429,
+        json={
+            "error": {
+                "code": 429,
+                "status": "RESOURCE_EXHAUSTED",
+                "message": "Quota exceeded for quota metric.",
+                "details": [
+                    {
+                        "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                        "violations": [
+                            {
+                                "quotaMetric": "generativelanguage.googleapis.com/requests",
+                                "quotaId": "GenerateRequestsPerMinutePerProjectPerModel",
+                                "quotaValue": "15",
+                            }
+                        ],
+                    }
+                ],
+            }
+        },
+    )
+    assert _is_payment_or_quota_exhausted(rpm_resp) is False
+    assert _is_daily_quota_exhausted(rpm_resp) is False
+
+    limit_zero_resp = httpx.Response(
+        429,
+        json={
+            "error": {
+                "code": 429,
+                "status": "RESOURCE_EXHAUSTED",
+                "message": "You exceeded your current quota, limit: 0 for model.",
+            }
+        },
+    )
+    assert _is_payment_or_quota_exhausted(limit_zero_resp) is True
+
+    daily_resp = httpx.Response(
+        429,
+        json={
+            "error": {
+                "code": 429,
+                "status": "RESOURCE_EXHAUSTED",
+                "message": "Daily quota exceeded.",
+                "details": [
+                    {
+                        "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                        "violations": [
+                            {
+                                "quotaId": "GenerateRequestsPerDayPerProjectPerModel",
+                                "quotaValue": "50",
+                            }
+                        ],
+                    }
+                ],
+            }
+        },
+    )
+    assert _is_daily_quota_exhausted(daily_resp) is True
+
+    calls = 0
+    _, clock, sleep_fn = _fake_clock_and_sleep()
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return rpm_resp
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [{"content": {"parts": [{"text": "OK"}]}}],
+                "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 2},
+            },
+        )
+
+    cfg = AIProviderConfig(
+        provider="gemini",
+        model_id="gemini-2.5-flash",
+        api_keys=(SecretStr("AIzaRpmOnlyTest00001"),),
+    )
+
+    async def run() -> str:
+        async with AIClient(
+            cfg,
+            transport=httpx.MockTransport(handler),
+            sleep_fn=sleep_fn,
+            clock=clock,
+            rng=lambda: 0.0,
+            max_retries=1,
+        ) as client:
+            try:
+                res = await client.complete(system_prompt="s", user_prompt="u", stage="translator")
+            except PaymentRequiredError as exc:
+                raise AssertionError(f"RPM 429 must not raise PaymentRequiredError: {exc}") from exc
+            return res.text
+
+    assert asyncio.run(run()) == "OK"
+    assert calls == 2

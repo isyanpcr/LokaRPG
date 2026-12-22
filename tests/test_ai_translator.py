@@ -10159,3 +10159,287 @@ def test_ai_cooldown_early_wakeup_settles_without_burning_cycles() -> None:
     assert all(not r.quarantined for r in res.results)
     assert breaker.state == "closed"
     assert any(s >= tick for s in sleep_calls[1:])
+
+
+def test_w3a_dedup_sibling_blocks_cache_on_script_leak_and_commits_clean(tmp_path: Path) -> None:
+    """Siblings of a qa_script_leak rep must not be cached; clean siblings must be cached."""
+    cfg = AIProviderConfig(
+        provider="deepseek",
+        model_id="deepseek-chat",
+        api_key=SecretStr("sk-w3a-dedup-12345"),
+        output_format="json_schema",
+    )
+    leaked_items = [
+        TranslationItem(unit_id="leak_0", source_text="テスト発言です。", bucket="DIALOGUE"),
+        TranslationItem(unit_id="leak_1", source_text="テスト発言です。", bucket="DIALOGUE"),
+    ]
+    clean_items = [
+        TranslationItem(unit_id="ok_0", source_text="こんにちは世界。", bucket="DIALOGUE"),
+        TranslationItem(unit_id="ok_1", source_text="こんにちは世界。", bucket="DIALOGUE"),
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = request.content.decode("utf-8")
+        text = "Halo Привет dunia." if "テスト発言" in body else "Halo dunia."
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": json.dumps({"translations": [{"id": 0, "text": text}]})
+                        },
+                    }
+                ]
+            },
+        )
+
+    db_path = tmp_path / "w3a_dedup.db"
+    with TranslationCache(db_path) as cache:
+        _, clk, slp = _instant_clock_and_sleep()
+
+        async def run() -> tuple[BatchTranslationResult, BatchTranslationResult]:
+            async with AITranslator(
+                cfg,
+                cache=cache,
+                source_lang="ja",
+                qa_retry_enabled=True,
+                use_short_phrases=False,
+                transport=httpx.MockTransport(handler),
+                sleep_fn=slp,
+                clock=clk,
+            ) as tr:
+                tr._client.max_retries = 0
+                r_leak = await tr.translate_batch(leaked_items)
+                r_clean = await tr.translate_batch(clean_items)
+                return r_leak, r_clean
+
+        r_leak, r_clean = asyncio.run(run())
+        assert "qa_script_leak" in r_leak.results[0].qa_flags
+        assert "qa_script_leak" in r_leak.results[1].qa_flags
+        assert r_clean.results[0].qa_flags == ()
+        assert r_clean.results[1].translated_text == "Halo dunia."
+
+        tr_key = AITranslator(cfg, cache=cache, source_lang="ja", use_short_phrases=False)
+        assert cache.get_translation(tr_key._build_key(leaked_items[1])) is None
+        cached_clean = cache.get_translation(tr_key._build_key(clean_items[1]))
+        assert cached_clean is not None
+        assert cached_clean.translated_text == "Halo dunia."
+
+
+def test_w4a1_custom_tags_golden_cache_key_and_qa_rules_register(tmp_path: Path) -> None:
+    from typing import Literal
+
+    from lokarpg.core.cache import build_cache_key
+    from lokarpg.core.custom_rules import parse_custom_qa_rules_text
+    from lokarpg.core.qa import check_unit_qa
+    from lokarpg.core.validator import validate_translation
+    from lokarpg.l10n.en_id.postedit import PostEditor
+    from lokarpg.translators.free_google import FreeGoogleTranslator
+
+    cfg = AIProviderConfig(
+        provider="deepseek",
+        model_id="deepseek-chat",
+        api_key=SecretStr("sk-w4a1-key-12345"),
+        output_format="json_schema",
+    )
+    item = TranslationItem(unit_id="u1", source_text="Hello world.", bucket="DIALOGUE")
+
+    # Golden cache-key check: custom_tags=() must match direct build_cache_key() byte-for-byte.
+    tr_empty = AITranslator(cfg, source_lang="en", custom_tags=(), use_short_phrases=False)
+    gh, ph, sh = tr_empty._resolved_profile_hashes()
+    expected_ai = build_cache_key(
+        mode="ai_cerdas",
+        provider=cfg.provider,
+        model_id=cfg.model_id,
+        prompt_ver=tr_empty.effective_prompt_ver,
+        glossary_hash=gh,
+        pronoun_matrix_hash=ph,
+        style_guide_hash=sh,
+        speaker_id=tr_empty._effective_speaker_id(item),
+        context_bucket=item.bucket,
+        normalized_source=item.source_text,
+        source_lang="en",
+    )
+    assert tr_empty._build_key(item) == expected_ai
+    tr_tags = AITranslator(cfg, source_lang="en", custom_tags=("\\X",), use_short_phrases=False)
+    assert tr_tags._build_key(item) != expected_ai
+
+    fg_empty = FreeGoogleTranslator(source_lang="en", custom_tags=())
+    expected_fg = build_cache_key(
+        mode="free",
+        provider=fg_empty.provider_name,
+        model_id=fg_empty.model_id,
+        prompt_ver=fg_empty.prompt_ver,
+        glossary_hash=fg_empty.glossary_hash,
+        pronoun_matrix_hash=fg_empty.pronoun_matrix_hash,
+        style_guide_hash=fg_empty.style_guide_hash,
+        speaker_id=item.speaker,
+        context_bucket=item.bucket,
+        normalized_source=item.source_text,
+        source_lang="en",
+    )
+    assert fg_empty._build_key(item, "free") == expected_fg
+    fg_tags = FreeGoogleTranslator(source_lang="en", custom_tags=("\\X",))
+    assert fg_tags._build_key(item, "free") != expected_fg
+
+    # Validator, QA, and PostEditor propagate custom_tags.
+    assert not validate_translation("Halo [hl] dunia", "Halo dunia", custom_tags=("hl",)).valid
+    assert validate_translation("Halo [hl] dunia", "Halo [hl] dunia", custom_tags=("hl",)).valid
+    qa_unit = TextUnit(
+        unit_id="q1",
+        file_name="Map001.json",
+        bucket="DIALOGUE",
+        source_text="Halo [hl] dunia",
+        location="ev1",
+    )
+    qa_flags = {i.code for i in check_unit_qa(qa_unit, "Halo [hl] dunia", custom_tags=("hl",))}
+    assert "qa_still_english" not in qa_flags
+    assert (
+        PostEditor(source_lang="en").postedit(
+            "Halo [hl] dunia", source_text="Hello [hl] world", custom_tags=("hl",)
+        )
+        == "Halo [hl] dunia"
+    )
+
+    # AI mode applies --qa-rules replacements gated by register.
+    rules = parse_custom_qa_rules_text(
+        "replacements:\n"
+        '  - pattern: "tidak"\n'
+        '    replacement: "nggak"\n'
+        "    registers:\n"
+        "      - santai\n",
+        label="test_qa_rules.yaml",
+    )
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": json.dumps(
+                                {"translations": [{"id": 0, "text": "Aku tidak tahu."}]}
+                            )
+                        },
+                    }
+                ]
+            },
+        )
+
+    item_npc = TranslationItem(
+        unit_id="u_npc", source_text="Hello world.", bucket="DIALOGUE", speaker="ALDRIC"
+    )
+
+    async def run_reg(reg: Literal["santai", "formal"]) -> str:
+        _, clk, slp = _instant_clock_and_sleep()
+        async with AITranslator(
+            cfg,
+            source_lang="en",
+            register=reg,
+            custom_qa_rules=rules,
+            use_short_phrases=False,
+            transport=httpx.MockTransport(handler),
+            sleep_fn=slp,
+            clock=clk,
+        ) as tr:
+            res = await tr.translate_batch([item_npc])
+            return res.results[0].translated_text
+
+    assert asyncio.run(run_reg("santai")) == "Aku nggak tahu."
+    assert asyncio.run(run_reg("formal")) == "Aku tidak tahu."
+
+
+def test_w4a2_jp_entity_mode_prereplace_golden_cache_keys_and_integration() -> None:
+    from lokarpg.core.cache import build_cache_key
+    from lokarpg.core.models import GlossaryTerm, apply_jp_entity_prereplace
+    from lokarpg.translators.free_google import FreeGoogleTranslator
+
+    # 1. Helper pads CJK boundaries without double-space and leaves MV escapes intact.
+    assert (
+        apply_jp_entity_prereplace(
+            r"\C[2]待って勇者だ\C[0]",
+            {"勇者": "Kaito", "勇": "X"},
+        )
+        == r"\C[2]待って Kaito だ\C[0]"
+    )
+    assert apply_jp_entity_prereplace("待って 勇者 だ", {"勇者": "Kaito"}) == "待って Kaito だ"
+
+    # 2. Golden cache-key checks.
+    cfg = AIProviderConfig(
+        provider="deepseek",
+        model_id="deepseek-chat",
+        api_key=SecretStr("sk-w4a2-key-12345"),
+        output_format="json_schema",
+    )
+    profile = GameStyleProfile(
+        genre_and_tone="fantasy",
+        glossary={"勇者": GlossaryTerm(target="Kaito", mode="translate", category="Actors")},
+    )
+    ja_item = TranslationItem(unit_id="j1", source_text="勇者が来た。", bucket="DIALOGUE")
+    en_item = TranslationItem(unit_id="e1", source_text="Hero arrived.", bucket="DIALOGUE")
+
+    tr_ja_def = AITranslator(cfg, style_profile=profile, source_lang="ja", jp_entity_mode="default")
+    tr_ja_pre = AITranslator(
+        cfg, style_profile=profile, source_lang="ja", jp_entity_mode="prereplace"
+    )
+    tr_en_pre = AITranslator(
+        cfg, style_profile=profile, source_lang="en", jp_entity_mode="prereplace"
+    )
+    assert tr_ja_def.effective_prompt_ver.endswith(":jp2")
+    assert tr_ja_pre.effective_prompt_ver.endswith(":jp2:prereplace")
+    assert ":prereplace" not in tr_en_pre.effective_prompt_ver
+    assert tr_ja_pre._build_key(ja_item) != tr_ja_def._build_key(ja_item)
+
+    gh, ph, sh = tr_en_pre._resolved_profile_hashes()
+    assert tr_en_pre._build_key(en_item) == build_cache_key(
+        mode="ai_cerdas",
+        provider=cfg.provider,
+        model_id=cfg.model_id,
+        prompt_ver=tr_en_pre.effective_prompt_ver,
+        glossary_hash=gh,
+        pronoun_matrix_hash=ph,
+        style_guide_hash=sh,
+        speaker_id=tr_en_pre._effective_speaker_id(en_item),
+        context_bucket=en_item.bucket,
+        normalized_source=en_item.source_text,
+        source_lang="en",
+    )
+
+    fg_ja_def = FreeGoogleTranslator(
+        style_profile=profile, source_lang="ja", jp_entity_mode="default"
+    )
+    fg_ja_pre = FreeGoogleTranslator(
+        style_profile=profile, source_lang="ja", jp_entity_mode="prereplace"
+    )
+    fg_ja_pre_jp2 = FreeGoogleTranslator(
+        style_profile=profile, source_lang="ja", prompt_ver="v1:jp2", jp_entity_mode="prereplace"
+    )
+    assert fg_ja_def._build_key(ja_item, "free_html") != fg_ja_pre._build_key(ja_item, "free_html")
+    assert fg_ja_pre_jp2._build_key(ja_item, "free_html") == build_cache_key(
+        mode="free_html",
+        provider=fg_ja_pre_jp2.provider_name,
+        model_id=fg_ja_pre_jp2.model_id,
+        prompt_ver="v1:jp2:prereplace",
+        glossary_hash=fg_ja_pre_jp2.glossary_hash,
+        pronoun_matrix_hash=fg_ja_pre_jp2.pronoun_matrix_hash,
+        style_guide_hash=fg_ja_pre_jp2.style_guide_hash,
+        speaker_id=ja_item.speaker,
+        context_bucket=ja_item.bucket,
+        normalized_source=ja_item.source_text,
+        source_lang="ja",
+    )
+
+    # 3. Shield helper for Free uses term_replacements=None when prereplace is active.
+    sh_payload = fg_ja_pre._shield_text_for_free(
+        "待って勇者だ",
+        mode="free_html",
+        protected_terms=(),
+        bucket="DIALOGUE",
+        ignore_case=False,
+    )
+    assert "勇者" not in sh_payload.masked_text
+    assert "Kaito" in sh_payload.name_map.values()

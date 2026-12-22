@@ -28,6 +28,7 @@ from lokarpg.core.models import (
     EscapeToken,
     GameStyleProfile,
     GlossaryTerm,
+    JpEntityMode,
     NormalizationState,
     ShieldedPayload,
     ShieldMode,
@@ -36,6 +37,7 @@ from lokarpg.core.models import (
     UnitBucket,
     ValidationIssue,
     _build_jp_term_replacements,
+    apply_jp_entity_prereplace,
     is_active_keep_glossary_term,
     is_exempt_keep_category,
     release_jp_compound_terms,
@@ -69,6 +71,7 @@ from lokarpg.l10n.en_id.postedit import (
     strip_unexpected_zero_width_chars,
 )
 from lokarpg.l10n.ja_id.romanize import expand_jp_actor_name_entries, romanize_katakana
+from lokarpg.translators._http import read_capped_response as _read_capped_response
 from lokarpg.translators.base import (
     AsyncRateLimiter,
     BackendTelemetry,
@@ -92,52 +95,6 @@ def _is_html_or_captcha_response(resp: httpx.Response, body: bytes) -> bool:
     if head.startswith((b"<!doctype html", b"<html", b"<?xml")):
         return True
     return b"recaptcha" in head or b"g-recaptcha" in head
-
-
-async def _read_capped_response(
-    client: httpx.AsyncClient,
-    method: str,
-    url: str,
-    *,
-    max_bytes: int = _MAX_FREE_RESPONSE_BYTES,
-    **kwargs: Any,
-) -> httpx.Response:
-    async with client.stream(method, url, **kwargs) as resp:
-        content_len = resp.headers.get("content-length")
-        if content_len is not None:
-            try:
-                if int(content_len) > max_bytes:
-                    raise TranslationBackendError(
-                        f"HTTP response exceeded {max_bytes} byte limit",
-                        status_code=resp.status_code,
-                        fail_fast=True,
-                    )
-            except ValueError:
-                pass
-        chunks: list[bytes] = []
-        total_bytes = 0
-        async for chunk in resp.aiter_bytes():
-            total_bytes += len(chunk)
-            if total_bytes > max_bytes:
-                raise TranslationBackendError(
-                    f"HTTP response exceeded {max_bytes} byte limit",
-                    status_code=resp.status_code,
-                    fail_fast=True,
-                )
-            chunks.append(chunk)
-        headers = httpx.Headers(
-            [
-                (k, v)
-                for k, v in resp.headers.raw
-                if k.lower() not in (b"content-encoding", b"transfer-encoding", b"content-length")
-            ]
-        )
-        return httpx.Response(
-            status_code=resp.status_code,
-            headers=headers,
-            content=b"".join(chunks),
-            request=resp.request,
-        )
 
 
 _RATE_LIMIT_STATUSES = frozenset({302, 403, 429, 503})
@@ -1207,8 +1164,10 @@ class BaseFreeTranslator:
         source_lang: str = "en",
         raise_on_breaker_exhausted: bool = False,
         unlocked_actor_terms: Sequence[str] = (),
+        jp_entity_mode: JpEntityMode = "default",
     ) -> None:
         self.source_lang = source_lang
+        self.jp_entity_mode: JpEntityMode = jp_entity_mode
         self.raise_on_breaker_exhausted = raise_on_breaker_exhausted
         self.cache = cache
         self.telemetry = telemetry or BackendTelemetry()
@@ -1363,13 +1322,63 @@ class BaseFreeTranslator:
             bucket=item.bucket,
         )
 
+    def _shield_text_for_free(
+        self,
+        normalized_body: str,
+        *,
+        mode: ShieldMode,
+        protected_terms: Sequence[str],
+        bucket: UnitBucket,
+        ignore_case: bool,
+    ) -> ShieldedPayload:
+        jp_repl = _build_jp_term_replacements(
+            self.style_profile,
+            self.source_lang,
+            bucket=bucket,
+        )
+        body_for_shield = normalized_body
+        shield_terms = protected_terms
+        shield_repl: Mapping[str, str] | None = jp_repl
+        if self.source_lang == "ja" and self.jp_entity_mode == "prereplace" and jp_repl:
+            body_for_shield = apply_jp_entity_prereplace(
+                body_for_shield,
+                jp_repl,
+                custom_tags=self.custom_tags,
+            )
+            shield_terms = tuple(dict.fromkeys((*protected_terms, *jp_repl.values())))
+            shield_repl = None
+        return shield_text(
+            body_for_shield,
+            mode=mode,
+            protected_terms=shield_terms,
+            term_replacements=shield_repl,
+            normalize=False,
+            ignore_case=ignore_case,
+            bucket=bucket,
+            custom_tags=self.custom_tags,
+            source_lang=self.source_lang,
+        )
+
     def _build_key(self, item: TranslationItem, mode: str) -> str:
+        glossary_h = self.glossary_hash
+        norm_tags = tuple(sorted(set(self.custom_tags)))
+        if norm_tags:
+            glossary_h = hashlib.sha256(
+                f"{glossary_h}|tags:{','.join(norm_tags)}".encode()
+            ).hexdigest()[:16]
+        eff_prompt_ver = self.prompt_ver
+        if self.source_lang == "ja" and self.jp_entity_mode == "prereplace":
+            eff_prompt_ver = (
+                f"{eff_prompt_ver}:prereplace"
+                if eff_prompt_ver.endswith(":jp2")
+                else f"{eff_prompt_ver}:jp2:prereplace"
+            )
         return build_cache_key(
             mode=mode,
             provider=self.provider_name,
             model_id=self.model_id,
-            prompt_ver=self.prompt_ver,
-            glossary_hash=self.glossary_hash,
+            prompt_ver=eff_prompt_ver,
+            glossary_hash=glossary_h,
             pronoun_matrix_hash=self.pronoun_matrix_hash,
             style_guide_hash=self.style_guide_hash,
             speaker_id=item.speaker,
@@ -1404,6 +1413,7 @@ class BaseFreeTranslator:
             source_text=item.source_text,
             style_profile=self.style_profile,
             source_lang=self.source_lang,
+            custom_tags=self.custom_tags,
         )
         edited = strip_unexpected_zero_width_chars(edited, item.source_text)
         edited = strip_unexpected_non_latin_chars(
@@ -1488,7 +1498,11 @@ class BaseFreeTranslator:
 
         candidate = self._restore_and_finalize(item, "".join(parts), state)
         if validate_translation(
-            item.source_text, candidate, bucket=item.bucket, source_lang=self.source_lang
+            item.source_text,
+            candidate,
+            bucket=item.bucket,
+            source_lang=self.source_lang,
+            custom_tags=self.custom_tags,
         ).valid:
             return candidate
         return None
@@ -1629,7 +1643,11 @@ class BaseFreeTranslator:
 
         final_text = self._restore_and_finalize(item, reassembled_body, state)
         validation = validate_translation(
-            item.source_text, final_text, bucket=item.bucket, source_lang=self.source_lang
+            item.source_text,
+            final_text,
+            bucket=item.bucket,
+            source_lang=self.source_lang,
+            custom_tags=self.custom_tags,
         )
         if not validation.valid:
             return None, validation.issues
@@ -1678,20 +1696,12 @@ class BaseFreeTranslator:
                 if sub_state.skip_translation:
                     sub_entries.append((raw_line, None, None))
                     continue
-                sub_payload = shield_text(
+                sub_payload = self._shield_text_for_free(
                     sub_state.normalized_body,
                     mode=self._primary_shield_mode,
                     protected_terms=eff_terms,
-                    term_replacements=_build_jp_term_replacements(
-                        self.style_profile,
-                        self.source_lang,
-                        bucket=rep.bucket,
-                    ),
-                    normalize=False,
-                    ignore_case=sub_state.was_all_caps,
                     bucket=rep.bucket,
-                    custom_tags=self.custom_tags,
-                    source_lang=self.source_lang,
+                    ignore_case=sub_state.was_all_caps,
                 )
                 sub_entries.append((raw_line, sub_state, sub_payload))
                 tier1_slots.append((g_idx, l_idx, sub_payload))
@@ -1724,26 +1734,22 @@ class BaseFreeTranslator:
                     sub_item = rep.model_copy(update={"source_text": raw_line})
                     sub_cand = self._restore_and_finalize(sub_item, unshielded, sub_state)
                     if validate_translation(
-                        raw_line, sub_cand, bucket=rep.bucket, source_lang=self.source_lang
+                        raw_line,
+                        sub_cand,
+                        bucket=rep.bucket,
+                        source_lang=self.source_lang,
+                        custom_tags=self.custom_tags,
                     ).valid:
                         rebuilt_lines[(g_idx, l_idx)] = sub_cand
                         continue
             if self.circuit_breaker.state != "open":
                 if self._enable_tier2_plain_fallback:
-                    plain_payload = shield_text(
+                    plain_payload = self._shield_text_for_free(
                         sub_state.normalized_body,
                         mode="free_plain",
                         protected_terms=self._effective_protected_terms(rep),
-                        term_replacements=_build_jp_term_replacements(
-                            self.style_profile,
-                            self.source_lang,
-                            bucket=rep.bucket,
-                        ),
-                        normalize=False,
-                        ignore_case=sub_state.was_all_caps,
                         bucket=rep.bucket,
-                        custom_tags=self.custom_tags,
-                        source_lang=self.source_lang,
+                        ignore_case=sub_state.was_all_caps,
                     )
                     tier2_slots.append((g_idx, l_idx, rep, raw_line, sub_state, plain_payload))
                 else:
@@ -1770,7 +1776,11 @@ class BaseFreeTranslator:
                         sub_item = rep.model_copy(update={"source_text": raw_line})
                         sub_cand = self._restore_and_finalize(sub_item, unshielded, sub_state)
                         if validate_translation(
-                            raw_line, sub_cand, bucket=rep.bucket, source_lang=self.source_lang
+                            raw_line,
+                            sub_cand,
+                            bucket=rep.bucket,
+                            source_lang=self.source_lang,
+                            custom_tags=self.custom_tags,
                         ).valid:
                             stats["fallback_tier2"] += 1
                             rebuilt_lines[(g_idx, l_idx)] = sub_cand
@@ -1824,6 +1834,7 @@ class BaseFreeTranslator:
                         candidate,
                         bucket=member.bucket,
                         source_lang=self.source_lang,
+                        custom_tags=self.custom_tags,
                     )
                     if validation.valid:
                         if self.source_lang == "ja" and is_strict_en_passthrough(
@@ -1967,6 +1978,7 @@ class BaseFreeTranslator:
                         cached.translated_text,
                         bucket=item.bucket,
                         source_lang=self.source_lang,
+                        custom_tags=self.custom_tags,
                     )
                     cached_body = normalize_for_translation(
                         cached.translated_text,
@@ -2101,20 +2113,12 @@ class BaseFreeTranslator:
         for d_key, members in dedup_groups.items():
             for member in members:
                 member_state = states_by_unit[member.unit_id]
-                payload = shield_text(
+                payload = self._shield_text_for_free(
                     member_state.normalized_body,
                     mode=self._primary_shield_mode,
                     protected_terms=self._effective_protected_terms(member),
-                    term_replacements=_build_jp_term_replacements(
-                        self.style_profile,
-                        self.source_lang,
-                        bucket=member.bucket,
-                    ),
-                    normalize=False,
-                    ignore_case=member_state.was_all_caps,
                     bucket=member.bucket,
-                    custom_tags=self.custom_tags,
-                    source_lang=self.source_lang,
+                    ignore_case=member_state.was_all_caps,
                 )
                 t1_key = (d_key, payload.masked_text)
                 if t1_key not in tier1_groups:
@@ -2207,6 +2211,7 @@ class BaseFreeTranslator:
                             candidate,
                             bucket=member.bucket,
                             source_lang=self.source_lang,
+                            custom_tags=self.custom_tags,
                         )
                         if validation.valid:
                             if self.source_lang == "ja" and is_strict_en_passthrough(
@@ -2252,20 +2257,12 @@ class BaseFreeTranslator:
                     and not (raw_mt is None and entry_idx in tier1_5xx_indices)
                 ):
                     if self._enable_tier2_plain_fallback:
-                        plain_payload = shield_text(
+                        plain_payload = self._shield_text_for_free(
                             member_state.normalized_body,
                             mode="free_plain",
                             protected_terms=self._effective_protected_terms(member),
-                            term_replacements=_build_jp_term_replacements(
-                                self.style_profile,
-                                self.source_lang,
-                                bucket=member.bucket,
-                            ),
-                            normalize=False,
-                            ignore_case=member_state.was_all_caps,
                             bucket=member.bucket,
-                            custom_tags=self.custom_tags,
-                            source_lang=self.source_lang,
+                            ignore_case=member_state.was_all_caps,
                         )
                         t2_key = (d_key, plain_payload.masked_text)
                         if t2_key not in tier2_groups:
@@ -2367,6 +2364,7 @@ class BaseFreeTranslator:
                                 candidate,
                                 bucket=member.bucket,
                                 source_lang=self.source_lang,
+                                custom_tags=self.custom_tags,
                             )
                             if validation.valid:
                                 if self.source_lang == "ja" and is_strict_en_passthrough(
@@ -2426,6 +2424,7 @@ class BaseFreeTranslator:
                         candidate,
                         bucket=member.bucket,
                         source_lang=self.source_lang,
+                        custom_tags=self.custom_tags,
                     )
                     if validation.valid:
                         if self.source_lang == "ja" and is_strict_en_passthrough(
@@ -2558,6 +2557,7 @@ class FreeGoogleTranslator(BaseFreeTranslator):
         source_lang: str = "en",
         raise_on_breaker_exhausted: bool = False,
         unlocked_actor_terms: Sequence[str] = (),
+        jp_entity_mode: JpEntityMode = "default",
     ) -> None:
         super().__init__(
             cache=cache,
@@ -2580,6 +2580,7 @@ class FreeGoogleTranslator(BaseFreeTranslator):
             source_lang=source_lang,
             raise_on_breaker_exhausted=raise_on_breaker_exhausted,
             unlocked_actor_terms=unlocked_actor_terms,
+            jp_entity_mode=jp_entity_mode,
         )
         self._owns_client = client is None
         self._client = client or httpx.AsyncClient(

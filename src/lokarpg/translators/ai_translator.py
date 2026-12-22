@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import json
 import random
@@ -35,6 +36,7 @@ from lokarpg.core.models import (
     DatabaseTerms,
     GameStyleProfile,
     GlossaryTerm,
+    JpEntityMode,
     NormalizationState,
     ParsedProject,
     QAIssue,
@@ -46,6 +48,7 @@ from lokarpg.core.models import (
     UnitBucket,
     ValidationIssue,
     _normalize_speaker_lookup_keys,
+    apply_jp_entity_prereplace,
     canonical_json_sha256,
     is_active_keep_glossary_term,
     is_exempt_keep_category,
@@ -220,6 +223,7 @@ _UNIVERSAL_CRITICAL_QA_CODES: frozenset[str] = frozenset(
         "qa_midword_truncation",
     }
 )
+_DEDUP_CACHE_BLOCK_CODES: frozenset[str] = _QA_RETRY_CODES | _UNIVERSAL_CRITICAL_QA_CODES
 _COLLECTIVE_REPAIR_TEMPERATURE = 0.15
 _TAIL_GRACE_ITEMS = 3
 _ELLIPSIS_TERM_RESTORE_SRCS: frozenset[str] = frozenset({"..!", "...!", "..?", "...?"})
@@ -1528,8 +1532,10 @@ class AITranslator:
         custom_tags: Sequence[str] = (),
         source_lang: str = "en",
         script_leak_exempt_terms: Sequence[str] | None = None,
+        jp_entity_mode: JpEntityMode = "default",
     ) -> None:
         self.source_lang = source_lang
+        self.jp_entity_mode: JpEntityMode = jp_entity_mode
         self._script_leak_exempt_terms: tuple[str, ...] | None = (
             tuple(t.strip() for t in script_leak_exempt_terms if isinstance(t, str) and t.strip())
             if script_leak_exempt_terms is not None
@@ -1632,7 +1638,11 @@ class AITranslator:
     def effective_prompt_ver(self) -> str:
         """Return prompt version tag including register and JP-only revision suffixes."""
         ver = f"{self.prompt_ver}:{self.register}" if self.register else self.prompt_ver
-        return f"{ver}:jp2" if self.source_lang == "ja" else ver
+        if self.source_lang == "ja":
+            ver = f"{ver}:jp2"
+            if self.jp_entity_mode == "prereplace":
+                ver = f"{ver}:prereplace"
+        return ver
 
     @staticmethod
     def _effective_speaker_id(item: TranslationItem) -> str:
@@ -1761,6 +1771,11 @@ class AITranslator:
 
     def _build_key(self, item: TranslationItem) -> str:
         glossary_h, pronoun_h, style_h = self._resolved_profile_hashes()
+        norm_tags = tuple(sorted(set(self.custom_tags)))
+        if norm_tags:
+            glossary_h = hashlib.sha256(
+                f"{glossary_h}|tags:{','.join(norm_tags)}".encode()
+            ).hexdigest()[:16]
         return build_cache_key(
             mode="ai_cerdas",
             provider=self.config.provider,
@@ -2562,24 +2577,37 @@ class AITranslator:
             )
             for prep in sub_prepared
         ]
-        payloads = [
-            shield_text(
-                prep.state.normalized_body,
-                mode="ai",
-                protected_terms=eff_terms,
-                term_replacements=_build_jp_term_replacements(
-                    self.style_profile,
-                    self.source_lang,
-                    bucket=prep.item.bucket,
-                ),
-                normalize=False,
-                ignore_case=prep.state.was_all_caps,
+        payloads = []
+        for prep, eff_terms in zip(sub_prepared, eff_terms_list):
+            jp_repl = _build_jp_term_replacements(
+                self.style_profile,
+                self.source_lang,
                 bucket=prep.item.bucket,
-                custom_tags=self.custom_tags,
-                source_lang=self.source_lang,
             )
-            for prep, eff_terms in zip(sub_prepared, eff_terms_list)
-        ]
+            body_for_shield = prep.state.normalized_body
+            shield_terms = eff_terms
+            shield_repl: Mapping[str, str] | None = jp_repl
+            if self.source_lang == "ja" and self.jp_entity_mode == "prereplace" and jp_repl:
+                body_for_shield = apply_jp_entity_prereplace(
+                    body_for_shield,
+                    jp_repl,
+                    custom_tags=self.custom_tags,
+                )
+                shield_terms = tuple(dict.fromkeys((*eff_terms, *jp_repl.values())))
+                shield_repl = None
+            payloads.append(
+                shield_text(
+                    body_for_shield,
+                    mode="ai",
+                    protected_terms=shield_terms,
+                    term_replacements=shield_repl,
+                    normalize=False,
+                    ignore_case=prep.state.was_all_caps,
+                    bucket=prep.item.bucket,
+                    custom_tags=self.custom_tags,
+                    source_lang=self.source_lang,
+                )
+            )
         system_prompt, user_prompt = self._build_prompts(
             sub_prepared,
             payloads,
@@ -2939,9 +2967,28 @@ class AITranslator:
                         key=lambda t: (-len(t), t),
                     )
                 )
+                eff_register: Literal["santai", "netral", "formal"] | None = None
+                cand_style = (prep.item.speaker_style or "").strip().lower()
+                if cand_style in ("santai", "netral", "formal"):
+                    eff_register = cand_style  # type: ignore[assignment]
+                elif self.register in ("santai", "netral", "formal"):
+                    eff_register = self.register
+                elif self.style_profile is not None:
+                    sp_name = (prep.item.speaker or "").strip()
+                    p_rule = self.style_profile.pronoun_matrix.get(sp_name)
+                    tier = (
+                        p_rule.casualness_tier
+                        if p_rule is not None
+                        else self.style_profile.default_casualness_tier
+                    )
+                    if tier == "tier_1_sopan_santai":
+                        eff_register = "netral"
+                    elif tier in ("tier_2_santai_natural", "tier_3_sangat_gaul"):
+                        eff_register = "santai"
                 parts: list[str] = []
                 for is_term, tok_payload in split_text_with_terms(
-                    tokenize_mv_escapes(unshielded), sorted_custom_terms
+                    tokenize_mv_escapes(unshielded, custom_tags=self.custom_tags),
+                    sorted_custom_terms,
                 ):
                     if is_term:
                         assert isinstance(tok_payload, str)
@@ -2952,6 +2999,7 @@ class AITranslator:
                                 tok_payload.raw,
                                 self._custom_replacements,
                                 bucket=prep.item.bucket,
+                                register=eff_register,
                             )
                         )
                     else:
@@ -3019,6 +3067,7 @@ class AITranslator:
                 candidate,
                 bucket=prep.item.bucket,
                 source_lang=self.source_lang,
+                custom_tags=self.custom_tags,
             )
             if not validation.valid:
                 failed_entries.append((prep, False, None, "", validation.issues))
@@ -3064,6 +3113,7 @@ class AITranslator:
                         only_codes=gate_codes,
                         extra_forbidden_words=self._extra_qa_forbidden_words,
                         source_lang=self.source_lang,
+                        custom_tags=self.custom_tags,
                     )
                 )
                 has_repair_trunc = is_trunc_candidate or any(
@@ -3144,6 +3194,7 @@ class AITranslator:
                     only_codes=gate_codes,
                     extra_forbidden_words=self._extra_qa_forbidden_words,
                     source_lang=self.source_lang,
+                    custom_tags=self.custom_tags,
                 )
                 actionable_list = [qi for qi in qa_issues if qi.code in gate_codes]
                 has_trunc = is_trunc_candidate or any(
@@ -3605,6 +3656,7 @@ class AITranslator:
                     )
                     continue
 
+            eff_terms: tuple[str, ...] | None = None
             if self.short_phrases is not None and item.bucket in (
                 "UI_MENU",
                 "CHOICE",
@@ -3614,14 +3666,20 @@ class AITranslator:
                 if static_hit is not None:
                     restored = restore_normalization(static_hit, state)
                     if self.source_lang == "ja":
-                        restored = _normalize_jp_punctuation_preserving_terms(
-                            restored, item.protected_terms
+                        eff_terms = _effective_protected_terms(
+                            item,
+                            self.style_profile,
+                            state.normalized_body,
+                            _index=glossary_index,
+                            source_lang=self.source_lang,
                         )
+                        restored = _normalize_jp_punctuation_preserving_terms(restored, eff_terms)
                     if validate_translation(
                         item.source_text,
                         restored,
                         bucket=item.bucket,
                         source_lang=self.source_lang,
+                        custom_tags=self.custom_tags,
                     ).valid:
                         sp_res = TranslatedItemResult(
                             unit_id=item.unit_id,
@@ -3635,13 +3693,14 @@ class AITranslator:
                         short_phrase_accepted.append((item, sp_res))
                         continue
 
-            eff_terms = _effective_protected_terms(
-                item,
-                self.style_profile,
-                state.normalized_body,
-                _index=glossary_index,
-                source_lang=self.source_lang,
-            )
+            if eff_terms is None:
+                eff_terms = _effective_protected_terms(
+                    item,
+                    self.style_profile,
+                    state.normalized_body,
+                    _index=glossary_index,
+                    source_lang=self.source_lang,
+                )
             is_speaker_role = self._is_speaker_role_unit(
                 item
             ) and not self._is_protected_actor_label(state.normalized_body, item)
@@ -3659,6 +3718,7 @@ class AITranslator:
                     restored_role,
                     bucket=item.bucket,
                     source_lang=self.source_lang,
+                    custom_tags=self.custom_tags,
                 ).valid:
                     role_res = TranslatedItemResult(
                         unit_id=item.unit_id,
@@ -3889,7 +3949,7 @@ class AITranslator:
                                 detail=rep_refused.detail,
                                 source_text=sib_item.source_text,
                             )
-                    else:
+                    elif not any(code in _DEDUP_CACHE_BLOCK_CODES for code in rep_res.qa_flags):
                         dedup_accepted.append((sib_item, sib_res))
 
             if dedup_accepted:

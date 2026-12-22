@@ -11,7 +11,7 @@ import re
 import tempfile
 import threading
 import weakref
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Self, TypeVar
@@ -78,6 +78,7 @@ def assert_max_nesting_depth(
 EXEMPT_KEEP_CATEGORIES: frozenset[str] = frozenset({"actors", "custom"})
 _AUTO_SEEDED_JA_KEEP_CATEGORIES: frozenset[str] = frozenset({"actors", "npcs"})
 JP_REPLACEMENT_CATEGORIES: frozenset[str] = frozenset({"actors", "npcs", "speakers", "custom"})
+JpEntityMode = Literal["default", "prereplace"]
 
 
 def is_exempt_keep_category(category: str | None) -> bool:
@@ -125,6 +126,62 @@ def build_jp_term_replacements(
 
 
 _build_jp_term_replacements = build_jp_term_replacements
+
+
+def apply_jp_entity_prereplace(
+    text: str,
+    replacements: Mapping[str, str],
+    *,
+    custom_tags: Sequence[str] = (),
+) -> str:
+    """Replace JP entity terms on TEXT spans only, padding JP script boundaries once."""
+    if not text or not replacements:
+        return text
+    ordered = sorted(
+        ((k.strip(), v.strip()) for k, v in replacements.items() if k.strip() and v.strip()),
+        key=lambda kv: (-len(kv[0]), kv[0]),
+    )
+    if not ordered:
+        return text
+    from lokarpg.core.script_detect import _JP_SCRIPT_RE
+    from lokarpg.core.shield import tokenize_mv_escapes
+
+    pat = re.compile("|".join(re.escape(k) for k, _ in ordered))
+    rep_map = dict(ordered)
+    out: list[str] = []
+    for tok in tokenize_mv_escapes(text, custom_tags=custom_tags):
+        if tok.kind != "TEXT":
+            out.append(tok.raw)
+            continue
+        raw = tok.raw
+        cursor = 0
+        for match in pat.finditer(raw):
+            start, end = match.span()
+            if start > cursor:
+                out.append(raw[cursor:start])
+            target = rep_map[match.group(0)]
+            left_ch = raw[start - 1] if start > 0 else (out[-1][-1] if out and out[-1] else "")
+            right_ch = raw[end] if end < len(raw) else ""
+            pad_left = (
+                bool(left_ch)
+                and not left_ch.isspace()
+                and _JP_SCRIPT_RE.search(left_ch) is not None
+                and not (out and out[-1].endswith(" "))
+            )
+            pad_right = (
+                bool(right_ch)
+                and not right_ch.isspace()
+                and _JP_SCRIPT_RE.search(right_ch) is not None
+            )
+            if pad_left:
+                out.append(" ")
+            out.append(target)
+            if pad_right:
+                out.append(" ")
+            cursor = end
+        if cursor < len(raw):
+            out.append(raw[cursor:])
+    return "".join(out)
 
 
 def release_jp_compound_terms(
@@ -1383,6 +1440,9 @@ class MaskedKeyInfo(BaseModel):
     masked_preview: str
     source: CredentialSource
     label: str = ""
+
+
+MAX_FALLBACK_CHAIN = 5
 
 
 class FallbackProviderEntry(BaseModel):

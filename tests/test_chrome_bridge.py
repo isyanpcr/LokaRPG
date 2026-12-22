@@ -946,6 +946,7 @@ Promise.resolve()
         [node_bin, "-e", probe, str(REPO_ROOT / "src/lokarpg/web/static/app.js")],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=15,
         check=False,
     )

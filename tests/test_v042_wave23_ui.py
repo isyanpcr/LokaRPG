@@ -22,6 +22,7 @@ def _run_node(script: str, *args: str) -> subprocess.CompletedProcess[str]:
         [node_bin, "-e", script, *args],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=20,
         check=False,
     )

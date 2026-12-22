@@ -106,6 +106,7 @@ from lokarpg.core.script_detect import detect_project_source_lang, evaluate_sour
 from lokarpg.core.shield import (
     is_common_english_term,
     normalize_for_translation,
+    resolve_skipped_unit_text,
     tokenize_mv_escapes,
 )
 from lokarpg.core.validator import validate_translation
@@ -148,7 +149,13 @@ from lokarpg.translators.free_google import (
     seed_free_ja_actor_profile,
 )
 from lokarpg.translators.profiler import GameStyleProfiler
-from lokarpg.web.security import MAX_RULES_YAML_BYTES, CredentialStore, safe_extract_zip
+from lokarpg.web.security import (
+    MAX_RULES_YAML_BYTES,
+    MAX_XLSX_BYTES,
+    CredentialStore,
+    UploadTooLargeError,
+    safe_extract_zip,
+)
 
 ArtifactKind = Literal["zip", "delta", "xlsx", "report", "mtool"]
 logger = logging.getLogger(__name__)
@@ -486,6 +493,7 @@ class _ManagedJob:
     custom_qa_rules_clear: bool = False
     source_lang: str = "auto"
     resolved_source_lang: str = "en"
+    jp_entity_mode: str = "default"
     profile_is_synthetic_custom: bool = False
     backend_dirty: bool = False
     source_lang_reset_pending: bool = False
@@ -1640,6 +1648,7 @@ class JobManager:
         custom_glossary_yaml: str | None = None,
         custom_qa_rules_yaml: str | None = None,
         source_lang: str = "auto",
+        jp_entity_mode: str = "default",
     ) -> JobSnapshot:
         """Register a non-blocking job in `preparing` phase and launch its daemon worker."""
         if self.is_shutting_down:
@@ -1655,6 +1664,12 @@ class JobManager:
         self._loop = loop
 
         normalized_chain = list(fallback_chain)
+        from lokarpg.core.models import MAX_FALLBACK_CHAIN
+
+        if len(normalized_chain) > MAX_FALLBACK_CHAIN:
+            raise ValueError(
+                f"Maksimal {MAX_FALLBACK_CHAIN} penyedia cadangan dalam rantai failover."
+            )
         eff_temperature = 0.2 if temperature is None else float(temperature)
         eff_extra_params = dict(extra_params or {})
         if profile_yaml is not None and len(profile_yaml.encode("utf-8")) > MAX_RULES_YAML_BYTES:
@@ -1864,6 +1879,7 @@ class JobManager:
                 custom_qa_rules_clear=clear_custom_qa_rules,
                 source_lang=source_lang,
                 resolved_source_lang=resolved_source_lang,
+                jp_entity_mode=jp_entity_mode,
                 worker=worker,
                 worker_thread=worker.thread,
                 loop=loop,
@@ -3691,6 +3707,7 @@ class JobManager:
                                     source_lang=job.resolved_source_lang,
                                     raise_on_breaker_exhausted=True,
                                     unlocked_actor_terms=free_unlocked_actors,
+                                    jp_entity_mode=job.jp_entity_mode,  # type: ignore[arg-type]
                                 )
                             )
                     if job.mode in ("ai", "hybrid"):
@@ -3719,6 +3736,7 @@ class JobManager:
                                 on_cooldown_wait=_on_ai_cooldown_wait,
                                 custom_tags=ws.parsed.profile.plugins.custom_text_macros,
                                 source_lang=job.resolved_source_lang,
+                                jp_entity_mode=job.jp_entity_mode,  # type: ignore[arg-type]
                                 script_leak_exempt_terms=(
                                     tuple(ws.profile.database.terms_by_table.get("Actors", ()))
                                     if job.resolved_source_lang == "ja"
@@ -4452,7 +4470,8 @@ class JobManager:
                 )
             )
             precomputed = (target_lang, extracted)
-        return self.resume_job(
+        return await asyncio.to_thread(
+            self.resume_job,
             job_id,
             mode=mode,
             free_engine=free_engine,
@@ -4614,6 +4633,10 @@ class JobManager:
 
     async def import_xlsx_for_job(self, job_id: str, xlsx_bytes: bytes) -> int:
         """Import edited `.xlsx` rows as `human_edit` and invalidate cached export artifacts."""
+        if len(xlsx_bytes) > MAX_XLSX_BYTES:
+            raise UploadTooLargeError(
+                f"Uploaded XLSX file exceeds max allowed size ({MAX_XLSX_BYTES} bytes)"
+            )
         job = self._get_job(job_id)
         if job.snapshot.status in _ACTIVE_STATUSES or job.snapshot.status == "failed":
             raise JobConflictError(
@@ -4856,7 +4879,11 @@ class JobManager:
             manual_entry = manual_entries.get(manual_key)
 
             if prog is not None and prog.status == "skipped":
-                machine_text = unit.source_text
+                machine_text = resolve_skipped_unit_text(
+                    unit.source_text,
+                    source_lang=job.resolved_source_lang,
+                    job_entry_text=job_entry.translated_text if job_entry is not None else None,
+                )
             elif job_entry is not None:
                 machine_text = job_entry.translated_text
             else:
@@ -4869,7 +4896,11 @@ class JobManager:
                 origin = "human_edit"
                 is_edited = True
             elif prog is not None and prog.status == "skipped":
-                translated_text = unit.source_text
+                translated_text = resolve_skipped_unit_text(
+                    unit.source_text,
+                    source_lang=job.resolved_source_lang,
+                    job_entry_text=job_entry.translated_text if job_entry is not None else None,
+                )
                 origin = "skipped"
             elif prog is not None and prog.status == "quarantined":
                 translated_text = ""
@@ -5402,7 +5433,13 @@ class JobManager:
                     is_quarantined = False
                     is_edited = False
                     if prog is not None and prog.status == "skipped":
-                        translated_text = unit.source_text
+                        translated_text = resolve_skipped_unit_text(
+                            unit.source_text,
+                            source_lang=job.resolved_source_lang,
+                            job_entry_text=(
+                                job_entry.translated_text if job_entry is not None else None
+                            ),
+                        )
                         origin = "skipped"
                     elif prog is not None and prog.status == "quarantined":
                         translated_text = ""

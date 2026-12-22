@@ -23,6 +23,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationInfo, field_validator
 
 from lokarpg.core.models import (
+    MAX_FALLBACK_CHAIN,
     AIProviderKind,
     BillingTier,
     CostEstimate,
@@ -32,6 +33,7 @@ from lokarpg.core.models import (
     TranslationMode,
 )
 from lokarpg.core.shield import normalize_for_translation
+from lokarpg.translators._http import read_capped_response
 from lokarpg.translators.base import (
     AsyncRateLimiter,
     BackendTelemetry,
@@ -396,7 +398,11 @@ def get_provider_catalog_payload() -> dict[str, Any]:
         if "base_url_presets" in entry:
             entry["base_url_presets"] = [dict(p) for p in entry["base_url_presets"]]
         providers[prov_id] = entry
-    return {"default_provider": "gemini", "providers": providers}
+    return {
+        "default_provider": "gemini",
+        "max_fallback_chain": MAX_FALLBACK_CHAIN,
+        "providers": providers,
+    }
 
 
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
@@ -770,42 +776,14 @@ async def _read_capped_response(
     max_bytes: int = _MAX_AI_RESPONSE_BYTES,
     **kwargs: Any,
 ) -> httpx.Response:
-    async with client.stream(method, url, **kwargs) as resp:
-        content_len = resp.headers.get("content-length")
-        if content_len is not None:
-            try:
-                if int(content_len) > max_bytes:
-                    raise TranslationBackendError(
-                        f"AI HTTP response exceeded {max_bytes} byte limit",
-                        status_code=resp.status_code,
-                        fail_fast=True,
-                    )
-            except ValueError:
-                pass
-        chunks: list[bytes] = []
-        total_bytes = 0
-        async for chunk in resp.aiter_bytes():
-            total_bytes += len(chunk)
-            if total_bytes > max_bytes:
-                raise TranslationBackendError(
-                    f"AI HTTP response exceeded {max_bytes} byte limit",
-                    status_code=resp.status_code,
-                    fail_fast=True,
-                )
-            chunks.append(chunk)
-        headers = httpx.Headers(
-            [
-                (k, v)
-                for k, v in resp.headers.raw
-                if k.lower() not in (b"content-encoding", b"transfer-encoding", b"content-length")
-            ]
-        )
-        return httpx.Response(
-            status_code=resp.status_code,
-            headers=headers,
-            content=b"".join(chunks),
-            request=resp.request,
-        )
+    return await read_capped_response(
+        client,
+        method,
+        url,
+        max_bytes=max_bytes,
+        error_prefix="AI HTTP response",
+        **kwargs,
+    )
 
 
 _MAX_DISCOVERED_MODELS = 1000
@@ -2019,6 +1997,90 @@ def _parse_retry_delay_seconds(resp: httpx.Response) -> float | None:
     return None
 
 
+_QUOTA_LIMIT_ZERO_RE = re.compile(r"\blimit\s*(?::|=|is)\s*0\b", re.IGNORECASE)
+_HARD_BILLING_CODE_TOKENS: tuple[str, ...] = (
+    "insufficient_quota",
+    "insufficient quota",
+    "billing_not_active",
+    "billing not active",
+    "billing_hard_limit_reached",
+    "billing hard limit",
+    "billing account is disabled",
+    "insufficient_balance",
+    "insufficient balance",
+    "credit balance",
+    "credits exhausted",
+    "insufficient credit",
+    "out of credits",
+    "no credits remaining",
+)
+_DAILY_QUOTA_TOKENS: tuple[str, ...] = ("perday", "per_day", "daily", "rpd")
+_TRANSIENT_RATE_QUOTA_TOKENS: tuple[str, ...] = (
+    "perminute",
+    "per_minute",
+    "requests_per_minute",
+    "tokens_per_minute",
+    "rpm",
+    "tpm",
+    "persecond",
+    "per_second",
+)
+
+
+def _iter_quota_violations(err: dict[str, Any]) -> list[dict[str, Any]]:
+    details = err.get("details")
+    if not isinstance(details, list):
+        return []
+    violations_out: list[dict[str, Any]] = []
+    for entry in details:
+        if not isinstance(entry, dict):
+            continue
+        type_tag = str(entry.get("@type", ""))
+        if not type_tag.endswith("QuotaFailure") and "violations" not in entry:
+            continue
+        violations = entry.get("violations")
+        if not isinstance(violations, list):
+            continue
+        for v in violations:
+            if isinstance(v, dict):
+                violations_out.append(v)
+    return violations_out
+
+
+def _has_hard_billing_signal(err: dict[str, Any]) -> bool:
+    code_type = " ".join(str(err.get(k, "")) for k in ("code", "type", "status")).lower()
+    if any(
+        tok in code_type
+        for tok in ("insufficient_quota", "billing_", "credit", "balance", "payment_required")
+    ):
+        return True
+    msg = str(err.get("message", "")).lower()
+    if _QUOTA_LIMIT_ZERO_RE.search(msg):
+        return True
+    return any(tok in msg for tok in _HARD_BILLING_CODE_TOKENS)
+
+
+def _is_transient_rpm_quota_failure(err: dict[str, Any]) -> bool:
+    """Return True when every QuotaFailure violation is strictly per-minute/per-second."""
+    violations = _iter_quota_violations(err)
+    if not violations or _has_hard_billing_signal(err):
+        return False
+    for v in violations:
+        raw_val = v.get("quotaValue")
+        if raw_val is not None and str(raw_val).strip() == "0":
+            return False
+        joined = " ".join(
+            str(v.get(k, "")) for k in ("quotaId", "quotaMetric", "description")
+        ).lower()
+        if _QUOTA_LIMIT_ZERO_RE.search(joined):
+            return False
+        if any(tok in joined for tok in _DAILY_QUOTA_TOKENS):
+            return False
+        if not any(tok in joined for tok in _TRANSIENT_RATE_QUOTA_TOKENS):
+            return False
+    return True
+
+
 def _is_daily_quota_exhausted(resp: httpx.Response) -> bool:
     """Return True when HTTP 429 payload indicates daily (RPD / PerDay) quota exhaustion."""
     if resp.status_code != 429:
@@ -2026,24 +2088,12 @@ def _is_daily_quota_exhausted(resp: httpx.Response) -> bool:
     err = _unwrap_error_payload(resp)
     if err is None:
         return False
-    details = err.get("details")
-    if isinstance(details, list):
-        for entry in details:
-            if not isinstance(entry, dict):
-                continue
-            type_tag = str(entry.get("@type", ""))
-            if not type_tag.endswith("QuotaFailure") and "violations" not in entry:
-                continue
-            violations = entry.get("violations")
-            if isinstance(violations, list):
-                for v in violations:
-                    if not isinstance(v, dict):
-                        continue
-                    joined = " ".join(
-                        str(v.get(k, "")) for k in ("quotaId", "quotaMetric", "description")
-                    ).lower()
-                    if any(tok in joined for tok in ("perday", "per_day", "daily", "rpd")):
-                        return True
+    for v in _iter_quota_violations(err):
+        joined = " ".join(
+            str(v.get(k, "")) for k in ("quotaId", "quotaMetric", "description")
+        ).lower()
+        if any(tok in joined for tok in _DAILY_QUOTA_TOKENS):
+            return True
     msg = str(err.get("message", "")).lower()
     return any(tok in msg for tok in ("requests per day", "perday", "daily limit", "per day quota"))
 
@@ -2077,8 +2127,10 @@ def _is_payment_or_quota_exhausted(resp: httpx.Response) -> bool:
         return True
     if resp.status_code != 429:
         return False
-    parts = [resp.text]
     err = _unwrap_error_payload(resp)
+    if err is not None and _is_transient_rpm_quota_failure(err):
+        return False
+    parts = [resp.text]
     if err is not None:
         for field in ("code", "type", "status", "message"):
             val = err.get(field)
