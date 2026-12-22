@@ -2570,6 +2570,7 @@ class PostEditor:
         source_text: str | None = None,
         style_profile: Any | None = None,
         source_lang: str | None = None,
+        custom_tags: Sequence[str] = (),
     ) -> str:
         """Post-edit unprotected text spans without altering MV escape codes or DB terms."""
         if not text:
@@ -2581,7 +2582,11 @@ class PostEditor:
                 (source_text,) if source_text is not None else (text,)
             )
         is_en_source = eff_source_lang == "en"
-        src_tokens = tokenize_mv_escapes(source_text) if source_text is not None else None
+        src_tokens = (
+            tokenize_mv_escapes(source_text, custom_tags=custom_tags)
+            if source_text is not None
+            else None
+        )
         source_all_caps = (
             _is_source_all_caps(source_text, source_tokens=src_tokens) if is_en_source else None
         )
@@ -2631,7 +2636,7 @@ class PostEditor:
                 out.append(re.sub(r"[ \t]{2,}", " ", sp_prefix))
                 work_text = work_text[len(sp_prefix) :].lstrip(" \t")
 
-        tokens = tokenize_mv_escapes(work_text)
+        tokens = tokenize_mv_escapes(work_text, custom_tags=custom_tags)
         has_deity_context = bool(work_text) and (
             _DEITY_CONTEXT_RE.search(" ".join(tok.raw for tok in tokens if tok.kind == "TEXT"))
             is not None

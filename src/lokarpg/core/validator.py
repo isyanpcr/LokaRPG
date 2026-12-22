@@ -432,11 +432,12 @@ def validate_translation(
     *,
     bucket: UnitBucket = "DIALOGUE",
     source_lang: str | None = None,
+    custom_tags: Sequence[str] = (),
 ) -> ValidationResult:
     """Validate EN->ID escape token survival, color/style preservation, and placement."""
     issues: list[ValidationIssue] = []
     if source_lang == "auto" or source_lang is None:
-        raw_src_tokens = tokenize_mv_escapes(source_text)
+        raw_src_tokens = tokenize_mv_escapes(source_text, custom_tags=custom_tags)
         plain_src = " ".join(tok.raw for tok in raw_src_tokens if tok.kind == "TEXT")
         has_latin_word = _ASCII_LATIN_WORD_RE.search(plain_src) is not None
         has_jp_script = _JP_SCRIPT_RE.search(plain_src) is not None
@@ -447,7 +448,7 @@ def validate_translation(
         if "\\r" in src_lower or "\uff3cr" in src_lower:
             candidate_stripped = strip_ruby_tags(source_text)
             if candidate_stripped != source_text:
-                cand_tokens = tokenize_mv_escapes(candidate_stripped)
+                cand_tokens = tokenize_mv_escapes(candidate_stripped, custom_tags=custom_tags)
                 stripped_plain = " ".join(tok.raw for tok in cand_tokens if tok.kind == "TEXT")
                 if len(_JP_SCRIPT_RE.findall(stripped_plain)) > len(
                     _JP_SCRIPT_RE.findall(plain_src)
@@ -477,7 +478,7 @@ def validate_translation(
                 src_tokens = (
                     raw_src_tokens
                     if ruby_stripped_source == source_text
-                    else tokenize_mv_escapes(ruby_stripped_source)
+                    else tokenize_mv_escapes(ruby_stripped_source, custom_tags=custom_tags)
                 )
         else:
             ruby_stripped_source = source_text
@@ -487,8 +488,8 @@ def validate_translation(
         ruby_stripped_source = (
             strip_ruby_tags(source_text) if effective_lang == "ja" else source_text
         )
-        src_tokens = tokenize_mv_escapes(ruby_stripped_source)
-    dst_tokens = tokenize_mv_escapes(translated_text)
+        src_tokens = tokenize_mv_escapes(ruby_stripped_source, custom_tags=custom_tags)
+    dst_tokens = tokenize_mv_escapes(translated_text, custom_tags=custom_tags)
 
     # Layer 1: order-free multiset check for semantic/variable/printf tokens.
     src_l1 = Counter(t.code_key for t in src_tokens if _is_layer1_token(t))
@@ -1073,6 +1074,7 @@ def validate_batch(
     candidate_translations: Mapping[str, str],
     *,
     source_lang: str | None = None,
+    custom_tags: Sequence[str] = (),
 ) -> ValidationBatchReport:
     """Validate candidate translations unit-by-unit, quarantining only failed lines."""
     accepted: dict[str, str] = {}
@@ -1092,6 +1094,7 @@ def validate_batch(
             candidate,
             bucket=unit.bucket,
             source_lang=source_lang,
+            custom_tags=custom_tags,
         )
         if result.valid:
             accepted[unit.unit_id] = candidate

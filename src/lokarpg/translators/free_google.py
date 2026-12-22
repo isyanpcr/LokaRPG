@@ -1319,12 +1319,18 @@ class BaseFreeTranslator:
         )
 
     def _build_key(self, item: TranslationItem, mode: str) -> str:
+        glossary_h = self.glossary_hash
+        norm_tags = tuple(sorted(set(self.custom_tags)))
+        if norm_tags:
+            glossary_h = hashlib.sha256(
+                f"{glossary_h}|tags:{','.join(norm_tags)}".encode()
+            ).hexdigest()[:16]
         return build_cache_key(
             mode=mode,
             provider=self.provider_name,
             model_id=self.model_id,
             prompt_ver=self.prompt_ver,
-            glossary_hash=self.glossary_hash,
+            glossary_hash=glossary_h,
             pronoun_matrix_hash=self.pronoun_matrix_hash,
             style_guide_hash=self.style_guide_hash,
             speaker_id=item.speaker,
@@ -1359,6 +1365,7 @@ class BaseFreeTranslator:
             source_text=item.source_text,
             style_profile=self.style_profile,
             source_lang=self.source_lang,
+            custom_tags=self.custom_tags,
         )
         edited = strip_unexpected_zero_width_chars(edited, item.source_text)
         edited = strip_unexpected_non_latin_chars(
@@ -1443,7 +1450,11 @@ class BaseFreeTranslator:
 
         candidate = self._restore_and_finalize(item, "".join(parts), state)
         if validate_translation(
-            item.source_text, candidate, bucket=item.bucket, source_lang=self.source_lang
+            item.source_text,
+            candidate,
+            bucket=item.bucket,
+            source_lang=self.source_lang,
+            custom_tags=self.custom_tags,
         ).valid:
             return candidate
         return None
@@ -1584,7 +1595,11 @@ class BaseFreeTranslator:
 
         final_text = self._restore_and_finalize(item, reassembled_body, state)
         validation = validate_translation(
-            item.source_text, final_text, bucket=item.bucket, source_lang=self.source_lang
+            item.source_text,
+            final_text,
+            bucket=item.bucket,
+            source_lang=self.source_lang,
+            custom_tags=self.custom_tags,
         )
         if not validation.valid:
             return None, validation.issues
@@ -1679,7 +1694,11 @@ class BaseFreeTranslator:
                     sub_item = rep.model_copy(update={"source_text": raw_line})
                     sub_cand = self._restore_and_finalize(sub_item, unshielded, sub_state)
                     if validate_translation(
-                        raw_line, sub_cand, bucket=rep.bucket, source_lang=self.source_lang
+                        raw_line,
+                        sub_cand,
+                        bucket=rep.bucket,
+                        source_lang=self.source_lang,
+                        custom_tags=self.custom_tags,
                     ).valid:
                         rebuilt_lines[(g_idx, l_idx)] = sub_cand
                         continue
@@ -1725,7 +1744,11 @@ class BaseFreeTranslator:
                         sub_item = rep.model_copy(update={"source_text": raw_line})
                         sub_cand = self._restore_and_finalize(sub_item, unshielded, sub_state)
                         if validate_translation(
-                            raw_line, sub_cand, bucket=rep.bucket, source_lang=self.source_lang
+                            raw_line,
+                            sub_cand,
+                            bucket=rep.bucket,
+                            source_lang=self.source_lang,
+                            custom_tags=self.custom_tags,
                         ).valid:
                             stats["fallback_tier2"] += 1
                             rebuilt_lines[(g_idx, l_idx)] = sub_cand
@@ -1779,6 +1802,7 @@ class BaseFreeTranslator:
                         candidate,
                         bucket=member.bucket,
                         source_lang=self.source_lang,
+                        custom_tags=self.custom_tags,
                     )
                     if validation.valid:
                         if self.source_lang == "ja" and is_strict_en_passthrough(
@@ -1922,6 +1946,7 @@ class BaseFreeTranslator:
                         cached.translated_text,
                         bucket=item.bucket,
                         source_lang=self.source_lang,
+                        custom_tags=self.custom_tags,
                     )
                     cached_body = normalize_for_translation(
                         cached.translated_text,
@@ -2162,6 +2187,7 @@ class BaseFreeTranslator:
                             candidate,
                             bucket=member.bucket,
                             source_lang=self.source_lang,
+                            custom_tags=self.custom_tags,
                         )
                         if validation.valid:
                             if self.source_lang == "ja" and is_strict_en_passthrough(
@@ -2322,6 +2348,7 @@ class BaseFreeTranslator:
                                 candidate,
                                 bucket=member.bucket,
                                 source_lang=self.source_lang,
+                                custom_tags=self.custom_tags,
                             )
                             if validation.valid:
                                 if self.source_lang == "ja" and is_strict_en_passthrough(
@@ -2381,6 +2408,7 @@ class BaseFreeTranslator:
                         candidate,
                         bucket=member.bucket,
                         source_lang=self.source_lang,
+                        custom_tags=self.custom_tags,
                     )
                     if validation.valid:
                         if self.source_lang == "ja" and is_strict_en_passthrough(

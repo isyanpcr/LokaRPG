@@ -10226,3 +10226,128 @@ def test_w3a_dedup_sibling_blocks_cache_on_script_leak_and_commits_clean(tmp_pat
         cached_clean = cache.get_translation(tr_key._build_key(clean_items[1]))
         assert cached_clean is not None
         assert cached_clean.translated_text == "Halo dunia."
+
+
+def test_w4a1_custom_tags_golden_cache_key_and_qa_rules_register(tmp_path: Path) -> None:
+    from typing import Literal
+
+    from lokarpg.core.cache import build_cache_key
+    from lokarpg.core.custom_rules import parse_custom_qa_rules_text
+    from lokarpg.core.qa import check_unit_qa
+    from lokarpg.core.validator import validate_translation
+    from lokarpg.l10n.en_id.postedit import PostEditor
+    from lokarpg.translators.free_google import FreeGoogleTranslator
+
+    cfg = AIProviderConfig(
+        provider="deepseek",
+        model_id="deepseek-chat",
+        api_key=SecretStr("sk-w4a1-key-12345"),
+        output_format="json_schema",
+    )
+    item = TranslationItem(unit_id="u1", source_text="Hello world.", bucket="DIALOGUE")
+
+    # Golden cache-key check: custom_tags=() must match direct build_cache_key() byte-for-byte.
+    tr_empty = AITranslator(cfg, source_lang="en", custom_tags=(), use_short_phrases=False)
+    gh, ph, sh = tr_empty._resolved_profile_hashes()
+    expected_ai = build_cache_key(
+        mode="ai_cerdas",
+        provider=cfg.provider,
+        model_id=cfg.model_id,
+        prompt_ver=tr_empty.effective_prompt_ver,
+        glossary_hash=gh,
+        pronoun_matrix_hash=ph,
+        style_guide_hash=sh,
+        speaker_id=tr_empty._effective_speaker_id(item),
+        context_bucket=item.bucket,
+        normalized_source=item.source_text,
+        source_lang="en",
+    )
+    assert tr_empty._build_key(item) == expected_ai
+    tr_tags = AITranslator(cfg, source_lang="en", custom_tags=("\\X",), use_short_phrases=False)
+    assert tr_tags._build_key(item) != expected_ai
+
+    fg_empty = FreeGoogleTranslator(source_lang="en", custom_tags=())
+    expected_fg = build_cache_key(
+        mode="free",
+        provider=fg_empty.provider_name,
+        model_id=fg_empty.model_id,
+        prompt_ver=fg_empty.prompt_ver,
+        glossary_hash=fg_empty.glossary_hash,
+        pronoun_matrix_hash=fg_empty.pronoun_matrix_hash,
+        style_guide_hash=fg_empty.style_guide_hash,
+        speaker_id=item.speaker,
+        context_bucket=item.bucket,
+        normalized_source=item.source_text,
+        source_lang="en",
+    )
+    assert fg_empty._build_key(item, "free") == expected_fg
+    fg_tags = FreeGoogleTranslator(source_lang="en", custom_tags=("\\X",))
+    assert fg_tags._build_key(item, "free") != expected_fg
+
+    # Validator, QA, and PostEditor propagate custom_tags.
+    assert not validate_translation("Halo [hl] dunia", "Halo dunia", custom_tags=("hl",)).valid
+    assert validate_translation("Halo [hl] dunia", "Halo [hl] dunia", custom_tags=("hl",)).valid
+    qa_unit = TextUnit(
+        unit_id="q1",
+        file_name="Map001.json",
+        bucket="DIALOGUE",
+        source_text="Halo [hl] dunia",
+        location="ev1",
+    )
+    qa_flags = {i.code for i in check_unit_qa(qa_unit, "Halo [hl] dunia", custom_tags=("hl",))}
+    assert "qa_still_english" not in qa_flags
+    assert (
+        PostEditor(source_lang="en").postedit(
+            "Halo [hl] dunia", source_text="Hello [hl] world", custom_tags=("hl",)
+        )
+        == "Halo [hl] dunia"
+    )
+
+    # AI mode applies --qa-rules replacements gated by register.
+    rules = parse_custom_qa_rules_text(
+        "replacements:\n"
+        '  - pattern: "tidak"\n'
+        '    replacement: "nggak"\n'
+        "    registers:\n"
+        "      - santai\n",
+        label="test_qa_rules.yaml",
+    )
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": json.dumps(
+                                {"translations": [{"id": 0, "text": "Aku tidak tahu."}]}
+                            )
+                        },
+                    }
+                ]
+            },
+        )
+
+    item_npc = TranslationItem(
+        unit_id="u_npc", source_text="Hello world.", bucket="DIALOGUE", speaker="ALDRIC"
+    )
+
+    async def run_reg(reg: Literal["santai", "formal"]) -> str:
+        _, clk, slp = _instant_clock_and_sleep()
+        async with AITranslator(
+            cfg,
+            source_lang="en",
+            register=reg,
+            custom_qa_rules=rules,
+            use_short_phrases=False,
+            transport=httpx.MockTransport(handler),
+            sleep_fn=slp,
+            clock=clk,
+        ) as tr:
+            res = await tr.translate_batch([item_npc])
+            return res.results[0].translated_text
+
+    assert asyncio.run(run_reg("santai")) == "Aku nggak tahu."
+    assert asyncio.run(run_reg("formal")) == "Aku tidak tahu."

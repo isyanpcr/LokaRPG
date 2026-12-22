@@ -5009,3 +5009,35 @@ def test_cli_keyring_multi_key_and_export_glossary_template(
     parsed_glossary = parse_custom_glossary_text(rendered, label=tpl_out.name)
     assert "蒼井海斗" in parsed_glossary
     assert "古文書" not in parsed_glossary
+
+
+def test_w4a1_export_glossary_template_source_auto(tmp_path: Path) -> None:
+    en_game = _copy_fixture_game(tmp_path / "en_game")
+    en_tpl = tmp_path / "en_tpl.yaml"
+    assert cli_main(["export", str(en_game), "--export-glossary-template", str(en_tpl)]) == 0
+    assert "(EN -> ID)" in en_tpl.read_text(encoding="utf-8")
+
+    # Minimal JP MV game fixture.
+    jp_game = _copy_fixture_game(tmp_path / "jp_game")
+    map_path = jp_game / "www" / "data" / "Map001.json"
+    if not map_path.is_file():
+        map_path = jp_game / "data" / "Map001.json"
+    map_data = json.loads(map_path.read_text(encoding="utf-8"))
+    for ev in map_data.get("events", []):
+        if not ev:
+            continue
+        for page in ev.get("pages", []):
+            for cmd in page.get("list", []):
+                if cmd.get("code") == 401 and cmd.get("parameters"):
+                    cmd["parameters"][0] = "こんにちは世界、勇者よ冒険を始めよう！"
+    map_path.write_text(json.dumps(map_data, ensure_ascii=False), encoding="utf-8")
+    jp_tpl = tmp_path / "jp_tpl.yaml"
+    assert cli_main(["export", str(jp_game), "--export-glossary-template", str(jp_tpl)]) == 0
+    assert "(JA -> ID)" in jp_tpl.read_text(encoding="utf-8")
+
+    # Invalid / empty folder safely falls back to EN header.
+    dummy_dir = tmp_path / "empty_dummy"
+    dummy_dir.mkdir()
+    dummy_tpl = tmp_path / "dummy_tpl.yaml"
+    assert cli_main(["export", str(dummy_dir), "--export-glossary-template", str(dummy_tpl)]) == 0
+    assert "(EN -> ID)" in dummy_tpl.read_text(encoding="utf-8")

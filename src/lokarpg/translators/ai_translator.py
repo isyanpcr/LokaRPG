@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import json
 import random
@@ -1762,6 +1763,11 @@ class AITranslator:
 
     def _build_key(self, item: TranslationItem) -> str:
         glossary_h, pronoun_h, style_h = self._resolved_profile_hashes()
+        norm_tags = tuple(sorted(set(self.custom_tags)))
+        if norm_tags:
+            glossary_h = hashlib.sha256(
+                f"{glossary_h}|tags:{','.join(norm_tags)}".encode()
+            ).hexdigest()[:16]
         return build_cache_key(
             mode="ai_cerdas",
             provider=self.config.provider,
@@ -2940,9 +2946,28 @@ class AITranslator:
                         key=lambda t: (-len(t), t),
                     )
                 )
+                eff_register: Literal["santai", "netral", "formal"] | None = None
+                cand_style = (prep.item.speaker_style or "").strip().lower()
+                if cand_style in ("santai", "netral", "formal"):
+                    eff_register = cand_style  # type: ignore[assignment]
+                elif self.register in ("santai", "netral", "formal"):
+                    eff_register = self.register
+                elif self.style_profile is not None:
+                    sp_name = (prep.item.speaker or "").strip()
+                    p_rule = self.style_profile.pronoun_matrix.get(sp_name)
+                    tier = (
+                        p_rule.casualness_tier
+                        if p_rule is not None
+                        else self.style_profile.default_casualness_tier
+                    )
+                    if tier == "tier_1_sopan_santai":
+                        eff_register = "netral"
+                    elif tier in ("tier_2_santai_natural", "tier_3_sangat_gaul"):
+                        eff_register = "santai"
                 parts: list[str] = []
                 for is_term, tok_payload in split_text_with_terms(
-                    tokenize_mv_escapes(unshielded), sorted_custom_terms
+                    tokenize_mv_escapes(unshielded, custom_tags=self.custom_tags),
+                    sorted_custom_terms,
                 ):
                     if is_term:
                         assert isinstance(tok_payload, str)
@@ -2953,6 +2978,7 @@ class AITranslator:
                                 tok_payload.raw,
                                 self._custom_replacements,
                                 bucket=prep.item.bucket,
+                                register=eff_register,
                             )
                         )
                     else:
@@ -3020,6 +3046,7 @@ class AITranslator:
                 candidate,
                 bucket=prep.item.bucket,
                 source_lang=self.source_lang,
+                custom_tags=self.custom_tags,
             )
             if not validation.valid:
                 failed_entries.append((prep, False, None, "", validation.issues))
@@ -3065,6 +3092,7 @@ class AITranslator:
                         only_codes=gate_codes,
                         extra_forbidden_words=self._extra_qa_forbidden_words,
                         source_lang=self.source_lang,
+                        custom_tags=self.custom_tags,
                     )
                 )
                 has_repair_trunc = is_trunc_candidate or any(
@@ -3145,6 +3173,7 @@ class AITranslator:
                     only_codes=gate_codes,
                     extra_forbidden_words=self._extra_qa_forbidden_words,
                     source_lang=self.source_lang,
+                    custom_tags=self.custom_tags,
                 )
                 actionable_list = [qi for qi in qa_issues if qi.code in gate_codes]
                 has_trunc = is_trunc_candidate or any(
@@ -3629,6 +3658,7 @@ class AITranslator:
                         restored,
                         bucket=item.bucket,
                         source_lang=self.source_lang,
+                        custom_tags=self.custom_tags,
                     ).valid:
                         sp_res = TranslatedItemResult(
                             unit_id=item.unit_id,
@@ -3667,6 +3697,7 @@ class AITranslator:
                     restored_role,
                     bucket=item.bucket,
                     source_lang=self.source_lang,
+                    custom_tags=self.custom_tags,
                 ).valid:
                     role_res = TranslatedItemResult(
                         unit_id=item.unit_id,

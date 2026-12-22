@@ -1594,9 +1594,9 @@ def _strip_escapes_from_tokens(tokens: Sequence[Any]) -> str:
     return _WHITESPACE_RE.sub(" ", "".join(pieces)).strip()
 
 
-def strip_escapes_to_plain(text: str) -> str:
+def strip_escapes_to_plain(text: str, *, custom_tags: Sequence[str] = ()) -> str:
     """Extract only visible prose TEXT spans without MV escape sequences."""
-    return _strip_escapes_from_tokens(tokenize_mv_escapes(text))
+    return _strip_escapes_from_tokens(tokenize_mv_escapes(text, custom_tags=custom_tags))
 
 
 def _normalize_number_token(raw: str) -> str:
@@ -3343,6 +3343,7 @@ def check_unit_qa(
     only_codes: frozenset[str] | None = None,
     extra_forbidden_words: Sequence[str | Mapping[str, Any]] = (),
     source_lang: str = "en",
+    custom_tags: Sequence[str] = (),
 ) -> list[QAIssue]:
     """Run deterministic EN->ID QA checks on one unit and return any issues."""
     if source_lang == "auto":
@@ -3355,9 +3356,10 @@ def check_unit_qa(
         unit.source_text.replace("\ufeff", "") if "\ufeff" in unit.source_text else unit.source_text
     )
     src_tokens = tokenize_mv_escapes(
-        strip_ruby_tags(source_text_eval) if source_lang == "ja" else source_text_eval
+        strip_ruby_tags(source_text_eval) if source_lang == "ja" else source_text_eval,
+        custom_tags=custom_tags,
     )
-    dst_tokens = tokenize_mv_escapes(translated_text)
+    dst_tokens = tokenize_mv_escapes(translated_text, custom_tags=custom_tags)
     plain_src = _strip_escapes_from_tokens(src_tokens)
     choice_cond_issue = (
         _check_choice_condition_leak(unit, translated_text, source_text=source_text_eval)
@@ -4212,6 +4214,7 @@ def audit_hapax_legomena(
     protected_terms: Sequence[str] = (),
     _precomputed_plain_dst: Mapping[str, str] | None = None,
     source_lang: str = "en",
+    custom_tags: Sequence[str] = (),
 ) -> list[QAIssue]:
     """Flag corpus-wide hapax words that contain non-Indonesian 3+ consonant clusters."""
     global_protected_words: set[str] = set(_LOANWORDS)
@@ -4257,7 +4260,7 @@ def audit_hapax_legomena(
         if _precomputed_plain_dst is not None and unit.unit_id in _precomputed_plain_dst:
             plain_dst = _precomputed_plain_dst[unit.unit_id]
         else:
-            plain_dst = strip_escapes_to_plain(translated_text)
+            plain_dst = strip_escapes_to_plain(translated_text, custom_tags=custom_tags)
         if not plain_dst:
             continue
         masked_dst = _mask_kaomoji(plain_dst)
@@ -4340,8 +4343,12 @@ def run_qa(
     register: RegisterKind | None = None,
     extra_forbidden_words: Sequence[str | Mapping[str, Any]] = (),
     source_lang: str = "en",
+    custom_tags: Sequence[str] | None = None,
 ) -> QAReport:
     """Evaluate all translated eligible units and summarize unit/global QA flags."""
+    eff_custom_tags: Sequence[str] = (
+        parsed.profile.plugins.custom_text_macros if custom_tags is None else tuple(custom_tags)
+    )
     if source_lang == "auto":
         source_lang, _ = detect_project_source_lang(
             u.source_text for u in parsed.units if not u.protected_logic and not u.unsupported
@@ -4404,6 +4411,7 @@ def run_qa(
                 _plain_dst_out=plain_dst_cache,
                 extra_forbidden_words=extra_forbidden_words,
                 source_lang=source_lang,
+                custom_tags=eff_custom_tags,
             )
             qa_unit_cache[cache_key] = (
                 list(unit_issues),
@@ -4424,6 +4432,7 @@ def run_qa(
         protected_terms=protected_db,
         _precomputed_plain_dst=plain_dst_cache,
         source_lang=source_lang,
+        custom_tags=eff_custom_tags,
     )
     for issue in hapax_issues:
         all_issues.append(issue)
