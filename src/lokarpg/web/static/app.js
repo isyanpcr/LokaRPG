@@ -1299,9 +1299,8 @@
     const provId = (snap && snap.provider) || (provSel ? provSel.value : "gemini");
     const provMeta = catalog[provId] || {};
     const provLabel = provMeta.label || provId;
-    const modelId = (snap && (snap.model_id || snap.model)) || "";
     const prefix = mode === "hybrid" ? "Campuran Pintar" : "AI Penuh";
-    const baseLabel = modelId ? `${prefix} · ${provLabel} (${modelId})` : `${prefix} · ${provLabel}`;
+    const baseLabel = `${prefix} · ${provLabel}`;
     if (mode === "hybrid" && freeEngine === "chrome_builtin") {
       return `${baseLabel} + Chrome Translator`;
     }
@@ -1319,21 +1318,33 @@
       return;
     }
     const gameEl = byId("active-config-game");
+    const eng =
+      state.engineDisplayName || (state.engine === "mz" ? "RPG Maker MZ" : "RPG Maker MV");
     if (gameEl) {
       const scanTitleEl = byId("scan-game-title");
       const title =
         state.gameTitle || (scanTitleEl && scanTitleEl.textContent) || "Proyek RPG Maker";
-      const eng =
-        state.engineDisplayName || (state.engine === "mz" ? "RPG Maker MZ" : "RPG Maker MV");
-      gameEl.textContent = `${title} (${eng})`;
+      gameEl.textContent = title;
+    }
+    const engineEl = byId("active-config-engine");
+    if (engineEl) {
+      engineEl.textContent = eng;
+      engineEl.classList.toggle("hidden", !eng);
     }
     const targetEl = byId("active-config-target");
     if (targetEl) {
       targetEl.textContent = getEffectiveSourceLang(snap) === "ja" ? "JP → ID" : "EN → ID";
     }
+    const mode = (snap && snap.mode) || state.mode || "free";
     const modeEl = byId("active-config-mode");
     if (modeEl) {
       modeEl.textContent = formatActiveModeLabel(snap);
+    }
+    const modelEl = byId("active-config-model");
+    if (modelEl) {
+      const modelId = mode === "free" ? "" : String((snap && (snap.model_id || snap.model)) || "");
+      modelEl.textContent = modelId;
+      modelEl.classList.toggle("hidden", !modelId);
     }
   }
 

@@ -4245,3 +4245,48 @@ def test_w5b_glossary_drawer_markup_and_csp_hygiene() -> None:
         node_bin,
         REPO_ROOT / "src" / "lokarpg" / "web" / "static" / "app.js",
     )
+
+
+def test_active_config_bar_editorial_two_row_markup_and_css() -> None:
+    """Verify 2-row #active-config-bar markup, non-truncating CSS, and CSP hygiene."""
+    html = (REPO_ROOT / "src" / "lokarpg" / "web" / "templates" / "index.html").read_text(
+        encoding="utf-8"
+    )
+    css = (REPO_ROOT / "src" / "lokarpg" / "web" / "static" / "styles.css").read_text(
+        encoding="utf-8"
+    )
+    app_js = (REPO_ROOT / "src" / "lokarpg" / "web" / "static" / "app.js").read_text(
+        encoding="utf-8"
+    )
+
+    for token in (
+        'id="active-config-bar"',
+        'class="active-config-head"',
+        'id="active-config-game"',
+        'id="active-config-engine"',
+        'class="active-config-meta"',
+        'id="active-config-target"',
+        'id="active-config-mode"',
+        'id="active-config-model"',
+    ):
+        assert token in html, token
+
+    assert not re.search(r"<[a-z][^>]*\sstyle\s*=", html, re.IGNORECASE)
+    for sink in ("innerHTML", "outerHTML", "insertAdjacentHTML", ".style.", "cssText", "eval("):
+        assert sink not in app_js, sink
+
+    bar_block = re.search(r"(?m)^\.active-config-bar\s*\{([^}]*)\}", css)
+    assert bar_block is not None
+    assert "grid-template-columns" not in bar_block.group(1)
+
+    meta_block = re.search(r"(?m)^\.active-config-meta\s*\{([^}]*)\}", css)
+    assert meta_block is not None
+    assert "border-top: 1px solid var(--border-hairline)" in meta_block.group(1)
+
+    for selector in (r"\.active-config-title", r"\.active-config-model-chip"):
+        m = re.search(rf"(?m)^{selector}\s*\{{([^}}]*)\}}", css)
+        assert m is not None, selector
+        block = m.group(1)
+        assert "text-overflow: ellipsis" not in block, selector
+        assert "white-space: nowrap" not in block, selector
+        assert "overflow-wrap: anywhere" in block, selector

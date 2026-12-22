@@ -68,17 +68,21 @@
     </nav>
 
     <aside id="active-config-bar" class="shell active-config-bar hidden" aria-label="Konfigurasi terjemahan aktif">
-      <div class="active-config-item">
+      <div class="active-config-head">
         <span class="active-config-label">Game</span>
-        <strong id="active-config-game" class="active-config-value">-</strong>
+        <strong id="active-config-game" class="active-config-title">-</strong>
+        <span id="active-config-engine" class="active-config-engine-tag hidden"></span>
       </div>
-      <div class="active-config-item">
-        <span class="active-config-label">Target</span>
-        <strong id="active-config-target" class="active-config-value">EN &rarr; ID</strong>
-      </div>
-      <div class="active-config-item">
-        <span class="active-config-label">Mode</span>
-        <strong id="active-config-mode" class="active-config-value">-</strong>
+      <div class="active-config-meta">
+        <div class="active-config-group active-config-group-target">
+          <span class="active-config-label">Target</span>
+          <strong id="active-config-target" class="active-config-pill">EN &rarr; ID</strong>
+        </div>
+        <div class="active-config-group active-config-group-mode">
+          <span class="active-config-label">Mode</span>
+          <strong id="active-config-mode" class="active-config-mode-text">-</strong>
+          <code id="active-config-model" class="active-config-model-chip hidden"></code>
+        </div>
       </div>
     </aside>
 
