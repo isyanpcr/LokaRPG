@@ -132,6 +132,7 @@ def test_w15_49_ci_packaging_runbat_and_docs() -> None:
     pub = PUBLISH_YML.read_text(encoding="utf-8")
     assert "@release/v1" not in pub
     assert "prerelease" in pub
+    assert "!contains(github.ref, '-')" in pub
     assert "fonts/" in pub
     assert "img/" in pub
     assert ".tar.gz" in pub
@@ -146,8 +147,9 @@ def test_w15_49_ci_packaging_runbat_and_docs() -> None:
 
     agents = AGENTS_MD.read_text(encoding="utf-8")
     readme = README_MD.read_text(encoding="utf-8")
-    assert "--select E501" in agents
-    assert "--select E501" in readme
+    assert 'extend-select = ["E501"]' in pyproject
+    assert "ruff check ." in agents
+    assert "ruff check ." in readme
     assert "—" not in readme
 
 
@@ -159,16 +161,12 @@ def test_w15_global_e501_clean() -> None:
             "ruff",
             "check",
             "--no-cache",
-            "--select",
-            "E501",
-            "src",
-            "tests",
-            "scripts/spike_roundtrip.py",
-            "benchmarks/",
+            ".",
         ],
         cwd=str(ROOT),
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=False,
     )
     assert res.returncode == 0, res.stdout + res.stderr

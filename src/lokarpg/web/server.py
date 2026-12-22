@@ -106,6 +106,13 @@ _TEMPLATE_CACHE: tuple[tuple[str, int, int], str] | None = None
 _INVALID_XLSX_DETAIL = "File Excel (.xlsx) rusak atau formatnya tidak didukung."
 MAX_JSON_BODY_BYTES = 4 * 1024 * 1024
 MAX_CUSTOM_RULES_BODY_BYTES = 2 * 1024 * 1024
+_MULTIPART_OVERHEAD_BYTES = 2 * 1024 * 1024
+
+
+class _BodyTooLargeError(Exception):
+    """Internal sentinel raised by streaming multipart byte counter on overflow."""
+
+
 mimetypes.add_type("font/woff2", ".woff2")
 _STATIC_MEDIA_TYPES: dict[str, str] = {
     ".css": "text/css; charset=utf-8",
@@ -433,7 +440,62 @@ class _JsonBodySizeMiddleware:
         )
         media_type = content_type.split(";", 1)[0].strip().lower()
         if is_upload_route and media_type == "multipart/form-data":
-            await self.app(scope, receive, send)
+            upload_limit = (
+                MAX_ZIP_BYTES if path == "/api/scan" else MAX_XLSX_BYTES
+            ) + _MULTIPART_OVERHEAD_BYTES
+            raw_cl = raw_headers.get(b"content-length")
+            if raw_cl is not None:
+                try:
+                    content_length = int(raw_cl.decode("latin-1").strip())
+                except ValueError:
+                    resp = JSONResponse(
+                        {"detail": "Header Content-Length tidak valid."},
+                        status_code=400,
+                    )
+                    await resp(scope, receive, send)
+                    return
+                if content_length < 0:
+                    resp = JSONResponse(
+                        {"detail": "Header Content-Length tidak valid."},
+                        status_code=400,
+                    )
+                    await resp(scope, receive, send)
+                    return
+                if content_length > upload_limit:
+                    resp = JSONResponse(
+                        {"detail": "Ukuran permintaan melebihi batas yang diizinkan."},
+                        status_code=413,
+                    )
+                    await resp(scope, receive, send)
+                    return
+
+            seen_bytes = 0
+            response_started = False
+
+            async def _counting_receive() -> Message:
+                nonlocal seen_bytes
+                message = await receive()
+                if message["type"] == "http.request":
+                    seen_bytes += len(message.get("body", b""))
+                    if seen_bytes > upload_limit:
+                        raise _BodyTooLargeError
+                return message
+
+            async def _tracking_send(message: Message) -> None:
+                nonlocal response_started
+                if message["type"] == "http.response.start":
+                    response_started = True
+                await send(message)
+
+            try:
+                await self.app(scope, _counting_receive, _tracking_send)
+            except _BodyTooLargeError:
+                if not response_started:
+                    resp = JSONResponse(
+                        {"detail": "Ukuran permintaan melebihi batas yang diizinkan."},
+                        status_code=413,
+                    )
+                    await resp(scope, receive, send)
             return
 
         limit = (
@@ -506,7 +568,7 @@ def create_app(
     folder_picker: FolderPickerFn | None = None,
     transport: Any = None,
     keepalive_interval: float = 15.0,
-    allow_sse_query_token: bool = True,
+    allow_sse_query_token: bool = False,
 ) -> FastAPI:
     """Build the hardened local FastAPI application for `lokarpg web` / `mv-id web`."""
     token = session_token or secrets.token_urlsafe(32)
@@ -812,7 +874,7 @@ def create_app(
         _guard_no_running_job("memindai folder atau ZIP baru")
         content_type = request.headers.get("content-type", "").lower()
         if "multipart/form-data" in content_type:
-            form = await request.form()
+            form = await request.form(max_files=1, max_fields=8, max_part_size=64 * 1024)
             try:
                 upload = form.get("file")
                 if not isinstance(upload, UploadFile) and not hasattr(upload, "read"):
@@ -1064,7 +1126,9 @@ def create_app(
         body: Annotated[_ResumeJobBody | None, Body()] = None,
     ) -> JobSnapshot:
         if body is None:
-            return manager.resume_job(job_id)
+            if hasattr(manager, "resume_job_async"):
+                return await manager.resume_job_async(job_id)
+            return await asyncio.to_thread(manager.resume_job, job_id)
         extra_kwargs: dict[str, Any] = {}
         if body.free_engine is not None:
             extra_kwargs["free_engine"] = body.free_engine
@@ -1257,15 +1321,22 @@ def create_app(
         return FileResponse(path=path, filename=filename, media_type=media_type)
 
     @app.post("/api/jobs/{job_id}/import-xlsx")
-    async def import_job_xlsx(job_id: str, file: UploadFile) -> dict[str, int]:
+    async def import_job_xlsx(job_id: str, request: Request) -> dict[str, int]:
+        form = await request.form(max_files=1, max_fields=2, max_part_size=64 * 1024)
         try:
+            file = form.get("file")
+            if not isinstance(file, UploadFile) and not hasattr(file, "read"):
+                raise HTTPException(
+                    status_code=400,
+                    detail="File Excel (.xlsx) belum dipilih atau tidak ditemukan pada formulir.",
+                )
             raw_bytes = await read_upload_bounded(
                 file,
                 max_bytes=MAX_XLSX_BYTES,
                 label="Uploaded XLSX file",
             )
         finally:
-            await file.close()
+            await form.close()
         if not raw_bytes:
             raise HTTPException(
                 status_code=400,

@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from lokarpg.core.layout import LayoutConfig
 
 MAX_CSV_FILE_BYTES = 50 * 1024 * 1024
+MAX_STAGED_CSV_FILE_BYTES = 100 * 1024 * 1024  # 2x source cap for EN/JP->ID expansion
 _NON_LANG_HEADERS_CF: frozenset[str] = frozenset({"change", "excluded", "original"})
 _LANG_ALIASES_CF: dict[str, tuple[str, ...]] = {
     "ja": ("ja", "ja_jp", "ja-jp", "jp"),
@@ -403,6 +404,23 @@ def _has_edge_pause(line: str, *, at_end: bool) -> bool:
     return False
 
 
+def _should_insert_csv_page_pauses(
+    raw_src: str,
+    core: str,
+    *,
+    source_lang: str,
+) -> bool:
+    if _classify_csv_bucket(raw_src) != "DIALOGUE":
+        return False
+    if "\\!" in core or "\\^" in core:
+        return False
+    if source_lang != "ja":
+        stripped = raw_src.strip()
+        if "\n" not in stripped and len(stripped) <= 24 and len(stripped.split()) <= 3:
+            return False
+    return True
+
+
 def _insert_page_boundary_pauses(lines: list[str], default_rows: int) -> list[str]:
     """Append `\\!` at page boundaries when wrapped Hendrix lines exceed `default_rows`."""
     if default_rows <= 0 or len(lines) <= default_rows:
@@ -492,7 +510,11 @@ def inject_hendrix_csv(
                         wrapped_lines.extend(sub_wrapped)
                     else:
                         wrapped_lines.append(subline)
-                if layout_config is not None and _classify_csv_bucket(raw_src) == "DIALOGUE":
+                if layout_config is not None and _should_insert_csv_page_pauses(
+                    raw_src,
+                    core,
+                    source_lang=info.selected_source_language,
+                ):
                     wrapped_lines = _insert_page_boundary_pauses(
                         wrapped_lines,
                         layout_config.default_rows,

@@ -36,6 +36,7 @@ from lokarpg.core.shield import (
     _skip_js_quote,
     extract_inline_speaker_prefix,
     match_choice_directive_at,
+    strip_ruby_tags,
     tokenize_mv_escapes,
 )
 from lokarpg.core.validator import (
@@ -85,7 +86,6 @@ _INLINE_POSITION_TAG_RE = re.compile(
 )
 _NEXT_PAGE_TAG_RE = re.compile(r"<next\s+page>", re.IGNORECASE)
 _TRAILING_BR_TAG_RE = re.compile(r"<(?:br\s*/?|line\s+break)>\s*$", re.IGNORECASE)
-_RUBY_PREFIX_RE = re.compile(r"\\(?:ruby|rb|r)\[", re.IGNORECASE)
 _YEP_MSG_ROWS_CMD_RE = re.compile(r"^MessageRows\s+(\d+)$", re.IGNORECASE)
 _YEP_MSG_WIDTH_CMD_RE = re.compile(r"^MessageWidth\s+(\d+)$", re.IGNORECASE)
 _UNKNOWN_CHOICE_TAG_RE = re.compile(
@@ -270,44 +270,6 @@ def _is_protected_text(text: str, protected_literals: frozenset[str]) -> bool:
     return bool(without_tag and without_tag in protected_literals)
 
 
-def _strip_ruby_reading(text: str) -> str:
-    """Replace `\\r[base,yomi]`, `\\rb[base,yomi]`, and `\\ruby[base,yomi]` with `base`."""
-    if "\\" not in text or _RUBY_PREFIX_RE.search(text) is None:
-        return text
-    out: list[str] = []
-    pos = 0
-    length = len(text)
-    while pos < length:
-        if text.startswith("\\\\", pos):
-            out.append("\\\\")
-            pos += 2
-            continue
-        match = _RUBY_PREFIX_RE.match(text, pos)
-        if match is not None:
-            start_inner = match.end()
-            depth = 1
-            cur = start_inner
-            comma_pos = -1
-            while cur < length and depth > 0:
-                ch = text[cur]
-                if ch == "[":
-                    depth += 1
-                elif ch == "]":
-                    depth -= 1
-                    if depth == 0:
-                        break
-                elif ch == "," and depth == 1 and comma_pos == -1:
-                    comma_pos = cur
-                cur += 1
-            if depth == 0 and comma_pos != -1:
-                out.append(text[start_inner:comma_pos])
-                pos = cur + 1
-                continue
-        out.append(text[pos])
-        pos += 1
-    return "".join(out)
-
-
 def _is_cjk_join_char(ch: str) -> bool:
     cp = ord(ch)
     return (
@@ -455,7 +417,7 @@ def _canonicalize_mz_speaker_name(
     enable_mz_slug_macros: bool = True,
 ) -> str:
     """Resolve `\\N[id]` references and strip visual escapes from MZ 101[4] speakerName."""
-    speaker_no_ruby = _strip_ruby_reading(raw_speaker)
+    speaker_no_ruby = strip_ruby_tags(raw_speaker)
     parts: list[str] = []
     for tok in tokenize_mv_escapes(
         speaker_no_ruby,
@@ -995,13 +957,14 @@ def _extract_command_list(
                     source_lang == "auto" and _JP_SCRIPT_RE.search(plain_sp) is not None
                 )
                 if is_jp_speaker:
-                    # Allow JP actor names in nameboxes so latinization stays consistent.
-                    plain_no_tags = _INLINE_PLUGIN_TAG_RE.sub("", plain_sp).strip()
-                    has_alpha = (
-                        not _is_pure_actor_ref(raw_sp)
-                        and bool(plain_no_tags)
-                        and has_translatable_script(plain_no_tags, "ja")
+                    # Allow JP actor names while rejecting code-like labels (e.g. END2).
+                    extractable_jp, _ = _is_extractable_jp_label(
+                        raw_sp,
+                        source_lang,
+                        custom_tags=profile.plugins.custom_text_macros,
+                        enable_mz_slug_macros=enable_mz_slug,
                     )
+                    has_alpha = extractable_jp
                     is_protected_db = False
                 else:
                     is_protected_db = (

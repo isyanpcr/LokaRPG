@@ -230,6 +230,7 @@
     jobElapsedAnchorMs: 0,
     jobEtaBase: null,
     lastJobSnap: null,
+    lastJobRequestBody: null,
     customGlossaryYaml: null,
     customGlossaryError: false,
     customQaRulesYaml: null,
@@ -3887,6 +3888,7 @@
       await prepareChromeTranslatorForGesture(mode);
     }
 
+    state.lastJobRequestBody = JSON.parse(JSON.stringify(body));
     state.isCancellingJob = false;
     state.isPausingJob = false;
     state.isResumingJob = false;

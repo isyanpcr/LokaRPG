@@ -46,7 +46,7 @@ from lokarpg.core.models import (
     ValidationIssue,
 )
 from lokarpg.core.qa import count_qa_severities
-from lokarpg.core.shield import tokenize_mv_escapes
+from lokarpg.core.shield import resolve_skipped_unit_text, tokenize_mv_escapes
 from lokarpg.core.validator import (
     collect_command_skeleton,
     evaluate_structure_invariants,
@@ -86,12 +86,18 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _read_bytes_capped(path: Path, max_bytes: int) -> bytes:
+def _read_bytes_capped(
+    path: Path,
+    max_bytes: int,
+    *,
+    kind: str = "JSON",
+    error_code: str = "json_too_large",
+) -> bytes:
     # Check stat size before reading to avoid loading oversized files into memory.
     if path.stat().st_size > max_bytes:
         raise EncryptedOrCorruptDataError(
-            "json_too_large",
-            f"File JSON melebihi batas ukuran aman ({max_bytes} byte): {path.name}",
+            error_code,
+            f"File {kind} melebihi batas ukuran aman ({max_bytes} byte): {path.name}",
         )
     return path.read_bytes()
 
@@ -490,8 +496,23 @@ def build_patch_zip(
                 font_path_override=font_path_override,
                 force_fallback=force_fallback_font,
             )
-            orig_bytes = _read_bytes_capped(ext_src_path, inspector.MAX_JSON_FILE_BYTES)
-            patched_bytes = _read_bytes_capped(ext_staged_path, inspector.MAX_JSON_FILE_BYTES)
+            from lokarpg.engines.rm_json.external_l10n import (
+                MAX_CSV_FILE_BYTES,
+                MAX_STAGED_CSV_FILE_BYTES,
+            )
+
+            orig_bytes = _read_bytes_capped(
+                ext_src_path,
+                MAX_CSV_FILE_BYTES,
+                kind="CSV",
+                error_code="csv_too_large",
+            )
+            patched_bytes = _read_bytes_capped(
+                ext_staged_path,
+                MAX_STAGED_CSV_FILE_BYTES,
+                kind="CSV",
+                error_code="csv_too_large",
+            )
             file_name = ext_rel_pure.name
             staged_payloads.append((ext_rel_norm, patched_bytes))
             file_records.append(
@@ -1834,7 +1855,11 @@ def resolve_cached_translations(
             continue
 
         if prog is not None and prog.status == "skipped":
-            translations[unit.unit_id] = unit.source_text
+            translations[unit.unit_id] = resolve_skipped_unit_text(
+                unit.source_text,
+                source_lang=source_lang,
+                job_entry_text=job_entry.translated_text if job_entry is not None else None,
+            )
             continue
 
         if prog is not None and prog.status == "quarantined":

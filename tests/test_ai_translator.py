@@ -10159,3 +10159,70 @@ def test_ai_cooldown_early_wakeup_settles_without_burning_cycles() -> None:
     assert all(not r.quarantined for r in res.results)
     assert breaker.state == "closed"
     assert any(s >= tick for s in sleep_calls[1:])
+
+
+def test_w3a_dedup_sibling_blocks_cache_on_script_leak_and_commits_clean(tmp_path: Path) -> None:
+    """Siblings of a qa_script_leak rep must not be cached; clean siblings must be cached."""
+    cfg = AIProviderConfig(
+        provider="deepseek",
+        model_id="deepseek-chat",
+        api_key=SecretStr("sk-w3a-dedup-12345"),
+        output_format="json_schema",
+    )
+    leaked_items = [
+        TranslationItem(unit_id="leak_0", source_text="テスト発言です。", bucket="DIALOGUE"),
+        TranslationItem(unit_id="leak_1", source_text="テスト発言です。", bucket="DIALOGUE"),
+    ]
+    clean_items = [
+        TranslationItem(unit_id="ok_0", source_text="こんにちは世界。", bucket="DIALOGUE"),
+        TranslationItem(unit_id="ok_1", source_text="こんにちは世界。", bucket="DIALOGUE"),
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = request.content.decode("utf-8")
+        text = "Halo Привет dunia." if "テスト発言" in body else "Halo dunia."
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": json.dumps({"translations": [{"id": 0, "text": text}]})
+                        },
+                    }
+                ]
+            },
+        )
+
+    db_path = tmp_path / "w3a_dedup.db"
+    with TranslationCache(db_path) as cache:
+        _, clk, slp = _instant_clock_and_sleep()
+
+        async def run() -> tuple[BatchTranslationResult, BatchTranslationResult]:
+            async with AITranslator(
+                cfg,
+                cache=cache,
+                source_lang="ja",
+                qa_retry_enabled=True,
+                use_short_phrases=False,
+                transport=httpx.MockTransport(handler),
+                sleep_fn=slp,
+                clock=clk,
+            ) as tr:
+                tr._client.max_retries = 0
+                r_leak = await tr.translate_batch(leaked_items)
+                r_clean = await tr.translate_batch(clean_items)
+                return r_leak, r_clean
+
+        r_leak, r_clean = asyncio.run(run())
+        assert "qa_script_leak" in r_leak.results[0].qa_flags
+        assert "qa_script_leak" in r_leak.results[1].qa_flags
+        assert r_clean.results[0].qa_flags == ()
+        assert r_clean.results[1].translated_text == "Halo dunia."
+
+        tr_key = AITranslator(cfg, cache=cache, source_lang="ja", use_short_phrases=False)
+        assert cache.get_translation(tr_key._build_key(leaked_items[1])) is None
+        cached_clean = cache.get_translation(tr_key._build_key(clean_items[1]))
+        assert cached_clean is not None
+        assert cached_clean.translated_text == "Halo dunia."

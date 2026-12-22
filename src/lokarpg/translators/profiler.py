@@ -573,16 +573,19 @@ def _parse_profiler_response(
             continue
         if not is_custom and entry.mode == "keep" and has_standalone_conjunction(term):
             glossary.pop(term, None)
+            glossary_cf = {k.casefold() for k in glossary}
             for sub in expand_conjunction_shield_terms(
                 term, allow_common=(entry.category == "Actors")
             ):
-                if sub not in glossary:
+                sub_cf = sub.casefold()
+                if sub_cf not in glossary_cf:
                     glossary[sub] = GlossaryTerm(
                         target=sub,
                         mode="keep",
                         confidence=entry.confidence,
                         category=entry.category,
                     )
+                    glossary_cf.add(sub_cf)
 
     # Seed missing DB entities (ja romanizes katakana Actors; en defaults to keep).
     existing_lower = {k.lower() for k in glossary}

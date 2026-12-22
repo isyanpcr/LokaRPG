@@ -106,6 +106,7 @@ from lokarpg.core.script_detect import detect_project_source_lang, evaluate_sour
 from lokarpg.core.shield import (
     is_common_english_term,
     normalize_for_translation,
+    resolve_skipped_unit_text,
     tokenize_mv_escapes,
 )
 from lokarpg.core.validator import validate_translation
@@ -4452,7 +4453,8 @@ class JobManager:
                 )
             )
             precomputed = (target_lang, extracted)
-        return self.resume_job(
+        return await asyncio.to_thread(
+            self.resume_job,
             job_id,
             mode=mode,
             free_engine=free_engine,
@@ -4856,7 +4858,11 @@ class JobManager:
             manual_entry = manual_entries.get(manual_key)
 
             if prog is not None and prog.status == "skipped":
-                machine_text = unit.source_text
+                machine_text = resolve_skipped_unit_text(
+                    unit.source_text,
+                    source_lang=job.resolved_source_lang,
+                    job_entry_text=job_entry.translated_text if job_entry is not None else None,
+                )
             elif job_entry is not None:
                 machine_text = job_entry.translated_text
             else:
@@ -4869,7 +4875,11 @@ class JobManager:
                 origin = "human_edit"
                 is_edited = True
             elif prog is not None and prog.status == "skipped":
-                translated_text = unit.source_text
+                translated_text = resolve_skipped_unit_text(
+                    unit.source_text,
+                    source_lang=job.resolved_source_lang,
+                    job_entry_text=job_entry.translated_text if job_entry is not None else None,
+                )
                 origin = "skipped"
             elif prog is not None and prog.status == "quarantined":
                 translated_text = ""
@@ -5402,7 +5412,13 @@ class JobManager:
                     is_quarantined = False
                     is_edited = False
                     if prog is not None and prog.status == "skipped":
-                        translated_text = unit.source_text
+                        translated_text = resolve_skipped_unit_text(
+                            unit.source_text,
+                            source_lang=job.resolved_source_lang,
+                            job_entry_text=(
+                                job_entry.translated_text if job_entry is not None else None
+                            ),
+                        )
                         origin = "skipped"
                     elif prog is not None and prog.status == "quarantined":
                         translated_text = ""

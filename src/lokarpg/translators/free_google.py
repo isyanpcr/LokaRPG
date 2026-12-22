@@ -69,6 +69,7 @@ from lokarpg.l10n.en_id.postedit import (
     strip_unexpected_zero_width_chars,
 )
 from lokarpg.l10n.ja_id.romanize import expand_jp_actor_name_entries, romanize_katakana
+from lokarpg.translators._http import read_capped_response as _read_capped_response
 from lokarpg.translators.base import (
     AsyncRateLimiter,
     BackendTelemetry,
@@ -92,52 +93,6 @@ def _is_html_or_captcha_response(resp: httpx.Response, body: bytes) -> bool:
     if head.startswith((b"<!doctype html", b"<html", b"<?xml")):
         return True
     return b"recaptcha" in head or b"g-recaptcha" in head
-
-
-async def _read_capped_response(
-    client: httpx.AsyncClient,
-    method: str,
-    url: str,
-    *,
-    max_bytes: int = _MAX_FREE_RESPONSE_BYTES,
-    **kwargs: Any,
-) -> httpx.Response:
-    async with client.stream(method, url, **kwargs) as resp:
-        content_len = resp.headers.get("content-length")
-        if content_len is not None:
-            try:
-                if int(content_len) > max_bytes:
-                    raise TranslationBackendError(
-                        f"HTTP response exceeded {max_bytes} byte limit",
-                        status_code=resp.status_code,
-                        fail_fast=True,
-                    )
-            except ValueError:
-                pass
-        chunks: list[bytes] = []
-        total_bytes = 0
-        async for chunk in resp.aiter_bytes():
-            total_bytes += len(chunk)
-            if total_bytes > max_bytes:
-                raise TranslationBackendError(
-                    f"HTTP response exceeded {max_bytes} byte limit",
-                    status_code=resp.status_code,
-                    fail_fast=True,
-                )
-            chunks.append(chunk)
-        headers = httpx.Headers(
-            [
-                (k, v)
-                for k, v in resp.headers.raw
-                if k.lower() not in (b"content-encoding", b"transfer-encoding", b"content-length")
-            ]
-        )
-        return httpx.Response(
-            status_code=resp.status_code,
-            headers=headers,
-            content=b"".join(chunks),
-            request=resp.request,
-        )
 
 
 _RATE_LIMIT_STATUSES = frozenset({302, 403, 429, 503})

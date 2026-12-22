@@ -263,6 +263,7 @@ def test_m10_import_web_server_does_not_load_openpyxl() -> None:
             "import sys, lokarpg.web.server; print('openpyxl' in sys.modules)",
         ],
         text=True,
+        encoding="utf-8",
     ).strip()
     assert out == "False", "Importing lokarpg.web.server eagerly imported openpyxl"
 

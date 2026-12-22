@@ -220,6 +220,7 @@ _UNIVERSAL_CRITICAL_QA_CODES: frozenset[str] = frozenset(
         "qa_midword_truncation",
     }
 )
+_DEDUP_CACHE_BLOCK_CODES: frozenset[str] = _QA_RETRY_CODES | _UNIVERSAL_CRITICAL_QA_CODES
 _COLLECTIVE_REPAIR_TEMPERATURE = 0.15
 _TAIL_GRACE_ITEMS = 3
 _ELLIPSIS_TERM_RESTORE_SRCS: frozenset[str] = frozenset({"..!", "...!", "..?", "...?"})
@@ -3605,6 +3606,7 @@ class AITranslator:
                     )
                     continue
 
+            eff_terms: tuple[str, ...] | None = None
             if self.short_phrases is not None and item.bucket in (
                 "UI_MENU",
                 "CHOICE",
@@ -3614,9 +3616,14 @@ class AITranslator:
                 if static_hit is not None:
                     restored = restore_normalization(static_hit, state)
                     if self.source_lang == "ja":
-                        restored = _normalize_jp_punctuation_preserving_terms(
-                            restored, item.protected_terms
+                        eff_terms = _effective_protected_terms(
+                            item,
+                            self.style_profile,
+                            state.normalized_body,
+                            _index=glossary_index,
+                            source_lang=self.source_lang,
                         )
+                        restored = _normalize_jp_punctuation_preserving_terms(restored, eff_terms)
                     if validate_translation(
                         item.source_text,
                         restored,
@@ -3635,13 +3642,14 @@ class AITranslator:
                         short_phrase_accepted.append((item, sp_res))
                         continue
 
-            eff_terms = _effective_protected_terms(
-                item,
-                self.style_profile,
-                state.normalized_body,
-                _index=glossary_index,
-                source_lang=self.source_lang,
-            )
+            if eff_terms is None:
+                eff_terms = _effective_protected_terms(
+                    item,
+                    self.style_profile,
+                    state.normalized_body,
+                    _index=glossary_index,
+                    source_lang=self.source_lang,
+                )
             is_speaker_role = self._is_speaker_role_unit(
                 item
             ) and not self._is_protected_actor_label(state.normalized_body, item)
@@ -3889,7 +3897,7 @@ class AITranslator:
                                 detail=rep_refused.detail,
                                 source_text=sib_item.source_text,
                             )
-                    else:
+                    elif not any(code in _DEDUP_CACHE_BLOCK_CODES for code in rep_res.qa_flags):
                         dedup_accepted.append((sib_item, sib_res))
 
             if dedup_accepted:

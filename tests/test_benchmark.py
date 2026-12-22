@@ -125,6 +125,7 @@ def test_offline_benchmark_runner_and_cli_artifacts(tmp_path: Path) -> None:
         ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=False,
     )
     assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
@@ -204,6 +205,7 @@ def test_mv_bench_game_fixture_and_real_tool_evaluator_offline(tmp_path: Path) -
         ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=False,
     )
     assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
@@ -399,6 +401,7 @@ def test_blind_judge_pack_anonymizes_and_excludes_tool_leaks(tmp_path: Path) -> 
         ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=False,
     )
     assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"

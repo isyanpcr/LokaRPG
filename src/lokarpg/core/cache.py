@@ -626,7 +626,10 @@ class AsyncCacheWriter:
             if self._active_batch is not None:
                 _resolve_unfinished_futures(self._active_batch)
                 self._active_batch = None
-            self._drain_pending_sync()
+            if self._is_drain_sync_overridden():
+                self._drain_pending_sync()
+            else:
+                await self._drain_pending_async()
             raise
 
     async def _dispatch_batch(

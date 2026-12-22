@@ -393,18 +393,25 @@ def test_secret_redacting_filter_scrubs_exc_stack_and_url_encoded() -> None:
 
 
 def test_favicon_route_serves_ico() -> None:
-    from fastapi.testclient import TestClient
-
     from lokarpg.web.server import create_app
 
-    app = create_app(port=18470, session_token="tok-favicon-test")
-    with TestClient(app, base_url="http://127.0.0.1:18470") as client:
-        resp = client.get("/favicon.ico")
+    async def _run() -> None:
+        app = create_app(port=18470, session_token="tok-favicon-test")
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://127.0.0.1:18470",
+            ) as client,
+        ):
+            resp = await client.get("/favicon.ico")
         assert resp.status_code == 200
         ctype = resp.headers.get("content-type", "")
         assert ctype.startswith(("image/x-icon", "image/vnd.microsoft.icon"))
         assert "max-age=86400" in resp.headers.get("cache-control", "")
         assert resp.content[:4] == b"\x00\x00\x01\x00"
+
+    asyncio.run(_run())
 
 
 @pytest.mark.anyio
@@ -605,12 +612,11 @@ async def test_web_jobs_pause_resume_sse_download_and_import_xlsx(tmp_path: Path
             assert "event: snapshot" in sse_resp.text
             assert '"status":"completed"' in sse_resp.text
 
-            # Also verify SSE query token works on /events (for browser EventSource).
+            # SSE query token authentication is disabled by default; require X-Local-Token header.
             sse_query_resp = await client.get(
                 f"/api/jobs/{job_id}/events?token=job-tok",
             )
-            assert sse_query_resp.status_code == 200
-            assert "event: snapshot" in sse_query_resp.text
+            assert sse_query_resp.status_code == 403
 
             # Download all 5 artifacts including MTool JSON.
             for kind in ("zip", "delta", "xlsx", "report", "mtool"):

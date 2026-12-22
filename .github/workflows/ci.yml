@@ -51,8 +51,7 @@ jobs:
 
       - name: Run Ruff lint and format checks
         run: |
-          ruff check src tests scripts/spike_roundtrip.py benchmarks/
-          ruff check --select E501 src tests scripts/spike_roundtrip.py benchmarks/
+          ruff check .
           ruff format --check .
 
       - name: Verify Web UI script syntax

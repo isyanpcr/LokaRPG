@@ -20,6 +20,7 @@ def test_fixture_roundtrip_passes() -> None:
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr

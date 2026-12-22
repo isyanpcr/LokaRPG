@@ -26,6 +26,35 @@ from lokarpg.engines.rm_json.inspector import (
 MAX_PLUGIN_JS_BYTES = 10 * 1024 * 1024
 _MAX_JS_TEMPLATE_DEPTH = 32
 _JP_SCRIPT_RE = re.compile(r"[\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF]")
+_JS_QUOTE_PREFIX_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "return",
+        "case",
+        "throw",
+        "typeof",
+        "void",
+        "delete",
+        "in",
+        "of",
+        "instanceof",
+        "new",
+        "else",
+        "yield",
+        "await",
+    }
+)
+
+
+def _is_js_quote_prefix_keyword(code: str, quote_pos: int) -> bool:
+    """Return True when a single quote immediately follows a standalone JS keyword."""
+    end = quote_pos
+    start = end - 1
+    while start >= 0 and (code[start].isalnum() or code[start] in ("_", "$")):
+        start -= 1
+    if start >= 0 and code[start] in (".", "_", "$"):
+        return False
+    return code[start + 1 : end] in _JS_QUOTE_PREFIX_KEYWORDS
+
 
 _MAP_FILE_RE = re.compile(r"^Map\d{3,}\.json$")
 _NOTE_TABLES: tuple[str, ...] = (*DATABASE_TABLES, "Tilesets")
@@ -287,7 +316,12 @@ def extract_js_string_literals(code: str, *, _depth: int = 0) -> list[str]:
             continue
 
         # Treat word-internal apostrophes (e.g. Player's, can't) as prose, not JS quotes.
-        if quote == "'" and pos > 0 and code[pos - 1].isalnum():
+        if (
+            quote == "'"
+            and pos > 0
+            and code[pos - 1].isalnum()
+            and not _is_js_quote_prefix_keyword(code, pos)
+        ):
             pos += 1
             continue
 

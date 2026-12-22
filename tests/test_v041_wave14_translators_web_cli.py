@@ -12,7 +12,6 @@ from unittest.mock import patch
 
 import httpx
 import pytest
-from fastapi.testclient import TestClient
 
 from lokarpg.cli_ui import QA_FLAG_LABELS
 from lokarpg.core.cache import CacheSecurityError, TranslationCache, assert_no_secrets
@@ -302,60 +301,71 @@ def test_w14_chrome_bridge_rejects_none_translation() -> None:
 
 
 def test_w14_web_r2_r3_profile_size_and_cancelled_endpoints(tmp_path: Path) -> None:
-    game = _make_minimal_mv_game(tmp_path / "game")
-    token = "w14-test-token"
-    headers = {"X-Local-Token": token}
-    app = create_app(port=18470, session_token=token)
-    with TestClient(app, base_url="http://127.0.0.1:18470") as client:
-        # R3: OSError in validate_local_mv_project_path -> sanitized 400 (not 500)
-        with patch(
-            "lokarpg.web.server.validate_local_mv_project_path",
-            side_effect=OSError("C:/secret/path/boom"),
+    async def _run() -> None:
+        game = _make_minimal_mv_game(tmp_path / "game")
+        token = "w14-test-token"
+        headers = {"X-Local-Token": token}
+        app = create_app(port=18470, session_token=token)
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://127.0.0.1:18470",
+            ) as client,
         ):
-            r3 = client.post("/api/scan", headers=headers, json={"project_path": str(game)})
-        assert r3.status_code == 400
-        assert "C:/secret/path" not in r3.text
+            # R3: OSError in validate_local_mv_project_path -> sanitized 400 (not 500)
+            with patch(
+                "lokarpg.web.server.validate_local_mv_project_path",
+                side_effect=OSError("C:/secret/path/boom"),
+            ):
+                r3 = await client.post(
+                    "/api/scan", headers=headers, json={"project_path": str(game)}
+                )
+            assert r3.status_code == 400
+            assert "C:/secret/path" not in r3.text
 
-        # Real scan
-        scan = client.post("/api/scan", headers=headers, json={"project_path": str(game)})
-        assert scan.status_code == 200
-        scan_id = scan.json()["scan_id"]
+            # Real scan
+            scan = await client.post("/api/scan", headers=headers, json={"project_path": str(game)})
+            assert scan.status_code == 200
+            scan_id = scan.json()["scan_id"]
 
-        # R2: non-dict YAML profile_yaml -> 400 (not 500)
-        r2 = client.post(
-            "/api/jobs",
-            headers=headers,
-            json={"scan_id": scan_id, "mode": "ai", "profile_yaml": "- item\n- item2\n"},
-        )
-        assert r2.status_code == 400
-
-        # #35: profile_yaml > 512 KB UTF-8 bytes (under 512k chars) -> 400 or 413 or 422
-        oversized_jp = "genre_and_tone: " + ("あ" * 200_000) + "\n"
-        assert len(oversized_jp) < 524_288
-        assert len(oversized_jp.encode("utf-8")) > 524_288
-        r35 = client.post(
-            "/api/jobs",
-            headers=headers,
-            json={"scan_id": scan_id, "mode": "free", "profile_yaml": oversized_jp},
-        )
-        assert r35.status_code in (400, 413, 422)
-
-        # Multipart Content-Type must not bypass JSON body size cap on non-upload routes.
-        r_bypass = client.post(
-            "/api/custom-rules/validate",
-            headers={**headers, "Content-Type": "multipart/form-data; boundary=x"},
-            content=b"a" * (2 * 1024 * 1024 + 1024),
-        )
-        assert r_bypass.status_code == 413
-
-        # custom_glossary_yaml & custom_qa_rules_yaml must also enforce 512 KB UTF-8 bytes.
-        for field in ("custom_glossary_yaml", "custom_qa_rules_yaml"):
-            r_yaml = client.post(
+            # R2: non-dict YAML profile_yaml -> 400 (not 500)
+            r2 = await client.post(
                 "/api/jobs",
                 headers=headers,
-                json={"scan_id": scan_id, "mode": "free", field: oversized_jp},
+                json={"scan_id": scan_id, "mode": "ai", "profile_yaml": "- item\n- item2\n"},
             )
-            assert r_yaml.status_code in (400, 413, 422)
+            assert r2.status_code == 400
+
+            # #35: profile_yaml > 512 KB UTF-8 bytes (under 512k chars) -> 400 or 413 or 422
+            oversized_jp = "genre_and_tone: " + ("あ" * 200_000) + "\n"
+            assert len(oversized_jp) < 524_288
+            assert len(oversized_jp.encode("utf-8")) > 524_288
+            r35 = await client.post(
+                "/api/jobs",
+                headers=headers,
+                json={"scan_id": scan_id, "mode": "free", "profile_yaml": oversized_jp},
+            )
+            assert r35.status_code in (400, 413, 422)
+
+            # Multipart Content-Type must not bypass JSON body size cap on non-upload routes.
+            r_bypass = await client.post(
+                "/api/custom-rules/validate",
+                headers={**headers, "Content-Type": "multipart/form-data; boundary=x"},
+                content=b"a" * (2 * 1024 * 1024 + 1024),
+            )
+            assert r_bypass.status_code == 413
+
+            # custom_glossary_yaml & custom_qa_rules_yaml must also enforce 512 KB UTF-8 bytes.
+            for field in ("custom_glossary_yaml", "custom_qa_rules_yaml"):
+                r_yaml = await client.post(
+                    "/api/jobs",
+                    headers=headers,
+                    json={"scan_id": scan_id, "mode": "free", field: oversized_jp},
+                )
+                assert r_yaml.status_code in (400, 413, 422)
+
+    asyncio.run(_run())
 
 
 def test_w14_security_multi_origin_and_safe_extract_cleanup(tmp_path: Path) -> None:
@@ -473,31 +483,43 @@ def test_w14_ai_client_cancel_event_interrupts_retry_after() -> None:
 
 
 def test_w14_web_cancelled_job_endpoints_no_500(tmp_path: Path) -> None:
-    game = _make_minimal_mv_game(tmp_path / "game_cancel")
-    token = "w14-cancel-token"
-    headers = {"X-Local-Token": token}
-    app = create_app(port=18470, session_token=token)
-    with TestClient(app, base_url="http://127.0.0.1:18470") as client:
-        scan = client.post("/api/scan", headers=headers, json={"project_path": str(game)})
-        assert scan.status_code == 200
-        scan_id = scan.json()["scan_id"]
-        job = client.post(
-            "/api/jobs",
-            headers=headers,
-            json={"scan_id": scan_id, "mode": "free"},
-        )
-        assert job.status_code == 200
-        job_id = job.json()["job_id"]
-        client.post(f"/api/jobs/{job_id}/cancel", headers=headers)
-        for _ in range(50):
-            snap = client.get(f"/api/jobs/{job_id}", headers=headers).json()
-            if snap["status"] in ("cancelled", "completed"):
-                break
-        if snap["status"] == "cancelled":
-            for path in (
-                f"/api/jobs/{job_id}/summary",
-                f"/api/jobs/{job_id}/download/zip",
-                f"/api/jobs/{job_id}/download/xlsx?collapsed=true",
-            ):
-                assert client.get(path, headers=headers).status_code != 500
-            assert client.post(f"/api/jobs/{job_id}/rebuild", headers=headers).status_code != 500
+    async def _run() -> None:
+        game = _make_minimal_mv_game(tmp_path / "game_cancel")
+        token = "w14-cancel-token"
+        headers = {"X-Local-Token": token}
+        app = create_app(port=18470, session_token=token)
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://127.0.0.1:18470",
+            ) as client,
+        ):
+            scan = await client.post("/api/scan", headers=headers, json={"project_path": str(game)})
+            assert scan.status_code == 200
+            scan_id = scan.json()["scan_id"]
+            job = await client.post(
+                "/api/jobs",
+                headers=headers,
+                json={"scan_id": scan_id, "mode": "free"},
+            )
+            assert job.status_code == 200
+            job_id = job.json()["job_id"]
+            await client.post(f"/api/jobs/{job_id}/cancel", headers=headers)
+            for _ in range(50):
+                snap = (await client.get(f"/api/jobs/{job_id}", headers=headers)).json()
+                if snap["status"] in ("cancelled", "completed"):
+                    break
+                await asyncio.sleep(0.01)
+            if snap["status"] == "cancelled":
+                for path in (
+                    f"/api/jobs/{job_id}/summary",
+                    f"/api/jobs/{job_id}/download/zip",
+                    f"/api/jobs/{job_id}/download/xlsx?collapsed=true",
+                ):
+                    assert (await client.get(path, headers=headers)).status_code != 500
+                assert (
+                    await client.post(f"/api/jobs/{job_id}/rebuild", headers=headers)
+                ).status_code != 500
+
+    asyncio.run(_run())

@@ -193,6 +193,7 @@ class CredentialStore:
         keyring_backend: Any = _UNSET,
         environ: Mapping[str, str] | None = None,
         keyring_cache_ttl: float = 60.0,
+        keyring_retry_cooldown: float = 30.0,
     ) -> None:
         self._lock = threading.RLock()
         self._keyring_io_lock = threading.Lock()
@@ -201,6 +202,8 @@ class CredentialStore:
         self._keyring_cache: dict[AIProviderKind, tuple[float, tuple[_StoredKeyEntry, ...]]] = {}
         self._keyring_cache_gen: dict[AIProviderKind, int] = {}
         self._keyring_cache_ttl = max(0.0, float(keyring_cache_ttl))
+        self._keyring_retry_cooldown = max(0.0, float(keyring_retry_cooldown))
+        self._keyring_broken_until: float = 0.0
         self._environ: Mapping[str, str] = os.environ if environ is None else environ
         self._keyring = _load_default_keyring() if keyring_backend is _UNSET else keyring_backend
         self._keyring_broken = self._keyring is None
@@ -222,7 +225,15 @@ class CredentialStore:
     def keyring_available(self) -> bool:
         """Return True when a functional OS keyring backend is configured."""
         with self._lock:
-            return self._keyring is not None and not self._keyring_broken
+            if self._keyring is None:
+                return False
+            return not (self._keyring_broken and time.monotonic() < self._keyring_broken_until)
+
+    def _mark_keyring_broken(self) -> None:
+        with self._lock:
+            self._keyring_broken = True
+            self._keyring_broken_until = time.monotonic() + self._keyring_retry_cooldown
+            self._invalidate_keyring_cache(None)
 
     def _parse_keyring_payload(
         self,
@@ -289,11 +300,12 @@ class CredentialStore:
         try:
             raw = backend.get_password(KEYRING_SERVICE_NAME, provider)
         except (_KeyringError, OSError, RuntimeError, ValueError):
-            with self._lock:
-                self._keyring_broken = True
-                self._invalidate_keyring_cache(None)
+            self._mark_keyring_broken()
             return []
         with self._lock:
+            if self._keyring_broken:
+                self._keyring_broken = False
+                self._keyring_broken_until = 0.0
             parsed = (
                 self._parse_keyring_payload(raw, provider=provider)
                 if isinstance(raw, str) and raw.strip()
@@ -303,7 +315,7 @@ class CredentialStore:
             if (
                 self._keyring_cache_ttl > 0
                 and self._keyring_cache_gen.get(provider, 0) == gen
-                and not self._keyring_broken
+                and self.keyring_available
             ):
                 self._keyring_cache[provider] = (
                     time.monotonic() + self._keyring_cache_ttl,
@@ -346,12 +358,14 @@ class CredentialStore:
             )
         try:
             self._keyring.set_password(KEYRING_SERVICE_NAME, provider, payload)
+            with self._lock:
+                if self._keyring_broken:
+                    self._keyring_broken = False
+                    self._keyring_broken_until = 0.0
             self._invalidate_keyring_cache(provider)
             return True
         except (_KeyringError, OSError, RuntimeError, ValueError):
-            with self._lock:
-                self._keyring_broken = True
-                self._invalidate_keyring_cache(None)
+            self._mark_keyring_broken()
             return False
 
     def _read_keyring(self, provider: AIProviderKind) -> SecretStr | None:
@@ -640,6 +654,9 @@ class SecretRedactingFilter(logging.Filter):
             record.args = tuple(
                 self._scrub_text(arg) if isinstance(arg, str) else arg for arg in record.args
             )
+            color_message = record.__dict__.get("color_message")
+            if isinstance(color_message, str):
+                record.__dict__["color_message"] = self._scrub_text(color_message)
             self._scrub_record_extras(record)
             return True
 
@@ -835,7 +852,7 @@ class LocalSecurityMiddleware:
         *,
         allowed_origins: frozenset[str],
         session_token: str,
-        allow_sse_query_token: bool = True,
+        allow_sse_query_token: bool = False,
     ) -> None:
         self.app = app
         self.allowed_origins = allowed_origins

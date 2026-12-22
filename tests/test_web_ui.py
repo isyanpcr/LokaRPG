@@ -14,6 +14,7 @@ from urllib.parse import parse_qs
 
 import httpx
 import pytest
+from conftest import require_node
 
 import lokarpg
 from lokarpg.core.models import GameStyleProfile
@@ -690,6 +691,7 @@ eval(code);
         [node_bin, "-e", script, str(app_js_path)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=15,
         check=False,
     )
@@ -816,9 +818,8 @@ async def test_web_ui_ollama_status_card_presets_and_error_recovery() -> None:
             js,
         )
 
-        node_bin = shutil.which("node")
-        if node_bin:
-            _run_app_js_behavior_probe(node_bin, REPO_ROOT / "src/lokarpg/web/static/app.js")
+        node_bin = require_node()
+        _run_app_js_behavior_probe(node_bin, REPO_ROOT / "src/lokarpg/web/static/app.js")
 
 
 def _run_app_js_behavior_probe(node_bin: str, app_js_path: Path) -> None:
@@ -1719,6 +1720,7 @@ eval(code);
             [node_bin, str(probe_path), str(app_js_path)],
             capture_output=True,
             text=True,
+            encoding="utf-8",
             timeout=15,
             check=False,
         )
@@ -2216,6 +2218,7 @@ assert.strictEqual(docEl.dataset.theme, "dark");
         [node_bin, "-e", probe_script, str(app_js_path)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=15,
         check=False,
     )
@@ -2569,6 +2572,7 @@ eval(code);
         [node_bin, "-e", probe_script, str(app_js_path)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=15,
         check=False,
     )
@@ -2931,6 +2935,7 @@ eval(code);
         [node_bin, "-e", probe_script, str(app_js_path)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=15,
         check=False,
     )
@@ -3198,6 +3203,7 @@ eval(code);
         [node_bin, "-e", probe_script, str(app_js_path)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=15,
         check=False,
     )
@@ -3392,6 +3398,7 @@ eval(code);
         [node_bin, "-e", probe_script, str(app_js_path)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=15,
         check=False,
     )
@@ -3533,6 +3540,7 @@ eval(code);
         [node_bin, "-e", probe_script, str(app_js_path)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=15,
         check=False,
     )
@@ -3876,6 +3884,7 @@ def test_web_ui_editor_js_syntax_and_init_probe() -> None:
         [node_bin, "--check", str(editor_js_path)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=15,
         check=False,
     )
@@ -3989,6 +3998,7 @@ eval(code);
         [node_bin, "-e", probe, str(editor_js_path)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=15,
         check=False,
     )
@@ -4184,6 +4194,7 @@ eval(code);
         [node_bin, "-e", probe_script, str(app_js_path)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=15,
         check=False,
     )

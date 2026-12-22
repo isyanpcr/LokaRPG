@@ -38,8 +38,7 @@ Run all checks before opening a Pull Request (matching `.github/workflows/ci.yml
 
 ```bash
 pytest -v
-ruff check src tests scripts/spike_roundtrip.py benchmarks/
-ruff check --select E501 src tests scripts/spike_roundtrip.py benchmarks/
+ruff check .
 ruff format --check .
 node --check src/lokarpg/web/static/app.js
 node --check src/lokarpg/web/static/editor.js
