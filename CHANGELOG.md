@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.4.3](https://github.com/isyanpcr/LokaRPG/compare/v0.4.2...v0.4.3) (2026-12-23)
+
+
+### Features
+
+* v0.4.3 hardening, JP-&gt;ID QA calibration, glossary drawer, and web UI polish ([#39](https://github.com/isyanpcr/LokaRPG/issues/39)) ([84fb611](https://github.com/isyanpcr/LokaRPG/commit/84fb611276552e8263934328d127d826016cb268))
+
+
+### Bug Fixes
+
+* **ai:** absorb coarse-clock early wakeups during cooldown wait ([#37](https://github.com/isyanpcr/LokaRPG/issues/37)) ([7995824](https://github.com/isyanpcr/LokaRPG/commit/7995824f0fcf316692d2dff05f8ff770e1ab6c55))
+
+
+### Miscellaneous Chores
+
+* set release version 0.4.3 ([1e0c965](https://github.com/isyanpcr/LokaRPG/commit/1e0c965e2ae72c354e22b4e9ccd82e43d823017a))
+
 ## [0.4.2](https://github.com/isyanpcr/LokaRPG/compare/v0.4.1...v0.4.2) (2026-12-21)
 
 
