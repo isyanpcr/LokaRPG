@@ -511,6 +511,42 @@ _INDONESIAN_PRAGMATIC_RULES = (
 )
 
 
+_DANGLING_JP_BATTLE_LOG_VERBS: frozenset[str] = frozenset(
+    {
+        "membuat",
+        "meracuni",
+        "menyelimuti",
+        "membungkam",
+        "mempesona",
+        "memesona",
+        "menidurkan",
+        "menyebabkan",
+        "mengubah",
+        "mengenakan",
+        "memicu",
+        "memberikan",
+        "menjadikan",
+    }
+)
+
+
+def _is_dangling_jp_battle_log_verb(source_text: str, candidate: str) -> bool:
+    """Return True if a JP を/に BATTLE_LOG candidate ends in a dangling transitive verb."""
+    src = source_text.lstrip()
+    if not src.startswith(("を", "に")):
+        return False
+    without_end_punct = candidate.rstrip(".!?")
+    if not without_end_punct:
+        return False
+    if without_end_punct[-1].isspace():
+        return True
+    words = without_end_punct.strip().split()
+    if not words:
+        return False
+    last_word = words[-1].strip(",;:()[]\"'").lower()
+    return last_word in _DANGLING_JP_BATTLE_LOG_VERBS
+
+
 _JA_ID_PRAGMATIC_RULES = (
     "Tiers: tier_1_sopan_santai (polite aku-kamu/saya-Anda, -kan/-i), "
     "tier_2_santai_natural (aku-kamu, kok/sih/nih/deh, -in verbs), "
@@ -551,7 +587,11 @@ _JA_ID_PRAGMATIC_RULES = (
     "menjadi.../melakukan... in casual dialogue. "
     "Forbid raw leftover Kana/Kanji. "
     "Glossary: apply <glossary> for proper names and established terms; preserve all "
-    "placeholders, numbers, emojis, and ending punctuation parity."
+    "placeholders, numbers, emojis, and ending punctuation parity. "
+    "BATTLE_LOG: RPG Maker States.message1-4 / Skills.message1-2 fragments starting with "
+    "は/を/に attach directly after <Name>, so return a complete Indonesian predicate ending "
+    "with '!' (e.g. ' terkena racun!', ' diselimuti kegelapan!', ' menjadi bingung!'), "
+    "never a dangling verb such as 'membuat ' or 'meracuni '."
 )
 
 
@@ -1639,7 +1679,7 @@ class AITranslator:
         """Return prompt version tag including register and JP-only revision suffixes."""
         ver = f"{self.prompt_ver}:{self.register}" if self.register else self.prompt_ver
         if self.source_lang == "ja":
-            ver = f"{ver}:jp2"
+            ver = f"{ver}:jp3"
             if self.jp_entity_mode == "prereplace":
                 ver = f"{ver}:prereplace"
         return ver
@@ -3092,6 +3132,11 @@ class AITranslator:
                 candidate,
                 source_lang=self.source_lang,
             )
+            is_dangling_battle_log = (
+                self.source_lang == "ja"
+                and prep.item.bucket == "BATTLE_LOG"
+                and _is_dangling_jp_battle_log_verb(prep.item.source_text, candidate)
+            )
             fb_for_unit = fallback_map.get(prep.item.unit_id) if fallback_map else None
             if fb_for_unit is not None:
                 qa_unit = TextUnit(
@@ -3119,18 +3164,27 @@ class AITranslator:
                 has_repair_trunc = is_trunc_candidate or any(
                     qi.code == "qa_midword_truncation" for qi in repair_qa
                 )
-                if has_repair_trunc and all(qi.code != "qa_midword_truncation" for qi in repair_qa):
+                if (has_repair_trunc or is_dangling_battle_log) and all(
+                    qi.code != "qa_midword_truncation" for qi in repair_qa
+                ):
                     repair_qa.append(
                         QAIssue(
                             unit_id=prep.item.unit_id,
                             code="qa_midword_truncation",
                             detail=(
-                                "Output appears truncated before the end of the source sentence; "
-                                "return the complete translation."
+                                "Output appears truncated or ends in a dangling BATTLE_LOG verb; "
+                                "return the complete predicate."
+                                if is_dangling_battle_log
+                                else "Output appears truncated before the end of the source "
+                                "sentence; return the complete translation."
                             ),
                         )
                     )
-                if has_repair_trunc or any(qi.code in gate_codes for qi in repair_qa):
+                if (
+                    has_repair_trunc
+                    or is_dangling_battle_log
+                    or any(qi.code in gate_codes for qi in repair_qa)
+                ):
                     merged_flags = tuple(
                         dict.fromkeys((*fb_for_unit.qa_flags, *(qi.code for qi in repair_qa)))
                     )
@@ -3200,14 +3254,19 @@ class AITranslator:
                 has_trunc = is_trunc_candidate or any(
                     qi.code == "qa_midword_truncation" for qi in actionable_list
                 )
-                if has_trunc and all(qi.code != "qa_midword_truncation" for qi in actionable_list):
+                if (has_trunc or is_dangling_battle_log) and all(
+                    qi.code != "qa_midword_truncation" for qi in actionable_list
+                ):
                     actionable_list.append(
                         QAIssue(
                             unit_id=prep.item.unit_id,
                             code="qa_midword_truncation",
                             detail=(
-                                "Output appears truncated before the end of the source sentence; "
-                                "return the complete translation."
+                                "Output appears truncated or ends in a dangling BATTLE_LOG verb; "
+                                "return the complete predicate."
+                                if is_dangling_battle_log
+                                else "Output appears truncated before the end of the source "
+                                "sentence; return the complete translation."
                             ),
                         )
                     )

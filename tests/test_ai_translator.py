@@ -10384,8 +10384,8 @@ def test_w4a2_jp_entity_mode_prereplace_golden_cache_keys_and_integration() -> N
     tr_en_pre = AITranslator(
         cfg, style_profile=profile, source_lang="en", jp_entity_mode="prereplace"
     )
-    assert tr_ja_def.effective_prompt_ver.endswith(":jp2")
-    assert tr_ja_pre.effective_prompt_ver.endswith(":jp2:prereplace")
+    assert tr_ja_def.effective_prompt_ver.endswith(":jp3")
+    assert tr_ja_pre.effective_prompt_ver.endswith(":jp3:prereplace")
     assert ":prereplace" not in tr_en_pre.effective_prompt_ver
     assert tr_ja_pre._build_key(ja_item) != tr_ja_def._build_key(ja_item)
 

@@ -290,8 +290,8 @@ class TestAITranslatorPhase2:
         )
         assert tr_en.effective_prompt_ver == "v1"
         assert tr_en_reg.effective_prompt_ver == "v1:santai"
-        assert tr_ja.effective_prompt_ver == "v1:jp2"
-        assert tr_ja_reg.effective_prompt_ver == "v1:santai:jp2"
+        assert tr_ja.effective_prompt_ver == "v1:jp3"
+        assert tr_ja_reg.effective_prompt_ver == "v1:santai:jp3"
 
     def test_keep_terms_not_dropped_by_common_english_filter_for_ja(self) -> None:
         style = GameStyleProfile(
