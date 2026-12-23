@@ -963,7 +963,13 @@ def load_database_terms(data_dir: Path) -> DatabaseTerms:
             if (
                 table == "Actors"
                 and name
-                and (name == "未使用" or re.search(r"_\d+$", name) is not None)
+                and (
+                    name == "未使用"
+                    or re.search(r"_\d+$", name) is not None
+                    or re.search(r"(?:まで使用|使用可能|未使用|テスト用|予備|ダミー)", name)
+                    is not None
+                    or (len(name) >= 8 and re.search(r"(?:できる|可能|禁止)$", name) is not None)
+                )
             ):
                 continue
             if name:

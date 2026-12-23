@@ -173,7 +173,8 @@ def test_effective_prompt_ver_bumps_ja_to_jp3_en_unchanged() -> None:
     tr_ja_pre = AITranslator(_make_cfg(), source_lang="ja", jp_entity_mode="prereplace")
     tr_en = AITranslator(_make_cfg(), source_lang="en")
 
-    assert tr_ja.effective_prompt_ver.endswith(":jp3")
-    assert tr_ja_pre.effective_prompt_ver.endswith(":jp3:prereplace")
+    assert tr_ja.effective_prompt_ver.endswith(":jp4")
+    assert tr_ja_pre.effective_prompt_ver.endswith(":jp4:prereplace")
+    assert ":jp4" not in tr_en.effective_prompt_ver
     assert ":jp3" not in tr_en.effective_prompt_ver
     assert ":jp2" not in tr_en.effective_prompt_ver
