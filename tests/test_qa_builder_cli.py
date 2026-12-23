@@ -338,6 +338,7 @@ def test_xlsx_formula_safety_priority_sort_and_human_edit_cache_roundtrip(tmp_pa
         "translation_id",
         "qa_flags",
         "status",
+        "severity",
     ]
     quar_rows = list(ws_quar.iter_rows(values_only=False))
     assert [c.value for c in quar_rows[0]] == [
@@ -350,6 +351,7 @@ def test_xlsx_formula_safety_priority_sort_and_human_edit_cache_roundtrip(tmp_pa
         "translation_id",
         "qa_flags",
         "status",
+        "severity",
         "quarantine_reason",
         "candidate_id",
     ]
@@ -3167,8 +3169,9 @@ def test_review_xlsx_two_sheet_export_and_quarantined_reimport(tmp_path: Path) -
         q_rows = list(ws_q.iter_rows(min_row=2, values_only=False))
         assert len(q_rows) == 1
         assert q_rows[0][0].value == u_q.unit_id
-        assert q_rows[0][9].value == "escape_mismatch"
-        assert q_rows[0][10].value == "Kandidat gagal"
+        assert q_rows[0][9].value in ("", None)
+        assert q_rows[0][10].value == "escape_mismatch"
+        assert q_rows[0][11].value == "Kandidat gagal"
 
         # User fills in a valid translation on the Quarantined sheet.
         q_rows[0][6].value = "Perbaikan manual karantina."
@@ -4023,6 +4026,7 @@ def test_collapsed_review_export_fanout_import_and_quarantine_untouched(tmp_path
             "translation_id",
             "qa_flags",
             "status",
+            "severity",
             "occurrence_count",
             "unit_ids",
         )

@@ -76,6 +76,10 @@ _JP_FULLWIDTH_PUNCT_MAP: dict[str, str] = {
     "」": '"',
     "『": "'",
     "』": "'",
+    "【": "[",
+    "】": "]",
+    "«": '"',
+    "»": '"',
     "\u3000": " ",
 }
 _JP_FULLWIDTH_ALNUM_TRANS = str.maketrans(_JP_FULLWIDTH_ALNUM_MAP)

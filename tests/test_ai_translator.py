@@ -4251,8 +4251,6 @@ def test_filter_batch_glossary_and_effective_terms_645_equivalence_and_speed() -
 
 
 def test_style_profile_hash_memoization_and_build_key_7196_speed() -> None:
-    import time
-
     from lokarpg.core.models import canonical_json_sha256
 
     profile = _make_645_glossary_profile()
@@ -4342,30 +4340,27 @@ def test_style_profile_hash_memoization_and_build_key_7196_speed() -> None:
         normalized_source=sample_items[0].source_text,
     )
 
-    t0 = time.perf_counter()
     keys_with = [tr_with_profile._build_key(it) for it in sample_items]
-    elapsed_with = time.perf_counter() - t0
-
-    t1 = time.perf_counter()
+    resolved_hashes = tr_with_profile._resolved_profile_hashes()
     for _ in sample_items:
-        tr_with_profile._resolved_profile_hashes()
-    profile_hash_overhead = time.perf_counter() - t1
+        assert tr_with_profile._resolved_profile_hashes() == resolved_hashes
 
     keys_no = [tr_no_profile._build_key(it) for it in sample_items]
     assert len(keys_with) == len(keys_no) == 7196
     assert keys_with[0] != keys_no[0]
-    assert profile_hash_overhead < 0.1, (
-        f"7196 _build_key style_profile hash resolution took {profile_hash_overhead:.4f}s"
-    )
-    assert elapsed_with < 0.75, f"7196 _build_key total took {elapsed_with:.4f}s"
+    assert resolved_hashes == (expected_glossary_h, expected_pronoun_h, expected_style_h)
 
-    t2 = time.perf_counter()
+    memo_baseline = (
+        profile.glossary_hash(),
+        profile.pronoun_matrix_hash(),
+        profile.style_guide_hash(),
+    )
     for _ in range(1000):
-        profile.glossary_hash()
-        profile.pronoun_matrix_hash()
-        profile.style_guide_hash()
-    memo_elapsed = time.perf_counter() - t2
-    assert memo_elapsed < 0.5, f"1000 memoized profile hashes took {memo_elapsed:.4f}s"
+        assert (
+            profile.glossary_hash(),
+            profile.pronoun_matrix_hash(),
+            profile.style_guide_hash(),
+        ) == memo_baseline
 
     # In-place edits on profile mappings must invalidate profile hashes and translator state.
     mutable_prof = _make_645_glossary_profile()

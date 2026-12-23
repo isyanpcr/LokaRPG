@@ -172,7 +172,7 @@ _NUM_RE = re.compile(r"\d+(?:[.,]\d+)*")
 _MULTI_Q_RE = re.compile(r"\?{2,}")
 _BANG_RE = re.compile(r"!+")
 _ELLIPSIS_RE = re.compile(r"(?:\.\.\.|…)")
-_END_PUNCT_RE = re.compile(r"(?:[.!?]+|(?<!-)-{1,2}|\u2014|\u2015)$")
+_END_PUNCT_RE = re.compile(r"(?:[.!?]+|(?<!-)-{1,2}|\u2014|\u2015|~|\uff5e|\u301c)$")
 _JP_LEAK_RE = re.compile(
     r"[\u3000-\u3002\u3005-\u3007\u3010\u3011\u3040-\u309F\u30A0-\u30FA\u30FC-\u30FF"
     r"\u31F0-\u31FF\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\uFF01\uFF66-\uFF9F"
@@ -1295,7 +1295,9 @@ def _extract_end_punctuation(text: str) -> str:
     return _extract_end_punctuation_from_tokens(tokenize_mv_escapes(text))
 
 
-_DASH_END_PUNCTS: frozenset[str] = frozenset({"\u2014", "\u2013", "\u2015", "--", "-"})
+_DASH_END_PUNCTS: frozenset[str] = frozenset(
+    {"\u2014", "\u2013", "\u2015", "--", "-", "~", "\uff5e", "\u301c"}
+)
 
 
 def _is_compatible_end_punctuation(
@@ -3224,6 +3226,8 @@ _MIDWORD_TRUNC_SRC_ALLOW_TAILS: tuple[str, ...] = (
     "--",
     "\u2014\u2014",
     "\u2015\u2015",
+    "\uff5e",
+    "\u301c",
 )
 
 
