@@ -127,6 +127,7 @@ def build_jp_term_replacements(
     if source_lang != "ja" or style_profile is None or not style_profile.glossary:
         return {}
     pairs: list[tuple[str, str]] = []
+    seen_terms: set[str] = set()
     for raw_term, entry in style_profile.glossary.items():
         if entry.mode != "translate":
             continue
@@ -141,7 +142,15 @@ def build_jp_term_replacements(
         target = entry.target.strip()
         if not term or not target or target == term:
             continue
-        pairs.append((term, target))
+        if term not in seen_terms:
+            pairs.append((term, target))
+            seen_terms.add(term)
+        if cat_cf in ("actors", "npcs") and re.fullmatch(r"[\u4e00-\u9fff]{4}", term):
+            for sep in (" ", "\u3000"):
+                spaced = f"{term[:2]}{sep}{term[2:]}"
+                if spaced not in seen_terms:
+                    pairs.append((spaced, target))
+                    seen_terms.add(spaced)
     if not pairs:
         return {}
     pairs.sort(key=lambda kv: (-len(kv[0]), kv[0]))

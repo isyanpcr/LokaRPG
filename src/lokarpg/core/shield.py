@@ -3549,6 +3549,7 @@ _JA_INLINE_ROLE_PREFIX_RE = re.compile(
     + "|".join(re.escape(k) for k in sorted(_JA_INLINE_SPEAKER_ROLE_MAP, key=len, reverse=True))
     + r")(?=「)"
 )
+_JA_SINGLE_KATA_SPEAKER_RE = re.compile(r"^([\u30a1-\u30f6])(?=「)")
 
 
 def _normalize_for_translation_with_tokens(
@@ -3628,6 +3629,16 @@ def _normalize_for_translation_with_tokens(
                 leading_speaker_prefix = f"{_JA_INLINE_SPEAKER_ROLE_MAP[ja_label]}: "
                 work = work[len(ja_label) :]
                 body_start += len(ja_label)
+            elif not leading_speaker_prefix:
+                single_kata_match = _JA_SINGLE_KATA_SPEAKER_RE.match(work)
+                if single_kata_match is not None:
+                    from lokarpg.l10n.ja_id.romanize import romanize_kana
+
+                    romaji = (romanize_kana(single_kata_match.group(1)) or "").strip()
+                    if romaji:
+                        leading_speaker_prefix = f"{romaji.capitalize()}: "
+                        work = work[1:]
+                        body_start += 1
         if raw_sp_prefix:
             leading_speaker_prefix = raw_sp_prefix
             work = work[len(leading_speaker_prefix) :]
