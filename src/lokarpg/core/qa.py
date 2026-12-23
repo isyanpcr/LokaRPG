@@ -1777,6 +1777,35 @@ def _parse_id_scaled_value(raw_num: str, unit_word: str) -> int | None:
     return int(val)
 
 
+_JP_MONTH_TO_ID: dict[str, re.Pattern[str]] = {
+    "1": re.compile(r"\bjanuari\b", re.IGNORECASE),
+    "2": re.compile(r"\bfebruari\b", re.IGNORECASE),
+    "3": re.compile(r"\bmaret\b", re.IGNORECASE),
+    "4": re.compile(r"\bapril\b", re.IGNORECASE),
+    "5": re.compile(r"\bmei\b", re.IGNORECASE),
+    "6": re.compile(r"\bjuni\b", re.IGNORECASE),
+    "7": re.compile(r"\bjuli\b", re.IGNORECASE),
+    "8": re.compile(r"\bagustus\b", re.IGNORECASE),
+    "9": re.compile(r"\bseptember\b", re.IGNORECASE),
+    "10": re.compile(r"\boktober\b", re.IGNORECASE),
+    "11": re.compile(r"\bnovember\b", re.IGNORECASE),
+    "12": re.compile(r"\bdesember\b", re.IGNORECASE),
+}
+_JP_MONTH_SRC_RE = re.compile(r"(?<!\d)(1[0-2]|[1-9])月")
+_JP_SMALL_NUM_ID_WORDS_RE: dict[str, re.Pattern[str]] = {
+    "1": re.compile(r"\b(?:pertama|satu)\b", re.IGNORECASE),
+    "2": re.compile(r"\b(?:kedua|dua)\b", re.IGNORECASE),
+    "3": re.compile(r"\b(?:ketiga|tiga)\b", re.IGNORECASE),
+    "4": re.compile(r"\b(?:keempat|empat)\b", re.IGNORECASE),
+    "5": re.compile(r"\b(?:kelima|lima)\b", re.IGNORECASE),
+    "6": re.compile(r"\b(?:keenam|enam)\b", re.IGNORECASE),
+    "7": re.compile(r"\b(?:ketujuh|tujuh)\b", re.IGNORECASE),
+    "8": re.compile(r"\b(?:kedelapan|delapan)\b", re.IGNORECASE),
+    "9": re.compile(r"\b(?:kesembilan|sembilan)\b", re.IGNORECASE),
+    "10": re.compile(r"\b(?:kesepuluh|sepuluh)\b", re.IGNORECASE),
+}
+
+
 def _reconcile_jp_numbers(
     plain_src: str,
     src_nums: Counter[str],
@@ -1951,6 +1980,23 @@ def _reconcile_jp_numbers(
             if matched_item_counts[key] > 0:
                 matched_item_counts[key] -= 1
                 _consume_counter(rem_src, key)
+        matched_month_counts: dict[str, int] = {}
+        for match in _JP_MONTH_SRC_RE.finditer(norm_src):
+            m_key = match.group(1)
+            if rem_src.get(m_key, 0) <= rem_dst.get(m_key, 0):
+                continue
+            if m_key not in matched_month_counts:
+                matched_month_counts[m_key] = len(_JP_MONTH_TO_ID[m_key].findall(plain_dst))
+            if matched_month_counts[m_key] > 0:
+                matched_month_counts[m_key] -= 1
+                _consume_counter(rem_src, m_key)
+        for num_key, word_re in _JP_SMALL_NUM_ID_WORDS_RE.items():
+            surplus = rem_src.get(num_key, 0) - rem_dst.get(num_key, 0)
+            if surplus <= 0:
+                continue
+            word_hits = len(word_re.findall(plain_dst))
+            for _ in range(min(surplus, word_hits)):
+                _consume_counter(rem_src, num_key)
 
     return rem_src, rem_dst
 

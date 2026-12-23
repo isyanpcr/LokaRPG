@@ -1413,6 +1413,23 @@ _DUP_FURIGANA_PAREN_RE = re.compile(
 )
 
 
+def repair_unclosed_jp_quote(text: str, source_text: str) -> str:
+    """Append missing closing `\"` when JP source is wrapped in a complete `「...」` pair."""
+    if (
+        not text
+        or not source_text
+        or source_text.count("「") != 1
+        or source_text.count("」") != 1
+        or not source_text.rstrip().endswith("」")
+    ):
+        return text
+    stripped = text.rstrip()
+    if text.count('"') % 2 != 1 or stripped.endswith('"'):
+        return text
+    trailing_ws = text[len(stripped) :]
+    return f'{stripped}"{trailing_ws}'
+
+
 def collapse_duplicate_furigana_parens(text: str, source_text: str | None) -> str:
     """Collapse repeated ``X (X)`` furigana echoes when source contains ``(`` or ``（``."""
     if not text or not source_text or ("(" not in source_text and "\uff08" not in source_text):

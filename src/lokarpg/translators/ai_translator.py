@@ -106,6 +106,7 @@ from lokarpg.l10n.en_id.postedit import (
     has_deity_context_in_text,
     normalize_jp_ellipsis_runs_preserving_urls,
     normalize_jp_punctuation_preserving_urls,
+    repair_unclosed_jp_quote,
     restore_trailing_cutoff_dash,
     strip_comma_before_ellipsis,
     strip_dash_before_ellipsis,
@@ -576,23 +577,22 @@ _JA_ID_PRAGMATIC_RULES = (
     "didownload, diupload, discreenshot, vibesnya, HPmu, makeup, nonstop; never "
     "di-ghosting/vibes-nya; never attach clitics to printing codes \\N[1]/\\P[1]/\\V[1]/"
     "\\str[1]—write '\\N[1] ku'/'milik \\N[1]'). "
-    "Forbidden KBBI calques (use everyday Indonesian): daring->online (NEVER daring), "
-    "luring->offline, swafoto->selfie, gawai/telepon genggam/seluler->HP, surel/pos-el->email, "
-    "laman->situs, pranala->link, tetikus->mouse, papan ketik->keyboard, peramban->browser, "
-    "tangkapan layar->screenshot, tagar->hashtag, gim->game, jejaring sosial->media sosial, "
-    "mesin pencari->search engine, basis data->database, perangkat lunak/keras->software/hardware. "
-    "Forbidden stiff/calque words & connectors: kelekatan, baal, selerang, tetemu, "
-    "ya/oh tuhanku, seksi/kecil/lama/cepat sekali (use banget/mungil/kilat), "
-    "senantiasa->selalu, ihwal, mafhum, paripurna, dungu, kedunguan, agar supaya, sangat amat, "
-    "nggak/enggak/gak bakal sudi, oleh karena itu/dengan demikian/akan tetapi/namun demikian/"
-    "menjadi.../melakukan... in casual dialogue. "
-    "Forbid raw leftover Kana/Kanji. "
-    "Glossary: apply <glossary> for proper names and established terms; preserve all "
-    "placeholders, numbers, emojis, and ending punctuation parity. "
-    "BATTLE_LOG: RPG Maker States.message1-4 / Skills.message1-2 fragments starting with "
-    "は/を/に attach directly after <Name>, so return a complete Indonesian predicate ending "
-    "with '!' (e.g. ' terkena racun!', ' diselimuti kegelapan!', ' menjadi bingung!'), "
-    "never a dangling verb such as 'membuat ' or 'meracuni '."
+    "Forbidden KBBI calques (use everyday ID): daring->online, luring->offline, swafoto->selfie, "
+    "gawai/telepon genggam/seluler->HP, surel/pos-el->email, laman->situs, pranala->link, "
+    "tetikus->mouse, "
+    "papan ketik->keyboard, peramban->browser, tangkapan layar->screenshot, tagar->hashtag, "
+    "gim->game, jejaring sosial->media sosial, mesin pencari->search engine, basis data->database, "
+    "perangkat lunak/keras->software/hardware. "
+    "Avoid stiff calques: kelekatan, baal, selerang, tetemu, ya/oh tuhanku, senantiasa->selalu, "
+    "ihwal, mafhum, paripurna, dungu, agar supaya, sangat amat, nggak bakal sudi, "
+    "seksi/kecil/lama/cepat sekali (banget/mungil/kilat), oleh karena itu/dengan demikian/"
+    "akan tetapi/namun demikian in casual dialogue. "
+    "No leftover Kana/Kanji. Apply <glossary>; preserve placeholders, numbers, emojis, "
+    "and end punctuation. "
+    "BATTLE_LOG (States.message/Skills.message は/を/に after <Name>): complete predicate with '!' "
+    "(e.g. ' terkena racun!'), never dangling verbs ('membuat ', 'meracuni '). "
+    "Quotes: keep balanced '\"...\"' for complete 「...」. "
+    "Translate each line independently: never drop openings or copy from prev/next."
 )
 
 
@@ -1680,7 +1680,7 @@ class AITranslator:
         """Return prompt version tag including register and JP-only revision suffixes."""
         ver = f"{self.prompt_ver}:{self.register}" if self.register else self.prompt_ver
         if self.source_lang == "ja":
-            ver = f"{ver}:jp3"
+            ver = f"{ver}:jp4"
             if self.jp_entity_mode == "prereplace":
                 ver = f"{ver}:prereplace"
         return ver
@@ -3089,6 +3089,7 @@ class AITranslator:
             if self.source_lang == "ja":
                 candidate = _normalize_jp_ellipsis_runs_preserving_terms(candidate, eff_terms)
                 candidate = collapse_duplicate_furigana_parens(candidate, prep.item.source_text)
+                candidate = repair_unclosed_jp_quote(candidate, prep.item.source_text)
             candidate = strip_comma_before_ellipsis(
                 candidate,
                 prep.item.source_text,

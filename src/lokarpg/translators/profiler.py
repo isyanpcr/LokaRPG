@@ -701,9 +701,13 @@ def _build_profiler_prompts(
             "output consistent Latin romanization with mode='translate' and confidence='high' "
             "(category='Actors'; other standard categories: 'NPCs', 'Locations', "
             "'Terms', 'Items'), including kanji nanori in family-name-first order "
-            "(e.g. 蒼井海斗 -> Aoi Kaito). Focus mode='keep' ONLY on unique non-Actor proper "
-            "nouns, factions, unique fictional locations, and quoted titles. NEVER lock common "
-            "Japanese nouns or descriptive items/rooms/objects "
+            "(e.g. 蒼井海斗 -> Aoi Kaito). Preserve full katakana spelling of character names "
+            "and nicknames (including trailing katakana such as ン); never truncate or merge "
+            "them into a kanji reading. For map names in 'Maps' and recurring world/location "
+            "terms, output consistent translation entries with category='Locations', "
+            "mode='translate', and confidence='high'. Focus mode='keep' ONLY on unique non-Actor "
+            "proper nouns, factions, unique fictional locations, and quoted titles. NEVER lock "
+            "common Japanese nouns or descriptive items/rooms/objects "
             "(such as 薬草, 鍵, 日記, 空き部屋, ポーション, 宝箱, 地図, 扉, 手紙) into 'keep'; "
             "mark them mode='translate' into natural Indonesian with D-M noun order, and mark "
             "uncertain invented lore terms as confidence='low'."
@@ -740,7 +744,7 @@ def _build_profiler_prompts(
             f"{shape_hint}"
         )
 
-    db_summary = {
+    db_summary: dict[str, list[str]] = {
         table: filtered
         for table in _PROFILER_TERM_TABLES
         if (
@@ -751,6 +755,16 @@ def _build_profiler_prompts(
             ][:60]
         )
     }
+    if source_lang == "ja":
+        map_names = list(
+            dict.fromkeys(
+                u.source_text.strip()
+                for u in parsed.units
+                if u.bucket == "UI_MENU" and u.location == "displayName" and u.source_text.strip()
+            )
+        )[:30]
+        if map_names:
+            db_summary["Maps"] = map_names
     sample_lines = [
         {
             "file": u.file_name,
