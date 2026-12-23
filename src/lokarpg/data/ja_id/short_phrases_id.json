@@ -71,7 +71,9 @@
       "は眠った！": " tertidur!",
       "は倒れた！": " tumbang!",
       "は戦闘不能になった！": " tumbang!",
-      "は逃げ出した！": " kabur!"
+      "は逃げ出した！": " kabur!",
+      "を倒した！": " berhasil dikalahkan!",
+      "に毒をかけた！": " terkena racun!"
     },
     "DIALOGUE": {}
   },

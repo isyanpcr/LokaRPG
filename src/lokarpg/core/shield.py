@@ -5751,7 +5751,11 @@ def _restore_name_map(
     )
 
     def _is_jp_pad_char(ch: str) -> bool:
-        return _is_jp_dummy_pad_char(ch)
+        return (
+            bool(ch)
+            and ch not in _JP_DUMMY_PAD_EXCLUDED_CHARS
+            and _JP_SCRIPT_RE.search(ch) is not None
+        )
 
     def _resolve_token(m: re.Match[str]) -> tuple[str, bool]:
         tok = m.group(0)

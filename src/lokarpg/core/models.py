@@ -77,7 +77,9 @@ def assert_max_nesting_depth(
 
 EXEMPT_KEEP_CATEGORIES: frozenset[str] = frozenset({"actors", "custom"})
 _AUTO_SEEDED_JA_KEEP_CATEGORIES: frozenset[str] = frozenset({"actors", "npcs"})
-JP_REPLACEMENT_CATEGORIES: frozenset[str] = frozenset({"actors", "npcs", "speakers", "custom"})
+JP_REPLACEMENT_CATEGORIES: frozenset[str] = frozenset(
+    {"actors", "npcs", "speakers", "custom", "locations", "maps", "places", "world", "dungeons"}
+)
 JpEntityMode = Literal["default", "prereplace"]
 
 
