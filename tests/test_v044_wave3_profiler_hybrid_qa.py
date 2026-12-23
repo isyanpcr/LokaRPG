@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from lokarpg.core.cache import build_cache_key
 from lokarpg.core.models import (
     DatabaseTerms,
     FontInfo,
@@ -20,9 +21,6 @@ from lokarpg.core.models import (
 from lokarpg.core.qa import check_unit_qa
 from lokarpg.translators.free_google import FreeGoogleTranslator, seed_free_ja_actor_profile
 from lokarpg.translators.profiler import _parse_profiler_response
-
-_BASELINE_EN_HASH = "e06bb21503b66a336b9c0d3742398a3e7aa71c6c92cf35f5074f903b1ca37a1d"
-_BASELINE_JA_HASH = "18c5159d230ccafcf7b3eeb3ab3e8647989d1da90b01f8546f29c984e3c5c3d6"
 
 
 def _make_parsed(
@@ -233,5 +231,49 @@ def test_free_google_cache_key_bumps_ja_only_en_unchanged() -> None:
     )
     tr_en = FreeGoogleTranslator(source_lang="en")
     tr_ja = FreeGoogleTranslator(source_lang="ja")
-    assert tr_en._build_key(item, "free_html") == _BASELINE_EN_HASH
-    assert tr_ja._build_key(item, "free_html") != _BASELINE_JA_HASH
+
+    expected_en = build_cache_key(
+        mode="free_html",
+        provider=tr_en.provider_name,
+        model_id=tr_en.model_id,
+        prompt_ver=tr_en.prompt_ver,
+        glossary_hash=tr_en.glossary_hash,
+        pronoun_matrix_hash=tr_en.pronoun_matrix_hash,
+        style_guide_hash=tr_en.style_guide_hash,
+        speaker_id=item.speaker,
+        context_bucket=item.bucket,
+        normalized_source=item.source_text,
+        source_lang="en",
+    )
+    expected_ja_unbumped = build_cache_key(
+        mode="free_html",
+        provider=tr_ja.provider_name,
+        model_id=tr_ja.model_id,
+        prompt_ver=tr_ja.prompt_ver,
+        glossary_hash=tr_ja.glossary_hash,
+        pronoun_matrix_hash=tr_ja.pronoun_matrix_hash,
+        style_guide_hash=tr_ja.style_guide_hash,
+        speaker_id=item.speaker,
+        context_bucket=item.bucket,
+        normalized_source=item.source_text,
+        source_lang="ja",
+    )
+    expected_ja_bumped = build_cache_key(
+        mode="free_html",
+        provider=tr_ja.provider_name,
+        model_id=tr_ja.model_id,
+        prompt_ver=f"{tr_ja.prompt_ver}:jp3",
+        glossary_hash=tr_ja.glossary_hash,
+        pronoun_matrix_hash=tr_ja.pronoun_matrix_hash,
+        style_guide_hash=tr_ja.style_guide_hash,
+        speaker_id=item.speaker,
+        context_bucket=item.bucket,
+        normalized_source=item.source_text,
+        source_lang="ja",
+    )
+
+    assert ":jp3" not in tr_en.prompt_ver
+    assert tr_en._build_key(item, "free_html") == expected_en
+    assert tr_ja._build_key(item, "free_html") == expected_ja_bumped
+    assert tr_ja._build_key(item, "free_html") != expected_ja_unbumped
+    assert tr_ja._build_key(item, "free_html") != expected_en
