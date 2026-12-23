@@ -967,6 +967,10 @@ def _extract_command_list(
                     has_alpha = extractable_jp
                     is_protected_db = False
                 else:
+                    if source_lang == "auto" and _JP_CODE_LABEL_RE.fullmatch(
+                        plain_sp.translate(_FULLWIDTH_DIGIT_TRANS)
+                    ):
+                        has_alpha = False
                     is_protected_db = (
                         raw_sp.strip().casefold() in protected_terms_cf
                         or plain_sp.casefold() in protected_terms_cf
@@ -1328,6 +1332,9 @@ def _extract_jp_actor_units(
                 enable_mz_slug_macros=enable_mz_slug,
             )
             if not extractable:
+                continue
+            plain_stripped = plain.strip()
+            if plain_stripped == "未使用" or re.search(r"_\d+$", plain_stripped) is not None:
                 continue
             protected = _is_protected_text(val, protected_literals) or (
                 bool(plain) and _is_protected_text(plain, protected_literals)
