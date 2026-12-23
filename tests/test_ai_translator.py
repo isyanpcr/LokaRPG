@@ -10418,7 +10418,7 @@ def test_w4a2_jp_entity_mode_prereplace_golden_cache_keys_and_integration() -> N
         mode="free_html",
         provider=fg_ja_pre_jp2.provider_name,
         model_id=fg_ja_pre_jp2.model_id,
-        prompt_ver="v1:jp2:prereplace",
+        prompt_ver="v1:jp3:prereplace",
         glossary_hash=fg_ja_pre_jp2.glossary_hash,
         pronoun_matrix_hash=fg_ja_pre_jp2.pronoun_matrix_hash,
         style_guide_hash=fg_ja_pre_jp2.style_guide_hash,

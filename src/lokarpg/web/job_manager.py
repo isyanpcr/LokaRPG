@@ -98,6 +98,7 @@ from lokarpg.core.models import (
 )
 from lokarpg.core.qa import (
     _QAContext,
+    build_script_leak_exempt_terms,
     check_unit_qa,
     classify_qa_flags_severity,
     run_qa,
@@ -3637,7 +3638,7 @@ class JobManager:
                     if job.mode in ("free", "hybrid"):
                         effective_free_profile = job.style_profile
                         free_unlocked_actors: tuple[str, ...] = ()
-                        if job.mode == "free" and job.resolved_source_lang == "ja":
+                        if job.mode in ("free", "hybrid") and job.resolved_source_lang == "ja":
                             effective_free_profile, free_unlocked_actors = (
                                 seed_free_ja_actor_profile(
                                     effective_free_profile,
@@ -3737,10 +3738,10 @@ class JobManager:
                                 custom_tags=ws.parsed.profile.plugins.custom_text_macros,
                                 source_lang=job.resolved_source_lang,
                                 jp_entity_mode=job.jp_entity_mode,  # type: ignore[arg-type]
-                                script_leak_exempt_terms=(
-                                    tuple(ws.profile.database.terms_by_table.get("Actors", ()))
-                                    if job.resolved_source_lang == "ja"
-                                    else None
+                                script_leak_exempt_terms=build_script_leak_exempt_terms(
+                                    ws.profile.database.terms_by_table,
+                                    job.style_profile,
+                                    job.resolved_source_lang,
                                 ),
                             )
                         )

@@ -563,8 +563,9 @@ def test_jp_h9_profiler_filters_non_actor_db_keep_and_preserves_custom_and_npc(
     assert profile.glossary["蒼井"].confidence == "low"
     assert "ポーション" not in profile.glossary
     assert "薬草" not in profile.glossary
-    assert profile.glossary["王都ルミナ"].mode == "keep"
-    assert profile.glossary["ミレイユ"].mode == "keep"
+    # LLM Stage 1 cannot inject category="custom"; non-DB JP mode="keep" entries are dropped.
+    assert "王都ルミナ" not in profile.glossary
+    assert "ミレイユ" not in profile.glossary
     assert profile.glossary["魔法"].mode == "translate"
 
 
@@ -663,7 +664,8 @@ def test_w19_profiler_ja_preserves_latin_actor_and_custom_keep_and_invalid_llm_f
     assert profile.glossary["Alice"].target == "Alice"
     assert profile.glossary["Alice"].mode == "keep"
     assert profile.glossary["Alice"].confidence == "high"
-    assert profile.glossary["聖剣アルカ"].mode == "keep"
+    # LLM Stage 1 output cannot inject category="custom"; non-DB JP keep is dropped.
+    assert "聖剣アルカ" not in profile.glossary
 
 
 @pytest.mark.parametrize("pronoun", ["ぼく", "おれ", "きみ", "おまえ", "わたくし", "てめえ"])

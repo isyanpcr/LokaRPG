@@ -1375,12 +1375,13 @@ class BaseFreeTranslator:
                 f"{glossary_h}|tags:{','.join(norm_tags)}".encode()
             ).hexdigest()[:16]
         eff_prompt_ver = self.prompt_ver
-        if self.source_lang == "ja" and self.jp_entity_mode == "prereplace":
-            eff_prompt_ver = (
-                f"{eff_prompt_ver}:prereplace"
-                if eff_prompt_ver.endswith(":jp2")
-                else f"{eff_prompt_ver}:jp2:prereplace"
-            )
+        if self.source_lang == "ja":
+            if eff_prompt_ver.endswith(":jp2"):
+                eff_prompt_ver = f"{eff_prompt_ver[:-4]}:jp3"
+            elif not eff_prompt_ver.endswith(":jp3"):
+                eff_prompt_ver = f"{eff_prompt_ver}:jp3"
+            if self.jp_entity_mode == "prereplace":
+                eff_prompt_ver = f"{eff_prompt_ver}:prereplace"
         return build_cache_key(
             mode=mode,
             provider=self.provider_name,
