@@ -4419,9 +4419,7 @@ def run_qa(
     checked = 0
     protected_db = tuple(parsed.profile.database.protected_terms)
     terms_by_table = parsed.profile.database.terms_by_table
-    script_leak_exempt = build_script_leak_exempt_terms(
-        terms_by_table, style_profile, source_lang
-    )
+    script_leak_exempt = build_script_leak_exempt_terms(terms_by_table, style_profile, source_lang)
     qa_context = _QAContext(
         protected_db,
         style_profile,

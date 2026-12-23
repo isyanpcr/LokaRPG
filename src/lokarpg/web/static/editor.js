@@ -580,7 +580,7 @@
     if (!unit) {
       return false;
     }
-    const saved = unit.translated_text || unit.machine_text || "";
+    const saved = unit.translated_text ?? unit.machine_text ?? "";
     return ta.value !== saved;
   }
 
@@ -890,7 +890,7 @@
       const textarea = document.createElement("textarea");
       textarea.className = "editor-textarea";
       textarea.rows = 3;
-      textarea.value = unit.translated_text || unit.machine_text || "";
+      textarea.value = unit.translated_text ?? unit.machine_text ?? "";
       textarea.setAttribute("aria-label", `Terjemahan unit ${unit.index + 1}`);
 
       const errEl = document.createElement("div");

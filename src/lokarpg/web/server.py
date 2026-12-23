@@ -1021,11 +1021,16 @@ def create_app(
     async def list_credentials() -> dict[str, CredentialStatus]:
         return store.list_statuses()
 
-    @app.post("/api/credentials", response_model=CredentialStatus)
-    async def save_credential(body: _CredentialBody) -> CredentialStatus:
+    class _CredentialWriteStatus(CredentialStatus):
+        downgraded: bool = False
+
+    @app.post("/api/credentials", response_model=_CredentialWriteStatus)
+    async def save_credential(body: _CredentialBody) -> _CredentialWriteStatus:
         _guard_no_running_job("mengubah kunci API")
-        store.set_key(body.provider, body.api_key, persist=body.persist)
-        return store.get_status(body.provider)
+        saved_source = store.set_key(body.provider, body.api_key, persist=body.persist)
+        downgraded = body.persist in ("keyring", True) and saved_source == "session"
+        status = store.get_status(body.provider)
+        return _CredentialWriteStatus(**status.model_dump(), downgraded=downgraded)
 
     @app.delete("/api/credentials/{provider}", response_model=CredentialStatus)
     async def remove_credential(provider: AIProviderKind) -> CredentialStatus:
@@ -1065,14 +1070,16 @@ def create_app(
             transport=effective_transport,
         )
 
-    @app.post("/api/credentials/{provider}/keys", response_model=CredentialStatus)
+    @app.post("/api/credentials/{provider}/keys", response_model=_CredentialWriteStatus)
     async def add_pool_credential(
         provider: AIProviderKind,
         body: _AddPoolKeyBody,
-    ) -> CredentialStatus:
+    ) -> _CredentialWriteStatus:
         _guard_no_running_job("menambah kunci API cadangan")
-        store.add_key(provider, body.api_key, persist=body.persist, label=body.label)
-        return store.get_status(provider)
+        info = store.add_key(provider, body.api_key, persist=body.persist, label=body.label)
+        downgraded = body.persist in ("keyring", True) and info.source == "session"
+        status = store.get_status(provider)
+        return _CredentialWriteStatus(**status.model_dump(), downgraded=downgraded)
 
     @app.delete("/api/credentials/{provider}/keys/{key_id}", response_model=CredentialStatus)
     async def remove_pool_credential(

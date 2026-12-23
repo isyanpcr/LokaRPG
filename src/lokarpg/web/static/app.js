@@ -562,7 +562,9 @@
         sourceLang: state.sourceLang,
         sourceLangTouched: Boolean(state.sourceLangTouched),
         provider: prov,
-        providerParams: state.providerParams,
+        providerParams: Object.fromEntries(
+          Object.entries(state.providerParams).map(([k, s]) => [k, { temperature: s?.temperature }])
+        ),
       });
       if (payloadStr.length < 8192) {
         window.sessionStorage.setItem("rpgmv_id_session", payloadStr);
@@ -1821,16 +1823,24 @@
     }
     setBusy(triggerBtn, true);
     try {
-      await apiFetch(`/api/credentials/${encodeURIComponent(provider)}/keys`, {
+      const resp = await apiFetch(`/api/credentials/${encodeURIComponent(provider)}/keys`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ api_key: key, persist: state.persistMode }),
       });
+      const saved = await resp.json().catch(() => null);
       if (keyInputEl) {
         keyInputEl.value = "";
       }
       await Promise.all([refreshCredentials(), refreshResumeCredentials()]);
-      showAlert("Key cadangan ditambahkan ke pool.", "info");
+      if (saved && saved.downgraded) {
+        showAlert(
+          "OS Keyring tidak tersedia. Key cadangan hanya disimpan untuk sesi ini dan akan hilang saat server di-restart.",
+          "warning"
+        );
+      } else {
+        showAlert("Key cadangan ditambahkan ke pool.", "info");
+      }
     } catch (err) {
       showAlert(err.message);
     } finally {
@@ -1979,16 +1989,24 @@
     }
     setBusy(triggerBtn, true);
     try {
-      await apiFetch("/api/credentials", {
+      const resp = await apiFetch("/api/credentials", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ provider, api_key: key, persist: state.persistMode }),
       });
+      const saved = await resp.json().catch(() => null);
       if (keyInputEl) {
         keyInputEl.value = "";
       }
       await Promise.all([refreshCredentials(), refreshResumeCredentials()]);
-      showAlert("API key tersimpan aman.", "info");
+      if (saved && saved.downgraded) {
+        showAlert(
+          "OS Keyring tidak tersedia. API key hanya disimpan untuk sesi ini dan akan hilang saat server di-restart.",
+          "warning"
+        );
+      } else {
+        showAlert("API key tersimpan aman.", "info");
+      }
     } catch (err) {
       showAlert(err.message);
     } finally {
@@ -6451,7 +6469,15 @@
       renderGlossaryCharsTable();
     }
 
-    function closeGlossaryDrawer() {
+    function closeGlossaryDrawer(force = false) {
+      if (
+        !force &&
+        (glossaryDrawerState.termsDirty || glossaryDrawerState.charsDirty) &&
+        typeof window.confirm === "function" &&
+        !window.confirm("Perubahan di Glosarium belum disimpan. Tutup dan buang perubahan?")
+      ) {
+        return;
+      }
       if (glossaryDrawerState.abortCtrl && typeof glossaryDrawerState.abortCtrl.abort === "function") {
         glossaryDrawerState.abortCtrl.abort();
       }
@@ -6568,8 +6594,24 @@
         return;
       }
       if (!glossaryDrawerState.termsDirty && !glossaryDrawerState.charsDirty) {
-        closeGlossaryDrawer();
+        closeGlossaryDrawer(true);
         return;
+      }
+      if (glossaryDrawerState.termsDirty) {
+        const seenSources = new Set();
+        for (const item of glossaryDrawerState.terms) {
+          const src = String(item.source || "").trim();
+          if (!src) {
+            setGlossaryDrawerError("Istilah sumber tidak boleh kosong.");
+            return;
+          }
+          const key = src.toLowerCase();
+          if (seenSources.has(key)) {
+            setGlossaryDrawerError(`Istilah sumber duplikat ditemukan: "${src}".`);
+            return;
+          }
+          seenSources.add(key);
+        }
       }
       glossaryDrawerState.busy = true;
       setGlossaryDrawerError("");
@@ -6577,6 +6619,7 @@
       if (applyBtn) {
         applyBtn.disabled = true;
       }
+      let termsSaved = false;
       try {
         if (glossaryDrawerState.termsDirty) {
           const resp = await apiFetch("/api/glossary/serialize", {
@@ -6611,6 +6654,8 @@
             ).length;
             setCustomRulesUi("glossary", { badgeText: `${customCount} istilah` });
           }
+          termsSaved = true;
+          glossaryDrawerState.termsDirty = false;
         }
         if (glossaryDrawerState.charsDirty) {
           const profileEl = byId("profile-yaml");
@@ -6647,6 +6692,12 @@
           });
           const data = await resp.json();
           if (!resp.ok) {
+            if (termsSaved) {
+              showAlert(
+                "Kamus istilah sudah tersimpan, tetapi aturan tokoh gagal disimpan.",
+                "warning"
+              );
+            }
             setGlossaryDrawerError(data.detail || "Gagal menyimpan aturan tokoh.");
             return;
           }
@@ -6654,7 +6705,7 @@
             profileEl.value = data.yaml;
           }
         }
-        closeGlossaryDrawer();
+        closeGlossaryDrawer(true);
       } catch (_err) {
         setGlossaryDrawerError("Gagal menghubungi server saat menyimpan perubahan.");
       } finally {

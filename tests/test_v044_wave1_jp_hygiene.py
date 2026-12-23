@@ -71,9 +71,7 @@ def test_jp_punctuation_normalizes_lenticular_and_guillemets() -> None:
 
     pe_ja = PostEditor(source_lang="ja")
     assert pe_ja.postedit("【Penting】", source_text="【重要】", source_lang="ja") == "[Penting]"
-    assert (
-        pe_ja.postedit("«Gwooooo!»", source_text="«Gwooooo!»", source_lang="ja") == '"Gwooooo!"'
-    )
+    assert pe_ja.postedit("«Gwooooo!»", source_text="«Gwooooo!»", source_lang="ja") == '"Gwooooo!"'
 
     # Normalized target must not trigger qa_script_leak.
     unit = _make_unit("u1", "【重要】")
@@ -108,18 +106,14 @@ def test_qa_genuine_midword_truncation_still_flagged() -> None:
     en_unit = _make_unit("u_en_trunc", "He opened the door and saw something.")
     en_codes = {
         i.code
-        for i in check_unit_qa(
-            en_unit, "Dia membuka pintu dan melihat ses-", source_lang="en"
-        )
+        for i in check_unit_qa(en_unit, "Dia membuka pintu dan melihat ses-", source_lang="en")
     }
     assert "qa_midword_truncation" in en_codes
 
     jp_unit = _make_unit("u_jp_trunc", "扉を開けて何かを見た。")
     jp_codes = {
         i.code
-        for i in check_unit_qa(
-            jp_unit, "Dia membuka pintu dan melihat ses-", source_lang="ja"
-        )
+        for i in check_unit_qa(jp_unit, "Dia membuka pintu dan melihat ses-", source_lang="ja")
     }
     assert "qa_midword_truncation" in jp_codes
 

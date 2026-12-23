@@ -101,9 +101,7 @@ def test_profiler_sanitizes_llm_custom_and_drops_nondb_jp_keep(tmp_path: Path) -
     )
     profile = _parse_profiler_response(raw, parsed, source_lang="ja")
     # LLM cannot inject category="custom".
-    assert all(
-        entry.category.strip().casefold() != "custom" for entry in profile.glossary.values()
-    )
+    assert all(entry.category.strip().casefold() != "custom" for entry in profile.glossary.values())
     # Non-DB JP mode="keep" entries must be dropped.
     assert "バックルーム" not in profile.glossary
     assert "聖剣アルカ" not in profile.glossary

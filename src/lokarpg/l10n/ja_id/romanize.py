@@ -302,9 +302,7 @@ def romanize_kana(text: str) -> str | None:
     cleaned = text.strip()
     if not cleaned:
         return None
-    converted = "".join(
-        chr(ord(ch) + 0x60) if "\u3041" <= ch <= "\u3096" else ch for ch in cleaned
-    )
+    converted = "".join(chr(ord(ch) + 0x60) if "\u3041" <= ch <= "\u3096" else ch for ch in cleaned)
     parts = [p for p in re.split(r"[\s\u3000\u30fb]+", converted) if p]
     if not parts:
         return None
