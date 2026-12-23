@@ -1335,9 +1335,9 @@ _STANDALONE_NAMEBOX_RE = re.compile(
     re.IGNORECASE,
 )
 # Omit word-boundary lookbehind so glued_left JS-condition checks still run.
-_TOKEN_TRIGGER_RE = re.compile(r"[\\\uFF3C<%\[\{]|if\(|en\(")
+_TOKEN_TRIGGER_RE = re.compile(r"[\\\uFF3C\uFFE5<%\[\{]|if\(|en\(")
 _LEADING_ORNAMENTS_RE = re.compile(
-    r"^((?:\.{3,}|\u30fb{3,}|…|[~♪])(?:\s*(?:\.{3,}|\u30fb{3,}|…|[~♪]))*\s*)"
+    r"^((?:\.{3,}|\u30fb{3,}|…|[~♪\uff0a])(?:\s*(?:\.{3,}|\u30fb{3,}|…|[~♪\uff0a]))*\s*)"
 )
 _TRAILING_ORNAMENTS_RE = re.compile(
     r"(\s*(?:\.{3,}|\u30fb{3,}|…|[~♪])(?:\s*(?:\.{3,}|\u30fb{3,}|…|[~♪]))*)$"
@@ -2660,14 +2660,16 @@ def _split_ruby_top_level(inner: str) -> tuple[str, str] | None:
 
 def strip_ruby_tags(text: str, *, _depth: int = 0) -> str:
     """Replace `\\ruby`/`\\RB`/`\\rb`/`\\r[base,yomi]` and `{base|yomi}` with base text."""
-    if _depth > 8 or ("\\" not in text and "\uff3c" not in text and "{" not in text):
+    if _depth > 8 or (
+        "\\" not in text and "\uff3c" not in text and "\uffe5" not in text and "{" not in text
+    ):
         return text
     out: list[str] = []
     pos = 0
     length = len(text)
     while pos < length:
         ch = text[pos]
-        if ch in ("\\", "\uff3c"):
+        if ch in ("\\", "\uff3c", "\uffe5"):
             if text.startswith(ch + ch, pos):
                 out.append(ch + ch)
                 pos += 2
@@ -2786,9 +2788,9 @@ def _match_escape_at(
     enable_mz_slug_macros: bool = True,
 ) -> EscapeToken | None:
     ch = text[pos]
-    if ch == "\uff3c":
-        if text.startswith("\uff3c\uff3c", pos):
-            return EscapeToken(kind="ESCAPE_LITERAL", raw="\uff3c\uff3c", code_key="\\\\")
+    if ch in ("\uff3c", "\uffe5"):
+        if text.startswith(ch + ch, pos):
+            return EscapeToken(kind="ESCAPE_LITERAL", raw=ch + ch, code_key="\\\\")
         slice_end = _find_fullwidth_escape_slice_end(text, pos)
         if slice_end == -1:
             return None
@@ -3024,7 +3026,7 @@ def tokenize_mv_escapes(
         if m_start > pos:
             text_buf.append(text[pos:m_start])
         ch = text[m_start]
-        if ch in ("\\", "\uff3c", "<", "%", "[", "{"):
+        if ch in ("\\", "\uff3c", "\uffe5", "<", "%", "[", "{"):
             matched = _match_escape_at(
                 text,
                 m_start,
@@ -3353,10 +3355,29 @@ _SCROLL_PROSE_BLOCK_WORDS: frozenset[str] = frozenset(
 )
 
 
+_JP_SCROLL_CREDIT_LABELS: tuple[str, ...] = (
+    "スペシャルサンクス",
+    "効果音",
+    "企画",
+    "制作",
+    "音楽",
+    "素材",
+    "協力",
+)
+_JP_SCROLL_CREDIT_LABEL_RE = re.compile(
+    r"^(?:" + "|".join(re.escape(lbl) for lbl in _JP_SCROLL_CREDIT_LABELS) + r")(?:\s|[:：]|$)"
+)
+
+
 def _is_scroll_credit_line(text: str) -> bool:
     plain = "".join(t.raw for t in tokenize_mv_escapes(text) if t.kind == "TEXT").strip()
     if not plain:
         return False
+    if not plain.endswith(("。", "！", "？", ".", "!", "?", "…")):
+        if len(plain) <= 32 and plain.endswith("様"):
+            return True
+        if _JP_SCROLL_CREDIT_LABEL_RE.match(plain) is not None:
+            return True
     if _SCROLL_STANDALONE_HONORIFIC_RE.fullmatch(plain) is not None:
         m = _HONORIFIC_PROPER_NOUN_RE.search(plain)
         if m is None:
@@ -3492,6 +3513,44 @@ def strip_inline_speaker_for_check(
     return "", text
 
 
+_JA_INLINE_SPEAKER_ROLE_MAP: dict[str, str] = {
+    "王様": "Raja",
+    "国王": "Raja",
+    "女王": "Ratu",
+    "王女": "Putri",
+    "王子": "Pangeran",
+    "兵士": "Prajurit",
+    "衛兵": "Penjaga",
+    "村人": "Penduduk",
+    "町人": "Warga",
+    "店主": "Pemilik Toko",
+    "店員": "Penjaga Toko",
+    "長老": "Tetua",
+    "神父": "Pendeta",
+    "巫女": "Miko",
+    "勇者": "Pahlawan",
+    "魔王": "Raja Iblis",
+    "魔女": "Penyihir",
+    "医者": "Dokter",
+    "先生": "Guru",
+    "少年": "Anak Laki-laki",
+    "少女": "Gadis",
+    "老人": "Kakek",
+    "老婆": "Nenek",
+    "謎の声": "Suara Misterius",
+    "王": "Raja",
+    "姫": "Putri",
+    "男": "Pria",
+    "女": "Wanita",
+    "声": "Suara",
+}
+_JA_INLINE_ROLE_PREFIX_RE = re.compile(
+    r"^(?P<label>"
+    + "|".join(re.escape(k) for k in sorted(_JA_INLINE_SPEAKER_ROLE_MAP, key=len, reverse=True))
+    + r")(?=「)"
+)
+
+
 def _normalize_for_translation_with_tokens(
     text: str,
     *,
@@ -3562,6 +3621,13 @@ def _normalize_for_translation_with_tokens(
     leading_speaker_prefix = ""
     if bucket == "DIALOGUE":
         raw_sp_prefix, _ = extract_inline_speaker_prefix(work)
+        if not raw_sp_prefix and source_lang == "ja":
+            ja_role_match = _JA_INLINE_ROLE_PREFIX_RE.match(work)
+            if ja_role_match is not None:
+                ja_label = ja_role_match.group("label")
+                leading_speaker_prefix = f"{_JA_INLINE_SPEAKER_ROLE_MAP[ja_label]}: "
+                work = work[len(ja_label) :]
+                body_start += len(ja_label)
         if raw_sp_prefix:
             leading_speaker_prefix = raw_sp_prefix
             work = work[len(leading_speaker_prefix) :]
@@ -4628,6 +4694,14 @@ def resolve_skipped_unit_text(
     return source_text
 
 
+def _is_jp_dummy_pad_char(ch: str) -> bool:
+    return (
+        bool(ch)
+        and ch not in _JP_DUMMY_PAD_EXCLUDED_CHARS
+        and (_JP_SCRIPT_RE.search(ch) is not None or (ch.isascii() and ch.isalnum()))
+    )
+
+
 def _emit_free_dummy(
     out: list[str],
     dummy: str,
@@ -4636,28 +4710,20 @@ def _emit_free_dummy(
     *,
     source_lang: str,
 ) -> None:
-    """Append a GT dummy name, padding JP script boundaries strictly for source_lang='ja'."""
+    """Append a GT dummy name, padding JP/ASCII boundaries strictly for source_lang='ja'."""
     if source_lang == "ja":
         if idx > 0 and out and out[-1] and not out[-1][-1].isspace():
             prev_is_term, prev_tok = items[idx - 1]
             if not prev_is_term and isinstance(prev_tok, EscapeToken) and prev_tok.kind == "TEXT":
                 prev_ch = prev_tok.raw[-1:] if prev_tok.raw else ""
-                if (
-                    prev_ch
-                    and prev_ch not in _JP_DUMMY_PAD_EXCLUDED_CHARS
-                    and _JP_SCRIPT_RE.search(prev_ch) is not None
-                ):
+                if _is_jp_dummy_pad_char(prev_ch):
                     out.append(" ")
         out.append(dummy)
         if idx + 1 < len(items):
             next_is_term, next_tok = items[idx + 1]
             if not next_is_term and isinstance(next_tok, EscapeToken) and next_tok.kind == "TEXT":
                 next_ch = next_tok.raw[:1] if next_tok.raw else ""
-                if (
-                    next_ch
-                    and next_ch not in _JP_DUMMY_PAD_EXCLUDED_CHARS
-                    and _JP_SCRIPT_RE.search(next_ch) is not None
-                ):
+                if _is_jp_dummy_pad_char(next_ch):
                     out.append(" ")
         return
     out.append(dummy)
@@ -5121,6 +5187,44 @@ def _peel_free_plain_outer_tags(text: str) -> tuple[str, str, str]:
     return leading, core, trailing
 
 
+_JP_STAT_ACRONYM_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:"
+    + "|".join(re.escape(a) for a in sorted(STAT_ACRONYMS, key=len, reverse=True))
+    + r")(?![A-Za-z0-9_])"
+)
+
+
+def _protect_jp_stat_acronyms(
+    items: Sequence[tuple[bool, EscapeToken | str]],
+) -> list[tuple[bool, EscapeToken | str]]:
+    """Mask standalone ASCII RPG stat acronyms in JP free mode as opaque inline tokens."""
+    out: list[tuple[bool, EscapeToken | str]] = []
+    for is_term, payload in items:
+        if is_term:
+            out.append((is_term, payload))
+            continue
+        assert isinstance(payload, EscapeToken)
+        if payload.kind != "TEXT":
+            out.append((is_term, payload))
+            continue
+        raw = payload.raw
+        last = 0
+        matched = False
+        for match in _JP_STAT_ACRONYM_RE.finditer(raw):
+            matched = True
+            start, end = match.span()
+            if start > last:
+                out.append((False, EscapeToken(kind="TEXT", raw=raw[last:start])))
+            acr = raw[start:end]
+            out.append((False, EscapeToken(kind="ESCAPE_YANFLY", raw=acr, code_key=acr)))
+            last = end
+        if not matched:
+            out.append((False, payload))
+        elif last < len(raw):
+            out.append((False, EscapeToken(kind="TEXT", raw=raw[last:])))
+    return out
+
+
 def shield_text(
     text: str,
     *,
@@ -5178,6 +5282,8 @@ def shield_text(
     case_insensitive = state.was_all_caps if ignore_case is None else ignore_case
     items = split_text_with_terms(tokens, sorted_terms, ignore_case=case_insensitive)
     items = _protect_urls_and_domains(items)
+    if source_lang == "ja" and mode in ("free_html", "free_plain"):
+        items = _protect_jp_stat_acronyms(items)
     if mode in ("free_html", "free_plain"):
         items = protect_inline_entities(items, case_insensitive=case_insensitive, bucket=bucket)
 
@@ -5492,10 +5598,18 @@ def _is_tight_prefix_escape(orig: str) -> bool:
     return bracket_m is not None and not bracket_m.group(1)
 
 
-def _needs_void_word_guard_before(prev_txt: str, orig: str) -> bool:
+def _needs_void_word_guard_before(
+    prev_txt: str,
+    orig: str,
+    *,
+    had_before: bool = True,
+) -> bool:
     if not prev_txt or not orig or _is_tight_prefix_escape(orig):
         return False
-    if not prev_txt[-1].isalnum():
+    prev_ch = prev_txt[-1]
+    if not prev_ch.isalnum():
+        return False
+    if not had_before and _JP_SCRIPT_RE.search(prev_ch) is not None:
         return False
     return orig[0].isalnum() or orig.lower().startswith(("\\n[", "\\p["))
 
@@ -5515,7 +5629,10 @@ def _needs_void_word_guard_after(
         and not lower_orig.startswith(("\\n[", "\\p[", "\\v["))
     ):
         return False
-    if not next_part[0].isalnum():
+    next_ch = next_part[0]
+    if not next_ch.isalnum():
+        return False
+    if not had_after and _JP_SCRIPT_RE.search(next_ch) is not None:
         return False
     return orig[-1].isalnum() or lower_orig.startswith(("\\n[", "\\p["))
 
@@ -5556,7 +5673,7 @@ def _restore_void_tags_with_spacing(
             _trim_rebuilt_trailing_spurious_space(rebuilt)
         prev_txt = "".join(rebuilt)
         if _needs_leading_space(prev_txt, had_before) or _needs_void_word_guard_before(
-            prev_txt, orig
+            prev_txt, orig, had_before=had_before
         ):
             rebuilt.append(" ")
         rebuilt.append(orig)
@@ -5634,11 +5751,7 @@ def _restore_name_map(
     )
 
     def _is_jp_pad_char(ch: str) -> bool:
-        return (
-            bool(ch)
-            and ch not in _JP_DUMMY_PAD_EXCLUDED_CHARS
-            and _JP_SCRIPT_RE.search(ch) is not None
-        )
+        return _is_jp_dummy_pad_char(ch)
 
     def _resolve_token(m: re.Match[str]) -> tuple[str, bool]:
         tok = m.group(0)

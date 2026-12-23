@@ -297,15 +297,23 @@ _KNOWN_UPPER_ONOMATOPOEIA_RE = re.compile(
 _ID_CLITIC_SUFFIX_PAT = r"(?=(?:[-']?(?:nya|ku|mu|kah|lah|tah|pun))?(?!\w))"
 
 
-def _all_dummy_names_preserved(raw_mt: str, name_map: Mapping[str, str]) -> bool:
-    """Return True when every masked dummy name still appears at a word/clitic boundary in MT."""
+def _all_dummy_names_preserved(
+    raw_mt: str,
+    name_map: Mapping[str, str],
+    source_masked: str | None = None,
+) -> bool:
+    """Return True when every masked dummy name still appears at expected count in MT."""
     if not name_map:
         return True
-    return all(
-        re.search(rf"\b{re.escape(dummy)}{_ID_CLITIC_SUFFIX_PAT}", raw_mt, re.IGNORECASE)
-        is not None
-        for dummy in name_map
-    )
+    for dummy in name_map:
+        pat = re.compile(rf"\b{re.escape(dummy)}{_ID_CLITIC_SUFFIX_PAT}", re.IGNORECASE)
+        if source_masked is not None:
+            expected = len(pat.findall(source_masked))
+            if expected > 0 and len(pat.findall(raw_mt)) < expected:
+                return False
+        elif pat.search(raw_mt) is None:
+            return False
+    return True
 
 
 def _capitalize_jp_speaker_label(text: str) -> str:
@@ -1725,7 +1733,7 @@ class BaseFreeTranslator:
             if (
                 raw_mt is not None
                 and not (self.source_lang == "ja" and _JP_SCRIPT_RE.search(raw_mt) is not None)
-                and _all_dummy_names_preserved(raw_mt, payload.name_map)
+                and _all_dummy_names_preserved(raw_mt, payload.name_map, payload.masked_text)
             ):
                 unshielded = unshield_text(raw_mt, payload, restore_norm=False)
                 if _has_alnum_translation_body(
@@ -1767,7 +1775,9 @@ class BaseFreeTranslator:
                 if (
                     raw_mt is not None
                     and not (self.source_lang == "ja" and _JP_SCRIPT_RE.search(raw_mt) is not None)
-                    and _all_dummy_names_preserved(raw_mt, plain_payload.name_map)
+                    and _all_dummy_names_preserved(
+                        raw_mt, plain_payload.name_map, plain_payload.masked_text
+                    )
                 ):
                     unshielded = unshield_text(raw_mt, plain_payload, restore_norm=False)
                     if _has_alnum_translation_body(
@@ -2154,7 +2164,7 @@ class BaseFreeTranslator:
             if (
                 raw_mt is not None
                 and not has_jp_leak_t1
-                and _all_dummy_names_preserved(raw_mt, payload.name_map)
+                and _all_dummy_names_preserved(raw_mt, payload.name_map, payload.masked_text)
             ):
                 unshielded_body = unshield_text(raw_mt, payload, restore_norm=False)
             else:
@@ -2307,7 +2317,9 @@ class BaseFreeTranslator:
                 if (
                     raw_mt is not None
                     and not has_jp_leak_t2
-                    and _all_dummy_names_preserved(raw_mt, plain_payload.name_map)
+                    and _all_dummy_names_preserved(
+                        raw_mt, plain_payload.name_map, plain_payload.masked_text
+                    )
                 ):
                     unshielded_body = unshield_text(raw_mt, plain_payload, restore_norm=False)
                 else:
