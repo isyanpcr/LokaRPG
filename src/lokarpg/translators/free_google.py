@@ -1345,6 +1345,8 @@ class BaseFreeTranslator:
             bucket=bucket,
         )
         body_for_shield = normalized_body
+        if self.source_lang == "ja" and ("【" in body_for_shield or "】" in body_for_shield):
+            body_for_shield = body_for_shield.replace("【", "[").replace("】", "]")
         shield_terms = protected_terms
         shield_repl: Mapping[str, str] | None = jp_repl
         if self.source_lang == "ja" and self.jp_entity_mode == "prereplace" and jp_repl:

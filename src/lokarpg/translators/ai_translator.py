@@ -101,6 +101,7 @@ from lokarpg.l10n.en_id.postedit import (
     _resolve_narrator_tier,
     _source_body_starts_upper,
     cleanup_narrator_slang_in_text,
+    collapse_duplicate_furigana_parens,
     fix_medal_medan_in_text,
     has_deity_context_in_text,
     normalize_jp_ellipsis_runs_preserving_urls,
@@ -3087,6 +3088,7 @@ class AITranslator:
             candidate = restore_normalization(cleaned_body, prep.state)
             if self.source_lang == "ja":
                 candidate = _normalize_jp_ellipsis_runs_preserving_terms(candidate, eff_terms)
+                candidate = collapse_duplicate_furigana_parens(candidate, prep.item.source_text)
             candidate = strip_comma_before_ellipsis(
                 candidate,
                 prep.item.source_text,

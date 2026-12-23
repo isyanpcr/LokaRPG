@@ -1407,6 +1407,21 @@ def normalize_jp_punctuation_preserving_urls(text: str) -> str:
     )
 
 
+_DUP_FURIGANA_PAREN_RE = re.compile(
+    r"\b([A-Za-z][A-Za-z0-9'\- ]{1,40}?)\s*[(\uff08]\s*\1\s*[)\uff09]",
+    re.IGNORECASE,
+)
+
+
+def collapse_duplicate_furigana_parens(text: str, source_text: str | None) -> str:
+    """Collapse repeated ``X (X)`` furigana echoes when source contains ``(`` or ``（``."""
+    if not text or not source_text or ("(" not in source_text and "\uff08" not in source_text):
+        return text
+    if "(" not in text and "\uff08" not in text:
+        return text
+    return _DUP_FURIGANA_PAREN_RE.sub(r"\1", text)
+
+
 def _normalize_jp_text_preserving_margins(
     text: str,
     sorted_terms: Sequence[str],
@@ -2625,6 +2640,7 @@ class PostEditor:
         work_text = strip_unexpected_zero_width_chars(text, source_text)
         if eff_source_lang == "ja":
             work_text = _normalize_jp_text_preserving_margins(work_text, sorted_terms)
+            work_text = collapse_duplicate_furigana_parens(work_text, source_text)
         work_text = strip_unexpected_non_latin_chars(
             work_text,
             source_text,

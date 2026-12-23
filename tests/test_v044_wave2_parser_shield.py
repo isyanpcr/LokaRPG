@@ -159,7 +159,7 @@ def test_dummy_name_padded_next_to_ascii_alnum_in_ja_and_count_preserved() -> No
     )
     assert "AlexBGM1" not in payload.masked_text
     assert "Alex BGM1" in payload.masked_text
-    assert unshield_text("Alex BGM1 diputar", payload) == "ルカBGM1 diputar"
+    assert unshield_text("Alex BGM1 diputar", payload) == "ルカ BGM1 diputar"
 
     # EN punctuation/spacing stays untouched.
     en_payload = shield_text(

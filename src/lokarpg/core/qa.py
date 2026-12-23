@@ -38,6 +38,7 @@ from lokarpg.core.shield import (
     is_common_english_term,
     is_expressive_vocalization,
     match_choice_directive_at,
+    normalize_for_translation,
     strip_asterisk_sfx,
     strip_inline_speaker_for_check,
     strip_ruby_tags,
@@ -3633,8 +3634,15 @@ def check_unit_qa(
         dst_masked_words = []
         dst_words = []
 
+    is_skipped_ja_scroll_credit = (
+        source_lang == "ja"
+        and unit.bucket == "SCROLL"
+        and normalize_for_translation(
+            unit.source_text, bucket="SCROLL", source_lang="ja"
+        ).skip_translation
+    )
     if source_lang == "ja":
-        if _want("qa_untranslated_exact") and not is_nonverbal:
+        if _want("qa_untranslated_exact") and not is_nonverbal and not is_skipped_ja_scroll_credit:
             src_ja_norm = _WHITESPACE_RE.sub(" ", src_check_eval).strip().casefold()
             dst_ja_norm = _WHITESPACE_RE.sub(" ", dst_check_eval).strip().casefold()
             if src_ja_norm:
@@ -4173,7 +4181,7 @@ def check_unit_qa(
                 f"Lowercase pronoun after sentence/speaker boundary: {joined}",
             )
 
-    if _want("qa_script_leak"):
+    if _want("qa_script_leak") and not is_skipped_ja_scroll_credit:
         if source_lang == "ja":
             sl_extra_sp = (
                 None
