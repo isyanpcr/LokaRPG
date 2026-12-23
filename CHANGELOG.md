@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.4.4](https://github.com/isyanpcr/LokaRPG/compare/v0.4.3...v0.4.4) (2026-12-23)
+
+
+### Bug Fixes
+
+* **jp:** wave 1 punctuation hygiene, wave-dash qa, xlsx severity, and battle log templates ([7a7fd43](https://github.com/isyanpcr/LokaRPG/commit/7a7fd4333d3da3b5ff944f94d2a63682a48df439))
+* **jp:** wave 2 parser filters, inline role prefix, stat shielding, and yen escapes ([da71db5](https://github.com/isyanpcr/LokaRPG/commit/da71db537a2fe9a1a2f1d44be3403377e72328c7))
+* **jp:** wave 3 furigana extraction, hybrid actor parity, script_leak tightening, and jp3 free cache ([f982db6](https://github.com/isyanpcr/LokaRPG/commit/f982db61be7c5e118100685161d848e91e1cd0f7))
+* **jp:** wave 4 battle_log dangling-verb repair gate, states prompt rules, and jp3 ai cache ([53b1796](https://github.com/isyanpcr/LokaRPG/commit/53b1796579175d8de93866fd934cf827694bc896))
+* **jp:** wave 6 gate 3 hotfixes for brackets, locations, dummy spacing, scroll credits, and furigana ([36bb199](https://github.com/isyanpcr/LokaRPG/commit/36bb19909eb349259fd3ec57af7d506e82e3cf66))
+* **jp:** wave 7 peel full lenticular brackets, accept high-conf llm terms, and filter actor placeholders ([1f60c17](https://github.com/isyanpcr/LokaRPG/commit/1f60c171b892e7f0babf53a2c3646a802350ca82))
+* **jp:** wave 8 profiler maps, actor note filter, quote repair, and jp number reconciliation ([5d15b9c](https://github.com/isyanpcr/LokaRPG/commit/5d15b9cb38241d6fee2b0d0c273e0917ed523d23))
+* **jp:** wave 9 single-katakana speaker, katakana loanword prompt, and spaced 4-kanji actors ([5823194](https://github.com/isyanpcr/LokaRPG/commit/58231943ba98e1d233fd90f21087b12c78c933f9))
+* **web:** wave 5 keyring downgrade warning, glossary drawer ux, sessionStorage hygiene, and docs ([1e70c25](https://github.com/isyanpcr/LokaRPG/commit/1e70c25f3034c104d5522a808bdb6a650e834a0f))
+
 ## [0.4.3](https://github.com/isyanpcr/LokaRPG/compare/v0.4.2...v0.4.3) (2026-12-23)
 
 
