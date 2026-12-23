@@ -960,6 +960,12 @@ def load_database_terms(data_dir: Path) -> DatabaseTerms:
 
             raw_name = entry.get("name")
             name = raw_name.strip() if isinstance(raw_name, str) else ""
+            if (
+                table == "Actors"
+                and name
+                and (name == "未使用" or re.search(r"_\d+$", name) is not None)
+            ):
+                continue
             if name:
                 table_names.append(name)
                 for expanded in expand_conjunction_shield_terms(

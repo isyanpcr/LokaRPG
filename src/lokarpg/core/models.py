@@ -80,6 +80,24 @@ _AUTO_SEEDED_JA_KEEP_CATEGORIES: frozenset[str] = frozenset({"actors", "npcs"})
 JP_REPLACEMENT_CATEGORIES: frozenset[str] = frozenset(
     {"actors", "npcs", "speakers", "custom", "locations", "maps", "places", "world", "dungeons"}
 )
+_JP_NON_REPLACEMENT_CATEGORIES: frozenset[str] = frozenset(
+    {
+        "items",
+        "item",
+        "weapons",
+        "weapon",
+        "armors",
+        "armor",
+        "skills",
+        "skill",
+        "enemies",
+        "enemy",
+        "states",
+        "state",
+        "classes",
+        "class",
+    }
+)
 JpEntityMode = Literal["default", "prereplace"]
 
 
@@ -112,7 +130,10 @@ def build_jp_term_replacements(
     for raw_term, entry in style_profile.glossary.items():
         if entry.mode != "translate":
             continue
-        if entry.category.strip().casefold() not in JP_REPLACEMENT_CATEGORIES:
+        cat_cf = entry.category.strip().casefold()
+        if cat_cf not in JP_REPLACEMENT_CATEGORIES and not (
+            cat_cf not in _JP_NON_REPLACEMENT_CATEGORIES and entry.confidence == "high"
+        ):
             continue
         if bucket is not None and entry.buckets and bucket not in entry.buckets:
             continue

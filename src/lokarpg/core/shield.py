@@ -3656,6 +3656,23 @@ def _normalize_for_translation_with_tokens(
         body_end -= len(trailing_caret)
         work_tokens = _slice_tokens_range(tokens, body_start, body_end)
 
+    outer_bracket_open = ""
+    outer_bracket_close = ""
+    if (
+        source_lang == "ja"
+        and len(work) >= 3
+        and work[0] == "【"
+        and work[-1] == "】"
+        and "【" not in work[1:-1]
+        and "】" not in work[1:-1]
+    ):
+        outer_bracket_open = "["
+        outer_bracket_close = "]"
+        work = work[1:-1]
+        body_start += 1
+        body_end -= 1
+        work_tokens = _slice_tokens_range(tokens, body_start, body_end)
+
     leading_ornaments = ""
     lead_orn_match = _LEADING_ORNAMENTS_RE.match(work)
     if lead_orn_match is not None:
@@ -3669,6 +3686,10 @@ def _normalize_for_translation_with_tokens(
         trailing_ornaments = work[len(stripped_trailing) :]
         work = stripped_trailing
         body_end -= len(trailing_ornaments)
+
+    if outer_bracket_open or outer_bracket_close:
+        leading_ornaments = outer_bracket_open + leading_ornaments
+        trailing_ornaments = trailing_ornaments + outer_bracket_close
 
     if leading_ornaments or trailing_ornaments:
         work_tokens = _slice_tokens_range(tokens, body_start, body_end)
