@@ -148,7 +148,7 @@ lokarpg export "<game_dir>" --zip out/patch-id.zip --delta out/patch-delta.json 
 lokarpg apply-delta "<game_v1_1>" out/patch-delta.json --out out/patch-v1_1.zip
 ```
 
-Flag `--source auto|en|ja` (bawaan: `auto`) memilih atau mendeteksi bahasa sumber game secara deterministik. Flag `--glossary` dan `--qa-rules` menerima berkas `.yaml` maupun `.json` (termasuk format *overlay* tervalidasi batas ukuran, kedalaman/pola regex, dan larangan alias YAML). Flag `--collapsed-review` menggabungkan baris `Review` yang identik pada `review.xlsx` (dengan kolom `occurrence_count` &amp; `unit_ids`), dan `import_review_xlsx` otomatis melakukan *fan-out* terjemahan ke seluruh `unit_id` anggota grup saat re-impor. Istilah pada berkas `--glossary` juga mendukung daftar `buckets` opsional (misalnya `["UI_MENU", "BATTLE_LOG"]`) untuk membatasi cakupan konteks istilah polisemik.
+Flag `--source auto|en|ja` (bawaan: `auto`) memilih atau mendeteksi bahasa sumber game secara deterministik. Flag `--glossary` dan `--qa-rules` menerima berkas `.yaml` maupun `.json` (termasuk format *overlay* tervalidasi batas ukuran, kedalaman/pola regex, dan larangan alias YAML). Flag `--collapsed-review` menggabungkan baris `Review` yang identik pada `review.xlsx` (dengan kolom `occurrence_count` &amp; `unit_ids`), dan `import_review_xlsx` otomatis melakukan *fan-out* terjemahan ke seluruh `unit_id` anggota grup saat re-impor. Berkas `review.xlsx` juga menyertakan kolom `severity` (`high` / `medium` / `low`, kosong bila tanpa flag QA) untuk memudahkan prioritas peninjauan. Istilah pada berkas `--glossary` juga mendukung daftar `buckets` opsional (misalnya `["UI_MENU", "BATTLE_LOG"]`) untuk membatasi cakupan konteks istilah polisemik.
 
 </details>
 
