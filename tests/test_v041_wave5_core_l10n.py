@@ -444,9 +444,27 @@ def test_wave5_review_regressions() -> None:
         source_lang="ja",
         force_no_lingua=True,
     )
-    assert "qa_script_leak" not in rep.unit_flags.get("uf", ())
+    # v0.4.4 contract: non-custom mode="keep" (Factions) triggers qa_script_leak,
+    # while user category="custom" stays exempt from both flags.
+    assert "qa_script_leak" in rep.unit_flags.get("uf", ())
     assert "qa_glossary_mismatch" not in rep.unit_flags.get("uf", ())
     assert "qa_script_leak" in rep.unit_flags.get("ud", ())
+
+    custom_style = GameStyleProfile(
+        genre_and_tone="JRPG",
+        glossary={
+            "王国騎士団": GlossaryTerm(target="王国騎士団", mode="keep", category="custom"),
+        },
+    )
+    rep_custom = run_qa(
+        parsed_no_tables,
+        {"uf": "王国騎士団 telah tiba.", "ud": "Menemukan ポーション!"},
+        style_profile=custom_style,
+        source_lang="ja",
+        force_no_lingua=True,
+    )
+    assert "qa_script_leak" not in rep_custom.unit_flags.get("uf", ())
+    assert "qa_glossary_mismatch" not in rep_custom.unit_flags.get("uf", ())
 
     # Important #2: Latin terms adjacent to JP particles must still match.
     lat_pat = _compile_terms_regex(("Hero", "Alice", "Bob"), False)

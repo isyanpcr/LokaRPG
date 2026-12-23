@@ -232,7 +232,8 @@ def test_script_leak_exempt_excludes_romanized_actors_only() -> None:
     assert "qa_script_leak" not in report.unit_flags.get("u_lilith", ())
     assert "qa_script_leak" not in report.unit_flags.get("u_mirai", ())
     assert "qa_script_leak" not in report.unit_flags.get("u_noa", ())
-    assert "qa_script_leak" not in report.unit_flags.get("u_faction", ())
+    # v0.4.4 contract: non-custom mode="keep" (category="Factions") is not script_leak-exempt.
+    assert "qa_script_leak" in report.unit_flags.get("u_faction", ())
 
     # Explicit caller exemptions remain respected even when glossary translates the term.
     ctx = _QAContext(
@@ -614,5 +615,6 @@ def test_script_leak_flags_low_confidence_ja_auto_seeded_actor_and_npc() -> None
     flagged = {issue.unit_id for issue in report.issues if issue.code == "qa_script_leak"}
     assert "u_low_actor" in flagged
     assert "u_low_npc" in flagged
-    assert "u_high_actor" not in flagged
+    # v0.4.4 contract: only category="custom" or terms_by_table["Actors"] are exempt.
+    assert "u_high_actor" in flagged
     assert "u_low_custom" not in flagged

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import re
+from collections.abc import Iterable
+
 _JP_MIDDLE_DOT = "\u30fb"
 _JP_CHOONPU = "\u30fc"
 _JP_SOKUON = "\u30c3"
@@ -292,6 +295,49 @@ def romanize_katakana(text: str) -> str | None:
             return None
         romanized_parts.append(romanized)
     return " ".join(romanized_parts)
+
+
+def romanize_kana(text: str) -> str | None:
+    """Romanize hiragana/katakana text (preserving spaces & Title Case) via romanize_katakana."""
+    cleaned = text.strip()
+    if not cleaned:
+        return None
+    converted = "".join(
+        chr(ord(ch) + 0x60) if "\u3041" <= ch <= "\u3096" else ch for ch in cleaned
+    )
+    parts = [p for p in re.split(r"[\s\u3000\u30fb]+", converted) if p]
+    if not parts:
+        return None
+    out: list[str] = []
+    for part in parts:
+        rom = romanize_katakana(part)
+        if rom is None:
+            return None
+        out.append(rom)
+    return " ".join(out)
+
+
+_FURIGANA_PATTERN_RE = re.compile(
+    r"([\u4e00-\u9faf\u3005\u30f6]{2,10})\s*"
+    r"[\uff08(]([\u3041-\u3096\u30a1-\u30fa\u30fc\s\u3000]{2,20})[\uff09)]"
+)
+
+
+def extract_furigana_readings(texts: Iterable[str]) -> dict[str, str]:
+    """Extract official kanji -> Title Case romaji readings from inline furigana."""
+    readings: dict[str, str] = {}
+    for raw in texts:
+        if not raw or ("(" not in raw and "\uff08" not in raw):
+            continue
+        for match in _FURIGANA_PATTERN_RE.finditer(raw):
+            kanji = match.group(1).strip()
+            kana = match.group(2).strip()
+            if not kanji or kanji in readings:
+                continue
+            rom = romanize_kana(kana)
+            if rom is not None:
+                readings[kanji] = rom
+    return readings
 
 
 def expand_jp_actor_name_entries(raw_name: str) -> dict[str, str | None]:

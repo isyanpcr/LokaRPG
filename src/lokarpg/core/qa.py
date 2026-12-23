@@ -2481,6 +2481,22 @@ class _GlossaryTranslateRule:
     dst_nasal_re: re.Pattern[str] | None
 
 
+def build_script_leak_exempt_terms(
+    terms_by_table: Mapping[str, Sequence[str]],
+    style_profile: GameStyleProfile | None,
+    source_lang: str,
+) -> tuple[str, ...] | None:
+    """Return JA actor names exempt from qa_script_leak (excluding translated glossary targets)."""
+    if source_lang != "ja":
+        return None
+    translated_actor_terms_cf = _collect_translated_glossary_terms_cf(style_profile)
+    return tuple(
+        actor
+        for actor in terms_by_table.get("Actors", ())
+        if actor.strip().casefold() not in translated_actor_terms_cf
+    )
+
+
 def _collect_translated_glossary_terms_cf(
     style_profile: GameStyleProfile | None,
 ) -> frozenset[str]:
@@ -2536,15 +2552,24 @@ class _QAContext:
             if source_lang == "ja"
             else frozenset()
         )
-        if source_lang == "ja" and script_leak_exempt_terms is not None:
+        if source_lang == "ja":
             sl_phrases: dict[str, str] = {}
-            for term in script_leak_exempt_terms:
+            seed_phrases = (
+                script_leak_exempt_terms
+                if script_leak_exempt_terms is not None
+                else protected_terms
+            )
+            for term in seed_phrases:
                 cleaned = term.strip()
                 if cleaned:
                     sl_phrases.setdefault(cleaned, cleaned)
             if style_profile is not None:
                 for term, entry in style_profile.glossary.items():
-                    if is_active_keep_glossary_term(entry, source_lang):
+                    if (
+                        entry.mode == "keep"
+                        and entry.category.strip().casefold() == "custom"
+                        and is_active_keep_glossary_term(entry, source_lang)
+                    ):
                         cleaned = term.strip()
                         if cleaned:
                             sl_phrases.setdefault(cleaned, cleaned)
@@ -4159,15 +4184,33 @@ def check_unit_qa(
                 )
                 else extra_sp
             )
-            dst_sl_masked = (
-                _qa_context.script_leak_phrase_index.mask(
+            if _qa_context is not None and _qa_context._script_leak_ordered_phrases is not None:
+                dst_sl_masked = _qa_context.script_leak_phrase_index.mask(
                     plain_dst,
                     extra_phrase=sl_extra_sp,
                     extra_patterns=extra_pats if sl_extra_sp else (),
                 )
-                if _qa_context is not None and _qa_context._script_leak_ordered_phrases is not None
-                else dst_masked
-            )
+            else:
+                sl_fallback_terms = [t.strip() for t in protected_terms if t.strip()]
+                if style_profile is not None:
+                    sl_fallback_terms.extend(
+                        term.strip()
+                        for term, entry in style_profile.glossary.items()
+                        if (
+                            entry.mode == "keep"
+                            and entry.category.strip().casefold() == "custom"
+                            and is_active_keep_glossary_term(entry, source_lang)
+                            and term.strip()
+                        )
+                    )
+                dst_sl_masked = _ProtectedPhraseIndex(
+                    tuple(sorted(set(sl_fallback_terms), key=len, reverse=True)),
+                    source_lang=source_lang,
+                ).mask(
+                    plain_dst,
+                    extra_phrase=sl_extra_sp,
+                    extra_patterns=extra_pats if sl_extra_sp else (),
+                )
             dst_script_eval = _mask_kaomoji(dst_sl_masked)
         else:
             dst_script_eval = plain_dst_eval
@@ -4376,15 +4419,9 @@ def run_qa(
     checked = 0
     protected_db = tuple(parsed.profile.database.protected_terms)
     terms_by_table = parsed.profile.database.terms_by_table
-    script_leak_exempt: tuple[str, ...] | None = None
-    if source_lang == "ja":
-        # Exclude actors with a translated target so leaked JP names trigger qa_script_leak.
-        translated_actor_terms_cf = _collect_translated_glossary_terms_cf(style_profile)
-        script_leak_exempt = tuple(
-            actor
-            for actor in terms_by_table.get("Actors", ())
-            if actor.strip().casefold() not in translated_actor_terms_cf
-        )
+    script_leak_exempt = build_script_leak_exempt_terms(
+        terms_by_table, style_profile, source_lang
+    )
     qa_context = _QAContext(
         protected_db,
         style_profile,

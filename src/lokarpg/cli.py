@@ -393,6 +393,7 @@ async def _run_translate_async(
         is_active_keep_glossary_term,
         is_exempt_keep_category,
     )
+    from lokarpg.core.qa import build_script_leak_exempt_terms
     from lokarpg.core.shield import is_common_english_term, normalize_for_translation
     from lokarpg.engines.rm_json.inspector import inspect_project
     from lokarpg.engines.rm_json.parser import extract_project
@@ -956,14 +957,10 @@ async def _run_translate_async(
                                     jp_entity_mode=str(
                                         getattr(args, "jp_entity_mode", "default") or "default"
                                     ),  # type: ignore[arg-type]
-                                    script_leak_exempt_terms=(
-                                        tuple(
-                                            project_profile.database.terms_by_table.get(
-                                                "Actors", ()
-                                            )
-                                        )
-                                        if resolved_source_lang == "ja"
-                                        else None
+                                    script_leak_exempt_terms=build_script_leak_exempt_terms(
+                                        project_profile.database.terms_by_table,
+                                        style_profile,
+                                        resolved_source_lang,
                                     ),
                                 ) as ai_tr:
                                     safe_cfg: dict[str, Any] = active_cfg.to_safe_config()
@@ -1043,13 +1040,27 @@ async def _run_translate_async(
                                     )
 
                                 free_register = derive_free_register(register, style_profile)
-                                hybrid_glossary_hash = compute_free_rules_hash(
-                                    style_profile, custom_qa_rules
+                                hybrid_free_profile = style_profile
+                                hybrid_unlocked_actors: tuple[str, ...] = ()
+                                if resolved_source_lang == "ja":
+                                    hybrid_free_profile, hybrid_unlocked_actors = (
+                                        seed_free_ja_actor_profile(
+                                            hybrid_free_profile,
+                                            project_profile.database.terms_by_table.get(
+                                                "Actors", ()
+                                            ),
+                                            source_lang=resolved_source_lang,
+                                            game_title=project_profile.game_title,
+                                        )
+                                    )
+                                hybrid_glossary_hash = fold_unlocked_actors_into_rules_hash(
+                                    compute_free_rules_hash(hybrid_free_profile, custom_qa_rules),
+                                    hybrid_unlocked_actors,
                                 )
                                 hybrid_keep_terms = (
                                     tuple(
                                         term
-                                        for term, entry in style_profile.glossary.items()
+                                        for term, entry in hybrid_free_profile.glossary.items()
                                         if is_active_keep_glossary_term(entry, resolved_source_lang)
                                         and (
                                             is_exempt_keep_category(entry.category)
@@ -1057,7 +1068,7 @@ async def _run_translate_async(
                                             or not is_common_english_term(term)
                                         )
                                     )
-                                    if style_profile
+                                    if hybrid_free_profile
                                     else ()
                                 )
                                 post_editor = PostEditor(
@@ -1074,12 +1085,13 @@ async def _run_translate_async(
                                         post_editor=post_editor,
                                         glossary_hash=hybrid_glossary_hash,
                                         glossary_keep_terms=hybrid_keep_terms,
-                                        style_profile=style_profile,
+                                        style_profile=hybrid_free_profile,
                                         style_guide_hash=build_free_style_guide_hash(
-                                            free_register, style_profile
+                                            free_register, hybrid_free_profile
                                         ),
                                         custom_tags=project_profile.plugins.custom_text_macros,
                                         source_lang=resolved_source_lang,
+                                        unlocked_actor_terms=hybrid_unlocked_actors,
                                         jp_entity_mode=str(
                                             getattr(args, "jp_entity_mode", "default") or "default"
                                         ),  # type: ignore[arg-type]
@@ -1102,14 +1114,10 @@ async def _run_translate_async(
                                         jp_entity_mode=str(
                                             getattr(args, "jp_entity_mode", "default") or "default"
                                         ),  # type: ignore[arg-type]
-                                        script_leak_exempt_terms=(
-                                            tuple(
-                                                project_profile.database.terms_by_table.get(
-                                                    "Actors", ()
-                                                )
-                                            )
-                                            if resolved_source_lang == "ja"
-                                            else None
+                                        script_leak_exempt_terms=build_script_leak_exempt_terms(
+                                            project_profile.database.terms_by_table,
+                                            style_profile,
+                                            resolved_source_lang,
                                         ),
                                     ) as ai_tr,
                                 ):

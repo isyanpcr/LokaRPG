@@ -34,7 +34,11 @@ from lokarpg.core.shield import (
     is_common_function_word,
     normalize_for_translation,
 )
-from lokarpg.l10n.ja_id.romanize import expand_jp_actor_name_entries, romanize_katakana
+from lokarpg.l10n.ja_id.romanize import (
+    expand_jp_actor_name_entries,
+    extract_furigana_readings,
+    romanize_katakana,
+)
 from lokarpg.translators.ai_client import (
     AIClient,
     AIProviderConfig,
@@ -528,7 +532,11 @@ def _parse_profiler_response(
         if is_common_function_word(term):
             glossary.pop(term, None)
             continue
-        is_custom = entry.category.strip().casefold() == "custom"
+        # LLM Stage 1 output may never inject category="custom" (reserved for user glossary).
+        if entry.category.strip().casefold() == "custom":
+            entry = entry.model_copy(update={"category": "general"})
+            glossary[term] = entry
+        is_custom = False
         term_cf = term.casefold()
         if source_lang == "ja" and not is_custom and term_cf in db_actors_cf:
             if _is_valid_latin_actor_target(term, entry.target):
@@ -558,7 +566,7 @@ def _parse_profiler_response(
             and entry.mode == "keep"
             and not is_custom
             and term_cf not in db_actors_cf
-            and term_cf in db_terms_cf
+            and (term_cf in db_terms_cf or _JP_SCRIPT_RE.search(term) is not None)
         ):
             glossary.pop(term, None)
             continue
@@ -590,6 +598,23 @@ def _parse_profiler_response(
     # Seed missing DB entities (ja romanizes katakana Actors; en defaults to keep).
     existing_lower = {k.lower() for k in glossary}
     if source_lang == "ja":
+        furigana_map = extract_furigana_readings(u.source_text for u in parsed.units)
+        for kanji, latin in furigana_map.items():
+            existing_key = next((k for k in glossary if k.casefold() == kanji.casefold()), None)
+            if (
+                existing_key is not None
+                and glossary[existing_key].category.strip().casefold() == "custom"
+            ):
+                continue
+            if existing_key is not None and existing_key != kanji:
+                glossary.pop(existing_key, None)
+            glossary[kanji] = GlossaryTerm(
+                target=latin,
+                mode="translate",
+                confidence="high",
+                category="Actors",
+            )
+            existing_lower.add(kanji.lower())
         for key, latin in ja_actor_defaults.items():
             if key.lower() not in existing_lower:
                 glossary[key] = _default_ja_actor_term(key, latin)
