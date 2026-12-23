@@ -45,7 +45,7 @@ from lokarpg.core.models import (
     UnitBucket,
     ValidationIssue,
 )
-from lokarpg.core.qa import count_qa_severities
+from lokarpg.core.qa import classify_qa_flags_severity, count_qa_severities
 from lokarpg.core.shield import resolve_skipped_unit_text, tokenize_mv_escapes
 from lokarpg.core.validator import (
     collect_command_skeleton,
@@ -1052,6 +1052,7 @@ _XLSX_HEADERS: tuple[str, ...] = (
     "translation_id",
     "qa_flags",
     "status",
+    "severity",
 )
 _QUARANTINED_XLSX_HEADERS: tuple[str, ...] = (
     *_XLSX_HEADERS,
@@ -1166,6 +1167,7 @@ def export_review_xlsx(
                 translations.get(unit.unit_id, ""),
                 ",".join(flags),
                 "quarantined",
+                classify_qa_flags_severity(flags) if flags else "",
                 reason_map.get(unit.unit_id, "quarantined"),
                 candidate_map.get(unit.unit_id, ""),
             )
@@ -1197,6 +1199,7 @@ def export_review_xlsx(
                 dst_val,
                 ",".join(flags),
                 status,
+                classify_qa_flags_severity(flags) if flags else "",
             )
             review_rows.append(((priority, idx), row_vals))
 
@@ -1221,6 +1224,7 @@ def export_review_xlsx(
                     dst_val,
                     ",".join(chunk_flags),
                     status_by_prio[chunk_prio],
+                    classify_qa_flags_severity(chunk_flags) if chunk_flags else "",
                     str(len(chunk_uids)),
                     ";".join(chunk_uids),
                 )

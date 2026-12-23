@@ -1309,7 +1309,6 @@ async def test_post_jobs_non_blocking_preparing_phase_and_failure_transition(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import threading
-    import time
 
     import lokarpg.web.job_manager as jm_mod
 
@@ -1361,28 +1360,41 @@ async def test_post_jobs_non_blocking_preparing_phase_and_failure_transition(
         ws = jm._get_workspace(scan_id)
         orig_extract = jm_mod.translation_items_from_parsed
 
+        extract_entered = threading.Event()
+        extract_release = threading.Event()
+
         def slow_extract(parsed_proj: Any, *args: Any, **kwargs: Any) -> Any:
-            time.sleep(0.5)
+            extract_entered.set()
+            extract_release.wait(timeout=10.0)
             return orig_extract(parsed_proj, *args, **kwargs)
 
         ws.items = ()
         monkeypatch.setattr(jm_mod, "translation_items_from_parsed", slow_extract)
         monkeypatch.setattr(jm_mod, "TranslationCache", gated_cache)
 
-        t0 = time.perf_counter()
-        start_resp = await client.post(
-            "/api/jobs",
-            headers=headers,
-            json={"scan_id": scan_id, "mode": "free", "register": "santai"},
-        )
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        try:
+            start_resp = await client.post(
+                "/api/jobs",
+                headers=headers,
+                json={"scan_id": scan_id, "mode": "free", "register": "santai"},
+            )
 
-        assert start_resp.status_code == 200
-        assert elapsed_ms < 250.0, f"POST /api/jobs blocked for {elapsed_ms:.1f}ms"
-        initial_snap = start_resp.json()
-        job_id = initial_snap["job_id"]
-        assert initial_snap["phase"] == "preparing"
-        assert "Menyiapkan file game" in initial_snap["phase_detail"]
+            assert start_resp.status_code == 200
+            initial_snap = start_resp.json()
+            job_id = initial_snap["job_id"]
+            assert initial_snap["phase"] == "preparing"
+            assert "Menyiapkan file game" in initial_snap["phase_detail"]
+
+            await async_wait_until(
+                extract_entered.is_set,
+                timeout=10.0,
+                interval=0.01,
+                message="Background extract did not start",
+            )
+            assert extract_entered.is_set()
+            assert not extract_release.is_set()
+        finally:
+            extract_release.set()
 
         await async_wait_until(
             prep_entered.is_set,

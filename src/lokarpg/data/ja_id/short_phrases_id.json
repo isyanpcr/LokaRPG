@@ -52,7 +52,26 @@
     "BATTLE_LOG": {
       "防御": "Bertahan",
       "攻撃": "Serang",
-      "逃げる": "Kabur"
+      "逃げる": "Kabur",
+      "は%1を唱えた！": " merapal %1!",
+      "は%1を使った！": " menggunakan %1!",
+      "を毒状態にした！": " terkena racun!",
+      "は毒にかかった！": " keracunan!",
+      "を暗闇に閉ざした！": " terselimuti kegelapan!",
+      "は暗闇に閉ざされた！": " buta dalam kegelapan!",
+      "を沈黙させた！": " terbungkam!",
+      "は沈黙した！": " menjadi bisu!",
+      "を激昂させた！": " mengamuk!",
+      "は激昂した！": " mengamuk!",
+      "を混乱させた！": " menjadi bingung!",
+      "は混乱した！": " kebingungan!",
+      "を魅了した！": " terpesona!",
+      "は魅了された！": " terpesona!",
+      "を眠らせた！": " tertidur!",
+      "は眠った！": " tertidur!",
+      "は倒れた！": " tumbang!",
+      "は戦闘不能になった！": " tumbang!",
+      "は逃げ出した！": " kabur!"
     },
     "DIALOGUE": {}
   },
