@@ -85,51 +85,7 @@ jobs:
           twine check --strict dist/*
 
       - name: Verify wheel and sdist contain all required assets
-        run: |
-          python - <<'PY'
-          import glob, sys, tarfile, zipfile
-          wheels = glob.glob("dist/*.whl")
-          if len(wheels) != 1:
-              sys.exit(f"Expected exactly 1 wheel, found: {wheels}")
-          sdists = glob.glob("dist/*.tar.gz")
-          if len(sdists) != 1:
-              sys.exit(f"Expected exactly 1 sdist (.tar.gz), found: {sdists}")
-          required = {
-              "lokarpg/data/en_id/forbidden_words_id.yaml",
-              "lokarpg/data/en_id/postedit_rules_id.yaml",
-              "lokarpg/data/en_id/short_phrases_id.json",
-              "lokarpg/data/en_id/system_messages_id.json",
-              "lokarpg/data/ja_id/short_phrases_id.json",
-              "lokarpg/data/ja_id/system_messages_id.json",
-              "lokarpg/web/static/app.js",
-              "lokarpg/web/static/editor.js",
-              "lokarpg/web/static/styles.css",
-              "lokarpg/web/static/fonts/OFL.txt",
-              "lokarpg/web/static/fonts/fraunces-latin-opsz-normal.woff2",
-              "lokarpg/web/static/fonts/ibm-plex-mono-latin-400-normal.woff2",
-              "lokarpg/web/static/fonts/ibm-plex-mono-latin-500-normal.woff2",
-              "lokarpg/web/static/fonts/plus-jakarta-sans-latin-wght-normal.woff2",
-              "lokarpg/web/static/img/apple-touch-icon.png",
-              "lokarpg/web/static/img/favicon-32x32.png",
-              "lokarpg/web/static/img/favicon.ico",
-              "lokarpg/web/static/img/lokarpg_horizontal_dark.png",
-              "lokarpg/web/static/img/lokarpg_horizontal_light.png",
-              "lokarpg/web/templates/index.html",
-          }
-          with zipfile.ZipFile(wheels[0]) as zf:
-              names = set(zf.namelist())
-          missing = sorted(required - names)
-          if missing:
-              sys.exit(f"Wheel is missing required package data: {missing}")
-          with tarfile.open(sdists[0], "r:gz") as tf:
-              sdist_names = tf.getnames()
-          sdist_missing = sorted(
-              rel for rel in required if not any(n.endswith(f"src/{rel}") for n in sdist_names)
-          )
-          if sdist_missing:
-              sys.exit(f"Sdist is missing required package data: {sdist_missing}")
-          print(f"Verified {len(required)} required assets in wheel and sdist")
-          PY
+        run: python scripts/verify_dist_assets.py dist
 
       - name: Smoke-test installed wheel
         run: |

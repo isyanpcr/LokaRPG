@@ -2408,14 +2408,18 @@ def _load_postedit_base_rules(
     del mtime_ns, size, fw_mtime_ns, fw_size
     path = Path(resolved_path)
     raw_bytes = path.read_bytes()
-    base_rules_hash = hashlib.sha256(raw_bytes).hexdigest()
+    base_rules_hash = hashlib.sha256(
+        raw_bytes.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    ).hexdigest()
     raw = yaml.safe_load(raw_bytes.decode("utf-8"))
     if not isinstance(raw, dict):
         raise TypeError(f"Expected mapping in post-edit rules: {path}")
 
     fw_path = Path(fw_resolved_path)
     fw_bytes = fw_path.read_bytes()
-    forbidden_words_hash = hashlib.sha256(fw_bytes).hexdigest()
+    forbidden_words_hash = hashlib.sha256(
+        fw_bytes.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    ).hexdigest()
     fw_raw = yaml.safe_load(fw_bytes.decode("utf-8")) or {}
     if not isinstance(fw_raw, dict):
         raise TypeError(f"Expected mapping in forbidden words rules: {fw_path}")

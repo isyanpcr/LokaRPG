@@ -246,9 +246,15 @@ def compute_free_rules_fingerprint(
     r_path = rules_path or _DEFAULT_POSTEDIT_RULES_PATH
     p_path = phrases_path or (get_data_dir(source_lang) / "short_phrases_id.json")
     fw_path = forbidden_words_path or _DEFAULT_FORBIDDEN_WORDS_PATH
-    rules_digest = hashlib.sha256(r_path.read_bytes()).hexdigest()
-    phrases_digest = hashlib.sha256(p_path.read_bytes()).hexdigest()
-    fw_digest = hashlib.sha256(fw_path.read_bytes()).hexdigest()
+    rules_digest = hashlib.sha256(
+        r_path.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    ).hexdigest()
+    phrases_digest = hashlib.sha256(
+        p_path.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    ).hexdigest()
+    fw_digest = hashlib.sha256(
+        fw_path.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    ).hexdigest()
     return hashlib.sha256(f"{rules_digest}:{phrases_digest}:{fw_digest}".encode()).hexdigest()
 
 
