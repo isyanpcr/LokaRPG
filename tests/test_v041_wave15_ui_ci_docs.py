@@ -133,9 +133,11 @@ def test_w15_49_ci_packaging_runbat_and_docs() -> None:
     assert "@release/v1" not in pub
     assert "prerelease" in pub
     assert "!contains(github.ref, '-')" in pub
-    assert "fonts/" in pub
-    assert "img/" in pub
-    assert ".tar.gz" in pub
+    verify_script = (ROOT / "scripts" / "verify_dist_assets.py").read_text(encoding="utf-8")
+    assert "python scripts/verify_dist_assets.py dist" in pub
+    assert "fonts/" in verify_script
+    assert "img/" in verify_script
+    assert ".tar.gz" in verify_script
 
     autofix = AUTOFIX_YML.read_text(encoding="utf-8")
     assert '"3.13"' in autofix

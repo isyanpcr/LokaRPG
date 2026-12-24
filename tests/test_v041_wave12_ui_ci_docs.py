@@ -155,8 +155,10 @@ def test_c2_h9_m17_workflows_hardened() -> None:
     ):
         assert re.search(rf"{re.escape(action)}@[0-9a-f]{{40}}\s+#\s+{re.escape(tag)}\b", pub_text)
     assert "refs/tags/v" in str(pub["jobs"]["pypi-publish"].get("if", ""))
-    assert "data/ja_id/" in pub_text
-    assert "data/en_id/" in pub_text
+    verify_script_path = ROOT / "scripts" / "verify_dist_assets.py"
+    verify_script_text = verify_script_path.read_text(encoding="utf-8")
+    assert "data/ja_id/" in verify_script_text
+    assert "data/en_id/" in verify_script_text
     assert "editor.js" in pub_text
     assert "timeout-minutes" in pub_text
 
@@ -193,9 +195,10 @@ def test_c2_h9_m17_workflows_hardened() -> None:
         "lokarpg/web/static/img/lokarpg_horizontal_light.png",
         "lokarpg/web/templates/index.html",
     )
+    assert "python scripts/verify_dist_assets.py dist" in pub_text
+    assert "python scripts/verify_dist_assets.py dist" in ci_text
     for asset in required_assets:
-        assert asset in pub_text, f"Missing {asset} in publish.yml"
-        assert asset in ci_text, f"Missing {asset} in ci.yml"
+        assert asset in verify_script_text, f"Missing {asset} in scripts/verify_dist_assets.py"
 
     # Every external uses: reference across all workflows must be SHA-40 pinned.
     sha_pin_re = re.compile(r"^[^/\s]+/[^@\s]+@[0-9a-f]{40}$")
