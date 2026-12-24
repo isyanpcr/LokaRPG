@@ -16,7 +16,7 @@ Alat lokalisasi game RPG Maker MV &amp; MZ (`EN/JP → ID`) yang menjaga logika 
 <a href="https://github.com/isyanpcr/LokaRPG/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MIT-15803D" alt="License: MIT" /></a>
 <a href="https://www.bestpractices.dev/projects/17939"><img src="https://www.bestpractices.dev/projects/17939/badge" alt="OpenSSF Best Practices" /></a>
 
-[Fitur](#kenapa-lokarpg) · [Cara Pakai](#cara-pakai) · [Benchmark](#benchmark-nyata) · [Lisensi](#lisensi)
+[Fitur](#kenapa-lokarpg) · [Cara Pakai](#cara-pakai) · [Benchmark](#benchmark-nyata) · [Lisensi](#developer--lisensi)
 
 </div>
 

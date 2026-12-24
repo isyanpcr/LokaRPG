@@ -128,7 +128,8 @@ _AFTER_SENTENCE_END_RE = re.compile(
     r'["\'(\[—–\-~♪« \t]*$'
 )
 _CONTINUATION_PREFIX_RE = re.compile(
-    r'(?::[ \t"\'(\[“‘«]*|^[ \t]*["\'(\[“‘«]+)(?:\.{2,}|…|[—–])[ \t"\'(\[“‘«]*$'
+    r'(?:(?::[ \t"\'(\[“‘«]*|^[ \t]*["\'(\[“‘«]+)(?:\.{2,}|…|[—–])[ \t"\'(\[“‘«]*'
+    r"|^[ \t]*(?:\.{2,}|…)[ \t]*)$"
 )
 _CURVED_QUOTE_TRANS = str.maketrans({"“": '"', "”": '"', "‘": "'", "’": "'"})
 _DOUBLE_QUOTE_TRANS = str.maketrans({"“": '"', "”": '"'})

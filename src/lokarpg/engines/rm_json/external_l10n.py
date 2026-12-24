@@ -414,7 +414,7 @@ def _should_insert_csv_page_pauses(
         return False
     if "\\!" in core or "\\^" in core:
         return False
-    if source_lang != "ja":
+    if (source_lang or "").strip().casefold() not in _LANG_ALIASES_CF["ja"]:
         stripped = raw_src.strip()
         if "\n" not in stripped and len(stripped) <= 24 and len(stripped.split()) <= 3:
             return False
@@ -520,7 +520,7 @@ def inject_hendrix_csv(
                         layout_config.default_rows,
                     )
                 core = "\n".join(wrapped_lines)
-            new_row[target_idx] = _sanitize_csv_formula(_preserve_edge_newlines(raw_src, core))
+            new_row[target_idx] = _preserve_edge_newlines(raw_src, core)
         out_rows.append(new_row)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)

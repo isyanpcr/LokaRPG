@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import csv
 import json
 from pathlib import Path
 
 from lokarpg.core.models import (
     DatabaseTerms,
+    ExternalLocalizationInfo,
     FontInfo,
     LogicScanReport,
     ParsedProject,
@@ -16,6 +18,10 @@ from lokarpg.core.models import (
     TranslationItem,
 )
 from lokarpg.core.qa import check_unit_qa, get_qa_flag_severity
+from lokarpg.engines.rm_json.external_l10n import (
+    _should_insert_csv_page_pauses,
+    inject_hendrix_csv,
+)
 from lokarpg.l10n.en_id.postedit import PostEditor
 from lokarpg.translators.ai_translator import _JA_ID_PRAGMATIC_RULES, classify_hybrid_route
 from lokarpg.translators.profiler import _build_profiler_prompts
@@ -234,3 +240,153 @@ def test_hybrid_scroll_routing_and_qa_lost_number_credit_guard() -> None:
         )
     }
     assert "qa_lost_number" in flags_dlg
+
+
+def test_scroll_spelled_number_longest_match_and_non_num_one_guard() -> None:
+    # "dua belas" must only consume "12", not hide a missing "2".
+    u_missing_two = _make_unit("sc_12_2", "2と12人", bucket="SCROLL", speaker="NARRATOR")
+    flags_12_2 = {
+        i.code
+        for i in check_unit_qa(
+            u_missing_two,
+            "Dua belas orang",
+            source_lang="ja",
+            only_codes=frozenset({"qa_lost_number"}),
+        )
+    }
+    assert "qa_lost_number" in flags_12_2
+
+    # "dua belas" consumes "12" cleanly when only "12" is present.
+    u_only_twelve = _make_unit("sc_12", "12人", bucket="SCROLL", speaker="NARRATOR")
+    assert (
+        check_unit_qa(
+            u_only_twelve,
+            "Dua belas orang",
+            source_lang="ja",
+            only_codes=frozenset({"qa_lost_number"}),
+        )
+        == []
+    )
+
+    # "no one" must NOT consume digit "1".
+    u_no_one = _make_unit("sc_one", "1人", bucket="SCROLL", speaker="NARRATOR")
+    flags_no_one = {
+        i.code
+        for i in check_unit_qa(
+            u_no_one,
+            "No one left",
+            source_lang="ja",
+            only_codes=frozenset({"qa_lost_number"}),
+        )
+    }
+    assert "qa_lost_number" in flags_no_one
+
+    # Duplicate spelled numbers consume multiple occurrences of the same digit key.
+    u_dup_two = _make_unit("sc_2_2", "2と2", bucket="SCROLL", speaker="NARRATOR")
+    assert (
+        check_unit_qa(
+            u_dup_two,
+            "Dua dan dua",
+            source_lang="ja",
+            only_codes=frozenset({"qa_lost_number"}),
+        )
+        == []
+    )
+
+
+def test_hendrix_jp_header_aliases_pause_and_no_runtime_formula_quote(tmp_path: Path) -> None:
+    for ja_header in ("jp", "JP", "JA", "ja_JP", "ja-JP"):
+        assert _should_insert_csv_page_pauses(
+            "これはテストです。", "Ini tes.", source_lang=ja_header
+        )
+
+    csv_path = tmp_path / "game_messages.csv"
+    csv_path.write_text(
+        "Original,en\n= 100 Gold,= 100 Gold\n=== Chapter 1 ===,=== Chapter 1 ===\n"
+        "@player,@player\n+10% ATK,+10% ATK\n-5 HP,-5 HP\n",
+        encoding="utf-8",
+    )
+    info = ExternalLocalizationInfo(
+        plugin_name="Hendrix_Localization",
+        adapter_kind="hendrix_csv",
+        file_rel_path="game_messages.csv",
+        available_languages=("en",),
+        default_language="en",
+        selected_source_language="en",
+        delimiter=",",
+    )
+    profile = ProjectProfile(
+        project_root=tmp_path,
+        app_root=tmp_path,
+        data_dir=tmp_path / "data",
+        game_title="Hendrix Runtime CSV Test",
+        plugins=PluginFlags(hendrix_localization=True),
+        font=FontInfo(),
+        database=DatabaseTerms(),
+        external_localization=info,
+    )
+    out_csv = tmp_path / "out" / "game_messages.csv"
+    inject_hendrix_csv(
+        profile,
+        {
+            "ext_csv:game_messages.csv:r2": "= 100 Gold",
+            "ext_csv:game_messages.csv:r3": "=== Bab 1 ===",
+            "ext_csv:game_messages.csv:r4": "@pemain",
+            "ext_csv:game_messages.csv:r5": "+10% ATK",
+            "ext_csv:game_messages.csv:r6": "-5 HP",
+        },
+        out_csv,
+    )
+    with out_csv.open("r", encoding="utf-8", newline="") as handle:
+        rows = list(csv.reader(handle))
+    assert [row[1] for row in rows[1:]] == [
+        "= 100 Gold",
+        "=== Bab 1 ===",
+        "@pemain",
+        "+10% ATK",
+        "-5 HP",
+    ]
+
+
+def test_v045_light_polish_regressions(tmp_path: Path) -> None:
+    # 1. Profiler stopwords exclude common everyday JP words while keeping game terms.
+    units = [
+        _make_unit("p1", "今日、本当は自分のギルドに行く。アルテマ剣だ。"),
+        _make_unit("p2", "今日、本当は自分のギルドの前。アルテマ剣だ。"),
+        _make_unit("p3", "今日、本当は自分もギルドに行く。アルテマ剣だ。"),
+    ]
+    parsed = _make_parsed(tmp_path, units)
+    _, user_json = _build_profiler_prompts(parsed, units, {"Hero": 3}, source_lang="ja")
+    recurring = json.loads(user_json)["database_terms"]["RecurringDialogueTerms"]
+    for stop in ("今日", "本当", "自分"):
+        assert stop not in recurring
+    assert "ギルド" in recurring
+    assert "アルテマ" in recurring
+
+    # 2. Bare leading ellipsis suppresses capitalization; mid-sentence ellipsis still capitalizes.
+    editor = PostEditor(source_lang="ja")
+    assert editor.postedit("...aku merasa...", bucket="DIALOGUE") == "... aku merasa..."
+    assert editor.postedit("…aku merasa...", bucket="DIALOGUE") == "... aku merasa..."
+    assert editor.postedit("Tunggu...aku di sini.", bucket="DIALOGUE") == "Tunggu... Aku di sini."
+
+    # 3. Colloquial Indonesian duplicate pairs exempt; real duplicates still flagged.
+    for safe_text in ("Itu mau maunya dia.", "Tahu tahunya sudah pergi."):
+        u_safe = _make_unit("dup_ok", "Source line.")
+        assert (
+            check_unit_qa(
+                u_safe,
+                safe_text,
+                only_codes=frozenset({"qa_adjacent_duplicate_word"}),
+            )
+            == []
+        )
+    u_bad = _make_unit("dup_bad", "Source line.")
+    bad_flags = {
+        i.code
+        for i in check_unit_qa(
+            u_bad,
+            "Aku melihat dia dia pergi.",
+            only_codes=frozenset({"qa_adjacent_duplicate_word"}),
+        )
+    }
+    assert "qa_adjacent_duplicate_word" in bad_flags

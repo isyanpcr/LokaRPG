@@ -212,6 +212,16 @@ _LAUGH_REPEAT_UNITS: frozenset[str] = frozenset(
     {"ha", "he", "hi", "ho", "hu", "wk", "ah", "eh", "oh", "uh"}
 )
 _DUP_WORD_EXEMPT: frozenset[str] = _LAUGH_REPEAT_UNITS | frozenset({"ya", "no", "hm", "mm"})
+_DUP_WORD_PAIR_EXEMPT: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("mau", "maunya"),
+        ("tahu", "tahunya"),
+        ("apa", "apanya"),
+        ("mana", "mananya"),
+        ("lama", "lamanya"),
+        ("jauh", "jauhnya"),
+    }
+)
 _ADJACENT_DUP_WORD_RE = re.compile(
     r"(?<![A-Za-z0-9'-])([A-Za-z]{2,})[ \t]+(\1(?:nya|ku|mu|lah|kah|pun)?)(?![A-Za-z0-9'-])",
     re.IGNORECASE,
@@ -239,6 +249,16 @@ _SCROLL_CREDIT_SPELLED_MAP: dict[str, tuple[str, ...]] = {
     "19": ("nineteen", "sembilan belas"),
     "20": ("twenty", "dua puluh"),
 }
+_SCROLL_SPELLED_WORD_TO_NUM: dict[str, str] = {
+    word.lower(): num_key for num_key, words in _SCROLL_CREDIT_SPELLED_MAP.items() for word in words
+}
+_SCROLL_SPELLED_WORD_RE = re.compile(
+    r"\b(?:"
+    + "|".join(re.escape(w) for w in sorted(_SCROLL_SPELLED_WORD_TO_NUM, key=len, reverse=True))
+    + r")\b",
+    re.IGNORECASE,
+)
+_SCROLL_NON_NUM_ONE_RE = re.compile(r"\b(?:no|some|any|every)\s+one\b", re.IGNORECASE)
 _TRAILING_CONTROL_TOKEN_KINDS: frozenset[str] = frozenset(
     {
         "ESCAPE_COLOR",
@@ -1821,16 +1841,17 @@ _JP_MONTH_TO_ID: dict[str, re.Pattern[str]] = {
     "12": re.compile(r"\bdesember\b", re.IGNORECASE),
 }
 _JP_MONTH_SRC_RE = re.compile(r"(?<!\d)(1[0-2]|[1-9])月")
+_ID_COMPOUND_NUM_LA = r"(?!\s+(?:belas|puluh|ratus|ribu|juta|miliar|triliun)\b)"
 _JP_SMALL_NUM_ID_WORDS_RE: dict[str, re.Pattern[str]] = {
     "1": re.compile(r"\b(?:pertama|satu)\b", re.IGNORECASE),
-    "2": re.compile(r"\b(?:kedua|dua)\b", re.IGNORECASE),
-    "3": re.compile(r"\b(?:ketiga|tiga)\b", re.IGNORECASE),
-    "4": re.compile(r"\b(?:keempat|empat)\b", re.IGNORECASE),
-    "5": re.compile(r"\b(?:kelima|lima)\b", re.IGNORECASE),
-    "6": re.compile(r"\b(?:keenam|enam)\b", re.IGNORECASE),
-    "7": re.compile(r"\b(?:ketujuh|tujuh)\b", re.IGNORECASE),
-    "8": re.compile(r"\b(?:kedelapan|delapan)\b", re.IGNORECASE),
-    "9": re.compile(r"\b(?:kesembilan|sembilan)\b", re.IGNORECASE),
+    "2": re.compile(rf"\b(?:kedua|dua)\b{_ID_COMPOUND_NUM_LA}", re.IGNORECASE),
+    "3": re.compile(rf"\b(?:ketiga|tiga)\b{_ID_COMPOUND_NUM_LA}", re.IGNORECASE),
+    "4": re.compile(rf"\b(?:keempat|empat)\b{_ID_COMPOUND_NUM_LA}", re.IGNORECASE),
+    "5": re.compile(rf"\b(?:kelima|lima)\b{_ID_COMPOUND_NUM_LA}", re.IGNORECASE),
+    "6": re.compile(rf"\b(?:keenam|enam)\b{_ID_COMPOUND_NUM_LA}", re.IGNORECASE),
+    "7": re.compile(rf"\b(?:ketujuh|tujuh)\b{_ID_COMPOUND_NUM_LA}", re.IGNORECASE),
+    "8": re.compile(rf"\b(?:kedelapan|delapan)\b{_ID_COMPOUND_NUM_LA}", re.IGNORECASE),
+    "9": re.compile(rf"\b(?:kesembilan|sembilan)\b{_ID_COMPOUND_NUM_LA}", re.IGNORECASE),
     "10": re.compile(r"\b(?:kesepuluh|sepuluh)\b", re.IGNORECASE),
 }
 
@@ -3871,12 +3892,10 @@ def check_unit_qa(
                 plain_dst=plain_dst,
             )
             if unit.bucket == "SCROLL" and rem_src_nums:
-                plain_dst_low = plain_dst.lower()
-                for num_key in list(rem_src_nums):
-                    words = _SCROLL_CREDIT_SPELLED_MAP.get(num_key)
-                    if not words:
-                        continue
-                    if any(re.search(rf"\b{re.escape(w)}\b", plain_dst_low) for w in words):
+                scrubbed_dst = _SCROLL_NON_NUM_ONE_RE.sub(" ", plain_dst.lower())
+                for m in _SCROLL_SPELLED_WORD_RE.finditer(scrubbed_dst):
+                    num_key = _SCROLL_SPELLED_WORD_TO_NUM.get(m.group(0))
+                    if num_key and num_key in rem_src_nums:
                         _consume_counter(rem_src_nums, num_key)
         if rem_src_nums != rem_dst_nums:
             missing_nums = rem_src_nums - rem_dst_nums
@@ -4058,6 +4077,8 @@ def check_unit_qa(
         for match in _ADJACENT_DUP_WORD_RE.finditer(plain_dst_eval):
             word_low = match.group(1).lower()
             if word_low in _DUP_WORD_EXEMPT:
+                continue
+            if (word_low, match.group(2).lower()) in _DUP_WORD_PAIR_EXEMPT:
                 continue
             prefix_tail = plain_dst_eval[: match.start()].rstrip(" \t,")
             if _STUTTER_PREFIX_DUP_RE.search(prefix_tail):
