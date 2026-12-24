@@ -127,7 +127,7 @@ def test_w15_low_alert_copy_lokasi_folder() -> None:
 
 def test_w15_49_ci_packaging_runbat_and_docs() -> None:
     pyproject = PYPROJECT.read_text(encoding="utf-8")
-    assert "python-multipart>=0.0.13" in pyproject
+    assert "python-multipart>=0.0.31" in pyproject
 
     pub = PUBLISH_YML.read_text(encoding="utf-8")
     assert "@release/v1" not in pub

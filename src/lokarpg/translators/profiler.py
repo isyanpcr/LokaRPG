@@ -59,6 +59,53 @@ _PROFILER_JA_PRONOUN_RE = re.compile(
 _PROFILER_TERM_TABLES: tuple[str, ...] = ("Actors", *SHIELD_TERM_TABLES)
 _JA_RECURRING_TERM_RE = re.compile(r"[\u30A1-\u30FA\u30FC]{3,}|[\u4E00-\u9FFF]{2,6}")
 _JA_RECURRING_BUCKETS: frozenset[str] = frozenset({"DIALOGUE", "CHOICE", "SCROLL"})
+_JA_RECURRING_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "今日",
+        "昨日",
+        "明日",
+        "毎日",
+        "最近",
+        "今回",
+        "今度",
+        "本当",
+        "自分",
+        "名前",
+        "時間",
+        "大丈夫",
+        "一番",
+        "一緒",
+        "最初",
+        "最後",
+        "全員",
+        "全部",
+        "普通",
+        "特別",
+        "突然",
+        "絶対",
+        "全然",
+        "多分",
+        "一応",
+        "一体",
+        "実際",
+        "以上",
+        "以下",
+        "以外",
+        "以前",
+        "以後",
+        "理由",
+        "意味",
+        "必要",
+        "可能",
+        "問題",
+        "結果",
+        "場所",
+        "人間",
+        "言葉",
+        "結構",
+        "非常",
+    }
+)
 
 
 def _extract_recurring_ja_dialogue_terms(
@@ -74,7 +121,7 @@ def _extract_recurring_ja_dialogue_terms(
             continue
         for match in _JA_RECURRING_TERM_RE.finditer(unit.source_text):
             term = match.group(0)
-            if term in existing_terms:
+            if term in existing_terms or term in _JA_RECURRING_STOPWORDS:
                 continue
             counts[term] += 1
             unit_sets.setdefault(term, set()).add(unit.unit_id)
