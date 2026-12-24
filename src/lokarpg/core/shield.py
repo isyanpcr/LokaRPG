@@ -1189,7 +1189,7 @@ _PRONOUN_I_PRECEDERS: frozenset[str] = frozenset(
 _TRAILING_POSSESSIVE_APOS_RE = re.compile(r"^['’](?![A-Za-z])")
 
 _BRACKET_PREFIX_RE = re.compile(
-    r"\\(c|v|n|p|i|w|fs|px|py|oc|ow|af|pf|ii|iw|ia|is|it|ni|nw|na|ns|nt|nc|ac|an|pc|pn|ta|set|str|ruby|rb|r)\[",
+    r"\\(c|v|n|p|i|w|fs|px|py|oc|ow|rc|pop|af|pf|ii|iw|ia|is|it|ni|nw|na|ns|nt|nc|ac|an|pc|pn|ta|set|str|ruby|rb|r)\[",
     re.IGNORECASE,
 )
 _BRACKET_NUM_ARG_RE = re.compile(r"[-+]?\d+\]")
@@ -1335,7 +1335,9 @@ _STANDALONE_NAMEBOX_RE = re.compile(
     re.IGNORECASE,
 )
 # Omit word-boundary lookbehind so glued_left JS-condition checks still run.
-_TOKEN_TRIGGER_RE = re.compile(r"[\\\uFF3C\uFFE5<%\[\{]|if\(|en\(")
+_TOKEN_TRIGGER_RE = re.compile(r"[\\\uFF3C\uFFE5<%\[\{\$]|if\(|en\(")
+_JS_TEMPLATE_NUMERIC_RE = re.compile(r"^[+-]?\d+(?:[.,]\d+)?$")
+_JS_TEMPLATE_IDENT_RE = re.compile(r"[A-Za-z_$]")
 _LEADING_ORNAMENTS_RE = re.compile(
     r"^((?:\.{3,}|\u30fb{3,}|…|[~♪\uff0a])(?:\s*(?:\.{3,}|\u30fb{3,}|…|[~♪\uff0a]))*\s*)"
 )
@@ -2524,6 +2526,74 @@ def _match_bracket_num_arg_end(text: str, arg_pos: int) -> int | None:
     return idx + 1
 
 
+def _match_bracket_csv_num_arg_end(
+    text: str,
+    arg_pos: int,
+    *,
+    min_args: int = 2,
+    max_args: int = 4,
+) -> int | None:
+    """Match comma-separated signed int/float args terminated by ']' linearly."""
+    n = len(text)
+    idx = arg_pos
+    count = 0
+    while True:
+        while idx < n and text[idx] in (" ", "\t"):
+            idx += 1
+        if idx < n and text[idx] in ("+", "-"):
+            idx += 1
+        digit_start = idx
+        while idx < n and "0" <= text[idx] <= "9":
+            idx += 1
+        if idx < n and text[idx] == ".":
+            frac_start = idx + 1
+            idx += 1
+            while idx < n and "0" <= text[idx] <= "9":
+                idx += 1
+            if idx == frac_start:
+                return None
+        if idx == digit_start:
+            return None
+        count += 1
+        while idx < n and text[idx] in (" ", "\t"):
+            idx += 1
+        if idx >= n:
+            return None
+        if text[idx] == "]":
+            return idx + 1 if min_args <= count <= max_args else None
+        if text[idx] != "," or count >= max_args:
+            return None
+        idx += 1
+
+
+def _match_js_template_expr(text: str, pos: int, *, max_len: int = 256) -> EscapeToken | None:
+    """Match balanced ${...} JS template expressions while skipping currency/non-JS text."""
+    if not text.startswith("${", pos):
+        return None
+    n = len(text)
+    limit = min(n, pos + max_len)
+    depth = 1
+    scan = pos + 2
+    while scan < limit and depth > 0:
+        ch = text[scan]
+        if ch in ("\r", "\n"):
+            return None
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        scan += 1
+    if depth != 0:
+        return None
+    inner = text[pos + 2 : scan - 1].strip()
+    if not inner or _JS_TEMPLATE_NUMERIC_RE.match(inner):
+        return None
+    if _JS_TEMPLATE_IDENT_RE.search(inner) is None:
+        return None
+    raw = text[pos:scan]
+    return EscapeToken(kind="ESCAPE_CORE", raw=raw, code_key=raw.lower())
+
+
 def _match_yanfly_angle_end(text: str, pos: int) -> int | None:
     """Match a Yanfly angle-bracket escape linearly without regex backtracking."""
     if pos >= len(text) or text[pos] != "\\":
@@ -2622,10 +2692,14 @@ def _match_bracket_code(
             num_end = _match_bracket_num_arg_end(text, arg_pos)
             if num_end is not None:
                 end_pos = num_end
-            elif prefix in ("c", "oc"):
-                hex_match = _BRACKET_HEX_ARG_RE.match(text, arg_pos)
-                if hex_match is not None:
-                    end_pos = hex_match.end()
+            elif prefix in ("c", "oc", "rc", "pop"):
+                csv_end = _match_bracket_csv_num_arg_end(text, arg_pos)
+                if csv_end is not None:
+                    end_pos = csv_end
+                elif prefix in ("c", "oc"):
+                    hex_match = _BRACKET_HEX_ARG_RE.match(text, arg_pos)
+                    if hex_match is not None:
+                        end_pos = hex_match.end()
 
         if end_pos is None:
             return None
@@ -2788,6 +2862,8 @@ def _match_escape_at(
     enable_mz_slug_macros: bool = True,
 ) -> EscapeToken | None:
     ch = text[pos]
+    if ch == "$":
+        return _match_js_template_expr(text, pos)
     if ch in ("\uff3c", "\uffe5"):
         if text.startswith(ch + ch, pos):
             return EscapeToken(kind="ESCAPE_LITERAL", raw=ch + ch, code_key="\\\\")
@@ -3026,7 +3102,7 @@ def tokenize_mv_escapes(
         if m_start > pos:
             text_buf.append(text[pos:m_start])
         ch = text[m_start]
-        if ch in ("\\", "\uff3c", "\uffe5", "<", "%", "[", "{"):
+        if ch in ("\\", "\uff3c", "\uffe5", "<", "%", "[", "{", "$"):
             matched = _match_escape_at(
                 text,
                 m_start,

@@ -69,6 +69,7 @@
   let activeLoadSeq = 0;
   let summaryRefreshSeq = 0;
   let saveSeq = 0;
+  let activeSaveController = null;
   let replacePreviewSeq = 0;
   let replacePreviewController = null;
   let replaceApplySeq = 0;
@@ -641,6 +642,8 @@
     }
     const seq = ++saveSeq;
     const savedJobId = jobId;
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    activeSaveController = controller;
     const rowButtons = options.rowButtons || [];
     editorState.isSaving = true;
     setRowActionButtonsDisabled(rowButtons, true);
@@ -652,6 +655,7 @@
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ translated_text: newText }),
+          signal: controller ? controller.signal : undefined,
         }
       );
       const data = await resp.json();
@@ -680,7 +684,14 @@
         showFeedback("Perubahan baris disimpan.", "info");
       }
       const shouldRestorePreview = !options.advanceNext && unitStillPresent;
-      renderUnitList();
+      if (unitStillPresent) {
+        patchUnitRowInDom(unit.unit_id);
+        if (editorState.activeUnitId && editorState.activeUnitId !== unit.unit_id) {
+          patchUnitRowInDom(editorState.activeUnitId);
+        }
+      } else {
+        renderUnitList();
+      }
       updateToolbarControls();
       await refreshSidebarSummaryOnly();
       if (seq === saveSeq && editorState.jobId === savedJobId) {
@@ -691,7 +702,7 @@
         }
       }
     } catch (err) {
-      if (seq !== saveSeq || editorState.jobId !== savedJobId) {
+      if ((err && err.name === "AbortError") || seq !== saveSeq || editorState.jobId !== savedJobId) {
         return;
       }
       const msgList =
@@ -703,6 +714,9 @@
         errorEl.classList.remove("hidden");
       }
     } finally {
+      if (activeSaveController === controller) {
+        activeSaveController = null;
+      }
       if (seq === saveSeq && editorState.jobId === savedJobId) {
         editorState.isSaving = false;
         setRowActionButtonsDisabled(rowButtons, false);
@@ -719,6 +733,8 @@
     }
     const seq = ++saveSeq;
     const savedJobId = jobId;
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    activeSaveController = controller;
     const rowButtons = options.rowButtons || [];
     editorState.isSaving = true;
     setRowActionButtonsDisabled(rowButtons, true);
@@ -726,7 +742,10 @@
     try {
       const resp = await bridge.apiFetch(
         `/api/jobs/${encodeURIComponent(savedJobId)}/units/${encodeURIComponent(unit.unit_id)}/reset`,
-        { method: "POST" }
+        {
+          method: "POST",
+          signal: controller ? controller.signal : undefined,
+        }
       );
       const data = await resp.json();
       if (seq !== saveSeq || editorState.jobId !== savedJobId) {
@@ -741,11 +760,15 @@
       }
       editorState.activeUnitId = null;
       showFeedback("Baris dikembalikan ke hasil terjemahan mesin.", "info");
-      renderUnitList();
+      if (unitStillPresent) {
+        patchUnitRowInDom(unit.unit_id);
+      } else {
+        renderUnitList();
+      }
       updateToolbarControls();
       await refreshSidebarSummaryOnly();
     } catch (err) {
-      if (seq !== saveSeq || editorState.jobId !== savedJobId) {
+      if ((err && err.name === "AbortError") || seq !== saveSeq || editorState.jobId !== savedJobId) {
         return;
       }
       if (errorEl) {
@@ -753,6 +776,9 @@
         errorEl.classList.remove("hidden");
       }
     } finally {
+      if (activeSaveController === controller) {
+        activeSaveController = null;
+      }
       if (seq === saveSeq && editorState.jobId === savedJobId) {
         editorState.isSaving = false;
         setRowActionButtonsDisabled(rowButtons, false);
@@ -1021,6 +1047,28 @@
     return card;
   }
 
+  function patchUnitRowInDom(unitId) {
+    const listEl = byId("editor-unit-list");
+    const updatedUnit = editorState.units.find((u) => u.unit_id === unitId);
+    if (!listEl || !updatedUnit || typeof listEl.querySelectorAll !== "function") {
+      renderUnitList();
+      return;
+    }
+    const rows = listEl.querySelectorAll("[data-unit-id]");
+    for (let i = 0; i < rows.length; i += 1) {
+      const row = rows[i];
+      if (row && row.dataset && row.dataset.unitId === unitId) {
+        if (typeof row.replaceWith === "function") {
+          row.replaceWith(buildUnitRowNode(updatedUnit));
+        } else {
+          renderUnitList();
+        }
+        return;
+      }
+    }
+    renderUnitList();
+  }
+
   function renderUnitList() {
     const listEl = byId("editor-unit-list");
     if (!listEl) {
@@ -1218,6 +1266,10 @@
     if (activeLoadController) {
       activeLoadController.abort();
       activeLoadController = null;
+    }
+    if (activeSaveController) {
+      activeSaveController.abort();
+      activeSaveController = null;
     }
     activeLoadSeq += 1;
     summaryRefreshSeq += 1;
