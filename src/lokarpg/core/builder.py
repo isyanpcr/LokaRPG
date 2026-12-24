@@ -451,183 +451,8 @@ def build_patch_zip(
     if parsed.profile.engine == "mz" and rel_prefix != "data":
         raise OutputBuildError(f"RPG Maker MZ patch requires 'data' prefix, got {rel_prefix!r}")
 
-    with tempfile.TemporaryDirectory() as tmp_dir_str:
-        staging_dir = Path(tmp_dir_str)
-        file_records: list[dict[str, Any]] = []
-        staged_payloads: list[tuple[str, bytes]] = []
-        ext_info = parsed.profile.external_localization
-        if ext_info is not None and ext_info.selected_source_language:
-            from lokarpg.engines.rm_json.external_l10n import inject_hendrix_csv
-
-            sys_report = None
-            raw_ext_rel = ext_info.file_rel_path.replace("\\", "/")
-            ext_rel_pure = PurePosixPath(raw_ext_rel)
-            if (
-                not raw_ext_rel
-                or raw_ext_rel.startswith("/")
-                or ext_rel_pure.is_absolute()
-                or not ext_rel_pure.parts
-                or ".." in ext_rel_pure.parts
-                or ext_rel_pure.as_posix() == "."
-                or ":" in ext_rel_pure.parts[0]
-            ):
-                raise OutputBuildError(
-                    f"Unsafe external localization path: {ext_info.file_rel_path!r}"
-                )
-            ext_rel_norm = ext_rel_pure.as_posix()
-            project_root_resolved = parsed.profile.project_root.resolve()
-            ext_src_path = (project_root_resolved / ext_rel_norm).resolve()
-            try:
-                ext_src_path.relative_to(project_root_resolved)
-            except ValueError as exc:
-                raise OutputBuildError(
-                    f"External localization path escapes project root: {ext_info.file_rel_path!r}"
-                ) from exc
-            ext_staged_path = staging_dir / ext_rel_pure.name
-            ext_layout_cfg = resolve_layout_config(
-                parsed.profile,
-                used_fallback_font=force_fallback_font,
-            )
-            inject_hendrix_csv(
-                parsed.profile,
-                plan.translations,
-                ext_staged_path,
-                layout_config=ext_layout_cfg,
-                font_path_override=font_path_override,
-                force_fallback=force_fallback_font,
-            )
-            from lokarpg.engines.rm_json.external_l10n import (
-                MAX_CSV_FILE_BYTES,
-                MAX_STAGED_CSV_FILE_BYTES,
-            )
-
-            orig_bytes = _read_bytes_capped(
-                ext_src_path,
-                MAX_CSV_FILE_BYTES,
-                kind="CSV",
-                error_code="csv_too_large",
-            )
-            patched_bytes = _read_bytes_capped(
-                ext_staged_path,
-                MAX_STAGED_CSV_FILE_BYTES,
-                kind="CSV",
-                error_code="csv_too_large",
-            )
-            file_name = ext_rel_pure.name
-            staged_payloads.append((ext_rel_norm, patched_bytes))
-            file_records.append(
-                {
-                    "archive_path": ext_rel_norm,
-                    "file_name": file_name,
-                    "orig_sha256": _sha256_bytes(orig_bytes),
-                    "patched_sha256": _sha256_bytes(patched_bytes),
-                    "bytes_size": len(patched_bytes),
-                }
-            )
-        else:
-            captured_events: dict[str, InjectedEventFile] = {}
-            sys_report = inject_project(
-                parsed,
-                plan.translations,
-                output_data_dir=staging_dir,
-                translate_system=translate_system,
-                system_dict_path=system_dict_path,
-                paginated_blocks=plan.paginated_blocks,
-                capture_injected=captured_events,
-                write_event_files=False,
-                source_lang=source_lang,
-            )
-
-            staged_files = {
-                staged_file.name: staged_file
-                for staged_file in staging_dir.glob("*.json")
-                if staged_file.is_file()
-            }
-            candidate_names = sorted(set(captured_events) | set(staged_files))
-
-            for file_name in candidate_names:
-                if file_name == "MapInfos.json":
-                    continue
-                orig_file = src_data_dir / file_name
-                if not orig_file.is_file():
-                    continue
-                orig_bytes = _read_bytes_capped(orig_file, inspector.MAX_JSON_FILE_BYTES)
-                captured = captured_events.pop(file_name, None)
-                patched_bytes = (
-                    captured.patched_bytes
-                    if captured is not None
-                    else _read_bytes_capped(staged_files[file_name], inspector.MAX_JSON_FILE_BYTES)
-                )
-                orig_sha = _sha256_bytes(orig_bytes)
-                patched_sha = _sha256_bytes(patched_bytes)
-                if orig_sha == patched_sha:
-                    continue
-
-                if file_name == "System.json":
-                    _verify_system_data_invariants(
-                        decode_mv_json_bytes(orig_bytes, orig_file),
-                        decode_mv_json_bytes(patched_bytes, staged_files[file_name]),
-                    )
-                elif file_name in _DATABASE_MESSAGE_ALLOWED_FIELDS:
-                    patched_db_data = (
-                        captured.patched_data
-                        if captured is not None
-                        else decode_mv_json_bytes(patched_bytes, staged_files[file_name])
-                    )
-                    _verify_database_messages_data_invariants(
-                        decode_mv_json_bytes(orig_bytes, orig_file),
-                        patched_db_data,
-                        file_name,
-                        _DATABASE_MESSAGE_ALLOWED_FIELDS[file_name],
-                    )
-                elif captured is not None:
-                    _verify_event_data_invariants(
-                        captured.orig_snapshot,
-                        captured.patched_data,
-                        file_name,
-                    )
-                else:
-                    _verify_event_data_invariants(
-                        decode_mv_json_bytes(orig_bytes, orig_file),
-                        decode_mv_json_bytes(patched_bytes, staged_files[file_name]),
-                        file_name,
-                    )
-
-                archive_path = f"{rel_prefix}/{file_name}"
-                staged_payloads.append((archive_path, patched_bytes))
-                file_records.append(
-                    {
-                        "archive_path": archive_path,
-                        "file_name": file_name,
-                        "orig_sha256": orig_sha,
-                        "patched_sha256": patched_sha,
-                        "bytes_size": len(patched_bytes),
-                    }
-                )
-
-    manifest: dict[str, Any] = {
-        "schema_version": 1,
-        "engine": parsed.profile.engine_display_name,
-        "engine_id": parsed.profile.engine,
-        "game_title": parsed.profile.game_title,
-        "data_prefix": rel_prefix,
-        "created_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "active_plugins": list(parsed.profile.plugins.active_plugins),
-        "system_report": sys_report.model_dump(mode="json") if sys_report else None,
-        "files": file_records,
-    }
-    assert_no_secrets(manifest, field_path="manifest")
-
     out_path = output_zip_path.resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    manifest_bytes = json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")
-    cara_bytes = _cara_pasang_text(
-        parsed.profile.game_title,
-        rel_prefix,
-        engine=parsed.profile.engine,
-        external_localization=parsed.profile.external_localization,
-    ).encode("utf-8")
-
     with tempfile.NamedTemporaryFile(
         dir=out_path.parent,
         prefix=".patch-id-",
@@ -635,12 +460,190 @@ def build_patch_zip(
         delete=False,
     ) as tmp_f:
         tmp_zip_path = Path(tmp_f.name)
+
     try:
-        with zipfile.ZipFile(tmp_zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            for archive_path, payload_bytes in staged_payloads:
-                zf.writestr(archive_path, payload_bytes)
+        with (
+            zipfile.ZipFile(tmp_zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf,
+            tempfile.TemporaryDirectory() as tmp_dir_str,
+        ):
+            staging_dir = Path(tmp_dir_str)
+            file_records: list[dict[str, Any]] = []
+            ext_info = parsed.profile.external_localization
+            if ext_info is not None and ext_info.selected_source_language:
+                from lokarpg.engines.rm_json.external_l10n import inject_hendrix_csv
+
+                sys_report = None
+                raw_ext_rel = ext_info.file_rel_path.replace("\\", "/")
+                ext_rel_pure = PurePosixPath(raw_ext_rel)
+                if (
+                    not raw_ext_rel
+                    or raw_ext_rel.startswith("/")
+                    or ext_rel_pure.is_absolute()
+                    or not ext_rel_pure.parts
+                    or ".." in ext_rel_pure.parts
+                    or ext_rel_pure.as_posix() == "."
+                    or ":" in ext_rel_pure.parts[0]
+                ):
+                    raise OutputBuildError(
+                        f"Unsafe external localization path: {ext_info.file_rel_path!r}"
+                    )
+                ext_rel_norm = ext_rel_pure.as_posix()
+                project_root_resolved = parsed.profile.project_root.resolve()
+                ext_src_path = (project_root_resolved / ext_rel_norm).resolve()
+                try:
+                    ext_src_path.relative_to(project_root_resolved)
+                except ValueError as exc:
+                    raise OutputBuildError(
+                        f"External localization path escapes project root: "
+                        f"{ext_info.file_rel_path!r}"
+                    ) from exc
+                ext_staged_path = staging_dir / ext_rel_pure.name
+                ext_layout_cfg = resolve_layout_config(
+                    parsed.profile,
+                    used_fallback_font=force_fallback_font,
+                )
+                inject_hendrix_csv(
+                    parsed.profile,
+                    plan.translations,
+                    ext_staged_path,
+                    layout_config=ext_layout_cfg,
+                    font_path_override=font_path_override,
+                    force_fallback=force_fallback_font,
+                )
+                from lokarpg.engines.rm_json.external_l10n import (
+                    MAX_CSV_FILE_BYTES,
+                    MAX_STAGED_CSV_FILE_BYTES,
+                )
+
+                orig_bytes = _read_bytes_capped(
+                    ext_src_path,
+                    MAX_CSV_FILE_BYTES,
+                    kind="CSV",
+                    error_code="csv_too_large",
+                )
+                patched_bytes = _read_bytes_capped(
+                    ext_staged_path,
+                    MAX_STAGED_CSV_FILE_BYTES,
+                    kind="CSV",
+                    error_code="csv_too_large",
+                )
+                file_name = ext_rel_pure.name
+                zf.writestr(ext_rel_norm, patched_bytes)
+                file_records.append(
+                    {
+                        "archive_path": ext_rel_norm,
+                        "file_name": file_name,
+                        "orig_sha256": _sha256_bytes(orig_bytes),
+                        "patched_sha256": _sha256_bytes(patched_bytes),
+                        "bytes_size": len(patched_bytes),
+                    }
+                )
+            else:
+                captured_events: dict[str, InjectedEventFile] = {}
+                sys_report = inject_project(
+                    parsed,
+                    plan.translations,
+                    output_data_dir=staging_dir,
+                    translate_system=translate_system,
+                    system_dict_path=system_dict_path,
+                    paginated_blocks=plan.paginated_blocks,
+                    capture_injected=captured_events,
+                    write_event_files=False,
+                    source_lang=source_lang,
+                )
+
+                staged_files = {
+                    staged_file.name: staged_file
+                    for staged_file in staging_dir.glob("*.json")
+                    if staged_file.is_file()
+                }
+                candidate_names = sorted(set(captured_events) | set(staged_files))
+
+                for file_name in candidate_names:
+                    if file_name == "MapInfos.json":
+                        continue
+                    orig_file = src_data_dir / file_name
+                    if not orig_file.is_file():
+                        continue
+                    orig_bytes = _read_bytes_capped(orig_file, inspector.MAX_JSON_FILE_BYTES)
+                    captured = captured_events.pop(file_name, None)
+                    patched_bytes = (
+                        captured.patched_bytes
+                        if captured is not None
+                        else _read_bytes_capped(
+                            staged_files[file_name], inspector.MAX_JSON_FILE_BYTES
+                        )
+                    )
+                    orig_sha = _sha256_bytes(orig_bytes)
+                    patched_sha = _sha256_bytes(patched_bytes)
+                    if orig_sha == patched_sha:
+                        continue
+
+                    if file_name == "System.json":
+                        _verify_system_data_invariants(
+                            decode_mv_json_bytes(orig_bytes, orig_file),
+                            decode_mv_json_bytes(patched_bytes, staged_files[file_name]),
+                        )
+                    elif file_name in _DATABASE_MESSAGE_ALLOWED_FIELDS:
+                        patched_db_data = (
+                            captured.patched_data
+                            if captured is not None
+                            else decode_mv_json_bytes(patched_bytes, staged_files[file_name])
+                        )
+                        _verify_database_messages_data_invariants(
+                            decode_mv_json_bytes(orig_bytes, orig_file),
+                            patched_db_data,
+                            file_name,
+                            _DATABASE_MESSAGE_ALLOWED_FIELDS[file_name],
+                        )
+                    elif captured is not None:
+                        _verify_event_data_invariants(
+                            captured.orig_snapshot,
+                            captured.patched_data,
+                            file_name,
+                        )
+                    else:
+                        _verify_event_data_invariants(
+                            decode_mv_json_bytes(orig_bytes, orig_file),
+                            decode_mv_json_bytes(patched_bytes, staged_files[file_name]),
+                            file_name,
+                        )
+
+                    archive_path = f"{rel_prefix}/{file_name}"
+                    zf.writestr(archive_path, patched_bytes)
+                    file_records.append(
+                        {
+                            "archive_path": archive_path,
+                            "file_name": file_name,
+                            "orig_sha256": orig_sha,
+                            "patched_sha256": patched_sha,
+                            "bytes_size": len(patched_bytes),
+                        }
+                    )
+
+            manifest: dict[str, Any] = {
+                "schema_version": 1,
+                "engine": parsed.profile.engine_display_name,
+                "engine_id": parsed.profile.engine,
+                "game_title": parsed.profile.game_title,
+                "data_prefix": rel_prefix,
+                "created_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "active_plugins": list(parsed.profile.plugins.active_plugins),
+                "system_report": sys_report.model_dump(mode="json") if sys_report else None,
+                "files": file_records,
+            }
+            assert_no_secrets(manifest, field_path="manifest")
+
+            manifest_bytes = json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")
+            cara_bytes = _cara_pasang_text(
+                parsed.profile.game_title,
+                rel_prefix,
+                engine=parsed.profile.engine,
+                external_localization=parsed.profile.external_localization,
+            ).encode("utf-8")
             zf.writestr("manifest.json", manifest_bytes)
             zf.writestr("CARA_PASANG.txt", cara_bytes)
+
         with tmp_zip_path.open("rb+") as zip_handle:
             os.fsync(zip_handle.fileno())
         _replace_with_retry(tmp_zip_path, out_path)
