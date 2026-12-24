@@ -127,6 +127,9 @@ _AFTER_SENTENCE_END_RE = re.compile(
     r'(?:[.!?…]["\')\]»]*|:(?![)D(\[/PpOo*]|3(?![0-9]))["\'\]»]*|\n)'
     r'["\'(\[—–\-~♪« \t]*$'
 )
+_CONTINUATION_PREFIX_RE = re.compile(
+    r'(?::[ \t"\'(\[“‘«]*|^[ \t]*["\'(\[“‘«]+)(?:\.{2,}|…|[—–])[ \t"\'(\[“‘«]*$'
+)
 _CURVED_QUOTE_TRANS = str.maketrans({"“": '"', "”": '"', "‘": "'", "’": "'"})
 _DOUBLE_QUOTE_TRANS = str.maketrans({"“": '"', "”": '"'})
 _QUOTE_BOUNDARY_RE = re.compile(r'(["“”])')
@@ -893,9 +896,11 @@ def _apply_leetspeak_stems(
 
 def _is_match_at_sentence_start(span: str, start: int, span_starts_sentence: bool) -> bool:
     prefix = span[:start]
+    normalized_prefix = prefix.translate(_CURVED_QUOTE_TRANS)
+    if _CONTINUATION_PREFIX_RE.search(normalized_prefix):
+        return False
     if span_starts_sentence and _LEADING_OPENERS_RE.match(prefix):
         return True
-    normalized_prefix = prefix.translate(_CURVED_QUOTE_TRANS)
     return bool(_AFTER_SENTENCE_END_RE.search(normalized_prefix))
 
 

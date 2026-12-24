@@ -51,6 +51,7 @@ QA_FLAG_LABELS: dict[str, str] = {
     "qa_choice_condition_leak": "Kode syarat pilihan ikut tampil",
     "qa_glued_entity": "Kata atau nama tokoh menempel tanpa spasi",
     "qa_lowercase_pronoun_boundary": "Huruf kapital kata ganti/awal tidak tepat",
+    "qa_adjacent_duplicate_word": "Kata berulang bersebelahan",
     "qa_tag_leak": "Kode game bocor ke teks",
     "qa_script_leak": "Aksara asing tersisa",
     "qa_pronoun_mix": "Kata sapaan/ganti orang tidak konsisten",

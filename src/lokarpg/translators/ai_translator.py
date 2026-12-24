@@ -592,6 +592,8 @@ _JA_ID_PRAGMATIC_RULES = (
     "BATTLE_LOG (States.message/Skills.message は/を/に after <Name>): complete predicate with '!' "
     "(e.g. ' terkena racun!'), never dangling verbs ('membuat ', 'meracuni '). "
     "Quotes: keep balanced '\"...\"' for complete 「...」. "
+    "Tournament progression: N回戦突破 -> 'Lolos Babak N!' (NOT 'Lolos ke Babak N!'), "
+    "N回戦進出 -> 'Lolos ke Babak N!', N回戦敗退 -> 'Gugur di Babak N'. "
     "Translate each line independently: never drop openings or copy from prev/next."
 )
 
@@ -1350,6 +1352,11 @@ def _default_short_phrases(source_lang: str = "en") -> ShortPhraseDict:
 
 
 _HYBRID_WORD_RE = re.compile(r"[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*")
+_SCROLL_CREDIT_MARKER_RE = re.compile(
+    r"(?:©|\b(?:CV|BGM|SE)\s*:|https?://|www\.|@[A-Za-z0-9_]+)",
+    re.IGNORECASE,
+)
+_SCROLL_JA_PROSE_PUNCT_RE = re.compile(r"[。！？…]")
 
 
 def classify_hybrid_route(
@@ -1361,10 +1368,21 @@ def classify_hybrid_route(
 ) -> Literal["free", "ai"]:
     """Route non-dialogue/short-phrase/nonverbal units to Free ($0) and narrative DIALOGUE to AI."""
     _ = style_profile
-    if item.bucket in ("UI_MENU", "SCROLL"):
+    if item.bucket == "UI_MENU":
         return "free"
     state = normalize_for_translation(item.source_text, bucket=item.bucket, source_lang=source_lang)
     if state.skip_translation:
+        return "free"
+    if item.bucket == "SCROLL":
+        plain = "".join(
+            t.raw for t in tokenize_mv_escapes(state.normalized_body) if t.kind == "TEXT"
+        ).strip()
+        if (
+            source_lang == "ja"
+            and not _SCROLL_CREDIT_MARKER_RE.search(plain)
+            and (_SCROLL_JA_PROSE_PUNCT_RE.search(plain) is not None or len(plain) > 20)
+        ):
+            return "ai"
         return "free"
     if item.bucket == "BATTLE_LOG":
         return "ai"

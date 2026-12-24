@@ -1347,6 +1347,7 @@ QAFlagCode = Literal[
     "qa_choice_condition_leak",
     "qa_glued_entity",
     "qa_lowercase_pronoun_boundary",
+    "qa_adjacent_duplicate_word",
     "qa_tag_leak",
     "qa_script_leak",
     "qa_pronoun_mix",

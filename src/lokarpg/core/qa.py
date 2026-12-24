@@ -78,6 +78,7 @@ QA_FLAG_SEVERITY: dict[QAFlagCode, QASeverity] = {
     "qa_end_punctuation_mismatch": "medium",
     "qa_hapax_consonant_anomaly": "medium",
     "qa_lowercase_pronoun_boundary": "low",
+    "qa_adjacent_duplicate_word": "low",
     "qa_emoji_parity": "low",
     "qa_adj_sekali_warning": "low",
     "qa_stiff_dialogue_formal_words_warning": "low",
@@ -210,6 +211,34 @@ _REPEAT_SPAM_RE = re.compile(r"(.{2,30}?)\1{3,}", re.IGNORECASE)
 _LAUGH_REPEAT_UNITS: frozenset[str] = frozenset(
     {"ha", "he", "hi", "ho", "hu", "wk", "ah", "eh", "oh", "uh"}
 )
+_DUP_WORD_EXEMPT: frozenset[str] = _LAUGH_REPEAT_UNITS | frozenset({"ya", "no", "hm", "mm"})
+_ADJACENT_DUP_WORD_RE = re.compile(
+    r"(?<![A-Za-z0-9'-])([A-Za-z]{2,})[ \t]+(\1(?:nya|ku|mu|lah|kah|pun)?)(?![A-Za-z0-9'-])",
+    re.IGNORECASE,
+)
+_STUTTER_PREFIX_DUP_RE = re.compile(r"(?<!\w)([A-Za-z])-\1$", re.IGNORECASE)
+_SCROLL_CREDIT_SPELLED_MAP: dict[str, tuple[str, ...]] = {
+    "1": ("one", "satu"),
+    "2": ("two", "dua"),
+    "3": ("three", "tiga"),
+    "4": ("four", "empat"),
+    "5": ("five", "lima"),
+    "6": ("six", "enam"),
+    "7": ("seven", "tujuh"),
+    "8": ("eight", "delapan"),
+    "9": ("nine", "sembilan"),
+    "10": ("ten", "sepuluh"),
+    "11": ("eleven", "sebelas"),
+    "12": ("twelve", "dua belas"),
+    "13": ("thirteen", "tiga belas"),
+    "14": ("fourteen", "empat belas"),
+    "15": ("fifteen", "lima belas"),
+    "16": ("sixteen", "enam belas"),
+    "17": ("seventeen", "tujuh belas"),
+    "18": ("eighteen", "delapan belas"),
+    "19": ("nineteen", "sembilan belas"),
+    "20": ("twenty", "dua puluh"),
+}
 _TRAILING_CONTROL_TOKEN_KINDS: frozenset[str] = frozenset(
     {
         "ESCAPE_COLOR",
@@ -3841,6 +3870,14 @@ def check_unit_qa(
                 rem_dst_nums,
                 plain_dst=plain_dst,
             )
+            if unit.bucket == "SCROLL" and rem_src_nums:
+                plain_dst_low = plain_dst.lower()
+                for num_key in list(rem_src_nums):
+                    words = _SCROLL_CREDIT_SPELLED_MAP.get(num_key)
+                    if not words:
+                        continue
+                    if any(re.search(rf"\b{re.escape(w)}\b", plain_dst_low) for w in words):
+                        _consume_counter(rem_src_nums, num_key)
         if rem_src_nums != rem_dst_nums:
             missing_nums = rem_src_nums - rem_dst_nums
             extra_nums = rem_dst_nums - rem_src_nums
@@ -4016,6 +4053,20 @@ def check_unit_qa(
                         "qa_repetition",
                         f"Unique token ratio too low ({unique_ratio:.2f} < 0.35)",
                     )
+
+    if _want("qa_adjacent_duplicate_word") and not is_nonverbal:
+        for match in _ADJACENT_DUP_WORD_RE.finditer(plain_dst_eval):
+            word_low = match.group(1).lower()
+            if word_low in _DUP_WORD_EXEMPT:
+                continue
+            prefix_tail = plain_dst_eval[: match.start()].rstrip(" \t,")
+            if _STUTTER_PREFIX_DUP_RE.search(prefix_tail):
+                continue
+            add(
+                "qa_adjacent_duplicate_word",
+                f"Adjacent duplicate word: {match.group(0)!r}",
+            )
+            break
 
     # 6. Zero-tolerance forbidden words / calques (run on protected-term-masked plain text).
     need_forbidden_rules = _want("qa_forbidden_word") or _want("qa_forbidden_format")

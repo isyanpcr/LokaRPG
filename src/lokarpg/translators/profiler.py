@@ -57,6 +57,35 @@ _PROFILER_JA_PRONOUN_RE = re.compile(
     r"|です|ます|ございます|だぜ|だぞ|わよ|かしら|ですわ|ござる|じゃ)"
 )
 _PROFILER_TERM_TABLES: tuple[str, ...] = ("Actors", *SHIELD_TERM_TABLES)
+_JA_RECURRING_TERM_RE = re.compile(r"[\u30A1-\u30FA\u30FC]{3,}|[\u4E00-\u9FFF]{2,6}")
+_JA_RECURRING_BUCKETS: frozenset[str] = frozenset({"DIALOGUE", "CHOICE", "SCROLL"})
+
+
+def _extract_recurring_ja_dialogue_terms(
+    parsed: ParsedProject,
+    existing_terms: set[str],
+    *,
+    limit: int = 30,
+) -> list[str]:
+    counts: Counter[str] = Counter()
+    unit_sets: dict[str, set[str]] = {}
+    for unit in parsed.units:
+        if unit.bucket not in _JA_RECURRING_BUCKETS:
+            continue
+        for match in _JA_RECURRING_TERM_RE.finditer(unit.source_text):
+            term = match.group(0)
+            if term in existing_terms:
+                continue
+            counts[term] += 1
+            unit_sets.setdefault(term, set()).add(unit.unit_id)
+    ranked = [
+        (term, counts[term], len(unit_sets[term]))
+        for term in counts
+        if counts[term] >= 3 and len(unit_sets[term]) >= 2
+    ]
+    ranked.sort(key=lambda row: (-row[2], -row[1], row[0]))
+    return [row[0] for row in ranked[:limit]]
+
 
 _PROFILER_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -768,6 +797,10 @@ def _build_profiler_prompts(
         )[:30]
         if map_names:
             db_summary["Maps"] = map_names
+        existing_terms = {t for vals in db_summary.values() for t in vals}
+        recurring_terms = _extract_recurring_ja_dialogue_terms(parsed, existing_terms)
+        if recurring_terms:
+            db_summary["RecurringDialogueTerms"] = recurring_terms
     sample_lines = [
         {
             "file": u.file_name,

@@ -72,6 +72,7 @@ _EXPECTED_MEDIUM_FLAGS = frozenset(
 _EXPECTED_LOW_FLAGS = frozenset(
     {
         "qa_lowercase_pronoun_boundary",
+        "qa_adjacent_duplicate_word",
         "qa_emoji_parity",
         "qa_adj_sekali_warning",
         "qa_stiff_dialogue_formal_words_warning",
@@ -106,7 +107,7 @@ def _minimal_parsed(tmp_path: Path, unit_ids: tuple[str, ...]) -> ParsedProject:
 
 def test_qa_flag_severity_covers_all_25_codes_and_helpers() -> None:
     all_codes = set(get_args(QAFlagCode))
-    assert len(all_codes) == 25
+    assert len(all_codes) == 26
     assert set(QA_FLAG_SEVERITY.keys()) == all_codes
 
     high_codes = {code for code, sev in QA_FLAG_SEVERITY.items() if sev == "high"}
@@ -117,7 +118,7 @@ def test_qa_flag_severity_covers_all_25_codes_and_helpers() -> None:
     assert low_codes == _EXPECTED_LOW_FLAGS
     assert len(high_codes) == 9
     assert len(medium_codes) == 10
-    assert len(low_codes) == 6
+    assert len(low_codes) == 7
 
     assert get_qa_flag_severity("qa_lost_number") == "high"
     assert get_qa_flag_severity("qa_glossary_mismatch") == "medium"
@@ -147,7 +148,7 @@ def test_qa_flag_severity_covers_all_25_codes_and_helpers() -> None:
 
 
 def test_cli_ui_qa_flag_labels_and_quarantine_codes() -> None:
-    assert len(QA_FLAG_LABELS) == 25
+    assert len(QA_FLAG_LABELS) == 26
     assert set(QA_FLAG_LABELS.keys()) == set(get_args(QAFlagCode))
     assert QA_FLAG_LABELS["qa_tag_leak"] == "Kode game bocor ke teks"
     assert QA_FLAG_LABELS["qa_choice_condition_leak"] == "Kode syarat pilihan ikut tampil"
