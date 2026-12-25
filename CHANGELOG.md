@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.4.6](https://github.com/isyanpcr/LokaRPG/compare/v0.4.5...v0.4.6) (2026-12-25)
+
+
+### Features
+
+* **l10n,qa:** wave 1 v0.4.6 MZ skeleton fix, Unicode 18 QA calibration, escape/layout hardening, and unit_repairs schema v2 ([4d74702](https://github.com/isyanpcr/LokaRPG/commit/4d7470283f58e137172416a8d07b244632fbc688))
+* **repair,cache:** wave 2 v0.4.6 backend AI auto-repair, incremental free cache flush, delta progress, and xlsx repair metadata ([2849e7e](https://github.com/isyanpcr/LokaRPG/commit/2849e7e9b2af48d9198d5d682cfa69551100cb90))
+* **security,ci:** wave 4 workspace trust boundary, DNS pinning, ReDoS hardening, and PEP 740 release pipeline ([9540056](https://github.com/isyanpcr/LokaRPG/commit/954005602b7f79acbad16e4156bbc24e476ea93a))
+* **web,core:** wave 3 precedence 6-tier, lock DAG, revisioned artifacts, and a11y modal ([4ac543e](https://github.com/isyanpcr/LokaRPG/commit/4ac543e96027cf165e139e17f2ed27e278d3a1a7))
+
+
+### Bug Fixes
+
+* **core,web,security,perf:** wave 5 post-audit P0/P1 stabilization and quick-win speedups ([93ab0cb](https://github.com/isyanpcr/LokaRPG/commit/93ab0cb8ec8172241cfa19bb5cb6934b91c96032))
+
+
+### Miscellaneous Chores
+
+* **ci:** keep python 3.15 smoke non-blocking at step level and target v0.4.6 ([6b46d91](https://github.com/isyanpcr/LokaRPG/commit/6b46d91ff859ce08437df2134f927079b4a8292a))
+
 ## [0.4.5](https://github.com/isyanpcr/LokaRPG/compare/v0.4.4...v0.4.5) (2026-12-25)
 
 
