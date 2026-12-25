@@ -613,9 +613,55 @@ def parse_custom_glossary_text(
     raise ValueError(f"{label} must contain a mapping or list of {{source, target}} entries")
 
 
-def load_custom_glossary(path: Path) -> dict[str, GlossaryTerm]:
+def _infer_rpgmv_id_project_root(path: Path) -> Path | None:
+    parts = path.parts
+    for idx, part in enumerate(parts):
+        if part.casefold() == ".rpgmv_id" and idx > 0:
+            return Path(*parts[:idx])
+    return None
+
+
+def _read_rules_text(
+    path: Path,
+    *,
+    label: str,
+    project_root: Path | None = None,
+    max_bytes: int | None = None,
+) -> str:
+    inferred_root = project_root or _infer_rpgmv_id_project_root(path)
+    if inferred_root is not None:
+        from lokarpg.web.security import MAX_RULES_YAML_BYTES, read_bounded_workspace_text
+
+        cap = max_bytes if max_bytes is not None else MAX_RULES_YAML_BYTES
+        encoding = "utf-8-sig" if path.suffix.lower() == ".json" else "utf-8"
+        if not path.exists() and not path.is_symlink():
+            raise FileNotFoundError(f"{label} file not found: {path}")
+        try:
+            return read_bounded_workspace_text(
+                path,
+                inferred_root,
+                max_bytes=cap,
+                encoding=encoding,
+                label=label,
+            )
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"Cannot decode {label} file {path}: {exc}") from exc
+    return _read_text_file(path, label=label)
+
+
+def load_custom_glossary(
+    path: Path,
+    *,
+    project_root: Path | None = None,
+    max_bytes: int | None = None,
+) -> dict[str, GlossaryTerm]:
     """Load custom EN->ID glossary terms from a YAML or JSON file."""
-    raw_text = _read_text_file(path, label="Custom glossary")
+    raw_text = _read_rules_text(
+        path,
+        label="Custom glossary",
+        project_root=project_root,
+        max_bytes=max_bytes,
+    )
     return parse_custom_glossary_text(
         raw_text,
         label=f"Custom glossary file {path}",
@@ -801,9 +847,19 @@ def parse_custom_qa_rules_text(
     )
 
 
-def load_custom_qa_rules(path: Path) -> CustomQARules:
+def load_custom_qa_rules(
+    path: Path,
+    *,
+    project_root: Path | None = None,
+    max_bytes: int | None = None,
+) -> CustomQARules:
     """Load optional prompt_avoid_words, replacements, and qa_forbidden_words from YAML/JSON."""
-    raw_text = _read_text_file(path, label="Custom QA rules")
+    raw_text = _read_rules_text(
+        path,
+        label="Custom QA rules",
+        project_root=project_root,
+        max_bytes=max_bytes,
+    )
     return parse_custom_qa_rules_text(
         raw_text,
         label=f"Custom QA rules file {path}",

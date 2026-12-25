@@ -31,7 +31,7 @@ from starlette.datastructures import Headers, MutableHeaders, QueryParams
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from lokarpg.core.models import AIProviderKind, CredentialSource, CredentialStatus, MaskedKeyInfo
-from lokarpg.engines.rm_json.inspector import resolve_mv_layout
+from lokarpg.engines.rm_json.inspector import find_child_ci, resolve_mv_layout
 from lokarpg.translators.ai_client import ENV_KEY_BY_PROVIDER, sanitize_error_text
 
 DEFAULT_WEB_HOST = "127.0.0.1"
@@ -121,9 +121,99 @@ def validate_local_mv_project_path(raw_path: str) -> Path:
         raise ValueError(f"Project path is not a directory: {resolved}")
 
     _, data_dir = resolve_mv_layout(resolved)
-    if not (data_dir / "System.json").is_file():
+    sys_file = find_child_ci(data_dir, "System.json", want_dir=False)
+    if sys_file is None or not sys_file.is_file():
         raise ValueError(f"RPG Maker MV/MZ System.json not found in {data_dir}")
     return resolved
+
+
+def _is_reparse_or_symlink(path: Path) -> bool:
+    """Return True if `path` is a symlink or Windows junction/reparse point (Py 3.11+)."""
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        pass
+    isjunction = getattr(os.path, "isjunction", None)
+    if callable(isjunction):
+        try:
+            if isjunction(path):
+                return True
+        except OSError:
+            pass
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    attrs = getattr(st, "st_file_attributes", 0)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(attrs & reparse_flag)
+
+
+def assert_safe_workspace_path(
+    path: Path,
+    project_root: Path,
+    *,
+    max_bytes: int | None = None,
+    label: str = "workspace path",
+) -> Path:
+    """Verify `path` stays inside `project_root` without traversing symlinks or junctions."""
+    root_resolved = project_root.resolve()
+    rel: Path | None = None
+    for base in (project_root, root_resolved):
+        try:
+            rel = path.relative_to(base)
+            break
+        except ValueError:
+            continue
+    cur = root_resolved
+    if rel is None:
+        raise ValueError(f"{label} escapes project directory: {path}")
+    for part in rel.parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if cur == root_resolved:
+                raise ValueError(f"{label} escapes project directory: {path}")
+            cur = cur.parent
+            continue
+        cur = cur / part
+        if _is_reparse_or_symlink(cur):
+            raise ValueError(f"{label} traverses symlink or junction: {cur}")
+
+    resolved = path.resolve()
+    if not resolved.is_relative_to(root_resolved):
+        raise ValueError(f"{label} escapes project directory: {path}")
+
+    if max_bytes is not None and resolved.exists():
+        if _is_reparse_or_symlink(resolved):
+            raise ValueError(f"{label} traverses symlink or junction: {resolved}")
+        st = os.lstat(resolved)
+        if stat.S_ISREG(st.st_mode) and st.st_size > max_bytes:
+            raise ValueError(f"{label} exceeds maximum size ({max_bytes} bytes): {path}")
+    return resolved
+
+
+def read_bounded_workspace_text(
+    path: Path,
+    project_root: Path,
+    *,
+    max_bytes: int = MAX_RULES_YAML_BYTES,
+    encoding: str = "utf-8",
+    label: str = "workspace file",
+) -> str:
+    """Safely read a UTF-8 text file inside `project_root` with strict symlink & size caps."""
+    resolved = assert_safe_workspace_path(
+        path,
+        project_root,
+        max_bytes=max_bytes,
+        label=label,
+    )
+    with resolved.open("rb") as handle:
+        raw = handle.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ValueError(f"{label} exceeds maximum size ({max_bytes} bytes): {path}")
+    return raw.decode(encoding)
 
 
 class UnsafeArchiveError(ValueError):
@@ -707,6 +797,10 @@ def _validate_zip_member_path(raw_name: str) -> PurePosixPath | None:
     if not posix.parts or any(part in ("..", ".", "") for part in posix.parts):
         raise UnsafeArchiveError(f"Unsafe directory or traversal path in archive: {raw_name!r}")
     for part in posix.parts:
+        if part.casefold() == ".rpgmv_id":
+            raise UnsafeArchiveError(
+                f"Internal workspace directory '.rpgmv_id' not allowed in archive: {raw_name!r}"
+            )
         if part.rstrip(" .") != part:
             raise UnsafeArchiveError(
                 f"Trailing space or dot not allowed in archive path: {raw_name!r}"
@@ -795,16 +889,19 @@ def safe_extract_zip(
                 and all(len(p.parts) >= 2 for _, p in validated)
                 and next(iter(top_dirs)).casefold() not in ("www", "data")
                 and any(
-                    p.parts[1:] in (("www", "data", "System.json"), ("data", "System.json"))
+                    tuple(seg.casefold() for seg in p.parts[1:])
+                    in (("www", "data", "system.json"), ("data", "system.json"))
                     for _, p in validated
                 )
             ):
                 validated = [(info, PurePosixPath(*p.parts[1:])) for info, p in validated]
 
         has_root_system_json = any(
-            len(p.parts) == 1 and p.name == "System.json" for _, p in validated
+            len(p.parts) == 1 and p.name.casefold() == "system.json" for _, p in validated
         )
-        has_nested_data = any(len(p.parts) >= 2 and p.parts[-2] == "data" for _, p in validated)
+        has_nested_data = any(
+            len(p.parts) >= 2 and p.parts[-2].casefold() == "data" for _, p in validated
+        )
 
         # Flat ZIPs containing raw MV/MZ JSONs (e.g. Map001.json, System.json) nest under data/.
         target_base = (
@@ -816,7 +913,15 @@ def safe_extract_zip(
 
         running_bytes = 0
         for info, posix in validated:
-            out_path = (target_base.joinpath(*posix.parts)).resolve()
+            raw_out = target_base.joinpath(*posix.parts)
+            cur_check = dest_resolved
+            for part in raw_out.relative_to(dest_resolved).parts:
+                cur_check = cur_check / part
+                if _is_reparse_or_symlink(cur_check):
+                    raise UnsafeArchiveError(
+                        f"Archive member traverses symlink or junction: {info.filename!r}"
+                    )
+            out_path = raw_out.resolve()
             if not out_path.is_relative_to(dest_resolved):
                 raise UnsafeArchiveError(f"Archive member escapes target dir: {info.filename!r}")
             out_path.parent.mkdir(parents=True, exist_ok=True)

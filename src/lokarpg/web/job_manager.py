@@ -117,7 +117,7 @@ from lokarpg.core.shield import (
     tokenize_mv_escapes,
 )
 from lokarpg.core.validator import validate_translation
-from lokarpg.engines.rm_json.inspector import inspect_project
+from lokarpg.engines.rm_json.inspector import find_child_ci, inspect_project
 from lokarpg.engines.rm_json.parser import extract_project
 from lokarpg.l10n.en_id.postedit import (
     PostEditor,
@@ -161,6 +161,8 @@ from lokarpg.web.security import (
     MAX_XLSX_BYTES,
     CredentialStore,
     UploadTooLargeError,
+    assert_safe_workspace_path,
+    read_bounded_workspace_text,
     safe_extract_zip,
 )
 
@@ -566,16 +568,28 @@ class _HybridBatchSync:
 
 def _load_map_display_names(project_root: Path) -> dict[str, str]:
     """Read-only lookup of `{MapNNN.json: display_name}` from `MapInfos.json`."""
-    candidates = (
-        project_root / "www" / "data" / "MapInfos.json",
-        project_root / "data" / "MapInfos.json",
-    )
-    map_infos_path = next((p for p in candidates if p.is_file()), None)
+    map_infos_path: Path | None = None
+    www_dir = find_child_ci(project_root, "www", want_dir=True)
+    if www_dir is not None:
+        www_data = find_child_ci(www_dir, "data", want_dir=True)
+        if www_data is not None:
+            map_infos_path = find_child_ci(www_data, "MapInfos.json", want_dir=False)
     if map_infos_path is None:
+        direct_data = find_child_ci(project_root, "data", want_dir=True)
+        if direct_data is not None:
+            map_infos_path = find_child_ci(direct_data, "MapInfos.json", want_dir=False)
+    if map_infos_path is None or not map_infos_path.is_file():
         return {}
     try:
-        raw = json.loads(map_infos_path.read_text(encoding="utf-8-sig"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        raw_text = read_bounded_workspace_text(
+            map_infos_path,
+            project_root,
+            max_bytes=MAX_RULES_YAML_BYTES,
+            encoding="utf-8-sig",
+            label="MapInfos.json",
+        )
+        raw = json.loads(raw_text)
+    except (OSError, ValueError, UnicodeDecodeError, json.JSONDecodeError):
         return {}
     if not isinstance(raw, list):
         return {}
@@ -1449,6 +1463,14 @@ class JobManager:
                 return True
         return False
 
+    @staticmethod
+    def _open_workspace_cache(ws: _WorkspaceEntry) -> TranslationCache:
+        """Open workspace SQLite cache after validating `.rpgmv_id/cache.db` trust boundary."""
+        project_root = getattr(ws, "project_root", None)
+        if project_root is not None:
+            assert_safe_workspace_path(ws.db_path, project_root, label="cache.db")
+        return TranslationCache(ws.db_path)
+
     def ensure_no_running_job(self, action_label: str = "mengubah pengaturan") -> None:
         """Raise JobConflictError if any job is currently queued or running."""
         if self.has_running_job() is not None:
@@ -1525,12 +1547,20 @@ class JobManager:
             raise
 
         work_dir = profile.project_root / ".rpgmv_id"
+        assert_safe_workspace_path(work_dir, profile.project_root, label=".rpgmv_id")
         style_path = work_dir / "style_profile.yaml"
         custom_glossary_path = work_dir / "custom_glossary.yaml"
         custom_qa_rules_path = work_dir / "custom_qa_rules.yaml"
         existing_yaml: str | None = None
-        if style_path.is_file():
-            existing_yaml = await _run_in_daemon_thread(style_path.read_text, encoding="utf-8")
+        if style_path.is_symlink() or style_path.is_file():
+            existing_yaml = await _run_in_daemon_thread(
+                read_bounded_workspace_text,
+                style_path,
+                profile.project_root,
+                max_bytes=MAX_RULES_YAML_BYTES,
+                encoding="utf-8",
+                label="style_profile.yaml",
+            )
 
         scan_id = f"scan-{uuid.uuid4().hex[:12]}"
         layout_kind = profile.data_dir.relative_to(profile.project_root).as_posix()
@@ -1656,10 +1686,14 @@ class JobManager:
         ws = self._get_workspace(scan_id)
         assert ws.summary is not None
         latest_yaml = ws.summary.style_profile_yaml
-        if ws.style_profile_path.is_file():
+        if ws.style_profile_path.is_symlink() or ws.style_profile_path.is_file():
             latest_yaml = await _run_in_daemon_thread(
-                ws.style_profile_path.read_text,
+                read_bounded_workspace_text,
+                ws.style_profile_path,
+                ws.project_root,
+                max_bytes=MAX_RULES_YAML_BYTES,
                 encoding="utf-8",
+                label="style_profile.yaml",
             )
         return ws.summary.model_copy(update={"style_profile_yaml": latest_yaml})
 
@@ -1762,6 +1796,11 @@ class JobManager:
         self.ensure_no_running_job("menyimpan profil gaya bahasa")
 
         def _save_sync() -> None:
+            assert_safe_workspace_path(
+                ws.style_profile_path,
+                ws.project_root,
+                label="style_profile.yaml",
+            )
             ws.style_profile_path.parent.mkdir(parents=True, exist_ok=True)
             profile.save_yaml(ws.style_profile_path)
 
@@ -3125,7 +3164,7 @@ class JobManager:
                 source_lang=job.resolved_source_lang,
             )
         else:
-            with TranslationCache(ws.db_path) as local_cache:
+            with self._open_workspace_cache(ws) as local_cache:
                 raw_translations, quarantined_items = resolve_cached_translations(
                     ws.parsed,
                     local_cache,
@@ -3493,29 +3532,76 @@ class JobManager:
 
                 loaded_profile = job.style_profile
                 if job.persist_style_profile and loaded_profile is not None:
+                    assert_safe_workspace_path(
+                        ws.style_profile_path,
+                        ws.project_root,
+                        label="style_profile.yaml",
+                    )
                     ws.style_profile_path.parent.mkdir(parents=True, exist_ok=True)
                     loaded_profile.save_yaml(ws.style_profile_path)
-                elif loaded_profile is None and ws.style_profile_path.is_file():
-                    loaded_profile = GameStyleProfile.load_yaml(ws.style_profile_path)
+                elif loaded_profile is None and (
+                    ws.style_profile_path.is_symlink() or ws.style_profile_path.is_file()
+                ):
+                    loaded_profile = GameStyleProfile.from_yaml(
+                        read_bounded_workspace_text(
+                            ws.style_profile_path,
+                            ws.project_root,
+                            max_bytes=MAX_RULES_YAML_BYTES,
+                            encoding="utf-8",
+                            label="style_profile.yaml",
+                        )
+                    )
 
                 if job.custom_glossary_clear:
+                    assert_safe_workspace_path(
+                        ws.custom_glossary_path,
+                        ws.project_root,
+                        label="custom_glossary.yaml",
+                    )
                     ws.custom_glossary_path.unlink(missing_ok=True)
                 elif job.custom_glossary_yaml is not None:
+                    assert_safe_workspace_path(
+                        ws.custom_glossary_path,
+                        ws.project_root,
+                        label="custom_glossary.yaml",
+                    )
                     ws.custom_glossary_path.parent.mkdir(parents=True, exist_ok=True)
                     ws.custom_glossary_path.write_text(job.custom_glossary_yaml, encoding="utf-8")
-                elif job.custom_glossary is None and ws.custom_glossary_path.is_file():
-                    job.custom_glossary = load_custom_glossary(ws.custom_glossary_path)
+                elif job.custom_glossary is None and (
+                    ws.custom_glossary_path.is_symlink() or ws.custom_glossary_path.is_file()
+                ):
+                    job.custom_glossary = load_custom_glossary(
+                        ws.custom_glossary_path,
+                        project_root=ws.project_root,
+                        max_bytes=MAX_RULES_YAML_BYTES,
+                    )
 
                 if job.custom_qa_rules_clear:
+                    assert_safe_workspace_path(
+                        ws.custom_qa_rules_path,
+                        ws.project_root,
+                        label="custom_qa_rules.yaml",
+                    )
                     ws.custom_qa_rules_path.unlink(missing_ok=True)
                 elif job.custom_qa_rules_yaml is not None:
+                    assert_safe_workspace_path(
+                        ws.custom_qa_rules_path,
+                        ws.project_root,
+                        label="custom_qa_rules.yaml",
+                    )
                     ws.custom_qa_rules_path.parent.mkdir(parents=True, exist_ok=True)
                     ws.custom_qa_rules_path.write_text(job.custom_qa_rules_yaml, encoding="utf-8")
-                elif job.custom_qa_rules is None and ws.custom_qa_rules_path.is_file():
-                    job.custom_qa_rules = load_custom_qa_rules(ws.custom_qa_rules_path)
+                elif job.custom_qa_rules is None and (
+                    ws.custom_qa_rules_path.is_symlink() or ws.custom_qa_rules_path.is_file()
+                ):
+                    job.custom_qa_rules = load_custom_qa_rules(
+                        ws.custom_qa_rules_path,
+                        project_root=ws.project_root,
+                        max_bytes=MAX_RULES_YAML_BYTES,
+                    )
                 self._raise_if_aborted(job)
 
-                opened_cache = TranslationCache(ws.db_path)
+                opened_cache = self._open_workspace_cache(ws)
                 return resolved_items, opened_cache, loaded_profile
 
             items, cache, prepared_profile = await self._run_job_sync(job, _prepare_sync)
@@ -3831,6 +3917,11 @@ class JobManager:
 
                     def _save_prof() -> None:
                         assert job.style_profile is not None
+                        assert_safe_workspace_path(
+                            ws.style_profile_path,
+                            ws.project_root,
+                            label="style_profile.yaml",
+                        )
                         ws.style_profile_path.parent.mkdir(parents=True, exist_ok=True)
                         job.style_profile.save_yaml(ws.style_profile_path)
 
@@ -4968,7 +5059,7 @@ class JobManager:
                     tmp_path = Path(tmp_f.name)
                     tmp_f.write(xlsx_bytes)
                     tmp_f.flush()
-                with TranslationCache(ws.db_path) as cache:
+                with self._open_workspace_cache(ws) as cache:
                     try:
                         return import_review_xlsx(
                             tmp_path,
@@ -5396,7 +5487,7 @@ class JobManager:
                 db_key = _norm_db_path(ws.db_path)
                 with self._artifact_rev_lock:
                     start_db_rev = self._db_artifact_revs.get(db_key, 0)
-                with TranslationCache(ws.db_path) as cache:
+                with self._open_workspace_cache(ws) as cache:
                     resolved = self._resolve_unit_states_sync(job, cache, run_full_qa=True)
                 with self._artifact_rev_lock:
                     # Skip populating cache if a sibling job mutated the DB mid-read.
@@ -5673,7 +5764,7 @@ class JobManager:
                 extra_forbidden_words=extra_forbidden,
                 source_lang=job.resolved_source_lang,
             )
-            with TranslationCache(ws.db_path) as cache:
+            with self._open_workspace_cache(ws) as cache:
                 cache.upsert_translations([entry], allow_overwrite_human=True)
                 cached = job.editor_state_cache
                 if cached is not None:
@@ -5776,7 +5867,7 @@ class JobManager:
 
         def _reset_sync() -> tuple[EditorUnitMutationResponse, bool]:
             manual_key = self._manual_key_for_unit(unit, source_lang=job.resolved_source_lang)
-            with TranslationCache(ws.db_path) as cache:
+            with self._open_workspace_cache(ws) as cache:
                 deleted = cache.delete_translation(manual_key)
                 cached = job.editor_state_cache
                 if cached is not None:
@@ -5950,7 +6041,7 @@ class JobManager:
         custom_tags = ws.profile.plugins.custom_text_macros
 
         def _preview_sync() -> EditorReplacePreviewResponse:
-            with TranslationCache(ws.db_path) as cache:
+            with self._open_workspace_cache(ws) as cache:
                 rows, _, _, _ = self._resolve_unit_states_sync(job, cache, run_full_qa=False)
             match_count = 0
             unit_count = 0
@@ -6028,7 +6119,7 @@ class JobManager:
         custom_tags = ws.profile.plugins.custom_text_macros
 
         def _apply_sync() -> EditorReplaceApplyResponse:
-            with TranslationCache(ws.db_path) as cache:
+            with self._open_workspace_cache(ws) as cache:
                 rows, _, _, _ = self._resolve_unit_states_sync(job, cache, run_full_qa=False)
                 to_upsert: list[CacheEntry] = []
                 undo_snapshot: list[tuple[str, CacheEntry | None]] = []
@@ -6123,7 +6214,7 @@ class JobManager:
             snapshot = job.editor_undo_stack[-1]
             to_delete = [k for k, prev in snapshot if prev is None]
             to_restore = [prev for _, prev in snapshot if prev is not None]
-            with TranslationCache(ws.db_path) as cache:
+            with self._open_workspace_cache(ws) as cache:
                 cache.apply_translation_batch(
                     delete_keys=to_delete,
                     upsert_entries=to_restore,
@@ -6172,7 +6263,7 @@ class JobManager:
                 self._manual_key_for_unit(u, source_lang=job.resolved_source_lang)
                 for u in target_units
             ]
-            with TranslationCache(ws.db_path) as cache:
+            with self._open_workspace_cache(ws) as cache:
                 existing = cache.get_translations_batch(manual_keys)
                 if existing:
                     deleted = cache.delete_translations(list(existing.keys()))

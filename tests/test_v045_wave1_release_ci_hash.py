@@ -99,28 +99,24 @@ def test_publish_workflow_uses_tag_name_input_not_workflow_call_event() -> None:
     assert 'event_name == "workflow_call"' not in pub_text
 
     pub = yaml.safe_load(pub_text)
+    pub_on = pub[True] if True in pub else pub["on"]
+    assert "workflow_call" not in pub_on
     checkout_ref = pub["jobs"]["build"]["steps"][0]["with"]["ref"]
-    assert "inputs.tag_name != ''" in checkout_ref
+    assert checkout_ref == "${{ github.ref }}"
 
     verify_if = pub["jobs"]["build"]["steps"][2]["if"]
-    assert "inputs.tag_name != ''" in verify_if
     assert "github.event_name == 'release'" in verify_if
     assert "startsWith(github.ref, 'refs/tags/')" in verify_if
 
     pypi_if = pub["jobs"]["pypi-publish"]["if"]
-    assert (
-        "(inputs.tag_name != '' && startsWith(inputs.tag_name, 'v') "
-        "&& !contains(inputs.tag_name, '-'))"
-    ) in pypi_if
     assert "github.event_name == 'release' && !github.event.release.prerelease" in pypi_if
+    assert "startsWith(github.ref, 'refs/tags/v')" in pypi_if
     assert "github.event_name == 'workflow_dispatch'" in pypi_if
 
     rp = yaml.safe_load(
         (ROOT / ".github" / "workflows" / "release-please.yml").read_text(encoding="utf-8")
     )
-    assert (
-        rp["jobs"]["publish"]["with"]["tag_name"] == "${{ needs.release-please.outputs.tag_name }}"
-    )
+    assert "publish" not in rp["jobs"]
 
     autofix_text = (ROOT / ".github" / "workflows" / "autofix.yml").read_text(encoding="utf-8")
     assert "pip install ruff==0.17.1" in autofix_text

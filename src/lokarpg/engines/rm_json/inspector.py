@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import tempfile
 from pathlib import Path
 from typing import Any, NoReturn
@@ -191,7 +192,7 @@ def decode_mv_json_bytes(raw_bytes: bytes, path: Path | str = "<json>") -> Any:
 
 def read_mv_json(path: Path, *, allowed_base: Path | None = None) -> Any:
     """Read an MV/MZ JSON file with utf-8-sig decoding, size cap, and strict error mapping."""
-    if allowed_base is not None and (path.is_symlink() or path.exists()):
+    if allowed_base is not None and (_is_reparse_or_symlink(path) or path.exists()):
         _ensure_within_base(path, allowed_base.resolve(), path.name)
     if not path.is_file():
         raise EncryptedOrCorruptDataError(
@@ -247,6 +248,75 @@ def assert_strict_json_equal(a: Any, b: Any, path: str = "$") -> None:
         raise AssertionError(f"Value mismatch at {path}: {a!r} != {b!r}")
 
 
+def _is_reparse_or_symlink(path: Path) -> bool:
+    """Return True if `path` is a symlink or Windows junction/reparse point (Py 3.11+)."""
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        pass
+    isjunction = getattr(os.path, "isjunction", None)
+    if callable(isjunction):
+        try:
+            if isjunction(path):
+                return True
+        except OSError:
+            pass
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    attrs = getattr(st, "st_file_attributes", 0)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(attrs & reparse_flag)
+
+
+def find_child_ci(
+    parent: Path,
+    target_name: str,
+    *,
+    want_dir: bool | None = None,
+) -> Path | None:
+    """Resolve a direct child of `parent` case-insensitively with exact-name priority."""
+    if not parent.is_dir():
+        return None
+    target_cf = target_name.casefold()
+    try:
+        entries = list(parent.iterdir())
+    except OSError:
+        return None
+    matches: list[Path] = []
+    for entry in entries:
+        if entry.name.casefold() != target_cf:
+            continue
+        if _is_reparse_or_symlink(entry):
+            matches.append(entry)
+            continue
+        if want_dir is True and not entry.is_dir():
+            continue
+        if want_dir is False and not entry.is_file():
+            continue
+        matches.append(entry)
+    if not matches:
+        return None
+    matches.sort(key=lambda p: (p.name != target_name, p.name))
+    return matches[0]
+
+
+def iter_json_files_ci(data_dir: Path) -> list[Path]:
+    """Return direct `.json` children of `data_dir` case-insensitively in sorted order."""
+    if not data_dir.is_dir():
+        return []
+    try:
+        entries = list(data_dir.iterdir())
+    except OSError:
+        return []
+    return sorted(
+        (p for p in entries if p.suffix.casefold() == ".json"),
+        key=lambda p: p.name,
+    )
+
+
 def _ensure_within_base(path: Path, allowed_base: Path, label: str) -> Path:
     resolved = path.resolve()
     if not resolved.is_relative_to(allowed_base):
@@ -254,19 +324,32 @@ def _ensure_within_base(path: Path, allowed_base: Path, label: str) -> Path:
             "symlink_escape",
             f"{label} escapes allowed project directory via symlink: {path}",
         )
+    if _is_reparse_or_symlink(path) and not resolved.is_relative_to(allowed_base):
+        raise NotMVProjectError(
+            "symlink_escape",
+            f"{label} escapes allowed project directory via junction: {path}",
+        )
     return resolved
 
 
 def _detect_js_engine(app_root: Path, allowed_base: Path) -> EngineType | None:
-    mz_core = app_root / "js" / "rmmz_core.js"
-    mv_core = app_root / "js" / "rpg_core.js"
+    js_dir = find_child_ci(app_root, "js", want_dir=True)
+    if js_dir is None:
+        return None
+    if _is_reparse_or_symlink(js_dir) or js_dir.exists():
+        resolved_js = _ensure_within_base(js_dir, allowed_base, "js")
+    else:
+        return None
+
+    mz_core = find_child_ci(resolved_js, "rmmz_core.js", want_dir=False)
+    mv_core = find_child_ci(resolved_js, "rpg_core.js", want_dir=False)
     has_mz = False
     has_mv = False
 
-    if mz_core.is_symlink() or mz_core.exists():
+    if mz_core is not None and (_is_reparse_or_symlink(mz_core) or mz_core.exists()):
         resolved_mz = _ensure_within_base(mz_core, allowed_base, "rmmz_core.js")
         has_mz = resolved_mz.is_file()
-    if mv_core.is_symlink() or mv_core.exists():
+    if mv_core is not None and (_is_reparse_or_symlink(mv_core) or mv_core.exists()):
         resolved_mv = _ensure_within_base(mv_core, allowed_base, "rpg_core.js")
         has_mv = resolved_mv.is_file()
 
@@ -310,10 +393,30 @@ def resolve_project_layout(project_root: Path) -> tuple[EngineType, Path, Path]:
             f"Project path does not exist or is not a directory: {project_root}",
         )
 
-    www_app, www_data = root / "www", root / "www" / "data"
-    direct_app, direct_data = root, root / "data"
-    mac_app = root / "Contents" / "Resources" / "app.nw"
-    mac_data = mac_app / "data"
+    www_app = find_child_ci(root, "www", want_dir=True) or (root / "www")
+    www_data = (
+        (find_child_ci(www_app, "data", want_dir=True) or (www_app / "data"))
+        if www_app.is_dir()
+        else (www_app / "data")
+    )
+    direct_app = root
+    direct_data = find_child_ci(root, "data", want_dir=True) or (root / "data")
+    contents_dir = find_child_ci(root, "Contents", want_dir=True) or (root / "Contents")
+    resources_dir = (
+        (find_child_ci(contents_dir, "Resources", want_dir=True) or (contents_dir / "Resources"))
+        if contents_dir.is_dir()
+        else (contents_dir / "Resources")
+    )
+    mac_app = (
+        (find_child_ci(resources_dir, "app.nw", want_dir=True) or (resources_dir / "app.nw"))
+        if resources_dir.is_dir()
+        else (resources_dir / "app.nw")
+    )
+    mac_data = (
+        (find_child_ci(mac_app, "data", want_dir=True) or (mac_app / "data"))
+        if mac_app.is_dir()
+        else (mac_app / "data")
+    )
     candidates: tuple[tuple[Path, Path], ...] = (
         (www_app, www_data),
         (direct_app, direct_data),
@@ -321,23 +424,26 @@ def resolve_project_layout(project_root: Path) -> tuple[EngineType, Path, Path]:
     )
 
     for cand_app, cand_data in candidates:
-        if cand_app.is_symlink():
+        if _is_reparse_or_symlink(cand_app):
             _ensure_within_base(cand_app, root, "app_root")
-        if cand_data.is_symlink():
+        if _is_reparse_or_symlink(cand_data):
             _ensure_within_base(cand_data, root, "data_dir")
-        sys_cand = cand_data / "System.json"
-        if sys_cand.is_symlink():
+        sys_cand = find_child_ci(cand_data, "System.json", want_dir=False)
+        if sys_cand is not None and _is_reparse_or_symlink(sys_cand):
             _ensure_within_base(sys_cand, root, "System.json")
 
-    www_has_sys = (www_data / "System.json").is_file()
-    direct_has_sys = (direct_data / "System.json").is_file()
+    www_sys = find_child_ci(www_data, "System.json", want_dir=False)
+    direct_sys = find_child_ci(direct_data, "System.json", want_dir=False)
+    www_has_sys = www_sys is not None and www_sys.is_file()
+    direct_has_sys = direct_sys is not None and direct_sys.is_file()
     if www_has_sys and direct_has_sys:
+        assert www_sys is not None and direct_sys is not None
         resolved_www_app = _ensure_within_base(www_app, root, "app_root")
         resolved_www_data = _ensure_within_base(www_data, root, "data_dir")
         resolved_direct_app = _ensure_within_base(direct_app, root, "app_root")
         resolved_direct_data = _ensure_within_base(direct_data, root, "data_dir")
-        _ensure_within_base(www_data / "System.json", root, "System.json")
-        _ensure_within_base(direct_data / "System.json", root, "System.json")
+        _ensure_within_base(www_sys, root, "System.json")
+        _ensure_within_base(direct_sys, root, "System.json")
 
         www_js = _detect_js_engine(resolved_www_app, root)
         direct_js = _detect_js_engine(resolved_direct_app, root)
@@ -354,7 +460,8 @@ def resolve_project_layout(project_root: Path) -> tuple[EngineType, Path, Path]:
 
     chosen_pair: tuple[Path, Path] | None = None
     for cand_app, cand_data in candidates:
-        if (cand_data / "System.json").is_file():
+        cand_sys = find_child_ci(cand_data, "System.json", want_dir=False)
+        if cand_sys is not None and cand_sys.is_file():
             chosen_pair = (cand_app, cand_data)
             break
     if chosen_pair is None:
@@ -367,15 +474,17 @@ def resolve_project_layout(project_root: Path) -> tuple[EngineType, Path, Path]:
         cand_app, cand_data = chosen_pair
         resolved_app = _ensure_within_base(cand_app, root, "app_root")
         resolved_data = _ensure_within_base(cand_data, root, "data_dir")
-        sys_file = resolved_data / "System.json"
-        if sys_file.is_symlink() or sys_file.exists():
+        sys_file = find_child_ci(resolved_data, "System.json", want_dir=False) or (
+            resolved_data / "System.json"
+        )
+        if _is_reparse_or_symlink(sys_file) or sys_file.exists():
             _ensure_within_base(sys_file, root, "System.json")
         js_engine = _detect_js_engine(resolved_app, root)
         engine = js_engine or _detect_engine_from_system_json(sys_file)
         return engine, resolved_app, resolved_data
 
-    root_sys = root / "System.json"
-    if root_sys.is_symlink() or root_sys.is_file():
+    root_sys = find_child_ci(root, "System.json", want_dir=False)
+    if root_sys is not None and (_is_reparse_or_symlink(root_sys) or root_sys.is_file()):
         _ensure_within_base(root_sys, root, "System.json")
         if root.name.casefold() == "data" and root.parent != root:
             parent_resolved = root.parent.resolve()
@@ -383,15 +492,21 @@ def resolve_project_layout(project_root: Path) -> tuple[EngineType, Path, Path]:
                 js_engine = _detect_js_engine(parent_resolved, parent_resolved)
                 if js_engine is not None:
                     return js_engine, parent_resolved, root
+                parent_data = find_child_ci(parent_resolved, "data", want_dir=True)
                 is_valid_www = (
                     root.parent.name.casefold() == "www"
-                    and (parent_resolved / "data").resolve() == root
+                    and parent_data is not None
+                    and parent_data.resolve() == root
                 )
                 if is_valid_www:
                     return _detect_engine_from_system_json(root_sys), parent_resolved, root
         return _detect_engine_from_system_json(root_sys), root, root
 
-    for exe_path in sorted(root.glob("*.exe")):
+    exe_candidates = sorted(
+        (p for p in root.iterdir() if p.suffix.casefold() == ".exe"),
+        key=lambda p: p.name,
+    )
+    for exe_path in exe_candidates:
         if exe_path.is_file() and exe_path.stat().st_size > ENIGMA_EXE_THRESHOLD_BYTES:
             raise NotMVProjectError(
                 "enigma_bundle_detected",
@@ -606,8 +721,17 @@ def _extract_visumz_custom_text_macros(params: dict[str, Any]) -> tuple[str, ...
 def parse_plugins_js(app_root: Path, *, allowed_base: Path | None = None) -> PluginFlags:
     """Parse active plugin flags (`status === true` only) from `js/plugins.js`."""
     base_dir = (allowed_base or app_root).resolve()
-    plugins_path = app_root / "js" / "plugins.js"
-    if plugins_path.is_symlink() or plugins_path.exists():
+    js_dir = find_child_ci(app_root, "js", want_dir=True)
+    if js_dir is None:
+        return PluginFlags()
+    if _is_reparse_or_symlink(js_dir) or js_dir.exists():
+        resolved_js = _ensure_within_base(js_dir, base_dir, "js")
+    else:
+        return PluginFlags()
+    plugins_path = find_child_ci(resolved_js, "plugins.js", want_dir=False)
+    if plugins_path is None:
+        return PluginFlags()
+    if _is_reparse_or_symlink(plugins_path) or plugins_path.exists():
         _ensure_within_base(plugins_path, base_dir, "plugins.js")
     if not plugins_path.is_file():
         return PluginFlags()
@@ -700,7 +824,16 @@ def parse_plugins_js(app_root: Path, *, allowed_base: Path | None = None) -> Plu
 def parse_gamefont_css(app_root: Path) -> FontInfo:
     """Extract the GameFont filename and optional on-disk path from `fonts/gamefont.css`."""
     resolved_app_root = app_root.resolve()
-    css_path = (app_root / "fonts" / "gamefont.css").resolve()
+    fonts_dir = find_child_ci(app_root, "fonts", want_dir=True)
+    if fonts_dir is None:
+        return FontInfo()
+    resolved_fonts = fonts_dir.resolve()
+    if not resolved_fonts.is_relative_to(resolved_app_root):
+        return FontInfo()
+    raw_css_path = find_child_ci(resolved_fonts, "gamefont.css", want_dir=False)
+    if raw_css_path is None:
+        return FontInfo()
+    css_path = raw_css_path.resolve()
     if not css_path.is_relative_to(resolved_app_root) or not css_path.is_file():
         return FontInfo()
 
@@ -764,23 +897,29 @@ def resolve_mz_font(app_root: Path, system_data: dict[str, Any]) -> FontInfo:
             safe_name = Path(cleaned).name
             if safe_name == cleaned and safe_name not in (".", "..", ""):
                 resolved_app_root = app_root.resolve()
-                fonts_dir = app_root / "fonts"
-                resolved_fonts_dir = fonts_dir.resolve()
-                if resolved_fonts_dir.is_relative_to(resolved_app_root):
-                    candidate = (fonts_dir / safe_name).resolve()
-                    if candidate.is_relative_to(resolved_fonts_dir):
-                        css_candidate = (fonts_dir / "gamefont.css").resolve()
-                        css_path = (
-                            css_candidate
-                            if css_candidate.is_file()
-                            and css_candidate.is_relative_to(resolved_fonts_dir)
-                            else None
-                        )
-                        return FontInfo(
-                            css_path=css_path,
-                            font_filename=safe_name,
-                            font_path=candidate if candidate.is_file() else None,
-                        )
+                fonts_dir = find_child_ci(app_root, "fonts", want_dir=True)
+                if fonts_dir is not None:
+                    resolved_fonts_dir = fonts_dir.resolve()
+                    if resolved_fonts_dir.is_relative_to(resolved_app_root):
+                        found_font = find_child_ci(resolved_fonts_dir, safe_name, want_dir=False)
+                        candidate = (found_font or (resolved_fonts_dir / safe_name)).resolve()
+                        if candidate.is_relative_to(resolved_fonts_dir):
+                            found_css = find_child_ci(
+                                resolved_fonts_dir, "gamefont.css", want_dir=False
+                            )
+                            css_candidate = found_css.resolve() if found_css is not None else None
+                            css_path = (
+                                css_candidate
+                                if css_candidate is not None
+                                and css_candidate.is_file()
+                                and css_candidate.is_relative_to(resolved_fonts_dir)
+                                else None
+                            )
+                            return FontInfo(
+                                css_path=css_path,
+                                font_filename=safe_name,
+                                font_path=candidate if candidate.is_file() else None,
+                            )
     return parse_gamefont_css(app_root)
 
 
@@ -880,7 +1019,10 @@ def resolve_opentype_pixel_font(
 
     raw_file = chosen.get("file")
     resolved_app_root = app_root.resolve()
-    resolved_fonts_dir = (app_root / "fonts").resolve()
+    fonts_dir_ci = find_child_ci(app_root, "fonts", want_dir=True)
+    resolved_fonts_dir = (
+        fonts_dir_ci.resolve() if fonts_dir_ci is not None else (app_root / "fonts").resolve()
+    )
     new_filename = base_font.font_filename
     new_path = base_font.font_path
     if isinstance(raw_file, str) and raw_file.strip():
@@ -898,7 +1040,8 @@ def resolve_opentype_pixel_font(
                 and safe_name not in (".", "..", "")
                 and resolved_fonts_dir.is_relative_to(resolved_app_root)
             ):
-                candidate = (resolved_fonts_dir / safe_name).resolve()
+                found_ot = find_child_ci(resolved_fonts_dir, safe_name, want_dir=False)
+                candidate = (found_ot or (resolved_fonts_dir / safe_name)).resolve()
                 if candidate.is_relative_to(resolved_fonts_dir) and candidate.is_file():
                     new_filename = safe_name
                     new_path = candidate
@@ -938,8 +1081,10 @@ def load_database_terms(data_dir: Path) -> DatabaseTerms:
     loaded_tables: list[str] = []
 
     for table in DATABASE_TABLES:
-        table_path = data_dir / f"{table}.json"
-        if table_path.is_symlink() or table_path.exists():
+        table_path = find_child_ci(data_dir, f"{table}.json", want_dir=False)
+        if table_path is None:
+            continue
+        if _is_reparse_or_symlink(table_path) or table_path.exists():
             _ensure_within_base(table_path, resolved_data_dir, table_path.name)
         if not table_path.is_file():
             continue
@@ -1120,15 +1265,19 @@ def inspect_project(project_root: Path, *, source_lang: str | None = None) -> Pr
         )
 
     resolved_data_dir = data_dir.resolve()
-    for json_cand in sorted(data_dir.glob("*.json")):
-        if json_cand.is_symlink() or json_cand.exists():
+    json_files = iter_json_files_ci(data_dir)
+    for json_cand in json_files:
+        if _is_reparse_or_symlink(json_cand) or json_cand.exists():
             _ensure_within_base(json_cand, resolved_data_dir, json_cand.name)
 
-    system_data = read_mv_json(data_dir / "System.json", allowed_base=resolved_data_dir)
+    sys_json_path = find_child_ci(data_dir, "System.json", want_dir=False) or (
+        data_dir / "System.json"
+    )
+    system_data = read_mv_json(sys_json_path, allowed_base=resolved_data_dir)
     if not isinstance(system_data, dict):
         raise EncryptedOrCorruptDataError(
             "invalid_system_json",
-            f"Expected JSON object in {data_dir / 'System.json'}",
+            f"Expected JSON object in {sys_json_path}",
         )
 
     raw_title = system_data.get("gameTitle")
@@ -1196,7 +1345,7 @@ def inspect_project(project_root: Path, *, source_lang: str | None = None) -> Pr
         plugins=plugins,
         font=font_info,
         database=load_database_terms(data_dir),
-        data_files=tuple(sorted(p.name for p in data_dir.glob("*.json") if p.is_file())),
+        data_files=tuple(p.name for p in json_files if p.is_file()),
         asset_bound_ui_stems=ui_stems,
         asset_bound_picture_stems=picture_stems,
         has_img_dir=has_img_dir,

@@ -145,10 +145,14 @@ def test_c2_h9_m17_workflows_hardened() -> None:
     pub_text = PUBLISH_YML.read_text(encoding="utf-8")
     pub = yaml.safe_load(pub_text)
     assert pub["permissions"] == {"contents": "read"}
-    assert "workflow_call" in pub[True if True in pub else "on"]
+    pub_triggers = pub[True if True in pub else "on"]
+    assert "workflow_call" not in pub_triggers
+    assert pub_triggers.get("release", {}).get("types") == ["published"]
+    assert "workflow_dispatch" in pub_triggers
     for action, tag in (
         ("actions/checkout", "v7"),
         ("actions/setup-python", "v7"),
+        ("actions/setup-node", "v7"),
         ("actions/upload-artifact", "v7"),
         ("actions/download-artifact", "v8"),
         ("pypa/gh-action-pypi-publish", "v1.14.3"),
@@ -218,12 +222,16 @@ def test_c2_h9_m17_workflows_hardened() -> None:
     rp_outputs = rp["jobs"]["release-please"]["outputs"]
     assert "release_created" in rp_outputs
     assert "tag_name" in rp_outputs
-    rp_pub = rp["jobs"]["publish"]
-    assert rp_pub["needs"] == "release-please"
-    assert "release_created == 'true'" in str(rp_pub["if"])
-    assert rp_pub["permissions"] == {"contents": "read", "id-token": "write"}
-    assert rp_pub["uses"] == "./.github/workflows/publish.yml"
-    assert "tag_name" in rp_pub["with"]
+    assert "publish" not in rp["jobs"]
+    rp_step = next(
+        s
+        for s in rp["jobs"]["release-please"]["steps"]
+        if "googleapis/release-please-action@" in str(s.get("uses", ""))
+    )
+    assert (
+        rp_step["with"].get("token")
+        == "${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}"
+    )
 
 
 def test_c2_m3_pyproject_pep639_and_version_guard() -> None:

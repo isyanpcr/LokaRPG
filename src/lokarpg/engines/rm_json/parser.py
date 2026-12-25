@@ -46,8 +46,11 @@ from lokarpg.core.validator import (
 )
 from lokarpg.engines.rm_json.inspector import (
     _ensure_within_base,
+    _is_reparse_or_symlink,
+    find_child_ci,
     has_image_menu_plugin,
     is_asset_bound_command,
+    iter_json_files_ci,
     read_mv_json,
     write_mv_json,
 )
@@ -55,7 +58,7 @@ from lokarpg.engines.rm_json.logic_scanner import scan_project_logic
 
 DEFAULT_SYSTEM_DICT_PATH = EN_ID_DATA_DIR / "system_messages_id.json"
 
-_MAP_FILE_RE = re.compile(r"^Map\d{3,}\.json$")
+_MAP_FILE_RE = re.compile(r"^Map\d{3,}\.json$", re.IGNORECASE)
 _SYMMETRIC_BULLET_RE = re.compile(r"^-\s+.+\s+-$")
 _BULLET_OR_NUM_RE = re.compile(r"^(?:[-•*▪◦]\s+\S|\d+[.)]\s+\S)")
 _EMOTE_DASH_RE = re.compile(r"^-[a-z]+-$")
@@ -1304,9 +1307,11 @@ def _extract_jp_actor_units(
     """Extract JP Actors.json name and nickname fields without altering array indices."""
     if source_lang not in ("ja", "auto"):
         return
-    actor_path = data_dir / "Actors.json"
+    actor_path = find_child_ci(data_dir, "Actors.json", want_dir=False)
+    if actor_path is None:
+        return
     resolved_data_dir = data_dir.resolve()
-    if actor_path.is_symlink() or actor_path.exists():
+    if _is_reparse_or_symlink(actor_path) or actor_path.exists():
         _ensure_within_base(actor_path, resolved_data_dir, actor_path.name)
     if not actor_path.is_file():
         return
@@ -1395,8 +1400,9 @@ def extract_project(
     protected = scan.protected_literals
     data_dir = profile.data_dir
     resolved_data_dir = data_dir.resolve()
-    for json_cand in sorted(data_dir.glob("*.json")):
-        if json_cand.is_symlink() or json_cand.exists():
+    json_files = iter_json_files_ci(data_dir)
+    for json_cand in json_files:
+        if _is_reparse_or_symlink(json_cand) or json_cand.exists():
             _ensure_within_base(json_cand, resolved_data_dir, json_cand.name)
 
     units: list[TextUnit] = []
@@ -1406,7 +1412,7 @@ def extract_project(
     scroll_blocks: list[ScrollBlock] = []
     database_messages: list[DatabaseMessageEntry] = []
 
-    for path in sorted(data_dir.glob("*.json")):
+    for path in json_files:
         if not path.is_file() or not _MAP_FILE_RE.fullmatch(path.name):
             continue
         map_data = load_json(path)
@@ -1478,8 +1484,8 @@ def extract_project(
                     source_lang=source_lang,
                 )
 
-    common_path = data_dir / "CommonEvents.json"
-    if common_path.is_file():
+    common_path = find_child_ci(data_dir, "CommonEvents.json", want_dir=False)
+    if common_path is not None and common_path.is_file():
         common_events = load_json(common_path)
         if isinstance(common_events, list):
             seen_ce_ids: set[Any] = set()
@@ -1507,8 +1513,8 @@ def extract_project(
                     source_lang=source_lang,
                 )
 
-    troops_path = data_dir / "Troops.json"
-    if troops_path.is_file():
+    troops_path = find_child_ci(data_dir, "Troops.json", want_dir=False)
+    if troops_path is not None and troops_path.is_file():
         troops = load_json(troops_path)
         if isinstance(troops, list):
             seen_tr_ids: set[Any] = set()
@@ -1579,7 +1585,11 @@ def resolve_system_command_protection(
     ):
         return (), skip_all_commands
 
-    target_path = system_path or (profile.data_dir / "System.json")
+    target_path = (
+        system_path
+        or find_child_ci(profile.data_dir, "System.json", want_dir=False)
+        or (profile.data_dir / "System.json")
+    )
     allowed_sys_base = profile.data_dir.resolve() if system_path is None else None
     system_data = read_mv_json(target_path, allowed_base=allowed_sys_base)
     if not isinstance(system_data, dict):
