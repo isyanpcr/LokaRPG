@@ -1493,6 +1493,7 @@ def _cmd_export(
     import tempfile
 
     from lokarpg.core.builder import (
+        _replace_with_retry,
         build_coverage_report,
         build_patch_zip,
         export_delta_patch,
@@ -1728,7 +1729,7 @@ def _cmd_export(
                     fh.write(payload)
                     fh.flush()
                     os.fsync(fh.fileno())
-                os.replace(tmp_path, report_out)
+                _replace_with_retry(tmp_path, report_out)
             except BaseException:
                 tmp_path.unlink(missing_ok=True)
                 raise

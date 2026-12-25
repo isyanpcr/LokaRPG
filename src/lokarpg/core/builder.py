@@ -45,8 +45,13 @@ from lokarpg.core.models import (
     UnitBucket,
     ValidationIssue,
 )
+from lokarpg.core.precedence import (
+    build_unit_manual_keys,
+    build_unit_manual_xlsx_key,
+    resolve_effective_translation,
+)
 from lokarpg.core.qa import classify_qa_flags_severity, count_qa_severities
-from lokarpg.core.shield import resolve_skipped_unit_text, tokenize_mv_escapes
+from lokarpg.core.shield import tokenize_mv_escapes
 from lokarpg.core.validator import (
     collect_command_skeleton,
     evaluate_structure_invariants,
@@ -669,8 +674,12 @@ def _replace_with_retry(
         try:
             os.replace(src, dst)
             return
-        except PermissionError:
-            if attempt == attempts - 1:
+        except OSError as exc:
+            is_retryable = isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (
+                5,
+                32,
+            )
+            if not is_retryable or attempt == attempts - 1:
                 raise
             time.sleep(base_delay * (attempt + 1))
 
@@ -1104,17 +1113,11 @@ def _build_unit_manual_xlsx_key(
     *,
     source_lang: str = "en",
 ) -> str:
-    return build_cache_key(
-        mode="human",
-        provider="manual",
-        model_id="xlsx",
-        prompt_ver=f"v1:unit:{unit_id}",
-        glossary_hash="none",
-        pronoun_matrix_hash="none",
-        style_guide_hash="none",
-        speaker_id=speaker_id,
-        context_bucket=context_bucket,
-        normalized_source=source_text,
+    return build_unit_manual_xlsx_key(
+        unit_id,
+        speaker_id,
+        context_bucket,
+        source_text,
         source_lang=source_lang,
     )
 
@@ -1572,8 +1575,11 @@ def import_review_xlsx(
         return 0
 
     existing_entries = cache.get_translations_batch(lookup_keys)
-    human_tm = cache.get_human_edits_by_source_and_bucket(source_lang=source_lang)
-    non_human_texts = cache.get_non_human_texts_by_source_and_bucket(source_lang=source_lang)
+    tm_keys = [
+        (hash_source_text(src_str), bucket_str) for _, bucket_str, _, src_str, *_ in candidates
+    ]
+    human_tm = cache.lookup_human_tm_batch(tm_keys, source_lang=source_lang)
+    non_human_texts = cache.lookup_non_human_texts_batch(tm_keys, source_lang=source_lang)
 
     to_upsert: list[CacheEntry] = []
     imported_units = 0
@@ -1828,149 +1834,68 @@ def resolve_cached_translations(
     source_lang: str = "en",
     out_winner_tiers: dict[str, str] | None = None,
 ) -> tuple[dict[str, str], list[CoverageQuarantinedItem]]:
-    """Resolve effective cached translations and quarantined items respecting human edits."""
+    """Resolve effective cached translations and quarantined items via 6-tier precedence."""
     if job_id is not None:
         resolved_job_id: str | None = job_id
-        prog_map = cache.get_unit_progress_map(job_id)
     else:
         latest_job = cache.get_latest_job_for_project(
             parsed.profile.project_root,
             prefer_completed=True,
         )
         resolved_job_id = latest_job.job_id if latest_job else None
-        prog_map = cache.get_unit_progress_map(latest_job.job_id) if latest_job else {}
 
-    job_entries = cache.get_translations_batch([rec.cache_key for rec in prog_map.values()])
-    human_tm = cache.get_human_edits_by_source_and_bucket(source_lang=source_lang)
+    eligible_units = [u for u in parsed.units if not u.protected_logic and not u.unsupported]
+    manual_keys: dict[str, tuple[str, str, str]] = {}
+    unit_source_hashes: dict[str, str] = {}
+    tm_keys: list[tuple[str, str]] = []
+    for unit in eligible_units:
+        shash = hash_source_text(unit.source_text)
+        unit_source_hashes[unit.unit_id] = shash
+        manual_keys[unit.unit_id] = build_unit_manual_keys(unit, source_lang=source_lang)
+        tm_keys.append((shash, unit.bucket))
+
+    snapshot = cache.load_resolution_snapshot(
+        resolved_job_id,
+        [key for triple in manual_keys.values() for key in triple],
+        tm_keys=tm_keys,
+        repair_keys=list(unit_source_hashes.items()),
+        source_lang=source_lang,
+    )
 
     translations: dict[str, str] = {}
     quarantined_items: list[CoverageQuarantinedItem] = []
 
-    manual_keys: dict[str, tuple[str, str, str]] = {}
-    unit_source_hashes: dict[str, str] = {}
-    for unit in parsed.units:
-        if unit.protected_logic or unit.unsupported:
-            continue
-        unit_source_hashes[unit.unit_id] = hash_source_text(unit.source_text)
-        k_unit_xlsx = _build_unit_manual_xlsx_key(
-            unit.unit_id,
-            unit.speaker,
-            unit.bucket,
-            unit.source_text,
-            source_lang=source_lang,
-        )
-        k_xlsx = build_cache_key(
-            mode="human",
-            provider="manual",
-            model_id="xlsx",
-            prompt_ver="v1",
-            glossary_hash="none",
-            pronoun_matrix_hash="none",
-            style_guide_hash="none",
-            speaker_id=unit.speaker,
-            context_bucket=unit.bucket,
-            normalized_source=unit.source_text,
-            source_lang=source_lang,
-        )
-        k_mtool = build_cache_key(
-            mode="human",
-            provider="manual",
-            model_id="mtool",
-            prompt_ver="v1",
-            glossary_hash="none",
-            pronoun_matrix_hash="none",
-            style_guide_hash="none",
-            speaker_id=unit.speaker,
-            context_bucket=unit.bucket,
-            normalized_source=unit.source_text,
-            source_lang=source_lang,
-        )
-        manual_keys[unit.unit_id] = (k_unit_xlsx, k_xlsx, k_mtool)
-
-    manual_batch = cache.get_translations_batch(
-        [key for triple in manual_keys.values() for key in triple]
-    )
-    repair_lookup = (
-        cache.get_unit_repairs_batch(
-            resolved_job_id,
-            source_lang,
-            list(unit_source_hashes.items()),
-        )
-        if resolved_job_id is not None and unit_source_hashes
-        else {}
-    )
-
-    for unit in parsed.units:
-        if unit.protected_logic or unit.unsupported:
-            continue
+    for unit in eligible_units:
         shash = unit_source_hashes[unit.unit_id]
         k_unit_xlsx, k_xlsx, k_mtool = manual_keys[unit.unit_id]
-        unit_xlsx_hit = manual_batch.get(k_unit_xlsx)
-        if unit_xlsx_hit is not None:
-            translations[unit.unit_id] = unit_xlsx_hit.translated_text
-            if out_winner_tiers is not None:
-                out_winner_tiers[unit.unit_id] = "human"
-            continue
-
-        prog = prog_map.get(unit.unit_id)
-        job_entry: CacheEntry | None = job_entries.get(prog.cache_key) if prog else None
-        if job_entry is not None and job_entry.origin == "human_edit":
-            translations[unit.unit_id] = job_entry.translated_text
-            if out_winner_tiers is not None:
-                out_winner_tiers[unit.unit_id] = "human"
-            continue
-
-        manual_hit = manual_batch.get(k_xlsx) or manual_batch.get(k_mtool)
-        if manual_hit is not None:
-            translations[unit.unit_id] = manual_hit.translated_text
-            if out_winner_tiers is not None:
-                out_winner_tiers[unit.unit_id] = "human"
-            continue
-
-        tm_hit = human_tm.get((shash, unit.bucket))
-        if tm_hit is not None:
-            translations[unit.unit_id] = tm_hit.translated_text
-            if out_winner_tiers is not None:
-                out_winner_tiers[unit.unit_id] = "human"
-            continue
-
-        if prog is not None and prog.status == "skipped":
-            translations[unit.unit_id] = resolve_skipped_unit_text(
-                unit.source_text,
-                source_lang=source_lang,
-                job_entry_text=job_entry.translated_text if job_entry is not None else None,
-            )
-            if out_winner_tiers is not None:
-                out_winner_tiers[unit.unit_id] = "skipped"
-            continue
-
-        if prog is not None and prog.status == "quarantined":
+        prog = snapshot.progress_map.get(unit.unit_id)
+        job_entry = snapshot.entries.get(prog.cache_key) if prog and prog.cache_key else None
+        eff = resolve_effective_translation(
+            unit,
+            unit_manual_entry=snapshot.entries.get(k_unit_xlsx),
+            xlsx_entry=snapshot.entries.get(k_xlsx),
+            mtool_entry=snapshot.entries.get(k_mtool),
+            tm_entry=snapshot.human_tm.get((shash, unit.bucket)),
+            repair_entry=snapshot.repairs.get((unit.unit_id, shash)),
+            prog=prog,
+            job_entry=job_entry,
+            source_lang=source_lang,
+        )
+        if eff.is_quarantined:
             quarantined_items.append(
                 CoverageQuarantinedItem(
                     unit_id=unit.unit_id,
                     file_name=unit.file_name,
                     location=unit.location,
-                    reason=prog.error_detail or "quarantined",
+                    reason=eff.quarantine_reason or "quarantined",
                 )
             )
             if out_winner_tiers is not None:
-                out_winner_tiers[unit.unit_id] = "quarantined"
+                out_winner_tiers[unit.unit_id] = eff.winner_bucket
             continue
-
-        repair_hit = repair_lookup.get((unit.unit_id, shash))
-        if (
-            repair_hit is not None
-            and repair_hit.status == "accepted"
-            and repair_hit.repaired_text is not None
-        ):
-            translations[unit.unit_id] = repair_hit.repaired_text
+        if eff.tier != "untranslated":
+            translations[unit.unit_id] = eff.text
             if out_winner_tiers is not None:
-                out_winner_tiers[unit.unit_id] = "repair"
-            continue
-
-        if job_entry is not None:
-            translations[unit.unit_id] = job_entry.translated_text
-            if out_winner_tiers is not None:
-                out_winner_tiers[unit.unit_id] = "mt"
+                out_winner_tiers[unit.unit_id] = eff.winner_bucket
 
     return translations, quarantined_items

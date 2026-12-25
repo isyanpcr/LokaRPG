@@ -1254,6 +1254,7 @@
     if (!resp.ok) {
       let detail = `HTTP ${resp.status}`;
       let errors = null;
+      let code = null;
       try {
         const body = await resp.json();
         if (body && typeof body.detail === "string") {
@@ -1262,14 +1263,24 @@
         if (body && Array.isArray(body.errors)) {
           errors = body.errors;
         }
+        if (body && typeof body.code === "string") {
+          code = body.code;
+        }
       } catch (_err) {
         // Keep status message if response is non-JSON.
       }
-      if (resp.status === 409 && typeof activeResyncHandler === "function") {
+      if (
+        resp.status === 409 &&
+        code !== "replace_preview_stale" &&
+        typeof activeResyncHandler === "function"
+      ) {
         await activeResyncHandler();
       }
       const err = new Error(detail);
       err.status = resp.status;
+      if (code) {
+        err.code = code;
+      }
       if (errors) {
         err.errors = errors;
       }
@@ -1350,17 +1361,92 @@
     }
   }
 
-  function goToStep(stepNum) {
-    if (
-      state.currentStep === 4 &&
-      stepNum !== 4 &&
-      typeof window !== "undefined" &&
-      window.LokaEditor &&
-      typeof window.LokaEditor.confirmDiscardDraftIfNeeded === "function" &&
-      !window.LokaEditor.confirmDiscardDraftIfNeeded()
-    ) {
+  let confirmModalResolve = null;
+  let confirmModalReturnFocusEl = null;
+  let confirmModalOpen = false;
+  let glossaryDrawerIsOpen = false;
+
+  function syncBackgroundInert() {
+    if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") {
       return;
     }
+    const pageInert = Boolean(confirmModalOpen || glossaryDrawerIsOpen);
+    document.querySelectorAll("header, main").forEach((el) => {
+      if (el) {
+        el.inert = pageInert;
+      }
+    });
+    const drawer = byId("glossary-drawer");
+    if (drawer) {
+      drawer.inert = Boolean(confirmModalOpen && glossaryDrawerIsOpen);
+    }
+  }
+
+  function closeConfirmModal(result) {
+    const resolver = confirmModalResolve;
+    confirmModalResolve = null;
+    confirmModalOpen = false;
+    const backdrop = byId("app-confirm-backdrop");
+    const modal = byId("app-confirm-modal");
+    if (backdrop) {
+      backdrop.classList.add("hidden");
+    }
+    if (modal) {
+      modal.classList.add("hidden");
+    }
+    syncBackgroundInert();
+    const prev = confirmModalReturnFocusEl;
+    confirmModalReturnFocusEl = null;
+    if (prev && typeof prev.focus === "function") {
+      prev.focus();
+    }
+    if (typeof resolver === "function") {
+      resolver(Boolean(result));
+    }
+  }
+
+  function openConfirmModal(options = {}) {
+    const opts = typeof options === "string" ? { message: options } : options || {};
+    const modal = byId("app-confirm-modal");
+    const backdrop = byId("app-confirm-backdrop");
+    const titleEl = byId("app-confirm-title");
+    const msgEl = byId("app-confirm-message");
+    const okBtn = byId("btn-app-confirm-ok");
+    const cancelBtn = byId("btn-app-confirm-cancel");
+    if (!modal || !backdrop || !okBtn || !cancelBtn) {
+      return Promise.resolve(true);
+    }
+    if (confirmModalResolve) {
+      closeConfirmModal(false);
+    }
+    confirmModalReturnFocusEl =
+      typeof document !== "undefined" ? document.activeElement || null : null;
+    confirmModalOpen = true;
+    if (titleEl) {
+      titleEl.textContent = opts.title || "Konfirmasi";
+    }
+    if (msgEl) {
+      msgEl.textContent = opts.message || "";
+    }
+    okBtn.textContent = opts.confirmLabel || "Lanjutkan";
+    cancelBtn.textContent = opts.cancelLabel || "Batal";
+    okBtn.classList.toggle("btn-danger", Boolean(opts.danger));
+    okBtn.classList.toggle("btn-primary", !opts.danger);
+
+    backdrop.classList.remove("hidden");
+    modal.classList.remove("hidden");
+    syncBackgroundInert();
+    if (typeof cancelBtn.focus === "function") {
+      cancelBtn.focus();
+    } else if (typeof modal.focus === "function") {
+      modal.focus();
+    }
+    return new Promise((resolve) => {
+      confirmModalResolve = resolve;
+    });
+  }
+
+  function _applyGoToStep(stepNum) {
     state.currentStep = stepNum;
     if (stepNum > state.maxStep) {
       state.maxStep = stepNum;
@@ -1400,6 +1486,26 @@
         checkOllamaStatus();
       }
     }
+  }
+
+  function goToStep(stepNum) {
+    if (
+      state.currentStep === 4 &&
+      stepNum !== 4 &&
+      typeof window !== "undefined" &&
+      window.LokaEditor &&
+      typeof window.LokaEditor.hasDirtyTextareaDraft === "function" &&
+      window.LokaEditor.hasDirtyTextareaDraft() &&
+      typeof window.LokaEditor.confirmDiscardDraftIfNeeded === "function"
+    ) {
+      Promise.resolve(window.LokaEditor.confirmDiscardDraftIfNeeded()).then((confirmed) => {
+        if (confirmed) {
+          _applyGoToStep(stepNum);
+        }
+      });
+      return;
+    }
+    _applyGoToStep(stepNum);
   }
 
   function setBusy(btn, busy) {
@@ -3356,14 +3462,34 @@
     });
   }
 
+  let summaryLoadController = null;
+  let summaryLoadSeq = 0;
+
   async function loadJobSummary(jobId) {
+    if (summaryLoadController && typeof summaryLoadController.abort === "function") {
+      summaryLoadController.abort();
+    }
+    const seq = ++summaryLoadSeq;
+    const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    summaryLoadController = ctrl;
     try {
-      const resp = await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}/summary`);
+      const opts = ctrl ? { signal: ctrl.signal } : undefined;
+      const resp = await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}/summary`, opts);
       const data = await resp.json();
+      if (seq !== summaryLoadSeq || (state.jobId && state.jobId !== jobId)) {
+        return;
+      }
       renderJobSummary(data);
       goToStep(4);
     } catch (err) {
+      if ((err && err.name === "AbortError") || seq !== summaryLoadSeq) {
+        return;
+      }
       showAlert(err.message);
+    } finally {
+      if (summaryLoadController === ctrl) {
+        summaryLoadController = null;
+      }
     }
   }
 
@@ -3899,19 +4025,18 @@
       state.rawDetectedSourceLang,
       state.sourceLangCounts
     );
-    if (
-      mismatch.level === "strong_mismatch" &&
-      typeof window !== "undefined" &&
-      typeof window.confirm === "function"
-    ) {
+    if (mismatch.level === "strong_mismatch") {
       const selLabel = getEffectiveSourceLang() === "ja" ? "JP" : "EN";
       const sugLabel = mismatch.suggestedLang === "ja" ? "JP" : "EN";
       const sugPct = Math.round(
         (mismatch.suggestedLang === "ja" ? mismatch.jaRatio : mismatch.enRatio) * 100
       );
-      const confirmed = window.confirm(
-        `Teks game terdeteksi dominan ${sugLabel} (${sugPct}%), sedangkan Anda memilih ${selLabel} → ID.\n\nTetap mulai terjemahkan dengan ${selLabel} → ID? Klik Batal untuk mengganti bahasa sumber.`
-      );
+      const confirmed = await openConfirmModal({
+        title: "Konfirmasi Bahasa Sumber",
+        message: `Teks game terdeteksi dominan ${sugLabel} (${sugPct}%), sedangkan Anda memilih ${selLabel} → ID.\n\nTetap mulai terjemahkan dengan ${selLabel} → ID? Klik Batal untuk mengganti bahasa sumber.`,
+        confirmLabel: `Tetap ${selLabel} → ID`,
+        cancelLabel: "Batal",
+      });
       if (!confirmed) {
         return;
       }
@@ -5642,13 +5767,15 @@
           if (
             reqPayload.source_lang &&
             currentJobLang &&
-            reqPayload.source_lang !== currentJobLang &&
-            typeof window !== "undefined" &&
-            typeof window.confirm === "function"
+            reqPayload.source_lang !== currentJobLang
           ) {
-            const confirmed = window.confirm(
-              `Mengganti bahasa sumber (${currentJobLang.toUpperCase()} → ${reqPayload.source_lang.toUpperCase()}) akan mereset progres job. Lanjutkan?`
-            );
+            const confirmed = await openConfirmModal({
+              title: "Ganti Bahasa Sumber",
+              message: `Mengganti bahasa sumber (${currentJobLang.toUpperCase()} → ${reqPayload.source_lang.toUpperCase()}) akan mereset progres job. Lanjutkan?`,
+              confirmLabel: "Lanjutkan",
+              cancelLabel: "Batal",
+              danger: true,
+            });
             if (!confirmed) {
               destroyChromeTranslator();
               return;
@@ -6259,6 +6386,7 @@
       chars: [],
       meta: null,
       termsDirty: false,
+      profileTermsDirty: false,
       charsDirty: false,
       search: "",
       returnFocusEl: null,
@@ -6267,7 +6395,11 @@
     };
 
     function syncGlossaryDrawerDirtyUi() {
-      const isDirty = Boolean(glossaryDrawerState.termsDirty || glossaryDrawerState.charsDirty);
+      const isDirty = Boolean(
+        glossaryDrawerState.termsDirty ||
+          glossaryDrawerState.profileTermsDirty ||
+          glossaryDrawerState.charsDirty
+      );
       state.glossaryDrawerDirty = isDirty;
       const badge = byId("glossary-drawer-dirty");
       if (badge) {
@@ -6394,8 +6526,12 @@
         delBtn.className = "btn btn-text-danger btn-compact";
         delBtn.textContent = "Hapus";
         delBtn.addEventListener("click", () => {
+          const removed = glossaryDrawerState.terms[idx];
           glossaryDrawerState.terms.splice(idx, 1);
           glossaryDrawerState.termsDirty = true;
+          if (removed && removed.origin === "profile") {
+            glossaryDrawerState.profileTermsDirty = true;
+          }
           syncGlossaryDrawerDirtyUi();
           renderGlossaryTermsTable();
         });
@@ -6477,21 +6613,32 @@
       renderGlossaryCharsTable();
     }
 
-    function closeGlossaryDrawer(force = false) {
+    async function closeGlossaryDrawer(force = false) {
       if (
         !force &&
-        (glossaryDrawerState.termsDirty || glossaryDrawerState.charsDirty) &&
-        typeof window.confirm === "function" &&
-        !window.confirm("Perubahan di Glosarium belum disimpan. Tutup dan buang perubahan?")
+        (glossaryDrawerState.termsDirty ||
+          glossaryDrawerState.profileTermsDirty ||
+          glossaryDrawerState.charsDirty)
       ) {
-        return;
+        const confirmed = await openConfirmModal({
+          title: "Buang Perubahan Glosarium?",
+          message: "Perubahan di Glosarium belum disimpan. Tutup dan buang perubahan?",
+          confirmLabel: "Tutup & Buang",
+          cancelLabel: "Batal",
+          danger: true,
+        });
+        if (!confirmed) {
+          return;
+        }
       }
       if (glossaryDrawerState.abortCtrl && typeof glossaryDrawerState.abortCtrl.abort === "function") {
         glossaryDrawerState.abortCtrl.abort();
       }
       glossaryDrawerState.abortCtrl = null;
       glossaryDrawerState.open = false;
+      glossaryDrawerIsOpen = false;
       glossaryDrawerState.termsDirty = false;
+      glossaryDrawerState.profileTermsDirty = false;
       glossaryDrawerState.charsDirty = false;
       syncGlossaryDrawerDirtyUi();
       setGlossaryDrawerError("");
@@ -6508,6 +6655,7 @@
       if (document.body && document.body.classList) {
         document.body.classList.remove("glossary-drawer-open");
       }
+      syncBackgroundInert();
       const prev = glossaryDrawerState.returnFocusEl;
       glossaryDrawerState.returnFocusEl = null;
       if (prev && typeof prev.focus === "function") {
@@ -6523,7 +6671,9 @@
       }
       glossaryDrawerState.returnFocusEl = triggerEl || document.activeElement || null;
       glossaryDrawerState.open = true;
+      glossaryDrawerIsOpen = true;
       glossaryDrawerState.termsDirty = false;
+      glossaryDrawerState.profileTermsDirty = false;
       glossaryDrawerState.charsDirty = false;
       glossaryDrawerState.search = "";
       const searchEl = byId("glossary-drawer-search");
@@ -6544,6 +6694,7 @@
       if (document.body && document.body.classList) {
         document.body.classList.add("glossary-drawer-open");
       }
+      syncBackgroundInert();
       if (typeof drawer.focus === "function") {
         drawer.focus();
       }
@@ -6573,10 +6724,6 @@
         }
         const resp = await apiFetch("/api/glossary/parse", opts);
         const data = await resp.json();
-        if (!resp.ok) {
-          setGlossaryDrawerError(data.detail || "Gagal memuat data kamus & tokoh.");
-          return;
-        }
         glossaryDrawerState.terms = Array.isArray(data.glossary)
           ? data.glossary.map((item) => Object.assign({ edited: false }, item))
           : [];
@@ -6589,7 +6736,9 @@
         if (err && err.name === "AbortError") {
           return;
         }
-        setGlossaryDrawerError("Gagal memuat data kamus & tokoh.");
+        setGlossaryDrawerError(
+          (err && err.message) || "Gagal memuat data kamus & tokoh."
+        );
       } finally {
         if (glossaryDrawerState.abortCtrl === ctrl) {
           glossaryDrawerState.abortCtrl = null;
@@ -6601,8 +6750,12 @@
       if (glossaryDrawerState.busy) {
         return;
       }
-      if (!glossaryDrawerState.termsDirty && !glossaryDrawerState.charsDirty) {
-        closeGlossaryDrawer(true);
+      if (
+        !glossaryDrawerState.termsDirty &&
+        !glossaryDrawerState.profileTermsDirty &&
+        !glossaryDrawerState.charsDirty
+      ) {
+        await closeGlossaryDrawer(true);
         return;
       }
       if (glossaryDrawerState.termsDirty) {
@@ -6650,10 +6803,6 @@
             }),
           });
           const data = await resp.json();
-          if (!resp.ok) {
-            setGlossaryDrawerError(data.detail || "Gagal menyimpan kamus istilah.");
-            return;
-          }
           if (data.changed) {
             state.customGlossaryYaml = data.yaml;
             state.customGlossaryError = false;
@@ -6664,8 +6813,9 @@
           }
           termsSaved = true;
           glossaryDrawerState.termsDirty = false;
+          syncGlossaryDrawerDirtyUi();
         }
-        if (glossaryDrawerState.charsDirty) {
+        if (glossaryDrawerState.charsDirty || glossaryDrawerState.profileTermsDirty) {
           const profileEl = byId("profile-yaml");
           const resp = await apiFetch("/api/glossary/serialize", {
             method: "POST",
@@ -6699,23 +6849,28 @@
             }),
           });
           const data = await resp.json();
-          if (!resp.ok) {
-            if (termsSaved) {
-              showAlert(
-                "Kamus istilah sudah tersimpan, tetapi aturan tokoh gagal disimpan.",
-                "warning"
-              );
-            }
-            setGlossaryDrawerError(data.detail || "Gagal menyimpan aturan tokoh.");
-            return;
-          }
           if (data.changed && profileEl) {
             profileEl.value = data.yaml;
           }
+          glossaryDrawerState.charsDirty = false;
+          glossaryDrawerState.profileTermsDirty = false;
+          syncGlossaryDrawerDirtyUi();
         }
-        closeGlossaryDrawer(true);
-      } catch (_err) {
-        setGlossaryDrawerError("Gagal menghubungi server saat menyimpan perubahan.");
+        await closeGlossaryDrawer(true);
+      } catch (err) {
+        if (termsSaved) {
+          showAlert(
+            "Kamus istilah sudah tersimpan, tetapi aturan tokoh gagal disimpan.",
+            "warning"
+          );
+          setGlossaryDrawerError(
+            (err && err.message) || "Gagal menyimpan aturan tokoh."
+          );
+        } else {
+          setGlossaryDrawerError(
+            (err && err.message) || "Gagal menghubungi server saat menyimpan perubahan."
+          );
+        }
       } finally {
         glossaryDrawerState.busy = false;
         if (applyBtn) {
@@ -6809,12 +6964,73 @@
         }
       });
     }
+    const confirmBackdropEl = byId("app-confirm-backdrop");
+    if (confirmBackdropEl) {
+      confirmBackdropEl.addEventListener("click", () => closeConfirmModal(false));
+    }
+    const confirmCancelBtn = byId("btn-app-confirm-cancel");
+    if (confirmCancelBtn) {
+      confirmCancelBtn.addEventListener("click", () => closeConfirmModal(false));
+    }
+    const confirmOkBtn = byId("btn-app-confirm-ok");
+    if (confirmOkBtn) {
+      confirmOkBtn.addEventListener("click", () => closeConfirmModal(true));
+    }
+
+    function getVisibleFocusables(container) {
+      if (!container || typeof container.querySelectorAll !== "function") {
+        return [];
+      }
+      return Array.from(
+        container.querySelectorAll("button, input, select, textarea, [tabindex]")
+      ).filter((el) => {
+        if (!el || el.disabled || el.getAttribute("tabindex") === "-1") {
+          return false;
+        }
+        if (typeof el.closest === "function" && el.closest(".hidden")) {
+          return false;
+        }
+        return true;
+      });
+    }
+
     if (document && typeof document.addEventListener === "function") {
       document.addEventListener("keydown", (ev) => {
-        if (!glossaryDrawerState.open || !ev) {
+        if (!ev || ev.isComposing || ev.keyCode === 229) {
           return;
         }
-        if (ev.isComposing || ev.keyCode === 229) {
+        if (confirmModalOpen) {
+          if (ev.key === "Escape") {
+            if (typeof ev.preventDefault === "function") ev.preventDefault();
+            if (typeof ev.stopPropagation === "function") ev.stopPropagation();
+            closeConfirmModal(false);
+            return;
+          }
+          if (ev.key === "Tab") {
+            const modal = byId("app-confirm-modal");
+            const focusables = getVisibleFocusables(modal);
+            if (!focusables.length) {
+              return;
+            }
+            const first = focusables[0];
+            const last = focusables[focusables.length - 1];
+            const active = document.activeElement;
+            const inside = modal && typeof modal.contains === "function" ? modal.contains(active) : false;
+            if (!inside || active === modal) {
+              if (typeof ev.preventDefault === "function") ev.preventDefault();
+              const target = ev.shiftKey ? last : first;
+              if (typeof target.focus === "function") target.focus();
+            } else if (ev.shiftKey && active === first) {
+              if (typeof ev.preventDefault === "function") ev.preventDefault();
+              if (typeof last.focus === "function") last.focus();
+            } else if (!ev.shiftKey && active === last) {
+              if (typeof ev.preventDefault === "function") ev.preventDefault();
+              if (typeof first.focus === "function") first.focus();
+            }
+          }
+          return;
+        }
+        if (!glossaryDrawerState.open) {
           return;
         }
         if (ev.key === "Escape") {
@@ -6827,22 +7043,18 @@
         }
         if (ev.key === "Tab") {
           const drawer = byId("glossary-drawer");
-          if (!drawer || typeof drawer.querySelectorAll !== "function") {
-            return;
-          }
-          const focusables = Array.from(
-            drawer.querySelectorAll("button, input, select, textarea, [tabindex]")
-          ).filter((el) => el && !el.disabled && el.getAttribute("tabindex") !== "-1");
+          const focusables = getVisibleFocusables(drawer);
           if (!focusables.length) {
             return;
           }
           const first = focusables[0];
           const last = focusables[focusables.length - 1];
           const active = document.activeElement;
-          const inside = typeof drawer.contains === "function" ? drawer.contains(active) : false;
-          if (!inside) {
+          const inside = drawer && typeof drawer.contains === "function" ? drawer.contains(active) : false;
+          if (!inside || active === drawer) {
             if (typeof ev.preventDefault === "function") ev.preventDefault();
-            if (typeof first.focus === "function") first.focus();
+            const target = ev.shiftKey ? last : first;
+            if (typeof target.focus === "function") target.focus();
           } else if (ev.shiftKey && active === first) {
             if (typeof ev.preventDefault === "function") ev.preventDefault();
             if (typeof last.focus === "function") last.focus();
@@ -6862,6 +7074,7 @@
         getExtraFlagLabels: () => Object.assign({}, EXTRA_FLAG_LABELS),
         getQaFlagSeverities: () => Object.assign({}, QA_FLAG_SEVERITY),
         apiFetch,
+        openConfirmModal,
         onClose: (updatedSummary) => {
           const edView = byId("result-editor-view");
           if (edView) edView.classList.add("hidden");

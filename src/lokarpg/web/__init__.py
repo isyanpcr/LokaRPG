@@ -4,6 +4,7 @@ from lokarpg.web.job_manager import (
     JobConflictError,
     JobManager,
     JobNotFoundError,
+    ReplacePreviewStaleError,
     ScanNotFoundError,
 )
 from lokarpg.web.security import (
@@ -24,6 +25,7 @@ __all__ = [
     "JobConflictError",
     "JobManager",
     "JobNotFoundError",
+    "ReplacePreviewStaleError",
     "ScanNotFoundError",
     "SecretRedactingFilter",
     "UnsafeArchiveError",
