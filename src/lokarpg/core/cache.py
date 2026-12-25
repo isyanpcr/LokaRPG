@@ -24,10 +24,14 @@ from lokarpg.core.models import (
     CacheSecurityError,
     JobRecord,
     UnitProgressRecord,
+    UnitRepairRecord,
+    UnitRepairStatus,
     canonical_json_sha256,
 )
 
+SCHEMA_USER_VERSION: int = 2
 _SQLITE_MAX_PARAMS = 500
+_REPAIR_BATCH_CHUNK_SIZE = 400
 _DEFAULT_POSTEDIT_RULES_PATH = EN_ID_DATA_DIR / "postedit_rules_id.yaml"
 _DEFAULT_FORBIDDEN_WORDS_PATH = EN_ID_DATA_DIR / "forbidden_words_id.yaml"
 _DEFAULT_SHORT_PHRASES_PATH = EN_ID_DATA_DIR / "short_phrases_id.json"
@@ -180,7 +184,57 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     CREATE INDEX IF NOT EXISTS idx_job_progress_job_id
         ON job_unit_progress (job_id)
     """,
+    """
+    CREATE TABLE IF NOT EXISTS unit_repairs (
+        job_id TEXT NOT NULL,
+        unit_id TEXT NOT NULL,
+        source_lang TEXT NOT NULL,
+        source_hash TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('accepted', 'rejected', 'failed', 'skipped')),
+        origin_tier TEXT NOT NULL DEFAULT '',
+        original_text TEXT NOT NULL DEFAULT '',
+        repaired_text TEXT,
+        qa_flags_before TEXT NOT NULL DEFAULT '[]',
+        qa_flags_after TEXT NOT NULL DEFAULT '[]',
+        provider TEXT NOT NULL DEFAULT '',
+        model TEXT NOT NULL DEFAULT '',
+        prompt_version TEXT NOT NULL DEFAULT '',
+        attempts INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (job_id, unit_id, source_lang, source_hash),
+        FOREIGN KEY (job_id) REFERENCES jobs(job_id) ON DELETE CASCADE
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_unit_repairs_job_lang_status
+        ON unit_repairs (job_id, source_lang, status)
+    """,
 )
+
+_UPSERT_UNIT_REPAIR_SQL = """
+INSERT INTO unit_repairs (
+    job_id, unit_id, source_lang, source_hash, status,
+    origin_tier, original_text, repaired_text,
+    qa_flags_before, qa_flags_after,
+    provider, model, prompt_version, attempts, last_error,
+    created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(job_id, unit_id, source_lang, source_hash) DO UPDATE SET
+    status = excluded.status,
+    origin_tier = excluded.origin_tier,
+    original_text = excluded.original_text,
+    repaired_text = excluded.repaired_text,
+    qa_flags_before = excluded.qa_flags_before,
+    qa_flags_after = excluded.qa_flags_after,
+    provider = excluded.provider,
+    model = excluded.model,
+    prompt_version = excluded.prompt_version,
+    attempts = excluded.attempts,
+    last_error = excluded.last_error,
+    updated_at = excluded.updated_at;
+"""
 
 _UPSERT_GUARDED_SQL = """
 INSERT INTO translations (
@@ -409,6 +463,38 @@ def _row_to_progress_record(row: sqlite3.Row) -> UnitProgressRecord:
         status=row["status"],
         error_detail=row["error_detail"],
         updated_at=row["updated_at"],
+    )
+
+
+def _parse_json_str_tuple(raw: Any) -> tuple[str, ...]:
+    if not isinstance(raw, str) or not raw:
+        return ()
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return ()
+    return tuple(str(item) for item in parsed) if isinstance(parsed, list) else ()
+
+
+def _row_to_unit_repair_record(row: sqlite3.Row) -> UnitRepairRecord:
+    return UnitRepairRecord(
+        job_id=row["job_id"],
+        unit_id=row["unit_id"],
+        source_lang=row["source_lang"] or "en",
+        source_hash=row["source_hash"],
+        status=row["status"],
+        origin_tier=row["origin_tier"] or "",
+        original_text=row["original_text"] or "",
+        repaired_text=row["repaired_text"],
+        qa_flags_before=_parse_json_str_tuple(row["qa_flags_before"]),
+        qa_flags_after=_parse_json_str_tuple(row["qa_flags_after"]),
+        provider=row["provider"] or "",
+        model=row["model"] or "",
+        prompt_version=row["prompt_version"] or "",
+        attempts=int(row["attempts"] or 0),
+        last_error=row["last_error"],
+        created_at=row["created_at"] or "",
+        updated_at=row["updated_at"] or "",
     )
 
 
@@ -791,6 +877,7 @@ class TranslationCache:
             self._conn.execute("PRAGMA cache_size=-16000;")
             self._conn.execute("BEGIN IMMEDIATE;")
             try:
+                current_ver = int(self._conn.execute("PRAGMA user_version;").fetchone()[0])
                 table_cols = {
                     row[1] for row in self._conn.execute("PRAGMA table_info(translations);")
                 }
@@ -807,6 +894,8 @@ class TranslationCache:
                         self._conn.execute(f"DROP INDEX IF EXISTS {idx_name};")
                 for stmt in _SCHEMA_STATEMENTS:
                     self._conn.execute(stmt)
+                if current_ver < SCHEMA_USER_VERSION:
+                    self._conn.execute(f"PRAGMA user_version = {SCHEMA_USER_VERSION};")
                 self._conn.execute("COMMIT;")
             except BaseException:
                 if self._conn.in_transaction:
@@ -821,6 +910,7 @@ class TranslationCache:
                 "synchronous": self._conn.execute("PRAGMA synchronous;").fetchone()[0],
                 "busy_timeout": self._conn.execute("PRAGMA busy_timeout;").fetchone()[0],
                 "foreign_keys": self._conn.execute("PRAGMA foreign_keys;").fetchone()[0],
+                "user_version": self._conn.execute("PRAGMA user_version;").fetchone()[0],
             }
 
     def _run_write_tx(self, fn: Callable[[sqlite3.Connection], Any]) -> Any:
@@ -1399,3 +1489,132 @@ class TranslationCache:
                 row["translated_text"]
             )
         return out
+
+    def upsert_unit_repairs(self, records: Sequence[UnitRepairRecord]) -> int:
+        """Persist or update a batch of QA repair records atomically."""
+        if not records:
+            return 0
+        now = _utc_now_iso()
+        params = [
+            (
+                rec.job_id,
+                rec.unit_id,
+                rec.source_lang or "en",
+                rec.source_hash,
+                rec.status,
+                rec.origin_tier,
+                rec.original_text,
+                rec.repaired_text,
+                json.dumps(list(rec.qa_flags_before), ensure_ascii=False),
+                json.dumps(list(rec.qa_flags_after), ensure_ascii=False),
+                rec.provider,
+                rec.model,
+                rec.prompt_version,
+                rec.attempts,
+                rec.last_error,
+                rec.created_at or now,
+                rec.updated_at or now,
+            )
+            for rec in records
+        ]
+
+        def _write(conn: sqlite3.Connection) -> int:
+            conn.executemany(_UPSERT_UNIT_REPAIR_SQL, params)
+            return len(params)
+
+        return int(self._run_write_tx(_write))
+
+    def get_unit_repair(
+        self,
+        job_id: str,
+        unit_id: str,
+        source_lang: str,
+        source_hash: str,
+    ) -> UnitRepairRecord | None:
+        """Fetch a single QA repair record by composite primary key."""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT * FROM unit_repairs
+                WHERE job_id = ? AND unit_id = ? AND source_lang = ? AND source_hash = ?;
+                """,
+                (job_id, unit_id, source_lang or "en", source_hash),
+            ).fetchone()
+            return _row_to_unit_repair_record(row) if row is not None else None
+
+    def get_unit_repairs_batch(
+        self,
+        job_id: str,
+        source_lang: str,
+        keys: Sequence[tuple[str, str]],
+    ) -> dict[tuple[str, str], UnitRepairRecord]:
+        """Fetch QA repair records for `(unit_id, source_hash)` pairs in bounded chunks."""
+        unique_keys = list(dict.fromkeys(keys))
+        if not unique_keys:
+            return {}
+        eff_lang = source_lang or "en"
+        out: dict[tuple[str, str], UnitRepairRecord] = {}
+        with self._lock:
+            for start in range(0, len(unique_keys), _REPAIR_BATCH_CHUNK_SIZE):
+                chunk = unique_keys[start : start + _REPAIR_BATCH_CHUNK_SIZE]
+                values_clause = ", ".join("(?, ?)" for _ in chunk)
+                flat_params: list[Any] = [job_id, eff_lang]
+                for uid, shash in chunk:
+                    flat_params.append(uid)
+                    flat_params.append(shash)
+                rows = self._conn.execute(
+                    f"""
+                    SELECT * FROM unit_repairs
+                    WHERE job_id = ? AND source_lang = ?
+                      AND (unit_id, source_hash) IN (VALUES {values_clause});
+                    """,
+                    flat_params,
+                ).fetchall()
+                for row in rows:
+                    rec = _row_to_unit_repair_record(row)
+                    out[(rec.unit_id, rec.source_hash)] = rec
+        return out
+
+    def list_unit_repairs(
+        self,
+        job_id: str,
+        *,
+        source_lang: str | None = None,
+        status: UnitRepairStatus | None = None,
+    ) -> list[UnitRepairRecord]:
+        """List QA repair records for a job with optional source_lang and status filters."""
+        clauses = ["job_id = ?"]
+        params: list[Any] = [job_id]
+        if source_lang is not None:
+            clauses.append("source_lang = ?")
+            params.append(source_lang)
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        where_sql = " AND ".join(clauses)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM unit_repairs WHERE {where_sql} ORDER BY rowid ASC;",
+                params,
+            ).fetchall()
+        return [_row_to_unit_repair_record(row) for row in rows]
+
+    def delete_unit_repairs(
+        self,
+        job_id: str,
+        *,
+        source_lang: str | None = None,
+    ) -> int:
+        """Delete QA repair records for a job (optionally scoped to one source_lang)."""
+
+        def _delete(conn: sqlite3.Connection) -> int:
+            if source_lang is None:
+                cur = conn.execute("DELETE FROM unit_repairs WHERE job_id = ?;", (job_id,))
+            else:
+                cur = conn.execute(
+                    "DELETE FROM unit_repairs WHERE job_id = ? AND source_lang = ?;",
+                    (job_id, source_lang),
+                )
+            return int(cur.rowcount)
+
+        return int(self._run_write_tx(_delete))

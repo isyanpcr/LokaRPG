@@ -17,7 +17,7 @@ import yaml
 from lokarpg._paths import EN_ID_DATA_DIR
 from lokarpg.core.cache import hash_source_text
 from lokarpg.core.models import EscapeToken, GameStyleProfile, UnitBucket
-from lokarpg.core.script_detect import detect_project_source_lang
+from lokarpg.core.script_detect import detect_project_source_lang, is_cjk_script_char
 from lokarpg.core.shield import (
     _LEADING_NAMEBOX_RE,
     COMMON_ENGLISH_TERMS,
@@ -1650,6 +1650,8 @@ def is_non_latin_script_char(ch: str) -> bool:
     cp = ord(ch)
     if cp < 0x0370:
         return False
+    if is_cjk_script_char(ch):
+        return True
     cat = unicodedata.category(ch)
     if cat[0] not in ("L", "M"):
         return False
@@ -1693,19 +1695,7 @@ def _kaomoji_spans(span: str) -> list[tuple[int, int]]:
 
 
 def _is_japanese_script_char(ch: str) -> bool:
-    cp = ord(ch)
-    return (
-        cp in (0x3000, 0x3001, 0x3002, 0x3005, 0x3006, 0x3007, 0x3010, 0x3011, 0x30A0, 0xFF01)
-        or 0x3040 <= cp <= 0x309F
-        or 0x30A1 <= cp <= 0x30FA
-        or 0x30FC <= cp <= 0x30FF
-        or 0x31F0 <= cp <= 0x31FF
-        or 0x3400 <= cp <= 0x4DBF
-        or 0x4E00 <= cp <= 0x9FFF
-        or 0xF900 <= cp <= 0xFAFF
-        or 0xFF66 <= cp <= 0xFF9F
-        or 0x20000 <= cp <= 0x2A6DF
-    )
+    return is_cjk_script_char(ch)
 
 
 def _filter_non_latin_segment(
@@ -1752,8 +1742,8 @@ def strip_unexpected_non_latin_chars(
     if not text or text.isascii():
         return text
     allowed_chars = _collect_allowed_non_ascii_chars(source_text)
-    # Keep leaked JP script chars intact in JA mode so qa_script_leak can flag them.
-    preserve_ja = source_lang == "ja"
+    # Keep leaked CJK script chars intact in JA/ZH mode so qa_script_leak can flag them.
+    preserve_ja = source_lang in ("ja", "zh")
 
     def _clean_text_span(span: str, *, preserve_leading_indent: bool) -> str:
         if not span or span.isascii():
@@ -2617,6 +2607,7 @@ class PostEditor:
         style_profile: Any | None = None,
         source_lang: str | None = None,
         custom_tags: Sequence[str] = (),
+        enable_mz_slug_macros: bool = True,
     ) -> str:
         """Post-edit unprotected text spans without altering MV escape codes or DB terms."""
         if not text:
@@ -2629,7 +2620,11 @@ class PostEditor:
             )
         is_en_source = eff_source_lang == "en"
         src_tokens = (
-            tokenize_mv_escapes(source_text, custom_tags=custom_tags)
+            tokenize_mv_escapes(
+                source_text,
+                custom_tags=custom_tags,
+                enable_mz_slug_macros=enable_mz_slug_macros,
+            )
             if source_text is not None
             else None
         )
@@ -2683,7 +2678,11 @@ class PostEditor:
                 out.append(re.sub(r"[ \t]{2,}", " ", sp_prefix))
                 work_text = work_text[len(sp_prefix) :].lstrip(" \t")
 
-        tokens = tokenize_mv_escapes(work_text, custom_tags=custom_tags)
+        tokens = tokenize_mv_escapes(
+            work_text,
+            custom_tags=custom_tags,
+            enable_mz_slug_macros=enable_mz_slug_macros,
+        )
         has_deity_context = bool(work_text) and (
             _DEITY_CONTEXT_RE.search(" ".join(tok.raw for tok in tokens if tok.kind == "TEXT"))
             is not None
@@ -2974,7 +2973,11 @@ class PostEditor:
             or any(ch in edited for ch in (",", "\u2014", "\u2015", "\u2013"))
             and ("..." in edited or "…" in edited)
         ):
-            edited_tokens = tokenize_mv_escapes(edited)
+            edited_tokens = tokenize_mv_escapes(
+                edited,
+                custom_tags=custom_tags,
+                enable_mz_slug_macros=enable_mz_slug_macros,
+            )
         next_edited = strip_trailing_ellipsis_punct_garbage(
             edited,
             source_text,

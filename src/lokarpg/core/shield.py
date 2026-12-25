@@ -1189,11 +1189,16 @@ _PRONOUN_I_PRECEDERS: frozenset[str] = frozenset(
 _TRAILING_POSSESSIVE_APOS_RE = re.compile(r"^['’](?![A-Za-z])")
 
 _BRACKET_PREFIX_RE = re.compile(
-    r"\\(c|v|n|p|i|w|fs|px|py|oc|ow|rc|pop|af|pf|ii|iw|ia|is|it|ni|nw|na|ns|nt|nc|ac|an|pc|pn|ta|set|str|ruby|rb|r)\[",
+    r"\\(c|v|n|p|i|w|fs|px|py|mx|my|align|oc|ow|rc|pop|af|pf|ii|iw|ia|is|it|ni|nw|na|ns|nt|nc|ac|an|pc|pn|ta|set|str|ruby|rb|r)\[",
     re.IGNORECASE,
 )
 _BRACKET_NUM_ARG_RE = re.compile(r"[-+]?\d+\]")
-_BRACKET_HEX_ARG_RE = re.compile(r"#[0-9A-Fa-f]{3}(?:[0-9A-Fa-f]{3})?\]")
+_BRACKET_HEX_ARG_RE = re.compile(r"#[0-9A-Fa-f]{3}(?:[0-9A-Fa-f]{3}(?:[0-9A-Fa-f]{2})?)?\]")
+_BRACKET_RGBA_ARG_RE = re.compile(
+    r"rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)\]",
+    re.IGNORECASE,
+)
+_BRACKET_ALIGN_WORD_ARG_RE = re.compile(r"(?:left|center|right|justify)\]", re.IGNORECASE)
 _YANFLY_FLAG_RE = re.compile(r"\\(?:fi|fb|fr)", re.IGNORECASE)
 _BARE_COLOR_RESET_RE = re.compile(r"\\[cC](?!\[|\w)")
 _HTML_LAYOUT_RE = re.compile(r"</?(?:No)?WordWrap>|<br\s*/?>", re.IGNORECASE)
@@ -2692,6 +2697,10 @@ def _match_bracket_code(
             num_end = _match_bracket_num_arg_end(text, arg_pos)
             if num_end is not None:
                 end_pos = num_end
+            elif prefix in ("ta", "align"):
+                align_match = _BRACKET_ALIGN_WORD_ARG_RE.match(text, arg_pos)
+                if align_match is not None:
+                    end_pos = align_match.end()
             elif prefix in ("c", "oc", "rc", "pop"):
                 csv_end = _match_bracket_csv_num_arg_end(text, arg_pos)
                 if csv_end is not None:
@@ -2700,6 +2709,10 @@ def _match_bracket_code(
                     hex_match = _BRACKET_HEX_ARG_RE.match(text, arg_pos)
                     if hex_match is not None:
                         end_pos = hex_match.end()
+                    else:
+                        rgba_match = _BRACKET_RGBA_ARG_RE.match(text, arg_pos)
+                        if rgba_match is not None:
+                            end_pos = rgba_match.end()
 
         if end_pos is None:
             return None
@@ -3636,13 +3649,18 @@ def _normalize_for_translation_with_tokens(
     source_lang: str = "en",
     strip_ruby: bool = True,
     precomputed_tokens: Sequence[EscapeToken] | None = None,
+    enable_mz_slug_macros: bool = True,
 ) -> tuple[NormalizationState, Sequence[EscapeToken] | None]:
     """Filter non-translatable noise and return (state, reusable_body_tokens_or_None)."""
     work_source = strip_ruby_tags(text) if (source_lang == "ja" and strip_ruby) else text
     tokens = (
         precomputed_tokens
         if precomputed_tokens is not None
-        else tokenize_mv_escapes(work_source, custom_tags=custom_tags)
+        else tokenize_mv_escapes(
+            work_source,
+            custom_tags=custom_tags,
+            enable_mz_slug_macros=enable_mz_slug_macros,
+        )
     )
     plain = "".join(t.raw for t in tokens if t.kind == "TEXT")
     if not has_translatable_script(plain, source_lang):
@@ -3820,6 +3838,7 @@ def normalize_for_translation(
     source_lang: str = "en",
     strip_ruby: bool = True,
     _precomputed_tokens: Sequence[EscapeToken] | None = None,
+    enable_mz_slug_macros: bool = True,
 ) -> NormalizationState:
     """Filter non-translatable noise and strip outer metadata, ALL CAPS, and stutters."""
     state, _ = _normalize_for_translation_with_tokens(
@@ -3829,6 +3848,7 @@ def normalize_for_translation(
         source_lang=source_lang,
         strip_ruby=strip_ruby,
         precomputed_tokens=_precomputed_tokens,
+        enable_mz_slug_macros=enable_mz_slug_macros,
     )
     return state
 
@@ -5344,6 +5364,7 @@ def shield_text(
     bucket: UnitBucket = "DIALOGUE",
     custom_tags: Iterable[str] = (),
     source_lang: str = "en",
+    enable_mz_slug_macros: bool = True,
 ) -> ShieldedPayload:
     """Normalize and mask MV escape codes and optional database terms."""
     custom_tag_set = _normalize_custom_tags(custom_tags)
@@ -5354,6 +5375,7 @@ def shield_text(
             bucket=bucket,
             custom_tags=custom_tag_set,
             source_lang=source_lang,
+            enable_mz_slug_macros=enable_mz_slug_macros,
         )
     else:
         state = NormalizationState(original_text=text, normalized_body=text)
@@ -5386,7 +5408,11 @@ def shield_text(
     if reusable_tokens is not None and body_for_mask == state.normalized_body:
         tokens = reusable_tokens
     else:
-        tokens = tokenize_mv_escapes(body_for_mask, custom_tags=custom_tag_set)
+        tokens = tokenize_mv_escapes(
+            body_for_mask,
+            custom_tags=custom_tag_set,
+            enable_mz_slug_macros=enable_mz_slug_macros,
+        )
     case_insensitive = state.was_all_caps if ignore_case is None else ignore_case
     items = split_text_with_terms(tokens, sorted_terms, ignore_case=case_insensitive)
     items = _protect_urls_and_domains(items)
@@ -6098,7 +6124,12 @@ def unshield_text(
                 body = "".join(rebuilt_parts)
 
         for placeholder, original in sorted(digit_items, key=lambda kv: -len(kv[0])):
-            pat = re.compile(rf"(?<!\d){re.escape(placeholder)}(?!\d)")
+            if 4 <= len(placeholder) <= 6 and placeholder.isdigit():
+                pat = re.compile(
+                    rf"(?<!\d){re.escape(placeholder[:-3])}[.,\s]?{re.escape(placeholder[-3:])}(?!\d)"
+                )
+            else:
+                pat = re.compile(rf"(?<!\d){re.escape(placeholder)}(?!\d)")
             body = pat.sub(lambda _m, rep=original: rep, body)
 
         merged_name_map = {**legacy_name_map, **payload.name_map}

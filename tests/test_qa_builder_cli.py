@@ -995,7 +995,8 @@ def test_qa_v02_forbidden_words_formats_end_punct_emoji_and_hapax_audit() -> Non
     u_boss = _make_unit("fw_boss", "Baal waits inside the dark altar!")
     assert check_unit_qa(u_boss, "Baal menunggu di altar gelap!", style_profile=profile) == []
 
-    # 2. qa_forbidden_format catches digit-2, decades, hyphen loanwords, and ]clitic.
+    # 2. qa_forbidden_format catches digit-2, decades, and hyphen loanwords (medium);
+    # glued escape clitics are split into qa_glued_escape_clitic (high).
     for bad_fmt in (
         "Aku bener2 bingung hari ini.",
         "Lagu tahun 90-an paling seru.",
@@ -1003,11 +1004,18 @@ def test_qa_v02_forbidden_words_formats_end_punct_emoji_and_hapax_audit() -> Non
         "Coba tingkatkan skill-nya sekarang.",
         "Kamu memakai make-up yang tebal.",
         "Dia bekerja non-stop sampai pagi.",
-        r"Itu milik \N[1]ku yang hilang.",
     ):
         u_fmt = _make_unit("ff_1", r"\N[1] Please check the message line carefully.")
         flags = {i.code for i in check_unit_qa(u_fmt, bad_fmt, style_profile=profile)}
         assert "qa_forbidden_format" in flags, bad_fmt
+
+    u_glued = _make_unit("ff_glued", r"\N[1] Please check the message line carefully.")
+    glued_flags = {
+        i.code
+        for i in check_unit_qa(u_glued, r"Itu milik \N[1]ku yang hilang.", style_profile=profile)
+    }
+    assert "qa_glued_escape_clitic" in glued_flags
+    assert "qa_forbidden_format" not in glued_flags
 
     assert (
         check_unit_qa(
@@ -4680,7 +4688,8 @@ def test_qa_en_id_sync_forbidden_decades_contextual_sekali_cek_kata_and_clitics(
     ):
         u_cl = _make_unit("sync_cl_bad", r"That item belongs to \N[1] right now.")
         flags = {i.code for i in check_unit_qa(u_cl, bad_clitic, force_no_lingua=True)}
-        assert "qa_forbidden_format" in flags, bad_clitic
+        assert "qa_glued_escape_clitic" in flags, bad_clitic
+        assert "qa_forbidden_format" not in flags, bad_clitic
 
     for src_cl_ok, ok_clitic in (
         (r"That belongs to \N[1] right now.", r"Itu milik \N[1] ku sekarang."),

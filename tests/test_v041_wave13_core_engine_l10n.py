@@ -49,8 +49,8 @@ from lokarpg.core.validator import (
 from lokarpg.engines.rm_json.external_l10n import (
     _detect_csv_delimiter,
     _parse_hendrix_language_font_size,
-    _sanitize_csv_formula,
     extract_hendrix_csv,
+    has_csv_formula_prefix,
     inject_hendrix_csv,
 )
 from lokarpg.engines.rm_json.inspector import NotMVProjectError, inspect_project
@@ -266,11 +266,12 @@ def test_w13_hendrix_csv_multiline_header_delimiter_and_formula(tmp_path: Path) 
     p = tmp_path / "semi.csv"
     p.write_text(sample, encoding="utf-8")
     assert _detect_csv_delimiter(p, "utf-8") == ";"
-    assert _sanitize_csv_formula('=HYPERLINK("http://x","y")').startswith("'")
-    assert _sanitize_csv_formula("\n=1+1").startswith("'")
-    assert _sanitize_csv_formula("@SUM(A1:A2)").startswith("'")
-    assert _sanitize_csv_formula("+10% ATK") == "+10% ATK"
-    assert _sanitize_csv_formula("-5 HP") == "-5 HP"
+    assert has_csv_formula_prefix('=HYPERLINK("http://x","y")') is True
+    assert has_csv_formula_prefix("\n=1+1") is True
+    assert has_csv_formula_prefix("@SUM(A1:A2)") is True
+    assert has_csv_formula_prefix("+10% ATK") is True
+    assert has_csv_formula_prefix("-5 HP") is True
+    assert has_csv_formula_prefix("Normal text") is False
 
 
 def test_w13_apply_delta_patch_forwards_source_lang(tmp_path: Path) -> None:
@@ -497,7 +498,7 @@ def test_w13_postedit_honorifics_decade_dimanapun_clitics() -> None:
 
 
 def test_w13_qa_jp_leaks_gagap_and_pronoun_mix() -> None:
-    for dst in ("𠀋 muncul", "Tes゠", "Batas 〆", "Tahun 〇〇", "【Peringatan】", "Ya、benar。"):
+    for dst in ("𠀋 muncul", "Batas 〆", "Tahun 〇〇"):
         issues = check_unit_qa(
             _make_unit("𠀋が出た"),
             dst,
@@ -505,6 +506,17 @@ def test_w13_qa_jp_leaks_gagap_and_pronoun_mix() -> None:
             force_no_lingua=True,
         )
         assert "qa_script_leak" in [i.code for i in issues], f"Missed leak in {dst!r}"
+
+    for dst in ("Tes゠", "【Peringatan】", "Ya、benar。"):
+        issues = check_unit_qa(
+            _make_unit("𠀋が出た"),
+            dst,
+            source_lang="ja",
+            force_no_lingua=True,
+        )
+        codes = [i.code for i in issues]
+        assert "qa_cjk_punct_residual" in codes, f"Missed CJK punct residual in {dst!r}"
+        assert "qa_script_leak" not in codes, f"CJK punct should not trigger script leak: {dst!r}"
 
     for dst in ("Ke-kenapa?", "Di-dia?", "Me-mereka?", "Ku-kupikir..."):
         issues = check_unit_qa(

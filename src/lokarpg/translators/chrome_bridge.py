@@ -67,6 +67,7 @@ class ChromeBridgeTranslator(BaseFreeTranslator):
         style_profile: GameStyleProfile | None = None,
         telemetry: BackendTelemetry | None = None,
         custom_tags: Sequence[str] = (),
+        enable_mz_slug_macros: bool = True,
     ) -> None:
         if max_batch_chars is None:
             max_batch_chars = 650 if source_lang == "ja" else 2000
@@ -91,6 +92,7 @@ class ChromeBridgeTranslator(BaseFreeTranslator):
             telemetry=telemetry,
             custom_tags=custom_tags,
             source_lang=source_lang,
+            enable_mz_slug_macros=enable_mz_slug_macros,
         )
         self.batch_timeout_seconds = max(0.01, float(batch_timeout_seconds))
         self.source_lang = source_lang

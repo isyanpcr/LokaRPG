@@ -523,7 +523,7 @@ def test_c2_h5_logic_scanner_scans_122_script_and_205_move_route() -> None:
     assert "DoorKey" in found
 
 
-def test_c2_m8_collect_command_skeleton_distinguishes_different_mz_speakers() -> None:
+def test_c2_m8_collect_command_skeleton_collapses_mz_speakers_symmetrically() -> None:
     orig = [
         {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2, "Alice"]},
         {"code": 401, "indent": 0, "parameters": ["Hello"]},
@@ -538,8 +538,104 @@ def test_c2_m8_collect_command_skeleton_distinguishes_different_mz_speakers() ->
     ]
     orig_skel, _ = collect_command_skeleton(orig, "orig")
     tr_skel, _ = collect_command_skeleton(translated_ok, "tr")
-    assert len(orig_skel) == 2
+    assert len(orig_skel) == 1
     assert orig_skel == tr_skel
+
+
+def test_mz_skeleton_merge_different_speakers_to_same_translation(tmp_path: Path) -> None:
+    """Two adjacent MZ boxes with distinct speakers translated to the same speaker must pass."""
+    from lokarpg.core.builder import build_patch_zip
+    from lokarpg.core.layout import apply_layout
+    from lokarpg.engines.rm_json.inspector import inspect_project
+    from lokarpg.engines.rm_json.parser import extract_project
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True)
+    (data_dir / "System.json").write_text(
+        '{"gameTitle": "MZ Merge", "currencyUnit": "G", "terms": {}}',
+        encoding="utf-8",
+    )
+    (data_dir / "MapInfos.json").write_text(
+        '[null, {"id": 1, "name": "Town"}]',
+        encoding="utf-8",
+    )
+    (data_dir / "Map001.json").write_text(
+        '{"events": [null, {"id": 1, "name": "EV001", "pages": [{"list": ['
+        '{"code": 101, "indent": 0, "parameters": ["", 0, 0, 2, "Townsman"]},'
+        '{"code": 401, "indent": 0, "parameters": ["Hello there."]},'
+        '{"code": 101, "indent": 0, "parameters": ["", 0, 0, 2, "Villager"]},'
+        '{"code": 401, "indent": 0, "parameters": ["Nice weather today."]},'
+        '{"code": 0, "indent": 0, "parameters": []}'
+        "]}]}]}",
+        encoding="utf-8",
+    )
+    js_dir = tmp_path / "js"
+    js_dir.mkdir()
+    (js_dir / "rmmz_core.js").write_text("// mz", encoding="utf-8")
+
+    profile = inspect_project(tmp_path)
+    parsed = extract_project(profile)
+    translations: dict[str, str] = {}
+    for unit in parsed.units:
+        if unit.source_text in ("Townsman", "Villager"):
+            translations[unit.unit_id] = "Warga"
+        elif unit.source_text == "Hello there.":
+            translations[unit.unit_id] = "Halo di sana."
+        elif unit.source_text == "Nice weather today.":
+            translations[unit.unit_id] = "Cuaca hari ini cerah."
+
+    plan = apply_layout(parsed, translations)
+    zip_path = tmp_path / "patch-id.zip"
+    build_patch_zip(parsed, translations, zip_path, layout_plan=plan)
+    assert zip_path.is_file()
+
+
+def test_mz_skeleton_split_same_speaker_with_blank_or_quarantined_second_box(
+    tmp_path: Path,
+) -> None:
+    """Adjacent MZ boxes with same speaker where box 2 is blank/untranslated must not fail."""
+    from lokarpg.core.builder import build_patch_zip
+    from lokarpg.core.layout import apply_layout
+    from lokarpg.engines.rm_json.inspector import inspect_project
+    from lokarpg.engines.rm_json.parser import extract_project
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True)
+    (data_dir / "System.json").write_text(
+        '{"gameTitle": "MZ Split", "currencyUnit": "G", "terms": {}}',
+        encoding="utf-8",
+    )
+    (data_dir / "MapInfos.json").write_text(
+        '[null, {"id": 1, "name": "Gate"}]',
+        encoding="utf-8",
+    )
+    (data_dir / "Map001.json").write_text(
+        '{"events": [null, {"id": 1, "name": "EV001", "pages": [{"list": ['
+        '{"code": 101, "indent": 0, "parameters": ["", 0, 0, 2, "Guard"]},'
+        '{"code": 401, "indent": 0, "parameters": ["Halt!"]},'
+        '{"code": 101, "indent": 0, "parameters": ["", 0, 0, 2, "Guard"]},'
+        '{"code": 401, "indent": 0, "parameters": ["   "]},'
+        '{"code": 0, "indent": 0, "parameters": []}'
+        "]}]}]}",
+        encoding="utf-8",
+    )
+    js_dir = tmp_path / "js"
+    js_dir.mkdir()
+    (js_dir / "rmmz_core.js").write_text("// mz", encoding="utf-8")
+
+    profile = inspect_project(tmp_path)
+    parsed = extract_project(profile)
+    translations: dict[str, str] = {}
+    for unit in parsed.units:
+        if unit.source_text == "Guard":
+            translations[unit.unit_id] = "Penjaga"
+        elif unit.source_text == "Halt!":
+            translations[unit.unit_id] = "Berhenti!"
+
+    plan = apply_layout(parsed, translations)
+    zip_path = tmp_path / "patch-id.zip"
+    build_patch_zip(parsed, translations, zip_path, layout_plan=plan)
+    assert zip_path.is_file()
 
 
 def test_c2_m10_inject_hendrix_csv_applies_dynamic_face_margin(tmp_path: Path) -> None:

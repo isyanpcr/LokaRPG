@@ -70,6 +70,28 @@ def test_postedit_and_cache_hashes_are_line_ending_independent(tmp_path: Path) -
     assert cache_fingerprints["crlf"] == cache_fingerprints["lf"]
     assert cache_fingerprints["cr"] == cache_fingerprints["lf"]
 
+    # ShortPhraseDict.phrases_hash and FreeGoogleTranslator.prompt_ver are also EOL-independent.
+    from lokarpg.translators.free_google import FreeGoogleTranslator, ShortPhraseDict
+
+    phrase_hashes: dict[str, str] = {}
+    prompt_vers: dict[str, str] = {}
+    for name in variants:
+        d = tmp_path / name
+        r_path = d / "postedit_rules_id.yaml"
+        f_path = d / "forbidden_words_id.yaml"
+        p_path = d / "short_phrases_id.json"
+        sp = ShortPhraseDict(p_path)
+        phrase_hashes[name] = sp.phrases_hash
+        tr = FreeGoogleTranslator(
+            post_editor=PostEditor(rules_path=r_path, forbidden_words_path=f_path),
+            short_phrases_path=p_path,
+        )
+        prompt_vers[name] = tr.prompt_ver
+    assert phrase_hashes["crlf"] == phrase_hashes["lf"]
+    assert phrase_hashes["cr"] == phrase_hashes["lf"]
+    assert prompt_vers["crlf"] == prompt_vers["lf"]
+    assert prompt_vers["cr"] == prompt_vers["lf"]
+
 
 def test_publish_workflow_uses_tag_name_input_not_workflow_call_event() -> None:
     pub_text = (ROOT / ".github" / "workflows" / "publish.yml").read_text(encoding="utf-8")

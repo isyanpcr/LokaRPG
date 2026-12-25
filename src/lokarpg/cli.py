@@ -310,6 +310,7 @@ def _sync_cli_partial_progress(
     *,
     custom_tags: Iterable[str] = (),
     source_lang: str = "en",
+    enable_mz_slug_macros: bool = True,
 ) -> tuple[int, int]:
     """Sync any cached translations from `active_items` into `job_unit_progress`."""
     from lokarpg.core.models import UnitProgressRecord
@@ -333,6 +334,7 @@ def _sync_cli_partial_progress(
             bucket=it.bucket,
             custom_tags=custom_tags,
             source_lang=source_lang,
+            enable_mz_slug_macros=enable_mz_slug_macros,
         ).skip_translation:
             updates.append(
                 UnitProgressRecord(
@@ -851,6 +853,7 @@ async def _run_translate_async(
                         style_profile=free_profile,
                         style_guide_hash=build_free_style_guide_hash(free_register, free_profile),
                         custom_tags=project_profile.plugins.custom_text_macros,
+                        enable_mz_slug_macros=(project_profile.engine != "mv"),
                         source_lang=resolved_source_lang,
                         unlocked_actor_terms=free_unlocked_actors,
                         jp_entity_mode=str(getattr(args, "jp_entity_mode", "default") or "default"),  # type: ignore[arg-type]
@@ -953,6 +956,7 @@ async def _run_translate_async(
                                     custom_qa_rules=custom_qa_rules,
                                     raise_on_breaker_exhausted=has_more,
                                     custom_tags=project_profile.plugins.custom_text_macros,
+                                    enable_mz_slug_macros=(project_profile.engine != "mv"),
                                     source_lang=resolved_source_lang,
                                     jp_entity_mode=str(
                                         getattr(args, "jp_entity_mode", "default") or "default"
@@ -1001,6 +1005,7 @@ async def _run_translate_async(
                                         it.source_text,
                                         bucket=it.bucket,
                                         custom_tags=project_profile.plugins.custom_text_macros,
+                                        enable_mz_slug_macros=(project_profile.engine != "mv"),
                                         source_lang=resolved_source_lang,
                                     ).skip_translation
                                     and classify_hybrid_route(it, source_lang=resolved_source_lang)
@@ -1090,6 +1095,7 @@ async def _run_translate_async(
                                             free_register, hybrid_free_profile
                                         ),
                                         custom_tags=project_profile.plugins.custom_text_macros,
+                                        enable_mz_slug_macros=(project_profile.engine != "mv"),
                                         source_lang=resolved_source_lang,
                                         unlocked_actor_terms=hybrid_unlocked_actors,
                                         jp_entity_mode=str(
@@ -1110,6 +1116,7 @@ async def _run_translate_async(
                                         custom_qa_rules=custom_qa_rules,
                                         raise_on_breaker_exhausted=has_more,
                                         custom_tags=project_profile.plugins.custom_text_macros,
+                                        enable_mz_slug_macros=(project_profile.engine != "mv"),
                                         source_lang=resolved_source_lang,
                                         jp_entity_mode=str(
                                             getattr(args, "jp_entity_mode", "default") or "default"
@@ -1134,6 +1141,7 @@ async def _run_translate_async(
                                             it.source_text,
                                             bucket=it.bucket,
                                             custom_tags=project_profile.plugins.custom_text_macros,
+                                            enable_mz_slug_macros=(project_profile.engine != "mv"),
                                             source_lang=resolved_source_lang,
                                         ).skip_translation:
                                             key_for_item[it.unit_id] = free_tr._build_key(
@@ -1211,6 +1219,7 @@ async def _run_translate_async(
                                     active_items,
                                     key_for_item,
                                     custom_tags=project_profile.plugins.custom_text_macros,
+                                    enable_mz_slug_macros=(project_profile.engine != "mv"),
                                     source_lang=resolved_source_lang,
                                 )
                                 resumable_ids = {
@@ -1244,6 +1253,7 @@ async def _run_translate_async(
                         it.source_text,
                         bucket=it.bucket,
                         custom_tags=project_profile.plugins.custom_text_macros,
+                        enable_mz_slug_macros=(project_profile.engine != "mv"),
                         source_lang=resolved_source_lang,
                     ).skip_translation
                     if res.quarantined:
@@ -1309,6 +1319,7 @@ async def _run_translate_async(
                     active_items,
                     key_for_item,
                     custom_tags=project_profile.plugins.custom_text_macros,
+                    enable_mz_slug_macros=(project_profile.engine != "mv"),
                     source_lang=resolved_source_lang,
                 )
                 cache.update_job_status(job_id, "paused")
@@ -1331,6 +1342,7 @@ async def _run_translate_async(
                         active_items,
                         key_for_item,
                         custom_tags=project_profile.plugins.custom_text_macros,
+                        enable_mz_slug_macros=(project_profile.engine != "mv"),
                         source_lang=resolved_source_lang,
                     )
                     cache.update_job_status(job_id, "paused")
@@ -1602,7 +1614,17 @@ def _cmd_export(args: argparse.Namespace) -> int:
         }
         for uid, flags in qa_report.unit_flags.items()
     ]
+    from lokarpg.core.qa import count_qa_severities
+
     grouped_qa = group_qa_flagged_rows(cov.quarantined_items, qa_flagged_items)
+    qa_high, qa_med, qa_low = count_qa_severities(qa_report.unit_flags)
+    qa_summary_val = f"{cov.qa_flagged_count} (Perlu Dicek: {cov.quarantined_count})"
+    if cov.qa_flagged_count > 0:
+        qa_summary_val = (
+            f"{cov.qa_flagged_count} "
+            f"(Tinggi: {qa_high} · Sedang: {qa_med} · Rendah: {qa_low}; "
+            f"Perlu Dicek: {cov.quarantined_count})"
+        )
 
     console.rule("Ringkasan Hasil Patch")
     summary_rows: list[tuple[str, str]] = [
@@ -1610,10 +1632,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
         ("Cakupan", f"{cov.translated_percent}% ({cov.translated_units}/{cov.total_units} teks)"),
         ("Daftar Map Aman", "Ya (Utuh)" if cov.mapinfos_untouched else "Dimodifikasi"),
         ("Skrip Game Utuh", str(cov.untouched_logic_total)),
-        (
-            "Catatan Kualitas",
-            f"{cov.qa_flagged_count} (Perlu Dicek: {cov.quarantined_count})",
-        ),
+        ("Catatan Kualitas", qa_summary_val),
         *written_files,
     ]
     console.kv_grid(summary_rows)

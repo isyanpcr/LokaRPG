@@ -20,8 +20,9 @@ replacements:
   - pattern: "swafoto"
     replacement: "selfie"
     preserve_initial_case: true
-  - pattern: "gawai"
+  - pattern: '\bgawai\b(?!\s+(?:sihir|kuno|mistis|ajaib|suci|terkutuk|arca|relik|pusaka)\b)'
     replacement: "HP"
+    regex: true
     preserve_initial_case: false
   - pattern: "surel"
     replacement: "email"
@@ -245,7 +246,7 @@ qa_forbidden_words:
   - '\bbakal\s+sudi\b'
   - '\b(?:ya|oh)\s+tuhanku\b'
   - '\bswafoto\b'
-  - '\bgawai\b'
+  - '\bgawai\b(?!\s+(?:sihir|kuno|mistis|ajaib|suci|terkutuk|arca|relik|pusaka)\b)'
   - '\bponsel\s+cerdas\b'
   - '\btelepon\s+pintar\b'
   - '\btelepon\s+genggam\b'

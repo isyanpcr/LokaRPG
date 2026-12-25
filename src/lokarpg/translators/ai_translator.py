@@ -207,7 +207,7 @@ _CRITICAL_REPAIR_QA_CODES: frozenset[str] = frozenset(
         "qa_glossary_mismatch",
         "qa_pronoun_mix",
         "qa_midword_truncation",
-        "qa_forbidden_format",
+        "qa_glued_escape_clitic",
         "qa_glued_entity",
         "qa_untranslated_exact",
         "qa_end_punctuation_mismatch",
@@ -223,6 +223,7 @@ _UNIVERSAL_CRITICAL_QA_CODES: frozenset[str] = frozenset(
         "qa_script_leak",
         "qa_lost_number",
         "qa_midword_truncation",
+        "qa_glued_escape_clitic",
     }
 )
 _DEDUP_CACHE_BLOCK_CODES: frozenset[str] = _QA_RETRY_CODES | _UNIVERSAL_CRITICAL_QA_CODES
@@ -1592,9 +1593,11 @@ class AITranslator:
         source_lang: str = "en",
         script_leak_exempt_terms: Sequence[str] | None = None,
         jp_entity_mode: JpEntityMode = "default",
+        enable_mz_slug_macros: bool = True,
     ) -> None:
         self.source_lang = source_lang
         self.jp_entity_mode: JpEntityMode = jp_entity_mode
+        self.enable_mz_slug_macros: bool = enable_mz_slug_macros
         self._script_leak_exempt_terms: tuple[str, ...] | None = (
             tuple(t.strip() for t in script_leak_exempt_terms if isinstance(t, str) and t.strip())
             if script_leak_exempt_terms is not None
@@ -2665,6 +2668,7 @@ class AITranslator:
                     bucket=prep.item.bucket,
                     custom_tags=self.custom_tags,
                     source_lang=self.source_lang,
+                    enable_mz_slug_macros=self.enable_mz_slug_macros,
                 )
             )
         system_prompt, user_prompt = self._build_prompts(
@@ -3015,6 +3019,27 @@ class AITranslator:
                     )
                 )
                 continue
+            # Unified order: unshield -> punct_norm -> id_post_edit -> restore -> validate -> qa.
+            if self.source_lang == "ja":
+                unshielded = _normalize_jp_ellipsis_runs(unshielded, eff_terms)
+                unshielded = collapse_duplicate_furigana_parens(unshielded, prep.item.source_text)
+            cleaned_body = _cleanup_punctuation(
+                unshielded,
+                collapse_trailing_ellipsis=(self.source_lang == "ja"),
+            )
+            cleaned_body = strip_trailing_ellipsis_punct_garbage(
+                cleaned_body,
+                prep.state.normalized_body,
+            )
+            dash_source = (
+                prep.item.source_text
+                if prep.state.trailing_ornaments.lstrip().startswith((".", "…"))
+                else prep.state.normalized_body
+            )
+            cleaned_body = restore_trailing_cutoff_dash(
+                cleaned_body,
+                dash_source,
+            )
             if self._custom_replacements:
                 sorted_custom_terms = tuple(
                     sorted(
@@ -3046,7 +3071,11 @@ class AITranslator:
                         eff_register = "santai"
                 parts: list[str] = []
                 for is_term, tok_payload in split_text_with_terms(
-                    tokenize_mv_escapes(unshielded, custom_tags=self.custom_tags),
+                    tokenize_mv_escapes(
+                        cleaned_body,
+                        custom_tags=self.custom_tags,
+                        enable_mz_slug_macros=self.enable_mz_slug_macros,
+                    ),
                     sorted_custom_terms,
                 ):
                     if is_term:
@@ -3063,37 +3092,18 @@ class AITranslator:
                         )
                     else:
                         parts.append(tok_payload.raw)
-                unshielded = "".join(parts)
-            unshielded = cleanup_narrator_slang_in_text(
-                unshielded,
+                cleaned_body = "".join(parts)
+            cleaned_body = cleanup_narrator_slang_in_text(
+                cleaned_body,
                 bucket=prep.item.bucket,
                 speaker=prep.item.speaker,
                 style_profile=self.style_profile,
                 protected_terms=eff_terms,
             )
-            unshielded = fix_medal_medan_in_text(
-                unshielded,
+            cleaned_body = fix_medal_medan_in_text(
+                cleaned_body,
                 source_text=prep.item.source_text,
                 protected_terms=eff_terms,
-            )
-            if self.source_lang == "ja":
-                unshielded = _normalize_jp_ellipsis_runs(unshielded, eff_terms)
-            cleaned_body = _cleanup_punctuation(
-                unshielded,
-                collapse_trailing_ellipsis=(self.source_lang == "ja"),
-            )
-            cleaned_body = strip_trailing_ellipsis_punct_garbage(
-                cleaned_body,
-                prep.state.normalized_body,
-            )
-            dash_source = (
-                prep.item.source_text
-                if prep.state.trailing_ornaments.lstrip().startswith((".", "…"))
-                else prep.state.normalized_body
-            )
-            cleaned_body = restore_trailing_cutoff_dash(
-                cleaned_body,
-                dash_source,
             )
             if prep.item.bucket != "BATTLE_LOG" and (
                 (
@@ -3106,7 +3116,6 @@ class AITranslator:
             candidate = restore_normalization(cleaned_body, prep.state)
             if self.source_lang == "ja":
                 candidate = _normalize_jp_ellipsis_runs_preserving_terms(candidate, eff_terms)
-                candidate = collapse_duplicate_furigana_parens(candidate, prep.item.source_text)
                 candidate = repair_unclosed_jp_quote(candidate, prep.item.source_text)
             candidate = strip_comma_before_ellipsis(
                 candidate,
@@ -3129,6 +3138,7 @@ class AITranslator:
                 bucket=prep.item.bucket,
                 source_lang=self.source_lang,
                 custom_tags=self.custom_tags,
+                enable_mz_slug_macros=self.enable_mz_slug_macros,
             )
             if not validation.valid:
                 failed_entries.append((prep, False, None, "", validation.issues))
@@ -3180,6 +3190,7 @@ class AITranslator:
                         extra_forbidden_words=self._extra_qa_forbidden_words,
                         source_lang=self.source_lang,
                         custom_tags=self.custom_tags,
+                        enable_mz_slug_macros=self.enable_mz_slug_macros,
                     )
                 )
                 has_repair_trunc = is_trunc_candidate or any(
@@ -3270,6 +3281,7 @@ class AITranslator:
                     extra_forbidden_words=self._extra_qa_forbidden_words,
                     source_lang=self.source_lang,
                     custom_tags=self.custom_tags,
+                    enable_mz_slug_macros=self.enable_mz_slug_macros,
                 )
                 actionable_list = [qi for qi in qa_issues if qi.code in gate_codes]
                 has_trunc = is_trunc_candidate or any(
@@ -3656,6 +3668,7 @@ class AITranslator:
                 bucket=item.bucket,
                 custom_tags=self.custom_tags,
                 source_lang=self.source_lang,
+                enable_mz_slug_macros=self.enable_mz_slug_macros,
             )
             if state.skip_translation:
                 results_by_unit[item.unit_id] = TranslatedItemResult(
@@ -3760,6 +3773,7 @@ class AITranslator:
                         bucket=item.bucket,
                         source_lang=self.source_lang,
                         custom_tags=self.custom_tags,
+                        enable_mz_slug_macros=self.enable_mz_slug_macros,
                     ).valid:
                         sp_res = TranslatedItemResult(
                             unit_id=item.unit_id,
@@ -3799,6 +3813,7 @@ class AITranslator:
                     bucket=item.bucket,
                     source_lang=self.source_lang,
                     custom_tags=self.custom_tags,
+                    enable_mz_slug_macros=self.enable_mz_slug_macros,
                 ).valid:
                     role_res = TranslatedItemResult(
                         unit_id=item.unit_id,

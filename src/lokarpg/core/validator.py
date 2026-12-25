@@ -433,11 +433,16 @@ def validate_translation(
     bucket: UnitBucket = "DIALOGUE",
     source_lang: str | None = None,
     custom_tags: Sequence[str] = (),
+    enable_mz_slug_macros: bool = True,
 ) -> ValidationResult:
     """Validate EN->ID escape token survival, color/style preservation, and placement."""
     issues: list[ValidationIssue] = []
     if source_lang == "auto" or source_lang is None:
-        raw_src_tokens = tokenize_mv_escapes(source_text, custom_tags=custom_tags)
+        raw_src_tokens = tokenize_mv_escapes(
+            source_text,
+            custom_tags=custom_tags,
+            enable_mz_slug_macros=enable_mz_slug_macros,
+        )
         plain_src = " ".join(tok.raw for tok in raw_src_tokens if tok.kind == "TEXT")
         has_latin_word = _ASCII_LATIN_WORD_RE.search(plain_src) is not None
         has_jp_script = _JP_SCRIPT_RE.search(plain_src) is not None
@@ -448,7 +453,11 @@ def validate_translation(
         if "\\r" in src_lower or "\uff3cr" in src_lower:
             candidate_stripped = strip_ruby_tags(source_text)
             if candidate_stripped != source_text:
-                cand_tokens = tokenize_mv_escapes(candidate_stripped, custom_tags=custom_tags)
+                cand_tokens = tokenize_mv_escapes(
+                    candidate_stripped,
+                    custom_tags=custom_tags,
+                    enable_mz_slug_macros=enable_mz_slug_macros,
+                )
                 stripped_plain = " ".join(tok.raw for tok in cand_tokens if tok.kind == "TEXT")
                 if len(_JP_SCRIPT_RE.findall(stripped_plain)) > len(
                     _JP_SCRIPT_RE.findall(plain_src)
@@ -478,7 +487,11 @@ def validate_translation(
                 src_tokens = (
                     raw_src_tokens
                     if ruby_stripped_source == source_text
-                    else tokenize_mv_escapes(ruby_stripped_source, custom_tags=custom_tags)
+                    else tokenize_mv_escapes(
+                        ruby_stripped_source,
+                        custom_tags=custom_tags,
+                        enable_mz_slug_macros=enable_mz_slug_macros,
+                    )
                 )
         else:
             ruby_stripped_source = source_text
@@ -488,8 +501,16 @@ def validate_translation(
         ruby_stripped_source = (
             strip_ruby_tags(source_text) if effective_lang == "ja" else source_text
         )
-        src_tokens = tokenize_mv_escapes(ruby_stripped_source, custom_tags=custom_tags)
-    dst_tokens = tokenize_mv_escapes(translated_text, custom_tags=custom_tags)
+        src_tokens = tokenize_mv_escapes(
+            ruby_stripped_source,
+            custom_tags=custom_tags,
+            enable_mz_slug_macros=enable_mz_slug_macros,
+        )
+    dst_tokens = tokenize_mv_escapes(
+        translated_text,
+        custom_tags=custom_tags,
+        enable_mz_slug_macros=enable_mz_slug_macros,
+    )
 
     # Layer 1: order-free multiset check for semantic/variable/printf tokens.
     src_l1 = Counter(t.code_key for t in src_tokens if _is_layer1_token(t))
@@ -803,15 +824,12 @@ def collect_command_skeleton(
     pending_102: list[tuple[str, int, int, Any, Any, ValidationIssue]] = []
     idx = 0
     length = len(cmd_list)
-    # Track raw MZ speaker outside skeleton so distinct speakers never collapse.
-    last_raw_speaker: tuple[int, Any] | None = None
 
     while idx < length:
         cmd = cmd_list[idx]
         if not isinstance(cmd, dict):
             cmd_to_skel[idx] = len(skeleton)
             skeleton.append(("RAW", _freeze_value(cmd)))
-            last_raw_speaker = None
             idx += 1
             continue
 
@@ -830,9 +848,6 @@ def collect_command_skeleton(
                 scan += 1
 
             has_401 = scan > idx + 1
-            raw_speaker = (
-                (len(params_list), _freeze_value(params_list[4])) if len(params_list) >= 5 else None
-            )
             speaker_shape = (
                 len(params_list),
                 type(params_list[4]).__name__ if len(params_list) >= 5 else None,
@@ -843,13 +858,9 @@ def collect_command_skeleton(
                 indent_key,
                 frozen_params,
             )
-            # Collapse adjacent paginated (101, 401+) boxes sharing indent, params, and speaker.
-            collapsed = (
-                has_401
-                and bool(skeleton)
-                and skeleton[-1] == token
-                and last_raw_speaker == raw_speaker
-            )
+            # Collapse adjacent (101, 401+) boxes sharing indent, params[:4], and speaker shape
+            # so MZ speaker translations stay invariant across orig and patched skeletons.
+            collapsed = has_401 and bool(skeleton) and skeleton[-1] == token
             block_skel_idx = len(skeleton) - 1 if collapsed else len(skeleton)
             for (issue_code, rel_offset, frozen_line_state), issue in block_issues:
                 anomalies.append(
@@ -860,7 +871,6 @@ def collect_command_skeleton(
                 )
             if not collapsed:
                 skeleton.append(token)
-            last_raw_speaker = raw_speaker
             idx = scan
             continue
 
@@ -880,7 +890,6 @@ def collect_command_skeleton(
                     )
                 )
             skeleton.append(("SCROLL_BLOCK", indent_key, _freeze_value(params_list)))
-            last_raw_speaker = None
             idx = scan
             continue
 
@@ -900,7 +909,6 @@ def collect_command_skeleton(
             )
             cmd_to_skel[idx] = cmd102_skel_idx
             skeleton.append(("CMD_102", indent_key, len(choices), _freeze_value(params_list[1:])))
-            last_raw_speaker = None
             idx += 1
             continue
 
@@ -908,7 +916,6 @@ def collect_command_skeleton(
             cmd_to_skel[idx] = len(skeleton)
             choice_idx = params_list[0] if params_list else None
             skeleton.append(("CMD_402", indent_key, _freeze_value(choice_idx)))
-            last_raw_speaker = None
             idx += 1
             continue
 
@@ -926,7 +933,6 @@ def collect_command_skeleton(
         else:
             frozen_params = _freeze_value(params_list)
         skeleton.append(("CMD", code, indent_key, frozen_params))
-        last_raw_speaker = None
         idx += 1
 
     # Resolve 402 skeleton indices once the full command list has been mapped.

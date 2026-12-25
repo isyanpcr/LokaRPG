@@ -2884,6 +2884,9 @@
     qa_repetition: "Kata atau frasa berulang tidak wajar",
     qa_forbidden_word: "Mengandung kata yang dilarang",
     qa_forbidden_format: "Format penulisan tidak sesuai aturan",
+    qa_glued_escape_clitic: "Klitik menempel pada kode teks game",
+    qa_cjk_punct_residual: "Tanda baca CJK/Jepang masih tersisa",
+    qa_csv_formula_prefix: "Awalan formula spreadsheet di sel CSV",
     qa_end_punctuation_mismatch: "Tanda baca akhir kalimat berbeda",
     qa_emoji_parity: "Jumlah simbol/emoji tidak cocok",
     qa_choice_condition_leak: "Kode syarat pilihan ikut tampil",
@@ -2933,10 +2936,13 @@
     qa_choice_condition_leak: "high",
     qa_lost_number: "high",
     qa_midword_truncation: "high",
-    qa_forbidden_format: "high",
+    qa_glued_escape_clitic: "high",
     qa_script_leak: "high",
     qa_untranslated_exact: "high",
     qa_still_english: "high",
+    qa_forbidden_format: "medium",
+    qa_cjk_punct_residual: "medium",
+    qa_csv_formula_prefix: "medium",
     qa_high_english_overlap: "medium",
     qa_glossary_mismatch: "medium",
     qa_pronoun_mix: "medium",
@@ -3015,7 +3021,7 @@
     "qa_lost_number",
     "qa_empty_translation",
     "qa_midword_truncation",
-    "qa_forbidden_format",
+    "qa_glued_escape_clitic",
   ]);
 
   function humanizeQaFlag(rawFlag, isQuarantine = false) {
@@ -6853,6 +6859,7 @@
         getJobId: () => state.jobId,
         getSourceLang: () => getEffectiveSourceLang(),
         getQaFlagLabels: () => Object.assign({}, QA_FLAG_LABELS),
+        getExtraFlagLabels: () => Object.assign({}, EXTRA_FLAG_LABELS),
         getQaFlagSeverities: () => Object.assign({}, QA_FLAG_SEVERITY),
         apiFetch,
         onClose: (updatedSummary) => {

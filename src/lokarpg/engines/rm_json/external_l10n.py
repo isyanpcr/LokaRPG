@@ -199,12 +199,23 @@ def _find_source_language_col(
     return first_match
 
 
-def _sanitize_csv_formula(cell: str) -> str:
-    """Neutralize spreadsheet formula triggers (`=`, `@`) while keeping `+`/`-` prose intact."""
-    stripped_lead = cell.lstrip(" \t\r\n")
-    if stripped_lead.startswith(("=", "@")):
-        return f"'{cell}"
-    return cell
+_SPEAKER_TAG_RE = re.compile(r"^\\(?:n|nc|nr|nw)<[^>\r\n]+>\s*", re.IGNORECASE)
+
+
+def has_csv_formula_prefix(text: str) -> bool:
+    """Return True if a CSV cell starts with a spreadsheet formula trigger (`=`, `+`, `-`, `@`)."""
+    stripped_lead = text.lstrip(" \t\r\n")
+    return stripped_lead.startswith(("=", "+", "-", "@"))
+
+
+def _is_protected_csv_text(text: str, protected_literals: frozenset[str]) -> bool:
+    stripped = text.strip()
+    if not stripped or not protected_literals:
+        return False
+    if stripped in protected_literals:
+        return True
+    without_tag = _SPEAKER_TAG_RE.sub("", stripped, count=1).strip()
+    return bool(without_tag and without_tag in protected_literals)
 
 
 def _parse_hendrix_language_font_size(params: Mapping[str, Any], lang_symbol: str) -> int | None:
@@ -332,7 +343,11 @@ def _classify_csv_bucket(text: str) -> str:
     return "DIALOGUE"
 
 
-def extract_hendrix_csv(profile: ProjectProfile) -> tuple[list[TextUnit], tuple[int, ...]]:
+def extract_hendrix_csv(
+    profile: ProjectProfile,
+    *,
+    protected_literals: frozenset[str] = frozenset(),
+) -> tuple[list[TextUnit], tuple[int, ...]]:
     """Extract translatable TextUnits from Hendrix_Localization game_messages.csv."""
     info = profile.external_localization
     if info is None or not info.selected_source_language:
@@ -372,6 +387,7 @@ def extract_hendrix_csv(profile: ProjectProfile) -> tuple[list[TextUnit], tuple[
                 source_text=raw_text,
                 speaker="NARRATOR",
                 location=f"{info.file_rel_path}:row{row_idx}:{info.selected_source_language}",
+                protected_logic=_is_protected_csv_text(raw_text, protected_literals),
             )
         )
         row_indices.append(row_idx)

@@ -743,3 +743,83 @@ def test_scan_summary_ignores_external_localization_when_source_lang_empty(
     manager = JobManager()
     summary = asyncio.run(manager.register_scan(project_path=root))
     assert summary.external_localization_file is None
+
+
+def test_wave1c_hendrix_extract_preserves_protected_literals_and_macos_mz_bundle(
+    tmp_path: Path,
+) -> None:
+    """Hendrix CSV respects scan.protected_literals and build_patch_zip accepts macOS MZ .app."""
+    from lokarpg.engines.rm_json.external_l10n import has_csv_formula_prefix
+
+    assert has_csv_formula_prefix('=HYPERLINK("http://x","y")') is True
+    assert has_csv_formula_prefix("\n=1+1") is True
+    assert has_csv_formula_prefix("@SUM(A1:A2)") is True
+    assert has_csv_formula_prefix("+10% ATK") is True
+    assert has_csv_formula_prefix("-5 HP") is True
+    assert has_csv_formula_prefix("Halo dunia") is False
+
+    # 1. Protected literal referenced in a 111 script branch must be marked protected_logic=True.
+    csv_rows = [
+        ["Change", "Excluded", "Original", "ko", "en"],
+        ["", "", "SecretPass", "SecretPass", "SecretPass"],
+        ["", "", "Hello", "Hello", "Hello"],
+    ]
+    root = _make_synthetic_project(tmp_path / "mz_hendrix_logic", mv_www=False, csv_rows=csv_rows)
+    _write_json(
+        root / "data" / "CommonEvents.json",
+        [
+            None,
+            {
+                "id": 1,
+                "name": "CheckPass",
+                "list": [
+                    {
+                        "code": 111,
+                        "indent": 0,
+                        "parameters": [12, "$gameVariables.value(1) === 'SecretPass'"],
+                    },
+                    {"code": 0, "indent": 0, "parameters": []},
+                ],
+            },
+        ],
+    )
+    parsed = extract_project(inspect_project(root))
+    by_src = {u.source_text: u for u in parsed.units}
+    assert by_src["SecretPass"].protected_logic is True
+    assert by_src["Hello"].protected_logic is False
+
+    # 2. macOS MZ .app bundle (Contents/Resources/app.nw/data) packages cleanly.
+    mac_root = tmp_path / "Game.app"
+    mac_app = mac_root / "Contents" / "Resources" / "app.nw"
+    mac_data = mac_app / "data"
+    mac_js = mac_app / "js"
+    mac_data.mkdir(parents=True)
+    mac_js.mkdir(parents=True)
+    (mac_js / "rmmz_core.js").write_text("// mz", encoding="utf-8")
+    _write_plugins_js(mac_js, [])
+    _write_json(mac_data / "System.json", {"gameTitle": "MacMZ", "currencyUnit": "G", "terms": {}})
+    _write_json(mac_data / "MapInfos.json", [None, {"id": 1, "name": "Intro"}])
+    _write_json(
+        mac_data / "CommonEvents.json",
+        [
+            None,
+            {
+                "id": 1,
+                "name": "Intro",
+                "list": [
+                    {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2, ""]},
+                    {"code": 401, "indent": 0, "parameters": ["Hello from macOS."]},
+                    {"code": 0, "indent": 0, "parameters": []},
+                ],
+            },
+        ],
+    )
+    mac_profile = inspect_project(mac_root)
+    assert mac_profile.engine == "mz"
+    mac_parsed = extract_project(mac_profile)
+    mac_tr = {mac_parsed.units[0].unit_id: "Halo dari macOS."}
+    mac_zip, manifest = build_patch_zip(
+        mac_parsed, mac_tr, tmp_path / "mac_mz.zip", translate_system=False
+    )
+    assert mac_zip.is_file()
+    assert manifest["data_prefix"] == "Contents/Resources/app.nw/data"

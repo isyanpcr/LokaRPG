@@ -762,13 +762,18 @@ def _count_route_units(
     *,
     custom_tags: Iterable[str] = (),
     source_lang: str = "en",
+    enable_mz_slug_macros: bool = True,
 ) -> tuple[int, int]:
     """Return `(ai_units, free_units)` over non-skipped items for the given mode."""
     ai_count = 0
     free_count = 0
     for it in items:
         if normalize_for_translation(
-            it.source_text, bucket=it.bucket, custom_tags=custom_tags, source_lang=source_lang
+            it.source_text,
+            bucket=it.bucket,
+            custom_tags=custom_tags,
+            source_lang=source_lang,
+            enable_mz_slug_macros=enable_mz_slug_macros,
         ).skip_translation:
             continue
         if mode == "free":
@@ -833,6 +838,7 @@ def _build_progress_updates(
     *,
     custom_tags: Iterable[str] = (),
     source_lang: str = "en",
+    enable_mz_slug_macros: bool = True,
 ) -> tuple[list[UnitProgressRecord], int, int, int]:
     """Build UnitProgressRecords and return `(updates, translated, quarantined, skipped)`."""
     updates: list[UnitProgressRecord] = []
@@ -842,7 +848,11 @@ def _build_progress_updates(
     for it in chunk:
         res = merged_results[it.unit_id]
         is_noise = normalize_for_translation(
-            it.source_text, bucket=it.bucket, custom_tags=custom_tags, source_lang=source_lang
+            it.source_text,
+            bucket=it.bucket,
+            custom_tags=custom_tags,
+            source_lang=source_lang,
+            enable_mz_slug_macros=enable_mz_slug_macros,
         ).skip_translation
         if res.quarantined:
             u_status: Literal["translated", "quarantined", "skipped"] = "quarantined"
@@ -3686,6 +3696,9 @@ class JobManager:
                                     style_guide_hash=free_style_hash,
                                     telemetry=job.telemetry.free_telemetry,
                                     custom_tags=ws.parsed.profile.plugins.custom_text_macros,
+                                    enable_mz_slug_macros=(
+                                        getattr(ws.profile, "engine", "mv") != "mv"
+                                    ),
                                     source_lang=job.resolved_source_lang,
                                 )
                             )
@@ -3705,6 +3718,9 @@ class JobManager:
                                     style_guide_hash=free_style_hash,
                                     telemetry=job.telemetry.free_telemetry,
                                     custom_tags=ws.parsed.profile.plugins.custom_text_macros,
+                                    enable_mz_slug_macros=(
+                                        getattr(ws.profile, "engine", "mv") != "mv"
+                                    ),
                                     source_lang=job.resolved_source_lang,
                                     raise_on_breaker_exhausted=True,
                                     unlocked_actor_terms=free_unlocked_actors,
@@ -3736,6 +3752,7 @@ class JobManager:
                                 cancel_event=job.cancel_event,
                                 on_cooldown_wait=_on_ai_cooldown_wait,
                                 custom_tags=ws.parsed.profile.plugins.custom_text_macros,
+                                enable_mz_slug_macros=(getattr(ws.profile, "engine", "mv") != "mv"),
                                 source_lang=job.resolved_source_lang,
                                 jp_entity_mode=job.jp_entity_mode,  # type: ignore[arg-type]
                                 script_leak_exempt_terms=build_script_leak_exempt_terms(

@@ -673,6 +673,7 @@ class TextWidthMeasurer:
         self._actor_names_by_id = profile.database.actor_names_by_id
         self._currency_unit = profile.currency_unit or "G"
         self._custom_tags: tuple[str, ...] = tuple(profile.plugins.custom_text_macros)
+        self._enable_mz_slug_macros: bool = profile.engine != "mv"
 
         if (
             not self._fallback
@@ -813,7 +814,11 @@ class TextWidthMeasurer:
                 parts = _split_ruby_top_level(tok.raw[bracket_idx + 1 : -1])
                 if parts is not None and parts[0]:
                     base_w, active_size = self.measure_tokens(
-                        tokenize_mv_escapes(parts[0], custom_tags=self._custom_tags),
+                        tokenize_mv_escapes(
+                            parts[0],
+                            custom_tags=self._custom_tags,
+                            enable_mz_slug_macros=self._enable_mz_slug_macros,
+                        ),
                         base_font_size=active_size,
                     )
                     total += base_w
@@ -821,7 +826,11 @@ class TextWidthMeasurer:
                 base_text, _, _ = tok.raw[1:-1].partition("|")
                 if base_text:
                     base_w, active_size = self.measure_tokens(
-                        tokenize_mv_escapes(base_text, custom_tags=self._custom_tags),
+                        tokenize_mv_escapes(
+                            base_text,
+                            custom_tags=self._custom_tags,
+                            enable_mz_slug_macros=self._enable_mz_slug_macros,
+                        ),
                         base_font_size=active_size,
                     )
                     total += base_w
@@ -832,7 +841,11 @@ class TextWidthMeasurer:
     def measure_line(self, line: str, *, base_font_size: int | None = None) -> float:
         """Measure the visual pixel width of a single formatted MV line."""
         width, _ = self.measure_tokens(
-            tokenize_mv_escapes(line, custom_tags=self._custom_tags),
+            tokenize_mv_escapes(
+                line,
+                custom_tags=self._custom_tags,
+                enable_mz_slug_macros=self._enable_mz_slug_macros,
+            ),
             base_font_size=base_font_size,
         )
         return width
@@ -905,9 +918,14 @@ def _advance_font_size(
     box_base_size: int,
     *,
     custom_tags: Sequence[str] = (),
+    enable_mz_slug_macros: bool = True,
 ) -> int:
     size = active_size
-    for tok in tokenize_mv_escapes(text, custom_tags=custom_tags):
+    for tok in tokenize_mv_escapes(
+        text,
+        custom_tags=custom_tags,
+        enable_mz_slug_macros=enable_mz_slug_macros,
+    ):
         size = _step_font_size(tok, size, box_base_size)
     return size
 
@@ -922,7 +940,11 @@ def _split_plain_oversized_word(
 ) -> list[str]:
     """Break a single oversized cluster while keeping MV escape tokens atomic."""
     tags = measurer._custom_tags if custom_tags is None else custom_tags
-    tokens = tokenize_mv_escapes(chunk, custom_tags=tags)
+    tokens = tokenize_mv_escapes(
+        chunk,
+        custom_tags=tags,
+        enable_mz_slug_macros=measurer._enable_mz_slug_macros,
+    )
     if not tokens:
         return [chunk]
     # Keep pixel-positioned clusters intact so hard-wrapping does not break cursor coordinates.
@@ -1024,7 +1046,11 @@ def _hard_wrap_text(
 ) -> tuple[list[str], int]:
     tags = measurer._custom_tags if custom_tags is None else custom_tags
     base_size = _clamp_font_size(measurer.config.font_size)
-    tokens = tokenize_mv_escapes(text, custom_tags=tags)
+    tokens = tokenize_mv_escapes(
+        text,
+        custom_tags=tags,
+        enable_mz_slug_macros=measurer._enable_mz_slug_macros,
+    )
     line_base_size = _clamp_font_size(initial_font_size)
     if text and not text[-1].isspace():
         full_width, end_size = measurer.measure_tokens(tokens, base_font_size=line_base_size)
@@ -1100,7 +1126,13 @@ def _hard_wrap_text(
                     custom_tags=tags,
                 )
             current_line = pieces[-1]
-            current_tokens = list(tokenize_mv_escapes(current_line, custom_tags=tags))
+            current_tokens = list(
+                tokenize_mv_escapes(
+                    current_line,
+                    custom_tags=tags,
+                    enable_mz_slug_macros=measurer._enable_mz_slug_macros,
+                )
+            )
             _, current_end_size = measurer.measure_tokens(
                 current_tokens,
                 base_font_size=line_base_size,
@@ -1434,6 +1466,7 @@ def paginate_dialogue_lines(
     measurer: TextWidthMeasurer | None = None,
     max_width: float | None = None,
     word_wrap_mode: bool = False,
+    base_font_size: int | None = None,
 ) -> tuple[tuple[str, ...], ...]:
     """Split dialogue lines across `(101, 401+)` boxes while preserving state and carets."""
     if not lines:
@@ -1514,10 +1547,18 @@ def paginate_dialogue_lines(
             return (tuple(only),)
         return (tuple(raw_pages[0]),) if raw_pages else (tuple(lines),)
 
+    eff_base_size = _clamp_font_size(
+        base_font_size
+        if base_font_size is not None
+        else (measurer.config.font_size if measurer is not None else 28)
+    )
     active_color: str | None = None
+    active_font_size = eff_base_size
     size_steps = 0
     explicit_fs: str | None = None
+    fs_prefix = "\\FS["
     active_align: str | None = None
+    enable_mz_slug = measurer._enable_mz_slug_macros if measurer is not None else True
     final_pages: list[tuple[str, ...]] = []
 
     for page_idx, page_lines in enumerate(raw_pages):
@@ -1548,17 +1589,20 @@ def paginate_dialogue_lines(
             work_lines[-1] = f"{work_lines[-1]}\\^"
 
         for raw_line in page_lines:
-            for tok in tokenize_mv_escapes(raw_line):
+            for tok in tokenize_mv_escapes(raw_line, enable_mz_slug_macros=enable_mz_slug):
                 if tok.kind == "ESCAPE_COLOR":
                     active_color = None if tok.code_key in ("\\c[0]", "\\c") else tok.raw
                 elif tok.kind == "ESCAPE_SIZE":
+                    active_font_size = _step_font_size(tok, active_font_size, eff_base_size)
                     size_steps += 1 if tok.raw == "\\{" else -1
                 elif tok.kind == "ESCAPE_YANFLY":
                     if tok.code_key == "\\fr":
                         active_color = None
+                        active_font_size = eff_base_size
                         size_steps = 0
                         explicit_fs = None
                     elif tok.code_key == "\\resetfont":
+                        active_font_size = eff_base_size
                         size_steps = 0
                         explicit_fs = None
                     elif tok.code_key == "\\resetcolor":
@@ -1566,7 +1610,13 @@ def paginate_dialogue_lines(
                     elif tok.code_key.startswith("\\hexcolor<"):
                         active_color = tok.raw
                     elif tok.code_key.startswith("\\fs[") and tok.code_key.endswith("]"):
-                        explicit_fs = tok.raw
+                        fs_prefix = tok.raw[:4]
+                        active_font_size = _step_font_size(tok, active_font_size, eff_base_size)
+                        explicit_fs = (
+                            f"{fs_prefix}{active_font_size}]"
+                            if active_font_size != eff_base_size
+                            else None
+                        )
                         size_steps = 0
                     elif tok.code_key in ("<left>", "<center>", "<right>"):
                         active_align = tok.raw
@@ -1795,6 +1845,7 @@ def apply_layout(
             measurer=measurer,
             max_width=max_w,
             word_wrap_mode=word_wrap_active,
+            base_font_size=block_config.font_size,
         )
 
         if word_wrap_active:

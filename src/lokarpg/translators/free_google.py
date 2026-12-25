@@ -67,8 +67,6 @@ from lokarpg.core.validator import validate_translation
 from lokarpg.l10n.en_id.postedit import (
     PostEditor,
     normalize_jp_ellipsis_runs_preserving_urls,
-    strip_unexpected_non_latin_chars,
-    strip_unexpected_zero_width_chars,
 )
 from lokarpg.l10n.ja_id.romanize import expand_jp_actor_name_entries, romanize_katakana
 from lokarpg.translators._http import read_capped_response as _read_capped_response
@@ -833,7 +831,8 @@ class ShortPhraseDict:
     def __init__(self, path: Path | None = None, *, source_lang: str = "en") -> None:
         dict_path = path or (get_data_dir(source_lang) / "short_phrases_id.json")
         raw_bytes = dict_path.read_bytes()
-        self.phrases_hash: str = hashlib.sha256(raw_bytes).hexdigest()
+        normalized_bytes = raw_bytes.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+        self.phrases_hash: str = hashlib.sha256(normalized_bytes).hexdigest()
         data = json.loads(raw_bytes.decode("utf-8"))
         self._by_bucket: dict[str, dict[str, str]] = {
             str(b): {str(k): str(v) for k, v in entries.items()}
@@ -1173,9 +1172,11 @@ class BaseFreeTranslator:
         raise_on_breaker_exhausted: bool = False,
         unlocked_actor_terms: Sequence[str] = (),
         jp_entity_mode: JpEntityMode = "default",
+        enable_mz_slug_macros: bool = True,
     ) -> None:
         self.source_lang = source_lang
         self.jp_entity_mode: JpEntityMode = jp_entity_mode
+        self.enable_mz_slug_macros: bool = enable_mz_slug_macros
         self.raise_on_breaker_exhausted = raise_on_breaker_exhausted
         self.cache = cache
         self.telemetry = telemetry or BackendTelemetry()
@@ -1367,6 +1368,7 @@ class BaseFreeTranslator:
             bucket=bucket,
             custom_tags=self.custom_tags,
             source_lang=self.source_lang,
+            enable_mz_slug_macros=self.enable_mz_slug_macros,
         )
 
     def _build_key(self, item: TranslationItem, mode: str) -> str:
@@ -1425,10 +1427,7 @@ class BaseFreeTranslator:
             style_profile=self.style_profile,
             source_lang=self.source_lang,
             custom_tags=self.custom_tags,
-        )
-        edited = strip_unexpected_zero_width_chars(edited, item.source_text)
-        edited = strip_unexpected_non_latin_chars(
-            edited, item.source_text, source_lang=self.source_lang
+            enable_mz_slug_macros=self.enable_mz_slug_macros,
         )
         if (
             self.source_lang == "ja"
@@ -1444,6 +1443,7 @@ class BaseFreeTranslator:
                 bucket=item.bucket,
                 custom_tags=self.custom_tags,
                 source_lang=self.source_lang,
+                enable_mz_slug_macros=self.enable_mz_slug_macros,
             )
         )
         punct_source = (
@@ -1514,6 +1514,7 @@ class BaseFreeTranslator:
             bucket=item.bucket,
             source_lang=self.source_lang,
             custom_tags=self.custom_tags,
+            enable_mz_slug_macros=self.enable_mz_slug_macros,
         ).valid:
             return candidate
         return None
@@ -1548,7 +1549,11 @@ class BaseFreeTranslator:
             else effective_terms
         )
         sorted_terms = _sort_protected_terms(combined_terms)
-        tokens = tokenize_mv_escapes(state.normalized_body, custom_tags=self.custom_tags)
+        tokens = tokenize_mv_escapes(
+            state.normalized_body,
+            custom_tags=self.custom_tags,
+            enable_mz_slug_macros=self.enable_mz_slug_macros,
+        )
         expanded = split_text_with_terms(
             tokens,
             sorted_terms,
@@ -1659,6 +1664,7 @@ class BaseFreeTranslator:
             bucket=item.bucket,
             source_lang=self.source_lang,
             custom_tags=self.custom_tags,
+            enable_mz_slug_macros=self.enable_mz_slug_macros,
         )
         if not validation.valid:
             return None, validation.issues
@@ -1703,6 +1709,7 @@ class BaseFreeTranslator:
                     bucket=rep.bucket,
                     custom_tags=self.custom_tags,
                     source_lang=self.source_lang,
+                    enable_mz_slug_macros=self.enable_mz_slug_macros,
                 )
                 if sub_state.skip_translation:
                     sub_entries.append((raw_line, None, None))
@@ -1750,6 +1757,7 @@ class BaseFreeTranslator:
                         bucket=rep.bucket,
                         source_lang=self.source_lang,
                         custom_tags=self.custom_tags,
+                        enable_mz_slug_macros=self.enable_mz_slug_macros,
                     ).valid:
                         rebuilt_lines[(g_idx, l_idx)] = sub_cand
                         continue
@@ -1794,6 +1802,7 @@ class BaseFreeTranslator:
                             bucket=rep.bucket,
                             source_lang=self.source_lang,
                             custom_tags=self.custom_tags,
+                            enable_mz_slug_macros=self.enable_mz_slug_macros,
                         ).valid:
                             stats["fallback_tier2"] += 1
                             rebuilt_lines[(g_idx, l_idx)] = sub_cand
@@ -1848,6 +1857,7 @@ class BaseFreeTranslator:
                         bucket=member.bucket,
                         source_lang=self.source_lang,
                         custom_tags=self.custom_tags,
+                        enable_mz_slug_macros=self.enable_mz_slug_macros,
                     )
                     if validation.valid:
                         if self.source_lang == "ja" and is_strict_en_passthrough(
@@ -1935,6 +1945,7 @@ class BaseFreeTranslator:
                 bucket=item.bucket,
                 custom_tags=self.custom_tags,
                 source_lang=self.source_lang,
+                enable_mz_slug_macros=self.enable_mz_slug_macros,
             )
             states_by_unit[item.unit_id] = state
             if state.skip_translation:
@@ -1992,6 +2003,7 @@ class BaseFreeTranslator:
                         bucket=item.bucket,
                         source_lang=self.source_lang,
                         custom_tags=self.custom_tags,
+                        enable_mz_slug_macros=self.enable_mz_slug_macros,
                     )
                     cached_body = normalize_for_translation(
                         cached.translated_text,
@@ -2225,6 +2237,7 @@ class BaseFreeTranslator:
                             bucket=member.bucket,
                             source_lang=self.source_lang,
                             custom_tags=self.custom_tags,
+                            enable_mz_slug_macros=self.enable_mz_slug_macros,
                         )
                         if validation.valid:
                             if self.source_lang == "ja" and is_strict_en_passthrough(
@@ -2380,6 +2393,7 @@ class BaseFreeTranslator:
                                 bucket=member.bucket,
                                 source_lang=self.source_lang,
                                 custom_tags=self.custom_tags,
+                                enable_mz_slug_macros=self.enable_mz_slug_macros,
                             )
                             if validation.valid:
                                 if self.source_lang == "ja" and is_strict_en_passthrough(
@@ -2440,6 +2454,7 @@ class BaseFreeTranslator:
                         bucket=member.bucket,
                         source_lang=self.source_lang,
                         custom_tags=self.custom_tags,
+                        enable_mz_slug_macros=self.enable_mz_slug_macros,
                     )
                     if validation.valid:
                         if self.source_lang == "ja" and is_strict_en_passthrough(
@@ -2573,6 +2588,7 @@ class FreeGoogleTranslator(BaseFreeTranslator):
         raise_on_breaker_exhausted: bool = False,
         unlocked_actor_terms: Sequence[str] = (),
         jp_entity_mode: JpEntityMode = "default",
+        enable_mz_slug_macros: bool = True,
     ) -> None:
         super().__init__(
             cache=cache,
@@ -2596,6 +2612,7 @@ class FreeGoogleTranslator(BaseFreeTranslator):
             raise_on_breaker_exhausted=raise_on_breaker_exhausted,
             unlocked_actor_terms=unlocked_actor_terms,
             jp_entity_mode=jp_entity_mode,
+            enable_mz_slug_macros=enable_mz_slug_macros,
         )
         self._owns_client = client is None
         self._client = client or httpx.AsyncClient(

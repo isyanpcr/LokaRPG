@@ -448,7 +448,10 @@ def build_patch_zip(
         rel_prefix = "data"
     if rel_prefix in ("", "."):
         rel_prefix = "data"
-    if parsed.profile.engine == "mz" and rel_prefix != "data":
+    if parsed.profile.engine == "mz" and rel_prefix not in (
+        "data",
+        "Contents/Resources/app.nw/data",
+    ):
         raise OutputBuildError(f"RPG Maker MZ patch requires 'data' prefix, got {rel_prefix!r}")
 
     out_path = output_zip_path.resolve()

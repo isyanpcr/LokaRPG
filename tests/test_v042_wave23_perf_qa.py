@@ -49,7 +49,7 @@ _EXPECTED_HIGH_FLAGS = frozenset(
         "qa_choice_condition_leak",
         "qa_lost_number",
         "qa_midword_truncation",
-        "qa_forbidden_format",
+        "qa_glued_escape_clitic",
         "qa_script_leak",
         "qa_untranslated_exact",
         "qa_still_english",
@@ -57,6 +57,9 @@ _EXPECTED_HIGH_FLAGS = frozenset(
 )
 _EXPECTED_MEDIUM_FLAGS = frozenset(
     {
+        "qa_forbidden_format",
+        "qa_cjk_punct_residual",
+        "qa_csv_formula_prefix",
         "qa_high_english_overlap",
         "qa_glossary_mismatch",
         "qa_pronoun_mix",
@@ -107,7 +110,7 @@ def _minimal_parsed(tmp_path: Path, unit_ids: tuple[str, ...]) -> ParsedProject:
 
 def test_qa_flag_severity_covers_all_25_codes_and_helpers() -> None:
     all_codes = set(get_args(QAFlagCode))
-    assert len(all_codes) == 26
+    assert len(all_codes) == 29
     assert set(QA_FLAG_SEVERITY.keys()) == all_codes
 
     high_codes = {code for code, sev in QA_FLAG_SEVERITY.items() if sev == "high"}
@@ -117,7 +120,7 @@ def test_qa_flag_severity_covers_all_25_codes_and_helpers() -> None:
     assert medium_codes == _EXPECTED_MEDIUM_FLAGS
     assert low_codes == _EXPECTED_LOW_FLAGS
     assert len(high_codes) == 9
-    assert len(medium_codes) == 10
+    assert len(medium_codes) == 13
     assert len(low_codes) == 7
 
     assert get_qa_flag_severity("qa_lost_number") == "high"
@@ -148,10 +151,13 @@ def test_qa_flag_severity_covers_all_25_codes_and_helpers() -> None:
 
 
 def test_cli_ui_qa_flag_labels_and_quarantine_codes() -> None:
-    assert len(QA_FLAG_LABELS) == 26
+    assert len(QA_FLAG_LABELS) == 29
     assert set(QA_FLAG_LABELS.keys()) == set(get_args(QAFlagCode))
     assert QA_FLAG_LABELS["qa_tag_leak"] == "Kode game bocor ke teks"
     assert QA_FLAG_LABELS["qa_choice_condition_leak"] == "Kode syarat pilihan ikut tampil"
+    assert QA_FLAG_LABELS["qa_glued_escape_clitic"]
+    assert QA_FLAG_LABELS["qa_cjk_punct_residual"]
+    assert QA_FLAG_LABELS["qa_csv_formula_prefix"]
     assert QA_FLAG_LABELS["qa_forbidden_format"] == "Format penulisan tidak sesuai aturan"
     assert QA_FLAG_LABELS["qa_forbidden_word"] == "Mengandung kata yang dilarang"
     assert QA_FLAG_LABELS["qa_narrator_slang_warning"] == "Narasi terlalu santai / bahasa gaul"
