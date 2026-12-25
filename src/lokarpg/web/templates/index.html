@@ -1125,5 +1125,25 @@
         </div>
       </div>
     </aside>
+
+    <div id="app-confirm-backdrop" class="confirm-modal-backdrop hidden" aria-hidden="true"></div>
+    <div
+      id="app-confirm-modal"
+      class="confirm-modal hidden"
+      role="alertdialog"
+      aria-modal="true"
+      aria-labelledby="app-confirm-title"
+      aria-describedby="app-confirm-message"
+      tabindex="-1"
+    >
+      <div class="confirm-modal-card">
+        <h2 id="app-confirm-title" class="confirm-modal-title">Konfirmasi</h2>
+        <p id="app-confirm-message" class="confirm-modal-message"></p>
+        <div class="confirm-modal-actions">
+          <button id="btn-app-confirm-cancel" type="button" class="btn btn-soft">Batal</button>
+          <button id="btn-app-confirm-ok" type="button" class="btn btn-primary">Lanjutkan</button>
+        </div>
+      </div>
+    </div>
   </body>
 </html>

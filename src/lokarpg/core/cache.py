@@ -12,6 +12,7 @@ import threading
 import time
 import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Self
@@ -31,6 +32,7 @@ from lokarpg.core.models import (
 
 SCHEMA_USER_VERSION: int = 2
 _SQLITE_MAX_PARAMS = 500
+_SQLITE_SNAPSHOT_CHUNK_SIZE = 499
 _REPAIR_BATCH_CHUNK_SIZE = 400
 _DONE_PROGRESS_STATUSES: frozenset[str] = frozenset({"translated", "quarantined", "skipped"})
 _DEFAULT_POSTEDIT_RULES_PATH = EN_ID_DATA_DIR / "postedit_rules_id.yaml"
@@ -808,6 +810,16 @@ def _quarantine_corrupt_db(db_path: Path) -> Path:
     return target
 
 
+@dataclass(frozen=True)
+class ResolutionSnapshot:
+    """Single WAL transaction read snapshot used to resolve effective translations."""
+
+    progress_map: dict[str, UnitProgressRecord]
+    entries: dict[str, CacheEntry]
+    human_tm: dict[tuple[str, str], CacheEntry]
+    repairs: dict[tuple[str, str], UnitRepairRecord]
+
+
 class TranslationCache:
     """Thread-safe SQLite WAL translation cache, TM store, and resumable job tracker."""
 
@@ -989,25 +1001,60 @@ class TranslationCache:
 
         return bool(self._run_write_tx(_delete))
 
+    def _delete_translations_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        cache_keys: Sequence[str],
+    ) -> int:
+        unique_keys = [k for k in dict.fromkeys(cache_keys) if k]
+        if not unique_keys:
+            return 0
+        deleted = 0
+        for start in range(0, len(unique_keys), _SQLITE_SNAPSHOT_CHUNK_SIZE):
+            chunk = unique_keys[start : start + _SQLITE_SNAPSHOT_CHUNK_SIZE]
+            placeholders = ",".join("?" for _ in chunk)
+            cursor = conn.execute(
+                f"DELETE FROM translations WHERE cache_key IN ({placeholders});",
+                chunk,
+            )
+            deleted += max(cursor.rowcount, 0)
+        return deleted
+
     def delete_translations(self, cache_keys: Sequence[str]) -> int:
         """Delete cached translation rows by cache_key in parameter-limit-safe chunks."""
         unique_keys = [k for k in dict.fromkeys(cache_keys) if k]
         if not unique_keys:
             return 0
 
-        def _delete_batch(conn: sqlite3.Connection) -> int:
-            deleted = 0
-            for start in range(0, len(unique_keys), _SQLITE_MAX_PARAMS):
-                chunk = unique_keys[start : start + _SQLITE_MAX_PARAMS]
-                placeholders = ",".join("?" for _ in chunk)
-                cursor = conn.execute(
-                    f"DELETE FROM translations WHERE cache_key IN ({placeholders});",
-                    chunk,
-                )
-                deleted += max(cursor.rowcount, 0)
-            return deleted
+        return int(
+            self._run_write_tx(lambda conn: self._delete_translations_in_tx(conn, unique_keys))
+        )
 
-        return int(self._run_write_tx(_delete_batch))
+    def apply_translation_batch(
+        self,
+        *,
+        delete_keys: Sequence[str] = (),
+        upsert_entries: Sequence[CacheEntry] = (),
+        allow_overwrite_human: bool = True,
+    ) -> tuple[int, int]:
+        """Atomically apply deletes and upserts in a single SQLite write transaction."""
+        if not delete_keys and not upsert_entries:
+            return 0, 0
+
+        def _apply(conn: sqlite3.Connection) -> tuple[int, int]:
+            deleted = self._delete_translations_in_tx(conn, delete_keys) if delete_keys else 0
+            upserted = (
+                self._upsert_translations_in_tx(
+                    conn,
+                    upsert_entries,
+                    allow_overwrite_human=allow_overwrite_human,
+                )
+                if upsert_entries
+                else 0
+            )
+            return deleted, upserted
+
+        return self._run_write_tx(_apply)
 
     def get_translation(self, cache_key: str) -> CacheEntry | None:
         """Fetch one cached translation by composite cache_key."""
@@ -1066,12 +1113,11 @@ class TranslationCache:
                 ).fetchone()
             return _row_to_cache_entry(row) if row is not None else None
 
-    def lookup_human_tm_batch(
+    def _lookup_human_tm_batch_locked(
         self,
         keys: Sequence[tuple[str, str]],
         source_lang: str | None = None,
     ) -> dict[tuple[str, str], CacheEntry]:
-        """Look up latest human_edit translations across runs for `(source_hash, bucket)` pairs."""
         unique_keys = list(dict.fromkeys(keys))
         if not unique_keys:
             return {}
@@ -1080,31 +1126,171 @@ class TranslationCache:
         results: dict[tuple[str, str], CacheEntry] = {}
         best_rank: dict[tuple[str, str], tuple[str, int]] = {}
         lang_clause = " AND source_lang = ?" if source_lang is not None else ""
+        for start in range(0, len(unique_hashes), _SQLITE_SNAPSHOT_CHUNK_SIZE):
+            chunk = unique_hashes[start : start + _SQLITE_SNAPSHOT_CHUNK_SIZE]
+            placeholders = ",".join("?" for _ in chunk)
+            params: list[Any] = list(chunk)
+            if source_lang is not None:
+                params.append(source_lang)
+            cursor = self._conn.execute(
+                # Unary + avoids scanning all human_edit rows via idx_translations_human_edits.
+                f"""
+                SELECT *, rowid AS _rowid FROM translations
+                WHERE source_hash IN ({placeholders}) AND +origin = 'human_edit'{lang_clause};
+                """,
+                params,
+            )
+            for row in cursor:
+                key = (row["source_hash"], row["context_bucket"])
+                if key not in wanted:
+                    continue
+                rank = (row["updated_at"], int(row["_rowid"]))
+                prev_rank = best_rank.get(key)
+                if prev_rank is None or rank > prev_rank:
+                    best_rank[key] = rank
+                    results[key] = _row_to_cache_entry(row)
+        return results
+
+    def lookup_human_tm_batch(
+        self,
+        keys: Sequence[tuple[str, str]],
+        source_lang: str | None = None,
+    ) -> dict[tuple[str, str], CacheEntry]:
+        """Look up latest human_edit translations across runs for `(source_hash, bucket)` pairs."""
         with self._lock:
-            for start in range(0, len(unique_hashes), _SQLITE_MAX_PARAMS):
-                chunk = unique_hashes[start : start + _SQLITE_MAX_PARAMS]
+            return self._lookup_human_tm_batch_locked(keys, source_lang=source_lang)
+
+    def lookup_non_human_texts_batch(
+        self,
+        keys: Sequence[tuple[str, str]],
+        source_lang: str | None = None,
+    ) -> dict[tuple[str, str], set[str]]:
+        """Look up non-human translated strings only for requested `(source_hash, bucket)` pairs."""
+        unique_keys = list(dict.fromkeys(keys))
+        if not unique_keys:
+            return {}
+        wanted = set(unique_keys)
+        unique_hashes = list(dict.fromkeys(source_hash for source_hash, _ in unique_keys))
+        out: dict[tuple[str, str], set[str]] = {}
+        lang_clause = " AND source_lang = ?" if source_lang is not None else ""
+        with self._lock:
+            for start in range(0, len(unique_hashes), _SQLITE_SNAPSHOT_CHUNK_SIZE):
+                chunk = unique_hashes[start : start + _SQLITE_SNAPSHOT_CHUNK_SIZE]
                 placeholders = ",".join("?" for _ in chunk)
                 params: list[Any] = list(chunk)
                 if source_lang is not None:
                     params.append(source_lang)
                 cursor = self._conn.execute(
-                    # Unary + avoids scanning all human_edit rows via idx_translations_human_edits.
                     f"""
-                    SELECT *, rowid AS _rowid FROM translations
-                    WHERE source_hash IN ({placeholders}) AND +origin = 'human_edit'{lang_clause};
+                    SELECT source_hash, context_bucket, translated_text FROM translations
+                    WHERE source_hash IN ({placeholders}) AND +origin != 'human_edit'{lang_clause};
                     """,
                     params,
                 )
                 for row in cursor:
                     key = (row["source_hash"], row["context_bucket"])
-                    if key not in wanted:
-                        continue
-                    rank = (row["updated_at"], int(row["_rowid"]))
-                    prev_rank = best_rank.get(key)
-                    if prev_rank is None or rank > prev_rank:
-                        best_rank[key] = rank
-                        results[key] = _row_to_cache_entry(row)
-        return results
+                    if key in wanted:
+                        out.setdefault(key, set()).add(row["translated_text"])
+        return out
+
+    def load_resolution_snapshot(
+        self,
+        job_id: str | None,
+        lookup_keys: Sequence[str],
+        *,
+        tm_keys: Sequence[tuple[str, str]] = (),
+        repair_keys: Sequence[tuple[str, str]] = (),
+        source_lang: str | None = None,
+        unit_ids: Sequence[str] | None = None,
+    ) -> ResolutionSnapshot:
+        """Read progress, translations, human TM, and accepted repairs in one WAL snapshot."""
+        with self._lock:
+            self._conn.execute("BEGIN DEFERRED;")
+            try:
+                progress_map: dict[str, UnitProgressRecord] = {}
+                if job_id is not None:
+                    if unit_ids is not None:
+                        uniq_uids = [uid for uid in dict.fromkeys(unit_ids) if uid]
+                        for start in range(0, len(uniq_uids), _SQLITE_SNAPSHOT_CHUNK_SIZE):
+                            chunk = uniq_uids[start : start + _SQLITE_SNAPSHOT_CHUNK_SIZE]
+                            placeholders = ",".join("?" for _ in chunk)
+                            rows = self._conn.execute(
+                                f"""
+                                SELECT * FROM job_unit_progress
+                                WHERE job_id = ? AND unit_id IN ({placeholders});
+                                """,
+                                [job_id, *chunk],
+                            ).fetchall()
+                            for row in rows:
+                                rec = _row_to_progress_record(row)
+                                progress_map[rec.unit_id] = rec
+                    else:
+                        rows = self._conn.execute(
+                            "SELECT * FROM job_unit_progress WHERE job_id = ? ORDER BY rowid ASC;",
+                            (job_id,),
+                        ).fetchall()
+                        for row in rows:
+                            rec = _row_to_progress_record(row)
+                            progress_map[rec.unit_id] = rec
+
+                all_keys = list(
+                    dict.fromkeys(
+                        [
+                            *(k for k in lookup_keys if k),
+                            *(rec.cache_key for rec in progress_map.values() if rec.cache_key),
+                        ]
+                    )
+                )
+                entries: dict[str, CacheEntry] = {}
+                for start in range(0, len(all_keys), _SQLITE_SNAPSHOT_CHUNK_SIZE):
+                    chunk = all_keys[start : start + _SQLITE_SNAPSHOT_CHUNK_SIZE]
+                    placeholders = ",".join("?" for _ in chunk)
+                    for row in self._conn.execute(
+                        f"SELECT * FROM translations WHERE cache_key IN ({placeholders});",
+                        chunk,
+                    ):
+                        entries[row["cache_key"]] = _row_to_cache_entry(row)
+
+                human_tm = (
+                    self._lookup_human_tm_batch_locked(tm_keys, source_lang=source_lang)
+                    if tm_keys
+                    else {}
+                )
+
+                repairs: dict[tuple[str, str], UnitRepairRecord] = {}
+                if job_id is not None and repair_keys:
+                    uniq_repairs = list(dict.fromkeys(repair_keys))
+                    eff_lang = source_lang or "en"
+                    repair_chunk = min(_REPAIR_BATCH_CHUNK_SIZE, _SQLITE_SNAPSHOT_CHUNK_SIZE // 2)
+                    for start in range(0, len(uniq_repairs), repair_chunk):
+                        chunk = uniq_repairs[start : start + repair_chunk]
+                        values_clause = ", ".join("(?, ?)" for _ in chunk)
+                        flat_params: list[Any] = [job_id, eff_lang]
+                        for uid, shash in chunk:
+                            flat_params.append(uid)
+                            flat_params.append(shash)
+                        for row in self._conn.execute(
+                            f"""
+                            SELECT * FROM unit_repairs
+                            WHERE job_id = ? AND source_lang = ?
+                              AND (unit_id, source_hash) IN (VALUES {values_clause});
+                            """,
+                            flat_params,
+                        ):
+                            rec = _row_to_unit_repair_record(row)
+                            repairs[(rec.unit_id, rec.source_hash)] = rec
+
+                self._conn.execute("COMMIT;")
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK;")
+                raise
+            return ResolutionSnapshot(
+                progress_map=progress_map,
+                entries=entries,
+                human_tm=human_tm,
+                repairs=repairs,
+            )
 
     @staticmethod
     def _serialize_job_config(config: Mapping[str, Any] | str) -> str:

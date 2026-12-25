@@ -86,6 +86,7 @@ from lokarpg.web.job_manager import (
     JobConflictError,
     JobManager,
     JobNotFoundError,
+    ReplacePreviewStaleError,
     ScanNotFoundError,
     UnitNotFoundError,
     _JobCancelledError,
@@ -118,6 +119,38 @@ _INVALID_XLSX_DETAIL = "File Excel (.xlsx) rusak atau formatnya tidak didukung."
 MAX_JSON_BODY_BYTES = 4 * 1024 * 1024
 MAX_CUSTOM_RULES_BODY_BYTES = 2 * 1024 * 1024
 _MULTIPART_OVERHEAD_BYTES = 2 * 1024 * 1024
+
+
+class PinnedFileResponse(FileResponse):
+    """FileResponse subclass releasing an artifact revision pin without BackgroundTask."""
+
+    def __init__(
+        self,
+        *,
+        release_pin: Callable[[], None],
+        headers: dict[str, str] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        merged_headers = {"Cache-Control": "no-store", **(headers or {})}
+        kwargs.pop("background", None)
+        super().__init__(headers=merged_headers, **kwargs)
+        released = False
+
+        def _release_once() -> None:
+            nonlocal released
+            if released:
+                return
+            released = True
+            release_pin()
+
+        self._release_once = _release_once
+        self._finalize = weakref.finalize(self, _release_once)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._release_once()
 
 
 class _BodyTooLargeError(Exception):
@@ -247,6 +280,90 @@ _BACKEND_ERROR_MESSAGES: tuple[tuple[type[BaseException], str], ...] = (
 )
 
 
+_PYDANTIC_FIELD_LABELS: dict[str, str] = {
+    "project_path": "Path folder game",
+    "scan_id": "ID pemindaian",
+    "mode": "Mode terjemahan",
+    "provider": "Penyedia AI",
+    "model": "Model AI",
+    "api_key": "Kunci API",
+    "base_url": "URL server AI",
+    "temperature": "Temperatur",
+    "profile_yaml": "Profil gaya YAML",
+    "custom_glossary_yaml": "Kamus istilah YAML",
+    "custom_qa_rules_yaml": "Aturan QA YAML",
+    "source_lang": "Bahasa sumber",
+    "translated_text": "Teks terjemahan",
+    "find": "Teks pencarian",
+    "replace": "Teks pengganti",
+    "scope": "Cakupan",
+    "file_name": "Nama file",
+    "limit": "Batas baris",
+    "offset": "Offset halaman",
+    "source": "Istilah sumber",
+    "speaker": "Nama tokoh",
+}
+
+
+def _localize_pydantic_error(err: dict[str, Any]) -> str:
+    """Translate Pydantic v2 validation errors into clear Indonesian without echoing raw input."""
+    loc_parts = [str(part) for part in err.get("loc", ()) if part != "body"]
+    raw_field = loc_parts[-1] if loc_parts else ""
+    field_label = _PYDANTIC_FIELD_LABELS.get(raw_field, ".".join(loc_parts))
+    err_type = str(err.get("type", ""))
+    ctx = err.get("ctx") if isinstance(err.get("ctx"), dict) else {}
+
+    if err_type == "missing":
+        msg = "wajib diisi."
+    elif err_type == "string_too_short":
+        min_len = ctx.get("min_length", 1)
+        msg = f"minimal {min_len} karakter."
+    elif err_type == "string_too_long":
+        max_len = ctx.get("max_length")
+        msg = f"maksimal {max_len} karakter." if max_len is not None else "teks terlalu panjang."
+    elif err_type == "too_long":
+        max_len = ctx.get("max_length")
+        msg = f"maksimal {max_len} item." if max_len is not None else "jumlah item melebihi batas."
+    elif err_type == "greater_than_equal":
+        ge = ctx.get("ge")
+        msg = (
+            f"harus lebih besar atau sama dengan {ge}."
+            if ge is not None
+            else "nilai terlalu kecil."
+        )
+    elif err_type == "less_than_equal":
+        le = ctx.get("le")
+        msg = (
+            f"harus lebih kecil atau sama dengan {le}."
+            if le is not None
+            else "nilai terlalu besar."
+        )
+    elif err_type == "literal_error":
+        expected = ctx.get("expected")
+        msg = (
+            f"pilihan tidak valid (yang diizinkan: {expected})."
+            if expected
+            else "pilihan tidak valid."
+        )
+    elif err_type in ("int_parsing", "int_type"):
+        msg = "harus berupa bilangan bulat."
+    elif err_type in ("float_parsing", "float_type"):
+        msg = "harus berupa angka."
+    elif err_type in ("bool_parsing", "bool_type"):
+        msg = "harus berupa nilai benar/salah."
+    elif err_type == "json_invalid":
+        msg = "format JSON tidak valid."
+    elif err_type == "extra_forbidden":
+        msg = "parameter tidak dikenali."
+    elif err_type == "value_error":
+        raw_msg = str(err.get("msg", "")).removeprefix("Value error, ").strip()
+        msg = raw_msg or "nilai tidak valid."
+    else:
+        msg = "input tidak valid."
+
+    return f"{field_label}: {msg}" if field_label else msg
+
+
 def _resolve_static_error_detail(
     exc: BaseException,
     mapping: tuple[tuple[type[BaseException], str], ...],
@@ -328,7 +445,7 @@ class _StartJobBody(BaseModel):
     @classmethod
     def _validate_yaml_bytes(cls, v: str | None) -> str | None:
         if v is not None and len(v.encode("utf-8")) > MAX_RULES_YAML_BYTES:
-            raise ValueError("YAML payload exceeds 512 KB UTF-8 limit")
+            raise ValueError("Ukuran teks YAML melebihi batas 512 KB UTF-8.")
         return v
 
 
@@ -418,6 +535,7 @@ class _EditorReplaceBody(BaseModel):
     file_name: str | None = Field(default=None, max_length=256)
     case_sensitive: bool = False
     whole_word: bool = False
+    expected_preview_hash: str | None = Field(default=None, max_length=128)
 
 
 class _EditorResetAllBody(BaseModel):
@@ -727,6 +845,17 @@ def create_app(
             type(exc).__name__,
             sanitize_error_text(str(exc), extra_secrets=store.iter_active_secrets()),
         )
+        if isinstance(exc, ReplacePreviewStaleError):
+            return JSONResponse(
+                {
+                    "detail": (
+                        "Pratinjau ganti massal sudah kedaluwarsa karena data terjemahan "
+                        "berubah. Klik Pratinjau ulang sebelum menerapkan."
+                    ),
+                    "code": "replace_preview_stale",
+                },
+                status_code=409,
+            )
         return JSONResponse(
             {
                 "detail": (
@@ -755,11 +884,7 @@ def create_app(
         _req: Request,
         exc: RequestValidationError,
     ) -> JSONResponse:
-        parts: list[str] = []
-        for err in exc.errors():
-            loc = ".".join(str(part) for part in err.get("loc", ()) if part != "body")
-            msg = str(err.get("msg", "Input tidak valid."))
-            parts.append(f"{loc}: {msg}" if loc else msg)
+        parts = [_localize_pydantic_error(err) for err in exc.errors()]
         # Omit Pydantic's raw `input` payload so plaintext secrets like `api_key` never echo back.
         detail = sanitize_error_text(
             "; ".join(parts) or "Format permintaan tidak valid.",
@@ -1793,12 +1918,33 @@ def create_app(
         artifact: ArtifactKind,
         collapsed: bool = False,
     ) -> FileResponse:
+        if hasattr(manager, "acquire_pinned_artifact"):
+            path, filename, media_type, release_pin = await manager.acquire_pinned_artifact(
+                job_id,
+                artifact,
+                collapsed=collapsed,
+            )
+            try:
+                return PinnedFileResponse(
+                    path=path,
+                    filename=filename,
+                    media_type=media_type,
+                    release_pin=release_pin,
+                )
+            except BaseException:
+                release_pin()
+                raise
         path, filename, media_type = await manager.get_artifact_path(
             job_id,
             artifact,
             collapsed=collapsed,
         )
-        return FileResponse(path=path, filename=filename, media_type=media_type)
+        return FileResponse(
+            path=path,
+            filename=filename,
+            media_type=media_type,
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.post("/api/jobs/{job_id}/import-xlsx")
     async def import_job_xlsx(job_id: str, request: Request) -> dict[str, int]:
@@ -1895,6 +2041,7 @@ def create_app(
             file_name=body.file_name,
             case_sensitive=body.case_sensitive,
             whole_word=body.whole_word,
+            expected_preview_hash=body.expected_preview_hash,
         )
 
     @app.post(

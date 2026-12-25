@@ -1712,6 +1712,18 @@ class WebJobSummary(BaseModel):
 
 EditorUnitStatus = Literal["translated", "edited", "flagged", "quarantined", "unchanged"]
 EditorScope = Literal["all", "file"]
+SourceTier = Literal[
+    "unit_manual",
+    "manual_xlsx",
+    "manual_mtool",
+    "human_tm",
+    "ai_repair",
+    "skipped",
+    "quarantined",
+    "mt",
+    "legacy_human_job",
+    "untranslated",
+]
 
 
 class EditorUnitItem(BaseModel):
@@ -1736,6 +1748,10 @@ class EditorUnitItem(BaseModel):
     line_count: int = 0
     max_lines: int = 4
     line_overflow: bool = False
+    has_unit_override: bool = False
+    source_tier: SourceTier = "untranslated"
+    base_text: str = ""
+    base_tier: SourceTier = "untranslated"
 
 
 class EditorFileSummary(BaseModel):
@@ -1820,6 +1836,7 @@ class EditorReplacePreviewResponse(BaseModel):
     match_count: int = 0
     unit_count: int = 0
     samples: tuple[EditorReplaceSample, ...] = ()
+    preview_hash: str = ""
 
 
 class EditorReplaceApplyResponse(BaseModel):

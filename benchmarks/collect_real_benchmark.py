@@ -338,6 +338,35 @@ def render_markdown_table(entries: Sequence[Mapping[str, Any]]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _resolve_export_artifact(export_dir: Path, key: str, legacy_name: str) -> Path:
+    """Resolve artifact via `artifacts_current.json` -> `.prev.json` -> legacy static name."""
+    root = export_dir.resolve()
+    for pointer_name in ("artifacts_current.json", "artifacts_current.prev.json"):
+        ptr_path = root / pointer_name
+        if not ptr_path.is_file():
+            continue
+        try:
+            payload = json.loads(ptr_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        files = payload.get("files")
+        if not isinstance(files, dict):
+            continue
+        rel = files.get(key)
+        if not isinstance(rel, str) or not rel:
+            continue
+        candidate = (root / rel).resolve()
+        try:
+            candidate.relative_to(root)
+        except ValueError:
+            continue
+        if candidate.is_file():
+            return candidate
+    return root / legacy_name
+
+
 def collect_real_benchmark(
     export_dir: Path,
     *,
@@ -351,12 +380,12 @@ def collect_real_benchmark(
     out_path: Path = DEFAULT_OUTPUT_PATH,
 ) -> tuple[dict[str, Any], str]:
     """Read an export dir, upsert an anonymized record, and return `(store, markdown)`."""
-    cov_path = export_dir / "coverage_report.json"
+    cov_path = _resolve_export_artifact(export_dir, "report", "coverage_report.json")
     if not cov_path.is_file():
         raise FileNotFoundError(f"coverage_report.json tidak ditemukan di: {export_dir}")
     coverage = json.loads(cov_path.read_text(encoding="utf-8"))
 
-    tel_path = export_dir / "benchmark_telemetry.json"
+    tel_path = _resolve_export_artifact(export_dir, "telemetry", "benchmark_telemetry.json")
     telemetry = json.loads(tel_path.read_text(encoding="utf-8")) if tel_path.is_file() else None
 
     entry = build_anonymized_entry(

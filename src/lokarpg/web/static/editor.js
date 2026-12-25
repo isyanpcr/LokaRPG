@@ -60,6 +60,7 @@
     searchTimer: null,
     replacePreviewReady: false,
     replacePreviewSnapshot: null,
+    replacePreviewHash: null,
     isBatchBusy: false,
     isPreviewingReplace: false,
     isComposing: false,
@@ -368,11 +369,11 @@
         btn.appendChild(meta);
       }
 
-      btn.addEventListener("click", () => {
+      btn.addEventListener("click", async () => {
         if (editorState.file === opts.fileName) {
           return;
         }
-        if (!confirmDiscardDraftIfNeeded()) {
+        if (!(await confirmDiscardDraftIfNeeded())) {
           return;
         }
         clearSearchTimer();
@@ -518,7 +519,8 @@
     const infoEl = byId("editor-page-info");
     const total = editorState.totalFiltered || 0;
     const totalPages = Math.max(1, Math.ceil(total / editorState.limit));
-    const currentPage = Math.floor(editorState.offset / editorState.limit) + 1;
+    const rawPage = Math.floor(editorState.offset / editorState.limit) + 1;
+    const currentPage = Math.min(rawPage, totalPages);
     if (infoEl) {
       infoEl.textContent = `Halaman ${currentPage} / ${totalPages} · ${total.toLocaleString("id-ID")} baris`;
     }
@@ -612,14 +614,59 @@
     return Boolean(editorState.isSaving || editorState.artifactsDirty || hasDirtyTextareaDraft());
   }
 
-  function confirmDiscardDraftIfNeeded() {
+  function getResetLabelForBaseTier(baseTier) {
+    switch (baseTier) {
+      case "ai_repair":
+        return "Reset ke Perbaikan AI";
+      case "manual_xlsx":
+      case "manual_mtool":
+      case "human_tm":
+      case "legacy_human_job":
+        return "Reset ke Memori Manual";
+      case "skipped":
+        return "Reset ke Teks Asli";
+      case "quarantined":
+        return "Reset ke Karantina";
+      default:
+        return "Reset ke Mesin";
+    }
+  }
+
+  function getResetFeedbackForTier(sourceTier) {
+    switch (sourceTier) {
+      case "ai_repair":
+        return "Baris dikembalikan ke hasil perbaikan AI.";
+      case "manual_xlsx":
+      case "manual_mtool":
+      case "human_tm":
+      case "legacy_human_job":
+        return "Baris dikembalikan ke terjemahan memori manual.";
+      case "skipped":
+        return "Baris dikembalikan ke teks asli (dilewati).";
+      case "quarantined":
+        return "Baris dikembalikan ke status karantina.";
+      default:
+        return "Baris dikembalikan ke hasil terjemahan mesin.";
+    }
+  }
+
+  async function confirmDiscardDraftIfNeeded() {
     if (!hasDirtyTextareaDraft()) {
       return true;
     }
-    if (typeof window === "undefined" || typeof window.confirm !== "function") {
-      return true;
+    const bridge = getBridge();
+    if (bridge && typeof bridge.openConfirmModal === "function") {
+      return Boolean(
+        await bridge.openConfirmModal({
+          title: "Buang Draft Belum Disimpan?",
+          message: "Ada perubahan teks yang belum disimpan. Buang draft ini?",
+          confirmLabel: "Buang Draft",
+          cancelLabel: "Batal",
+          danger: true,
+        })
+      );
     }
-    return window.confirm("Ada perubahan teks yang belum disimpan. Buang draft ini?");
+    return true;
   }
 
   function setRowActionButtonsDisabled(buttons, disabled) {
@@ -763,7 +810,8 @@
         replaceUnitInState(data.unit);
       }
       editorState.activeUnitId = null;
-      showFeedback("Baris dikembalikan ke hasil terjemahan mesin.", "info");
+      const restoredTier = data.unit && data.unit.source_tier ? data.unit.source_tier : "mt";
+      showFeedback(getResetFeedbackForTier(restoredTier), "info");
       if (unitStillPresent) {
         patchUnitRowInDom(unit.unit_id);
       } else {
@@ -957,8 +1005,8 @@
       btnCancel.type = "button";
       btnCancel.className = "btn btn-soft btn-compact";
       btnCancel.textContent = "Batal";
-      btnCancel.addEventListener("click", () => {
-        if (!confirmDiscardDraftIfNeeded()) {
+      btnCancel.addEventListener("click", async () => {
+        if (!(await confirmDiscardDraftIfNeeded())) {
           return;
         }
         editorState.activeUnitId = null;
@@ -970,11 +1018,11 @@
       actions.append(btnSave, btnCancel);
 
       let btnReset = null;
-      if (unit.origin === "human_edit") {
+      if (Boolean(unit.has_unit_override)) {
         btnReset = document.createElement("button");
         btnReset.type = "button";
         btnReset.className = "btn btn-text-danger btn-compact";
-        btnReset.textContent = "Reset ke Mesin";
+        btnReset.textContent = getResetLabelForBaseTier(unit.base_tier);
         rowButtons.push(btnReset);
         btnReset.addEventListener("click", () => resetSingleUnit(unit, errEl, { rowButtons }));
         actions.appendChild(btnReset);
@@ -987,7 +1035,7 @@
       shortcutHint.textContent = "Ctrl+Enter simpan & lanjut · Esc batal · Alt+↑/↓ pindah";
       actions.appendChild(shortcutHint);
 
-      textarea.addEventListener("keydown", (e) => {
+      textarea.addEventListener("keydown", async (e) => {
         if (e.isComposing || e.keyCode === 229) {
           return;
         }
@@ -999,7 +1047,7 @@
         if (e.key === "Escape") {
           e.preventDefault();
           e.stopPropagation();
-          if (!confirmDiscardDraftIfNeeded()) {
+          if (!(await confirmDiscardDraftIfNeeded())) {
             return;
           }
           editorState.activeUnitId = null;
@@ -1011,7 +1059,7 @@
           e.preventDefault();
           const nextId = findAdjacentUnitId(unit.unit_id, e.key === "ArrowDown" ? 1 : -1);
           if (nextId) {
-            if (!confirmDiscardDraftIfNeeded()) {
+            if (!(await confirmDiscardDraftIfNeeded())) {
               return;
             }
             editorState.activeUnitId = nextId;
@@ -1035,8 +1083,8 @@
       } else {
         displayBtn.textContent = unit.translated_text;
       }
-      displayBtn.addEventListener("click", () => {
-        if (unit.unit_id !== editorState.activeUnitId && !confirmDiscardDraftIfNeeded()) {
+      displayBtn.addEventListener("click", async () => {
+        if (unit.unit_id !== editorState.activeUnitId && !(await confirmDiscardDraftIfNeeded())) {
           return;
         }
         editorState.activeUnitId = unit.unit_id;
@@ -1141,7 +1189,7 @@
     }
   }
 
-  async function loadUnits() {
+  async function loadUnits(retriedClamp = false) {
     const bridge = getBridge();
     const jobId = editorState.jobId || (bridge && bridge.getJobId());
     if (!bridge || !jobId) {
@@ -1170,8 +1218,24 @@
       if (seq !== activeLoadSeq) {
         return;
       }
-      editorState.units = Array.isArray(data.units) ? data.units : [];
-      editorState.totalFiltered = Number(data.total_filtered || 0);
+      const nextUnits = Array.isArray(data.units) ? data.units : [];
+      const nextTotal = Number(data.total_filtered || 0);
+      if (
+        !retriedClamp &&
+        nextTotal > 0 &&
+        editorState.offset >= nextTotal &&
+        nextUnits.length === 0
+      ) {
+        const clampedOffset =
+          Math.floor((nextTotal - 1) / editorState.limit) * editorState.limit;
+        if (clampedOffset !== editorState.offset) {
+          editorState.offset = clampedOffset;
+          await loadUnits(true);
+          return;
+        }
+      }
+      editorState.units = nextUnits;
+      editorState.totalFiltered = nextTotal;
       editorState.files = Array.isArray(data.files) ? data.files : [];
       editorState.summary = data.summary || null;
       editorState.qaFlagCounts = data.qa_flag_counts || {};
@@ -1305,6 +1369,7 @@
     abortReplacePreview();
     editorState.replacePreviewReady = false;
     editorState.replacePreviewSnapshot = null;
+    editorState.replacePreviewHash = null;
     const applyBtn = byId("btn-editor-replace-apply");
     if (applyBtn) {
       applyBtn.disabled = true;
@@ -1319,8 +1384,8 @@
     }
   }
 
-  function openResetConfirm() {
-    if (!confirmDiscardDraftIfNeeded()) {
+  async function openResetConfirm() {
+    if (!(await confirmDiscardDraftIfNeeded())) {
       return;
     }
     const resetBox = byId("editor-reset-confirm");
@@ -1418,7 +1483,7 @@
       showFeedback("Tunggu proses editor selesai sebelum mengunduh patch.", "warn");
       return;
     }
-    if (hasDirtyTextareaDraft() && !confirmDiscardDraftIfNeeded()) {
+    if (hasDirtyTextareaDraft() && !(await confirmDiscardDraftIfNeeded())) {
       showFeedback("Simpan draft terlebih dahulu sebelum membangun ulang & mengunduh patch.", "warn");
       return;
     }
@@ -1488,6 +1553,7 @@
     editorState.isPreviewingReplace = true;
     editorState.replacePreviewReady = false;
     editorState.replacePreviewSnapshot = null;
+    editorState.replacePreviewHash = null;
     updateToolbarControls();
     try {
       const fetchOpts = {
@@ -1535,6 +1601,10 @@
       }
       editorState.replacePreviewReady = Number(data.unit_count || 0) > 0;
       editorState.replacePreviewSnapshot = editorState.replacePreviewReady ? params : null;
+      editorState.replacePreviewHash =
+        editorState.replacePreviewReady && typeof data.preview_hash === "string"
+          ? data.preview_hash
+          : null;
     } catch (err) {
       if (
         (err && err.name === "AbortError") ||
@@ -1567,7 +1637,7 @@
     ) {
       return;
     }
-    if (!confirmDiscardDraftIfNeeded()) {
+    if (!(await confirmDiscardDraftIfNeeded())) {
       return;
     }
     const params = getReplaceParams();
@@ -1575,6 +1645,10 @@
       clearReplacePreview();
       showFeedback("Parameter ganti massal berubah. Klik Pratinjau ulang sebelum menerapkan.", "warn");
       return;
+    }
+    const applyPayload = Object.assign({}, params);
+    if (editorState.replacePreviewHash) {
+      applyPayload.expected_preview_hash = editorState.replacePreviewHash;
     }
     const seq = ++replaceApplySeq;
     const opSeq = ++batchOpSeq;
@@ -1587,7 +1661,7 @@
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(params),
+          body: JSON.stringify(applyPayload),
         }
       );
       const data = await resp.json();
@@ -1606,6 +1680,16 @@
       if (seq !== replaceApplySeq || opSeq !== batchOpSeq || editorState.jobId !== savedJobId) {
         return;
       }
+      if (err && err.status === 409 && err.code === "replace_preview_stale") {
+        clearReplacePreview();
+        showFeedback(
+          err.message ||
+            "Pratinjau ganti massal sudah kedaluwarsa karena data berubah. Klik Pratinjau ulang.",
+          "warn"
+        );
+        await loadUnits();
+        return;
+      }
       showFeedback((err && err.message) || "Gagal menerapkan ganti massal.", "error");
     } finally {
       if (seq === replaceApplySeq && opSeq === batchOpSeq && editorState.jobId === savedJobId) {
@@ -1621,7 +1705,7 @@
     if (!bridge || !jobId || editorState.isBatchBusy || editorState.isSaving) {
       return;
     }
-    if (!confirmDiscardDraftIfNeeded()) {
+    if (!(await confirmDiscardDraftIfNeeded())) {
       return;
     }
     const seq = ++batchOpSeq;
@@ -1706,8 +1790,8 @@
 
     const backBtn = byId("btn-editor-back");
     if (backBtn) {
-      backBtn.addEventListener("click", () => {
-        if (!confirmDiscardDraftIfNeeded()) {
+      backBtn.addEventListener("click", async () => {
+        if (!(await confirmDiscardDraftIfNeeded())) {
           return;
         }
         const rebuiltSummary = closeForNavigation();
@@ -1767,12 +1851,12 @@
     }
 
     document.querySelectorAll(".editor-status-pill").forEach((btn) => {
-      btn.addEventListener("click", () => {
+      btn.addEventListener("click", async () => {
         const nextStatus = (btn.dataset && btn.dataset.status) || "all";
         if (editorState.status === nextStatus) {
           return;
         }
-        if (!confirmDiscardDraftIfNeeded()) {
+        if (!(await confirmDiscardDraftIfNeeded())) {
           return;
         }
         clearSearchTimer();
@@ -1787,8 +1871,8 @@
 
     const flagSel = byId("editor-flag-filter");
     if (flagSel) {
-      flagSel.addEventListener("change", () => {
-        if (!confirmDiscardDraftIfNeeded()) {
+      flagSel.addEventListener("change", async () => {
+        if (!(await confirmDiscardDraftIfNeeded())) {
           flagSel.value = editorState.flag || "";
           syncCustomSelectEl(flagSel);
           return;
@@ -1811,12 +1895,12 @@
       if (!pill) {
         return;
       }
-      pill.addEventListener("click", () => {
+      pill.addEventListener("click", async () => {
         const targetFlag = (pill.dataset && pill.dataset.flag) || "";
         if (!targetFlag) {
           return;
         }
-        if (!confirmDiscardDraftIfNeeded()) {
+        if (!(await confirmDiscardDraftIfNeeded())) {
           return;
         }
         clearSearchTimer();
@@ -1839,12 +1923,12 @@
         clearReplacePreview();
         clearSearchTimer();
         if (typeof window !== "undefined" && typeof window.setTimeout === "function") {
-          editorState.searchTimer = window.setTimeout(() => {
+          editorState.searchTimer = window.setTimeout(async () => {
             editorState.searchTimer = null;
             if (editorState.isComposing) {
               return;
             }
-            if (!confirmDiscardDraftIfNeeded()) {
+            if (!(await confirmDiscardDraftIfNeeded())) {
               textSearch.value = editorState.q || "";
               return;
             }
@@ -1857,13 +1941,15 @@
           if (editorState.isComposing) {
             return;
           }
-          if (!confirmDiscardDraftIfNeeded()) {
-            textSearch.value = editorState.q || "";
-            return;
-          }
-          editorState.q = val;
-          editorState.offset = 0;
-          loadUnits();
+          Promise.resolve(confirmDiscardDraftIfNeeded()).then((confirmed) => {
+            if (!confirmed) {
+              textSearch.value = editorState.q || "";
+              return;
+            }
+            editorState.q = val;
+            editorState.offset = 0;
+            loadUnits();
+          });
         }
       };
       textSearch.addEventListener("compositionstart", () => {
@@ -1998,11 +2084,11 @@
 
     const prevBtn = byId("btn-editor-prev");
     if (prevBtn) {
-      prevBtn.addEventListener("click", () => {
+      prevBtn.addEventListener("click", async () => {
         if (editorState.offset <= 0 || editorState.isLoading) {
           return;
         }
-        if (!confirmDiscardDraftIfNeeded()) {
+        if (!(await confirmDiscardDraftIfNeeded())) {
           return;
         }
         clearSearchTimer();
@@ -2014,14 +2100,14 @@
 
     const nextBtn = byId("btn-editor-next");
     if (nextBtn) {
-      nextBtn.addEventListener("click", () => {
+      nextBtn.addEventListener("click", async () => {
         if (
           editorState.offset + editorState.units.length >= editorState.totalFiltered ||
           editorState.isLoading
         ) {
           return;
         }
-        if (!confirmDiscardDraftIfNeeded()) {
+        if (!(await confirmDiscardDraftIfNeeded())) {
           return;
         }
         clearSearchTimer();
@@ -2035,6 +2121,7 @@
   if (typeof window !== "undefined") {
     window.LokaEditor = {
       hasUnsavedChanges,
+      hasDirtyTextareaDraft,
       hasDirtyArtifacts,
       markArtifactsClean,
       closeForNavigation,

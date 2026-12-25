@@ -455,7 +455,8 @@ def test_wave9_ui_css_and_changelog_contracts() -> None:
 
     assert "sourceLangTouched" in app_js
     assert "source_lang: state.sourceLang" in app_js
-    assert "confirm(" in app_js[app_js.index("async function executeResume") :][:2200]
+    assert "openConfirmModal(" in app_js[app_js.index("async function executeResume") :][:2200]
+    assert "window.confirm" not in app_js
 
     rebuild_slice = editor_js[editor_js.index("async function handleRebuildAndDownload") :][:1200]
     assert "isSaving" in rebuild_slice
