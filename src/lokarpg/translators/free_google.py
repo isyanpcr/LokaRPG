@@ -2728,6 +2728,7 @@ class FreeGoogleTranslator(BaseFreeTranslator):
             transport=transport,
             timeout=request_timeout,
             headers={"User-Agent": "Mozilla/5.0"},
+            follow_redirects=False,
         )
         self._gtx_circuit_breaker = CircuitBreaker(
             failure_threshold=self.circuit_breaker.failure_threshold,

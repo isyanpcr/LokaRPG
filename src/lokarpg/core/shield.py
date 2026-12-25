@@ -852,7 +852,7 @@ _MULTI_ROMAN_RE = re.compile(
 _TITLE_SINGLE_VX_RE = re.compile(r"\b[A-Z][a-z]{1,20} ([VX])(?![A-Za-z'’])")
 _TITLE_TRAILING_I_RE = re.compile(r"\b([A-Z][a-z]{1,20}) (I)(?=\s*(?:$|[)\].,:;!?/+(—–-]))")
 _TITLE_MID_I_RE = re.compile(
-    r"\b((?:[A-Z][a-z]{1,20}[ ])*)([A-Z][a-z]{1,20}) (I)(?=[ ]+(?:->|→|([A-Za-z]+)))"
+    r"\b((?:[A-Z][a-z]{1,20}[ ])?)([A-Z][a-z]{1,20}) (I)(?=[ ]+(?:->|→|([A-Za-z]+)))"
 )
 _ROMAN_LEVEL_SKILL_NOUNS: frozenset[str] = frozenset(
     {
@@ -1192,7 +1192,6 @@ _BRACKET_PREFIX_RE = re.compile(
     r"\\(c|v|n|p|i|w|fs|px|py|mx|my|align|oc|ow|rc|pop|af|pf|ii|iw|ia|is|it|ni|nw|na|ns|nt|nc|ac|an|pc|pn|ta|set|str|ruby|rb|r)\[",
     re.IGNORECASE,
 )
-_BRACKET_NUM_ARG_RE = re.compile(r"[-+]?\d+\]")
 _BRACKET_HEX_ARG_RE = re.compile(r"#[0-9A-Fa-f]{3}(?:[0-9A-Fa-f]{3}(?:[0-9A-Fa-f]{2})?)?\]")
 _BRACKET_RGBA_ARG_RE = re.compile(
     r"rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)\]",
@@ -1344,18 +1343,19 @@ _TOKEN_TRIGGER_RE = re.compile(r"[\\\uFF3C\uFFE5<%\[\{\$]|if\(|en\(")
 _JS_TEMPLATE_NUMERIC_RE = re.compile(r"^[+-]?\d+(?:[.,]\d+)?$")
 _JS_TEMPLATE_IDENT_RE = re.compile(r"[A-Za-z_$]")
 _LEADING_ORNAMENTS_RE = re.compile(
-    r"^((?:\.{3,}|\u30fb{3,}|…|[~♪\uff0a])(?:\s*(?:\.{3,}|\u30fb{3,}|…|[~♪\uff0a]))*\s*)"
+    r"^((?:\.{3,}+|\u30fb{3,}+|…|[~♪\uff0a])"
+    r"(?:\s*+(?:\.{3,}+|\u30fb{3,}+|…|[~♪\uff0a]))*+\s*+)"
 )
-_TRAILING_ORNAMENTS_RE = re.compile(
-    r"(\s*(?:\.{3,}|\u30fb{3,}|…|[~♪])(?:\s*(?:\.{3,}|\u30fb{3,}|…|[~♪]))*)$"
+_LEADING_DOT_ORNAMENT_RE = re.compile(r"^[ \t]*+(?:\.{2,}+|\u30fb{2,}+|\u00b7{2,}+|…)++[ \t]*+")
+_TRAILING_DOT_ORNAMENT_RE = re.compile(
+    r"(?<![ \t])(?<!\.\.)(?<!\u30fb\u30fb)(?<!\u00b7\u00b7)"
+    r"[ \t]*+(?:\.{2,}+|\u30fb{2,}+|\u00b7{2,}+|…)++[ \t]*+$"
 )
-_LEADING_DOT_ORNAMENT_RE = re.compile(r"^[ \t]*(?:\.{2,}|…)+[ \t]*")
-_TRAILING_DOT_ORNAMENT_RE = re.compile(r"[ \t]*(?:\.{2,}|…)+[ \t]*$")
 _TRAILING_SINGLE_DOT_RE = re.compile(r"[ \t]*\.[ \t]*$")
 _SENTENCE_SPLIT_RE = re.compile(
     r"((?:(?<!\bMr)(?<!\bMs)(?<!\bDr)(?<!\bJr)(?<!\bSr)(?<!\bSt)"
     r"(?<!\bMrs)(?<!\bProf)\.(?!\.)"
-    r"|[.!?…]{2,}|[!?…]+)(?:\s+|$))",
+    r"|(?<![.!?…])(?:\.[.!?…]++|[!?…][.!?…]*+))(?:\s++|$))",
     re.IGNORECASE,
 )
 # Exclude possessive 's and trailing apostrophes so trailing capitalized words stay separate.
@@ -1478,23 +1478,24 @@ _EXPRESSIVE_VOCALIZATION_RE = re.compile(
     r"^(?:"
     r"hm|hn|nn|sh|zz"
     r"|tsk|tch|ngh|rgh|ghk|mgh|hgh|ngk|mnh|hnh"
-    r"|n+[gr]*h+|n+n+g*h*|n+g{2,}h*|h+n+g+h*"
-    r"|h*m{2,}p*h*|g+r{2,}|s+h{2,}|t+s+k+|t+c+h+|p+f{2,}t*|p+s{2,}t*|b+r{2,}|z{3,}|m+h+m+"
-    r"|([aeou])\1*h+"
-    r"|h([aeou])\2+h*"
-    r"|h[aeo]h+"
-    r"|hu{2,}h+"
-    r"|(?:ha){2,}h?|(?:he){2,}h?|(?:ho){2,}h?"
-    r"|u+g+h+"
-    r"|(?:a+r+|u+r+|e+r+)g+h+"
-    r"|b+l+[ae]+r*g+h+"
-    r"|[bgw]a+h+"
-    r"|p+h+e+w+|w+h+e+w+|w+h+o+a+|w+o+a+h+"
-    r"|u+h*m+"
-    r"|a+w+|o+w+"
-    r"|e+e+k+|e+e+p+"
-    r"|o+o+f+"
-    r"|[kgh]ya+h*"
+    r"|n++[gr]*+h++|n{2,}+g*+h*+|n++g{2,}+h*+|h++n++g++h*+"
+    r"|h*+m{2,}+p*+h*+|g++r{2,}+|s++h{2,}+|t++s++k++|t++c++h++"
+    r"|p++f{2,}+t*+|p++s{2,}+t*+|b++r{2,}+|z{3,}+|m++h++m++"
+    r"|([aeou])\1*+h++"
+    r"|h([aeou])\2++h*+"
+    r"|h[aeo]h++"
+    r"|hu{2,}+h++"
+    r"|(?:ha){2,}+h?+|(?:he){2,}+h?+|(?:ho){2,}+h?+"
+    r"|u++g++h++"
+    r"|(?:a++r++|u++r++|e++r++)g++h++"
+    r"|b++l++[ae]++r*+g++h++"
+    r"|[bgw]a++h++"
+    r"|p++h++e++w++|w++h++e++w++|w++h++o++a++|w++o++a++h++"
+    r"|u++h*+m++"
+    r"|a++w++|o++w++"
+    r"|e{2,}+k++|e{2,}+p++"
+    r"|o{2,}+f++"
+    r"|[kgh]ya++h*+"
     r")$",
     re.IGNORECASE,
 )
@@ -2484,10 +2485,6 @@ _HTML_BOLD_RE = re.compile(
     r"((?:(?!<\s*\1\s+id\s*=).)*?)<\s*/\s*\1\s*>",
     re.IGNORECASE | re.DOTALL,
 )
-_HTML_BOLD_SPLIT_RE = re.compile(
-    r"(<\s*(b|i|strong)\s+id\s*=\s*['\"]?\d+['\"]?\s*>.*?<\s*/\s*\2\s*>)",
-    re.IGNORECASE | re.DOTALL,
-)
 _HTML_VOID_RE = re.compile(r"<\s*x\s+id\s*=\s*['\"]?(\d+)['\"]?\s*/?\s*>", re.IGNORECASE)
 _HTML_VOID_SPLIT_RE = re.compile(r"(<\s*x\s+id\s*=\s*['\"]?\d+['\"]?\s*/?\s*>)", re.IGNORECASE)
 _AI_TAG_RE = re.compile(r"<\s*([A-Za-z]+\d+)\s*>")
@@ -2572,23 +2569,55 @@ def _match_bracket_csv_num_arg_end(
 
 
 def _match_js_template_expr(text: str, pos: int, *, max_len: int = 256) -> EscapeToken | None:
-    """Match balanced ${...} JS template expressions while skipping currency/non-JS text."""
+    """Match balanced ${...} JS template expressions with quote- and template-aware scanning."""
     if not text.startswith("${", pos):
         return None
     n = len(text)
     limit = min(n, pos + max_len)
-    depth = 1
+    frames: list[str] = ["expr"]
+    quote: str | None = None
     scan = pos + 2
-    while scan < limit and depth > 0:
+    while scan < limit and frames:
         ch = text[scan]
         if ch in ("\r", "\n"):
             return None
-        if ch == "{":
-            depth += 1
+        if quote is not None:
+            if ch == "\\":
+                if scan + 1 >= limit or text[scan + 1] in ("\r", "\n"):
+                    return None
+                scan += 2
+                continue
+            if ch == quote:
+                quote = None
+            scan += 1
+            continue
+        top = frames[-1]
+        if top == "template":
+            if ch == "\\":
+                if scan + 1 >= limit or text[scan + 1] in ("\r", "\n"):
+                    return None
+                scan += 2
+                continue
+            if ch == "`":
+                frames.pop()
+                scan += 1
+                continue
+            if ch == "$" and scan + 1 < limit and text[scan + 1] == "{":
+                frames.append("expr")
+                scan += 2
+                continue
+            scan += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+        elif ch == "`":
+            frames.append("template")
+        elif ch == "{":
+            frames.append("brace")
         elif ch == "}":
-            depth -= 1
+            frames.pop()
         scan += 1
-    if depth != 0:
+    if frames or quote is not None:
         return None
     inner = text[pos + 2 : scan - 1].strip()
     if not inner or _JS_TEMPLATE_NUMERIC_RE.match(inner):
@@ -2626,7 +2655,7 @@ def _match_yanfly_angle_end(text: str, pos: int) -> int | None:
 
 
 def strip_trailing_ornaments(text: str) -> str:
-    """Trim trailing ellipsis/tilde/note ornaments and preceding spaces in O(n) time."""
+    """Trim trailing ellipsis/tilde/note/middle-dot ornaments and preceding spaces in O(n) time."""
     cut = len(text)
     while cut > 0:
         scan = cut
@@ -2635,6 +2664,11 @@ def strip_trailing_ornaments(text: str) -> str:
             scan -= 1
         elif last == ".":
             while scan > 0 and text[scan - 1] == ".":
+                scan -= 1
+            if cut - scan < 3:
+                break
+        elif last == "\u30fb":
+            while scan > 0 and text[scan - 1] == "\u30fb":
                 scan -= 1
             if cut - scan < 3:
                 break
@@ -3901,18 +3935,20 @@ def restore_normalization(
         body = "".join(t.raw.upper() if t.kind == "TEXT" else t.raw for t in tokens)
 
     # Deduplicate overlapping ellipsis ornaments added by MT or post-editing.
-    if state.leading_ornaments and state.leading_ornaments.rstrip().endswith(("...", "…")):
+    if state.leading_ornaments and state.leading_ornaments.rstrip().endswith(
+        ("...", "…", "\u30fb\u30fb\u30fb")
+    ):
         body = _LEADING_DOT_ORNAMENT_RE.sub("", body)
     trailing_ornaments = state.trailing_ornaments
-    if trailing_ornaments and trailing_ornaments.lstrip().startswith((".", "…")):
+    if trailing_ornaments and trailing_ornaments.lstrip().startswith((".", "…", "\u30fb")):
         trailing_ornaments = trailing_ornaments.lstrip(" \t")
         norm_core, _ = _split_trailing_closers_for_ornament(state.normalized_body)
         body_core, body_closers = _split_trailing_closers_for_ornament(body)
-        if not norm_core.endswith(("..", "…")) or (
-            bool(body_closers) and body_core.rstrip().endswith(("..", "…"))
+        if not norm_core.endswith(("..", "…", "\u30fb\u30fb")) or (
+            bool(body_closers) and body_core.rstrip().endswith(("..", "…", "\u30fb\u30fb"))
         ):
             body_core = _TRAILING_DOT_ORNAMENT_RE.sub("", body_core)
-        if trailing_ornaments.startswith((".", "…")) and not norm_core.endswith("."):
+        if trailing_ornaments.startswith((".", "…", "\u30fb")) and not norm_core.endswith("."):
             body_core = _TRAILING_SINGLE_DOT_RE.sub("", body_core)
         body = f"{body_core}{body_closers}"
 
@@ -3959,7 +3995,7 @@ def collect_actor_shield_terms(database: DatabaseTerms) -> tuple[str, ...]:
 
 
 def _is_expressive_vocalization_token(tok: str) -> bool:
-    if tok.isupper() and len(tok) <= 2:
+    if len(tok) > 64 or (tok.isupper() and len(tok) <= 2):
         return False
     return _EXPRESSIVE_VOCALIZATION_RE.fullmatch(tok) is not None
 
@@ -5292,24 +5328,41 @@ def _protect_urls_and_domains(
 
 
 _FREE_PLAIN_OUTER_TAG_PAT = r"(?:</?(?:center|left|right|wordwrap)>|\\FontChange<[^>\r\n]+>)"
+_FREE_PLAIN_OUTER_SINGLE_TAG_RE = re.compile(_FREE_PLAIN_OUTER_TAG_PAT, re.IGNORECASE)
 _FREE_PLAIN_OUTER_LEAD_RE = re.compile(
-    rf"^(?:{_FREE_PLAIN_OUTER_TAG_PAT}[ \t]*)+",
+    rf"^(?:{_FREE_PLAIN_OUTER_TAG_PAT}[ \t]*+)++",
     re.IGNORECASE,
 )
-_FREE_PLAIN_OUTER_TRAIL_RE = re.compile(
-    rf"(?:[ \t]*{_FREE_PLAIN_OUTER_TAG_PAT})+$",
-    re.IGNORECASE,
-)
+
+
+def _match_trailing_free_plain_outer_tag_start(text: str, end: int) -> int | None:
+    if end <= 0 or text[end - 1] != ">":
+        return None
+    lt = text.rfind("<", 0, end)
+    if lt < 0:
+        return None
+    cand_start = lt - 11 if lt >= 11 and text[lt - 11 : lt].lower() == "\\fontchange" else lt
+    if _FREE_PLAIN_OUTER_SINGLE_TAG_RE.fullmatch(text, cand_start, end) is None:
+        return None
+    return cand_start
 
 
 def _peel_free_plain_outer_tags(text: str) -> tuple[str, str, str]:
-    """Separate outer alignment/font tags at string edges for free_plain."""
+    """Separate outer alignment/font tags at string edges for free_plain in O(n) time."""
     lead_m = _FREE_PLAIN_OUTER_LEAD_RE.match(text)
     leading = lead_m.group(0) if lead_m is not None else ""
     rest = text[len(leading) :]
-    trail_m = _FREE_PLAIN_OUTER_TRAIL_RE.search(rest)
-    trailing = trail_m.group(0) if trail_m is not None else ""
-    core = rest[: trail_m.start()] if trail_m is not None else rest
+    cut = len(rest)
+    while cut > 0:
+        tag_start = _match_trailing_free_plain_outer_tag_start(rest, cut)
+        if tag_start is None:
+            break
+        ws_start = tag_start
+        while ws_start > 0 and rest[ws_start - 1] in (" ", "\t"):
+            ws_start -= 1
+        cut = ws_start
+    core = rest[:cut]
+    trailing = rest[cut:]
     if not core:
         return "", text, ""
     return leading, core, trailing

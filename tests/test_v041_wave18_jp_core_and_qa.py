@@ -20,7 +20,7 @@ from lokarpg.core.qa import (
 from lokarpg.core.shield import (
     _BARE_DOMAIN_RE,
     _LEADING_ORNAMENTS_RE,
-    _TRAILING_ORNAMENTS_RE,
+    strip_trailing_ornaments,
     tokenize_mv_escapes,
 )
 from lokarpg.engines.rm_json.inspector import inspect_project
@@ -82,13 +82,8 @@ def test_ornaments_regex_matches_katakana_middle_dots() -> None:
     assert lead_six is not None
     assert lead_six.group(1) == "・・・・・・ "
 
-    trail_three = _TRAILING_ORNAMENTS_RE.search("そうか・・・")
-    assert trail_three is not None
-    assert trail_three.group(1) == "・・・"
-
-    trail_six = _TRAILING_ORNAMENTS_RE.search("まあいい ・・・・・・")
-    assert trail_six is not None
-    assert trail_six.group(1) == " ・・・・・・"
+    assert strip_trailing_ornaments("そうか・・・") == "そうか"
+    assert strip_trailing_ornaments("まあいい ・・・・・・") == "まあいい"
 
 
 def test_bare_domain_regex_matches_site_tld() -> None:

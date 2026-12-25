@@ -33,7 +33,11 @@ from lokarpg.core.models import (
     TranslationMode,
 )
 from lokarpg.core.shield import normalize_for_translation
-from lokarpg.translators._http import read_capped_response
+from lokarpg.translators._http import (
+    PinnedDNSTransport,
+    is_blocked_ip,
+    read_capped_response,
+)
 from lokarpg.translators.base import (
     AsyncRateLimiter,
     BackendTelemetry,
@@ -408,7 +412,8 @@ def get_provider_catalog_payload() -> dict[str, Any]:
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
 _CODE_FENCE_RE = re.compile(r"^```(?:jsonl?|text)?\s*|\s*```$", re.IGNORECASE)
 _SECRET_TOKEN_RE = re.compile(
-    r"(?:Bearer\s+[A-Za-z0-9._+/=-]{6,}"
+    r"(?:Bearer\s+(?!\[REDACTED\](?:[\s,;}\]\"'&)]|%26|$))"
+    r"(?:\[REDACTED\]|(?!%26)[^\s,;}\]\"'&)]){6,}"
     r"|sk-(?:or-v1-|proj-)?[A-Za-z0-9._-]{8,}"
     r"|pplx-[A-Za-z0-9._-]{8,}"
     r"|xai-[A-Za-z0-9._-]{8,}"
@@ -547,11 +552,7 @@ def _parse_ip_literal(hostname: str) -> ipaddress.IPv4Address | ipaddress.IPv6Ad
 
 
 def _is_blocked_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    effective = ip_obj.ipv4_mapped if isinstance(ip_obj, ipaddress.IPv6Address) else None
-    target = effective if effective is not None else ip_obj
-    if isinstance(target, ipaddress.IPv6Address) and target in _AWS_IPV6_IMDS_NET:
-        return True
-    return target.is_link_local or target.is_unspecified or target in _CLOUD_METADATA_IPS
+    return is_blocked_ip(ip_obj)
 
 
 def _has_blocked_embedded_dns_ip(hostname: str) -> bool:
@@ -697,9 +698,10 @@ async def check_ollama_status(
         message=unreachable_msg,
     )
     try:
+        effective_transport = transport if transport is not None else PinnedDNSTransport()
         async with (
             httpx.AsyncClient(
-                transport=transport,
+                transport=effective_transport,
                 timeout=timeout,
                 follow_redirects=False,
             ) as client,
@@ -858,8 +860,9 @@ async def fetch_openai_compat_models(
     status_code = 0
     raw_bytes = b""
     try:
+        effective_transport = transport if transport is not None else PinnedDNSTransport()
         async with httpx.AsyncClient(
-            transport=transport,
+            transport=effective_transport,
             timeout=timeout,
             follow_redirects=False,
         ) as client:
@@ -1050,8 +1053,9 @@ async def test_provider_api_key(
     code: int | None = None
     body_text = ""
     try:
+        effective_transport = transport if transport is not None else PinnedDNSTransport()
         async with httpx.AsyncClient(
-            transport=transport,
+            transport=effective_transport,
             timeout=timeout,
             follow_redirects=False,
         ) as client:
@@ -1109,13 +1113,11 @@ async def test_provider_api_key(
             "latency_ms": latency_ms,
         }
 
-    snippet = sanitize_error_text(body_text, secret)[:160].strip()
-    detail = f"HTTP {code}: {snippet}" if snippet else f"HTTP {code}"
     return {
         "valid": False,
         "status": "error",
         "status_code": code,
-        "detail": detail,
+        "detail": f"Server mengembalikan HTTP {code}.",
         "latency_ms": latency_ms,
     }
 
@@ -1695,23 +1697,28 @@ def sanitize_error_text(
 ) -> str:
     """Redact API keys and auth tokens from diagnostics or error strings."""
     cleaned = text
+    sentinel = "\x00__LOKA_REDACTED__\x00"
+    while sentinel in cleaned:
+        sentinel = f"{sentinel}\x00"
+
     combined_secrets: set[str] = set()
     if secret_value and len(secret_value) >= 4:
         combined_secrets.add(secret_value)
     if extra_secrets is not None:
         combined_secrets.update(s for s in extra_secrets if s and len(s) >= 4)
     for item in sorted(combined_secrets, key=len, reverse=True):
-        cleaned = cleaned.replace(item, "[REDACTED]")
+        cleaned = cleaned.replace(item, sentinel)
         encoded = urllib.parse.quote(item, safe="")
         if encoded != item:
-            cleaned = cleaned.replace(encoded, "[REDACTED]")
+            cleaned = cleaned.replace(encoded, sentinel)
     cleaned = _URL_USERINFO_RE.sub(
-        lambda m: f"{m.group(1)}{m.group(2) or ''}[REDACTED]@",
+        lambda m: f"{m.group(1)}{m.group(2) or ''}{sentinel}@",
         cleaned,
     )
-    cleaned = _SECRET_TOKEN_RE.sub("[REDACTED]", cleaned)
-    cleaned = _QUERY_TOKEN_RE.sub(r"\1[REDACTED]", cleaned)
-    return _HEADER_KV_RE.sub(r"\1[REDACTED]", cleaned)
+    cleaned = _SECRET_TOKEN_RE.sub(sentinel, cleaned)
+    cleaned = _QUERY_TOKEN_RE.sub(lambda m: f"{m.group(1)}{sentinel}", cleaned)
+    cleaned = _HEADER_KV_RE.sub(lambda m: f"{m.group(1)}{sentinel}", cleaned)
+    return cleaned.replace(sentinel, "[REDACTED]")
 
 
 _GEMINI_MODEL_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
@@ -2349,9 +2356,11 @@ class AIClient:
     ) -> None:
         self.config = config
         self._owns_client = client is None
+        effective_transport = transport if transport is not None else PinnedDNSTransport()
         self._client = client or httpx.AsyncClient(
-            transport=transport,
+            transport=effective_transport,
             timeout=config.resolved_timeout(),
+            follow_redirects=False,
         )
         self.telemetry = telemetry or BackendTelemetry()
         eff_concurrency = config.resolved_concurrency()
@@ -3014,18 +3023,11 @@ class AIClient:
 
                 if _is_payment_or_quota_exhausted(resp):
                     active_pacer.reconcile_tokens(-est_tokens)
-                    detail = sanitize_error_text(
-                        resp.text,
-                        active_secret,
-                        extra_secrets=self._all_secret_values(active_secret),
-                    )[:160].strip()
                     msg = (
                         f"Kredit atau kuota berbayar AI habis / memerlukan pembayaran "
                         f"(HTTP {resp.status_code}). Progres tersimpan di cache dan bisa "
                         "dilanjutkan dengan Mode Gratis atau provider lain."
                     )
-                    if detail:
-                        msg = f"{msg} [{detail}]"
                     pay_err = PaymentRequiredError(msg, status_code=resp.status_code)
                     if (
                         self._key_pool is not None

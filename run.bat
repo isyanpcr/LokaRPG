@@ -35,6 +35,9 @@ if not "%ERRORLEVEL%"=="0" goto :venv_broken
 ".venv\Scripts\python.exe" -c "import lokarpg, fastapi, uvicorn, python_multipart, keyring, lingua, openpyxl, PIL, httpx, pydantic, yaml" >nul 2>&1
 if not "%ERRORLEVEL%"=="0" goto :install_deps
 
+".venv\Scripts\python.exe" -c "import importlib.metadata as m, re; v=lambda n: tuple(int(x) for x in re.findall(r'\d+', m.version(n))[:3]); floors=(('starlette',(0,49,1)),('python-multipart',(0,0,31)),('pillow',(13,0,0))); raise SystemExit(0 if all(v(k)>=f for k,f in floors) else 1)" >nul 2>&1
+if not "%ERRORLEVEL%"=="0" goto :upgrade_deps
+
 ".venv\Scripts\python.exe" -c "import importlib.metadata as m, pathlib, tomllib; p = tomllib.loads(pathlib.Path('pyproject.toml').read_text(encoding='utf-8'))['project']['version']; raise SystemExit(0 if m.version('lokarpg') == p else 1)" >nul 2>&1
 if not "%ERRORLEVEL%"=="0" goto :refresh_meta
 goto :run_web
@@ -42,6 +45,12 @@ goto :run_web
 :install_deps
 echo Memasang komponen LokaRPG pertama kali ^(membutuhkan koneksi internet^) ...
 ".venv\Scripts\python.exe" -m pip install -e .
+if not "%ERRORLEVEL%"=="0" goto :install_failed
+goto :run_web
+
+:upgrade_deps
+echo Memperbarui komponen keamanan LokaRPG ^(membutuhkan koneksi internet^) ...
+".venv\Scripts\python.exe" -m pip install --upgrade -e .
 if not "%ERRORLEVEL%"=="0" goto :install_failed
 goto :run_web
 

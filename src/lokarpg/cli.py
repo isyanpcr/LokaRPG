@@ -106,13 +106,46 @@ def _resolve_cached_translations(*args: Any, **kwargs: Any) -> Any:
     return resolve_cached_translations(*args, **kwargs)
 
 
-def _sanitize_cli_text(text: str) -> str:
+_ACTIVE_CLI_SECRETS: set[str] = set()
+
+
+def _collect_cli_secrets(*configs: Any) -> tuple[str, ...]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for cfg in configs:
+        if cfg is None:
+            continue
+        keys = cfg.resolved_api_keys() if hasattr(cfg, "resolved_api_keys") else ()
+        for item in keys:
+            val = item.get_secret_value() if hasattr(item, "get_secret_value") else str(item)
+            if val and len(val) >= 4 and val not in seen:
+                seen.add(val)
+                out.append(val)
+    for item in _ACTIVE_CLI_SECRETS:
+        if item and len(item) >= 4 and item not in seen:
+            seen.add(item)
+            out.append(item)
+    return tuple(out)
+
+
+def _sanitize_cli_text(
+    text: str,
+    *,
+    extra_secrets: Sequence[str] | set[str] | None = None,
+) -> str:
+    combined: list[str] = list(_ACTIVE_CLI_SECRETS)
+    if extra_secrets is not None:
+        combined.extend(s for s in extra_secrets if s)
     try:
         from lokarpg.translators.ai_client import sanitize_error_text
 
-        return sanitize_error_text(text)
+        return sanitize_error_text(text, extra_secrets=combined or None)
     except Exception:  # noqa: BLE001
-        return _FALLBACK_SECRET_RE.sub("[REDACTED]", text)
+        cleaned = text
+        for secret in sorted(set(combined), key=len, reverse=True):
+            if len(secret) >= 4:
+                cleaned = cleaned.replace(secret, "[REDACTED]")
+        return _FALLBACK_SECRET_RE.sub("[REDACTED]", cleaned)
 
 
 def _resolve_api_keys(
@@ -133,13 +166,53 @@ def _resolve_api_key(provider: AIProviderKind) -> SecretStr | None:
 
 
 def _default_work_dir(game_dir: Path) -> Path:
-    return game_dir.resolve() / ".rpgmv_id"
+    from lokarpg.web.security import assert_safe_workspace_path
+
+    root = game_dir.resolve()
+    work_dir = root / ".rpgmv_id"
+    assert_safe_workspace_path(work_dir, root, label=".rpgmv_id")
+    return work_dir
 
 
-def _load_style_profile(profile_path: Path | None) -> GameStyleProfile | None:
-    if profile_path is not None and profile_path.is_file():
+def _assert_safe_cli_workspace_path(
+    path: Path,
+    game_dir: Path,
+    *,
+    is_default: bool,
+    label: str,
+) -> Path:
+    if is_default:
+        from lokarpg.web.security import assert_safe_workspace_path
+
+        return assert_safe_workspace_path(path, game_dir.resolve(), label=label)
+    return path
+
+
+def _load_style_profile(
+    profile_path: Path | None,
+    *,
+    project_root: Path | None = None,
+) -> GameStyleProfile | None:
+    if profile_path is not None and (profile_path.is_symlink() or profile_path.is_file()):
         from lokarpg.core.models import GameStyleProfile
 
+        inferred_root = project_root
+        if inferred_root is None:
+            for idx, part in enumerate(profile_path.parts):
+                if part.casefold() == ".rpgmv_id" and idx > 0:
+                    inferred_root = Path(*profile_path.parts[:idx])
+                    break
+        if inferred_root is not None:
+            from lokarpg.web.security import MAX_RULES_YAML_BYTES, read_bounded_workspace_text
+
+            raw_yaml = read_bounded_workspace_text(
+                profile_path,
+                inferred_root,
+                max_bytes=MAX_RULES_YAML_BYTES,
+                encoding="utf-8",
+                label="style_profile.yaml",
+            )
+            return GameStyleProfile.from_yaml(raw_yaml)
         return GameStyleProfile.load_yaml(profile_path)
     return None
 
@@ -450,8 +523,18 @@ async def _run_translate_async(
 
     game_dir = Path(args.game_dir)
     work_dir = _default_work_dir(game_dir)
-    db_path = Path(args.db) if args.db else work_dir / "cache.db"
-    profile_path = Path(args.profile) if args.profile else work_dir / "style_profile.yaml"
+    db_path = _assert_safe_cli_workspace_path(
+        Path(args.db) if args.db else work_dir / "cache.db",
+        game_dir,
+        is_default=not bool(args.db),
+        label="cache.db",
+    )
+    profile_path = _assert_safe_cli_workspace_path(
+        Path(args.profile) if args.profile else work_dir / "style_profile.yaml",
+        game_dir,
+        is_default=not bool(args.profile),
+        label="style_profile.yaml",
+    )
 
     with CliProgress(console) as progress:
         progress.start_stage(1, "Pindai Game")
@@ -951,6 +1034,7 @@ async def _run_translate_async(
                 else:
                     assert ai_cfg is not None
                     cfg_chain = [ai_cfg, *fallback_cfgs]
+                    _ACTIVE_CLI_SECRETS.update(_collect_cli_secrets(*cfg_chain))
                     repair_ai_cfg = ai_cfg
                     repair_pacer: Any = None
                     repair_key_pool: Any = None
@@ -1300,10 +1384,12 @@ async def _run_translate_async(
                                 }
                                 active_items = [it for it in items if it.unit_id in resumable_ids]
                             next_cfg = cfg_chain[chain_idx + 1]
+                            chain_secrets = _collect_cli_secrets(active_cfg, next_cfg, *cfg_chain)
+                            _ACTIVE_CLI_SECRETS.update(chain_secrets)
+                            safe_exc = sanitize_error_text(str(exc), extra_secrets=chain_secrets)
                             progress.notify(
                                 f"Kuota {active_cfg.provider} habis/bermasalah, beralih ke "
-                                f"{next_cfg.provider} ({next_cfg.model_id}): "
-                                f"{sanitize_error_text(str(exc))}",
+                                f"{next_cfg.provider} ({next_cfg.model_id}): {safe_exc}",
                                 kind="warn",
                             )
                             continue
@@ -1392,8 +1478,12 @@ async def _run_translate_async(
                                 ),
                             )
                     except Exception as exc:  # noqa: BLE001
+                        safe_exc = sanitize_error_text(
+                            str(exc),
+                            extra_secrets=_collect_cli_secrets(repair_ai_cfg),
+                        )
                         progress.notify(
-                            f"Auto-repair QA dilewati (non-fatal): {sanitize_error_text(str(exc))}",
+                            f"Auto-repair QA dilewati (non-fatal): {safe_exc}",
                             kind="warn",
                         )
                 cache.update_job_status(job_id, "completed")
@@ -1430,7 +1520,7 @@ async def _run_translate_async(
                 progress.clear_bar()
                 console.error_box(
                     f"Penerjemahan dijeda sementara ({done_count}/{total_count} teks tersimpan)",
-                    sanitize_error_text(str(exc)),
+                    sanitize_error_text(str(exc), extra_secrets=_collect_cli_secrets(ai_cfg)),
                     (
                         f'Lanjutkan lagi: lokarpg translate "{game_dir}" --resume {job_id} '
                         f"(atau beralih ke gratis: --mode free --resume {job_id})"
@@ -1525,8 +1615,18 @@ def _cmd_export(
     glossary_template_arg = getattr(args, "export_glossary_template", None)
     game_dir = Path(args.game_dir)
     work_dir = _default_work_dir(game_dir)
-    db_path = Path(args.db) if args.db else work_dir / "cache.db"
-    profile_path = Path(args.profile) if args.profile else work_dir / "style_profile.yaml"
+    db_path = _assert_safe_cli_workspace_path(
+        Path(args.db) if args.db else work_dir / "cache.db",
+        game_dir,
+        is_default=not bool(args.db),
+        label="cache.db",
+    )
+    profile_path = _assert_safe_cli_workspace_path(
+        Path(args.profile) if args.profile else work_dir / "style_profile.yaml",
+        game_dir,
+        is_default=not bool(args.profile),
+        label="style_profile.yaml",
+    )
 
     written_template: tuple[str, str] | None = None
     _cached_project_profile = None
@@ -1806,7 +1906,12 @@ def _cmd_import_xlsx(args: argparse.Namespace) -> int:
     )
     game_dir = Path(args.game_dir)
     work_dir = _default_work_dir(game_dir)
-    db_path = Path(args.db) if args.db else work_dir / "cache.db"
+    db_path = _assert_safe_cli_workspace_path(
+        Path(args.db) if args.db else work_dir / "cache.db",
+        game_dir,
+        is_default=not bool(args.db),
+        label="cache.db",
+    )
     req_source_lang = str(getattr(args, "source", "auto") or "auto")
     profile = inspect_project(game_dir, source_lang=req_source_lang)
     parsed = extract_project(profile, source_lang="auto")
@@ -1839,7 +1944,12 @@ def _cmd_import_mtool(args: argparse.Namespace) -> int:
     )
     game_dir = Path(args.game_dir)
     work_dir = _default_work_dir(game_dir)
-    db_path = Path(args.db) if args.db else work_dir / "cache.db"
+    db_path = _assert_safe_cli_workspace_path(
+        Path(args.db) if args.db else work_dir / "cache.db",
+        game_dir,
+        is_default=not bool(args.db),
+        label="cache.db",
+    )
     req_source_lang = str(getattr(args, "source", "auto") or "auto")
     profile = inspect_project(game_dir, source_lang=req_source_lang)
     parsed = extract_project(profile, source_lang="auto")
@@ -2348,9 +2458,13 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _format_cli_error(exc: BaseException) -> tuple[str, str, str]:
+def _format_cli_error(
+    exc: BaseException,
+    *,
+    extra_secrets: Sequence[str] | set[str] | None = None,
+) -> tuple[str, str, str]:
     """Map exceptions into gamer-friendly Indonesian (title, cause, solution)."""
-    msg = _sanitize_cli_text(str(exc)).strip()
+    msg = _sanitize_cli_text(str(exc), extra_secrets=extra_secrets).strip()
     exc_type = type(exc).__name__
 
     if isinstance(exc, _MissingApiKeyError):
@@ -2482,6 +2596,7 @@ def main(
     if args.command == "translate" and args.mode is None and not args.resume:
         parser.error("the following arguments are required: --mode (unless --resume is provided)")
 
+    _ACTIVE_CLI_SECRETS.clear()
     try:
         if args.command in ("scan", "inspect"):
             return _cmd_scan(args)
@@ -2506,14 +2621,17 @@ def main(
         console.status("warn", "Proses dihentikan oleh pengguna.", to_stderr=True)
         return 130
     except Exception as exc:  # noqa: BLE001
-        title, cause, solution = _format_cli_error(exc)
+        active = tuple(_ACTIVE_CLI_SECRETS)
+        title, cause, solution = _format_cli_error(exc, extra_secrets=active)
         detail = None
         if console.verbose:
             import traceback
 
-            detail = _sanitize_cli_text(traceback.format_exc())
+            detail = _sanitize_cli_text(traceback.format_exc(), extra_secrets=active)
         console.error_box(title, cause, solution, detail=detail)
         return 1
+    finally:
+        _ACTIVE_CLI_SECRETS.clear()
 
     parser.print_help(sys.stderr)
     return 2
