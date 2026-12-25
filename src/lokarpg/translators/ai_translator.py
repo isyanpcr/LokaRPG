@@ -3682,7 +3682,9 @@ class AITranslator:
 
         batch_cached: dict[str, CacheEntry] = {}
         if self.cache is not None and non_noise:
-            batch_cached = self.cache.get_translations_batch([k for _, _, _, k in non_noise])
+            batch_cached = await asyncio.to_thread(
+                self.cache.get_translations_batch, [k for _, _, _, k in non_noise]
+            )
 
         tm_keys: list[tuple[str, str] | None] = [None] * len(non_noise)
         tm_hits: dict[tuple[str, str], CacheEntry] = {}
@@ -3695,7 +3697,8 @@ class AITranslator:
                     tm_keys[pos] = tm_key
                     missing_tm.append(tm_key)
             if missing_tm:
-                tm_hits = self.cache.lookup_human_tm_batch(
+                tm_hits = await asyncio.to_thread(
+                    self.cache.lookup_human_tm_batch,
                     missing_tm,
                     source_lang=self.source_lang,
                 )

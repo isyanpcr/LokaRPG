@@ -12,6 +12,7 @@ import random
 import re
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from contextlib import AsyncExitStack
 from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path
@@ -1407,6 +1408,7 @@ class BaseFreeTranslator:
         fmt: Literal["html", "text"],
         stats: dict[str, int],
         failed_5xx_indices: set[int] | None = None,
+        on_chunk_done: (Callable[[int, Sequence[str | None], bool], Awaitable[None]] | None) = None,
     ) -> list[str | None]:
         raise NotImplementedError
 
@@ -1689,6 +1691,7 @@ class BaseFreeTranslator:
         results_by_unit: dict[str, TranslatedItemResult],
         stats: dict[str, int],
         emit_prog: Callable[[int, str], None],
+        on_group_done: Callable[[Sequence[TranslationItem]], Awaitable[None]] | None = None,
     ) -> None:
         """Translate multiline units line-by-line so internal newlines are never collapsed."""
         group_keys = list(multiline_groups.keys())
@@ -1905,7 +1908,10 @@ class BaseFreeTranslator:
                     quarantined=True,
                     issues=issues,
                 )
+                stats["quarantined"] += 1
                 emit_prog(1, member.file_name)
+            if on_group_done is not None:
+                await on_group_done(multiline_groups[g_key])
 
     async def translate_batch(
         self,
@@ -1970,7 +1976,9 @@ class BaseFreeTranslator:
 
         batch_cached: dict[str, CacheEntry] = {}
         if self.cache is not None and non_noise:
-            batch_cached = self.cache.get_translations_batch([k for _, _, k in non_noise])
+            batch_cached = await asyncio.to_thread(
+                self.cache.get_translations_batch, [k for _, _, k in non_noise]
+            )
 
         tm_keys: list[tuple[str, str] | None] = [None] * len(non_noise)
         tm_hits: dict[tuple[str, str], CacheEntry] = {}
@@ -1983,7 +1991,11 @@ class BaseFreeTranslator:
                     tm_keys[idx] = tm_key
                     missing_tm.append(tm_key)
             if missing_tm:
-                tm_hits = self.cache.lookup_human_tm_batch(missing_tm, source_lang=self.source_lang)
+                tm_hits = await asyncio.to_thread(
+                    self.cache.lookup_human_tm_batch,
+                    missing_tm,
+                    source_lang=self.source_lang,
+                )
 
         instant_count = 0
         last_instant_file = ""
@@ -2122,112 +2134,128 @@ class BaseFreeTranslator:
 
         _emit_prog(instant_count, last_instant_file)
 
-        if multiline_groups:
-            await self._translate_multiline_groups(
-                multiline_groups,
-                states_by_unit=states_by_unit,
-                results_by_unit=results_by_unit,
-                stats=stats,
-                emit_prog=_emit_prog,
+        _cache_chunk_size = 64
+
+        def _make_cache_entry(
+            item: TranslationItem,
+            item_res: TranslatedItemResult,
+        ) -> CacheEntry:
+            return CacheEntry(
+                cache_key=self._build_key(item, self._primary_shield_mode),
+                source_hash=hash_source_text(item.source_text),
+                context_bucket=item.bucket,
+                speaker_id=item.speaker,
+                mode=self._primary_shield_mode,
+                provider=self.provider_name,
+                model_id=self.model_id,
+                source_text=item.source_text,
+                translated_text=item_res.translated_text,
+                origin="draft_mt",
+                qa_flags=item_res.qa_flags,
+                source_lang=self.source_lang,
             )
 
-        tier1_groups: dict[
-            tuple[tuple[str, str, str, tuple[str, ...]], str],
-            tuple[ShieldedPayload, list[TranslationItem]],
-        ] = {}
-        for d_key, members in dedup_groups.items():
-            for member in members:
-                member_state = states_by_unit[member.unit_id]
-                payload = self._shield_text_for_free(
-                    member_state.normalized_body,
-                    mode=self._primary_shield_mode,
-                    protected_terms=self._effective_protected_terms(member),
-                    bucket=member.bucket,
-                    ignore_case=member_state.was_all_caps,
+        async with AsyncExitStack() as stack:
+            writer = (
+                await stack.enter_async_context(self.cache.async_writer())
+                if self.cache is not None
+                else None
+            )
+
+            async def _flush_items(group_items: Sequence[TranslationItem]) -> None:
+                if writer is None or not group_items:
+                    return
+                entries = [
+                    _make_cache_entry(it, results_by_unit[it.unit_id])
+                    for it in group_items
+                    if it.unit_id in results_by_unit and not results_by_unit[it.unit_id].quarantined
+                ]
+                if entries:
+                    await writer.upsert_translations(entries)
+
+            if short_phrase_items or nonverbal_items:
+                await _flush_items((*short_phrase_items, *nonverbal_items))
+
+            if multiline_groups:
+                await self._translate_multiline_groups(
+                    multiline_groups,
+                    states_by_unit=states_by_unit,
+                    results_by_unit=results_by_unit,
+                    stats=stats,
+                    emit_prog=_emit_prog,
+                    on_group_done=_flush_items,
                 )
-                t1_key = (d_key, payload.masked_text)
-                if t1_key not in tier1_groups:
-                    tier1_groups[t1_key] = (payload, [])
-                tier1_groups[t1_key][1].append(member)
 
-        tier1_entries = list(tier1_groups.items())
-        tier1_5xx_indices: set[int] = set()
-        tier1_raw = await self._translate_texts(
-            [p.masked_text for _, (p, _) in tier1_entries],
-            fmt=self._primary_translate_fmt,
-            stats=stats,
-            failed_5xx_indices=tier1_5xx_indices,
-        )
-
-        tier2_groups: dict[
-            tuple[tuple[str, str, str, tuple[str, ...]], str],
-            tuple[ShieldedPayload, list[tuple[TranslationItem, tuple[ValidationIssue, ...]]]],
-        ] = {}
-        tier3_groups: dict[
-            tuple[tuple[str, str, str, tuple[str, ...]], bool],
-            list[tuple[TranslationItem, tuple[ValidationIssue, ...]]],
-        ] = {}
-
-        for entry_idx, (((d_key, _masked), (payload, members)), raw_mt) in enumerate(
-            zip(tier1_entries, tier1_raw)
-        ):
-            has_jp_leak_t1 = (
-                self.source_lang == "ja"
-                and raw_mt is not None
-                and _JP_SCRIPT_RE.search(raw_mt) is not None
-            )
-            if (
-                raw_mt is not None
-                and not has_jp_leak_t1
-                and _all_dummy_names_preserved(raw_mt, payload.name_map, payload.masked_text)
-            ):
-                unshielded_body = unshield_text(raw_mt, payload, restore_norm=False)
-            else:
-                unshielded_body = None
-            for member in members:
-                member_state = states_by_unit[member.unit_id]
-                last_issues: tuple[ValidationIssue, ...] = (
-                    (
-                        ValidationIssue(
-                            layer=1,
-                            code="untranslated_jp_script",
-                            message="Tier 1 MT left Japanese script untranslated",
-                        ),
+            tier1_groups: dict[
+                tuple[tuple[str, str, str, tuple[str, ...]], str],
+                tuple[ShieldedPayload, list[TranslationItem]],
+            ] = {}
+            for d_key, members in dedup_groups.items():
+                for member in members:
+                    member_state = states_by_unit[member.unit_id]
+                    payload = self._shield_text_for_free(
+                        member_state.normalized_body,
+                        mode=self._primary_shield_mode,
+                        protected_terms=self._effective_protected_terms(member),
+                        bucket=member.bucket,
+                        ignore_case=member_state.was_all_caps,
                     )
-                    if has_jp_leak_t1
-                    else ()
-                )
-                if unshielded_body is not None:
-                    if not _has_alnum_translation_body(
-                        raw_mt, unshielded_body, member_state, source_lang=self.source_lang
+                    t1_key = (d_key, payload.masked_text)
+                    if t1_key not in tier1_groups:
+                        tier1_groups[t1_key] = (payload, [])
+                    tier1_groups[t1_key][1].append(member)
+
+            tier1_entries = list(tier1_groups.items())
+            tier2_groups: dict[
+                tuple[tuple[str, str, str, tuple[str, ...]], str],
+                tuple[ShieldedPayload, list[tuple[TranslationItem, tuple[ValidationIssue, ...]]]],
+            ] = {}
+            tier3_groups: dict[
+                tuple[tuple[str, str, str, tuple[str, ...]], bool],
+                list[tuple[TranslationItem, tuple[ValidationIssue, ...]]],
+            ] = {}
+            tier1_flushed_ids: set[str] = set()
+
+            async def _on_t1_chunk_done(
+                start_offset: int,
+                chunk_vals: Sequence[str | None],
+                _had_5xx: bool,
+            ) -> None:
+                if writer is None:
+                    return
+                early_items: list[TranslationItem] = []
+                for idx, raw_mt in enumerate(chunk_vals):
+                    if raw_mt is None or (
+                        self.source_lang == "ja" and _JP_SCRIPT_RE.search(raw_mt)
                     ):
-                        last_issues = (
-                            ValidationIssue(
-                                layer=1,
-                                code="empty_translation_body",
-                                message="Tier 1 MT returned empty or non-alphanumeric body",
-                            ),
-                        )
-                    elif self.source_lang == "en" and (
-                        _has_partial_english_first_sentence(
-                            member_state,
-                            unshielded_body,
-                            self._effective_protected_terms(member),
-                        )
-                        or _has_partial_english_pause_clause(
-                            member_state,
-                            unshielded_body,
-                            self._effective_protected_terms(member),
-                        )
+                        continue
+                    (_d_key, _masked), (payload, members) = tier1_entries[start_offset + idx]
+                    if not _all_dummy_names_preserved(
+                        raw_mt, payload.name_map, payload.masked_text
                     ):
-                        last_issues = (
-                            ValidationIssue(
-                                layer=1,
-                                code="partial_english_first_sentence",
-                                message="Tier 1 MT left first English sentence untranslated",
-                            ),
-                        )
-                    else:
+                        continue
+                    unshielded_body = unshield_text(raw_mt, payload, restore_norm=False)
+                    for member in members:
+                        if member.unit_id in tier1_flushed_ids:
+                            continue
+                        member_state = states_by_unit[member.unit_id]
+                        if not _has_alnum_translation_body(
+                            raw_mt, unshielded_body, member_state, source_lang=self.source_lang
+                        ):
+                            continue
+                        if self.source_lang == "en" and (
+                            _has_partial_english_first_sentence(
+                                member_state,
+                                unshielded_body,
+                                self._effective_protected_terms(member),
+                            )
+                            or _has_partial_english_pause_clause(
+                                member_state,
+                                unshielded_body,
+                                self._effective_protected_terms(member),
+                            )
+                        ):
+                            continue
                         candidate = self._restore_and_finalize(
                             member, unshielded_body, member_state
                         )
@@ -2239,119 +2267,67 @@ class BaseFreeTranslator:
                             custom_tags=self.custom_tags,
                             enable_mz_slug_macros=self.enable_mz_slug_macros,
                         )
-                        if validation.valid:
-                            if self.source_lang == "ja" and is_strict_en_passthrough(
-                                member.source_text,
-                                candidate,
-                                protected_terms=self._effective_protected_terms(member),
-                            ):
-                                results_by_unit[member.unit_id] = TranslatedItemResult(
-                                    unit_id=member.unit_id,
-                                    source_text=member.source_text,
-                                    translated_text=member.source_text,
-                                    origin="draft_mt",
-                                    qa_flags=("qa_untranslated_exact",),
-                                    quarantined=True,
-                                    issues=(
-                                        ValidationIssue(
-                                            layer=1,
-                                            code="qa_untranslated_exact",
-                                            message="Tier 1 MT echoed English source verbatim",
-                                        ),
-                                    ),
-                                )
-                                _emit_prog(1, member.file_name)
-                                continue
-                            else:
-                                results_by_unit[member.unit_id] = TranslatedItemResult(
-                                    unit_id=member.unit_id,
-                                    source_text=member.source_text,
-                                    translated_text=candidate,
-                                    origin="draft_mt",
-                                )
-                                _emit_prog(1, member.file_name)
-                                continue
-                        else:
-                            last_issues = validation.issues
-
-                if (
-                    (
-                        self.circuit_breaker.state != "open"
-                        or getattr(self, "_clients5_open_via_5xx", False)
-                    )
-                    and not stats.get("fail_fast")
-                    and not (raw_mt is None and entry_idx in tier1_5xx_indices)
-                ):
-                    if self._enable_tier2_plain_fallback:
-                        plain_payload = self._shield_text_for_free(
-                            member_state.normalized_body,
-                            mode="free_plain",
+                        if not validation.valid:
+                            continue
+                        if self.source_lang == "ja" and is_strict_en_passthrough(
+                            member.source_text,
+                            candidate,
                             protected_terms=self._effective_protected_terms(member),
-                            bucket=member.bucket,
-                            ignore_case=member_state.was_all_caps,
+                        ):
+                            continue
+                        results_by_unit[member.unit_id] = TranslatedItemResult(
+                            unit_id=member.unit_id,
+                            source_text=member.source_text,
+                            translated_text=candidate,
+                            origin="draft_mt",
                         )
-                        t2_key = (d_key, plain_payload.masked_text)
-                        if t2_key not in tier2_groups:
-                            tier2_groups[t2_key] = (plain_payload, [])
-                        tier2_groups[t2_key][1].append((member, last_issues))
-                    else:
-                        t3_key = (d_key, member_state.was_all_caps)
-                        tier3_groups.setdefault(t3_key, []).append((member, last_issues))
-                else:
-                    self._raise_if_breaker_exhausted()
-                    q_flags = (
-                        ("qa_untranslated_exact",)
-                        if any(iss.code == "qa_untranslated_exact" for iss in last_issues)
-                        else ("quarantined_fallback_en",)
-                    )
-                    results_by_unit[member.unit_id] = TranslatedItemResult(
-                        unit_id=member.unit_id,
-                        source_text=member.source_text,
-                        translated_text=member.source_text,
-                        origin="draft_mt",
-                        qa_flags=q_flags,
-                        quarantined=True,
-                        issues=last_issues,
-                    )
-                    _emit_prog(1, member.file_name)
+                        tier1_flushed_ids.add(member.unit_id)
+                        early_items.append(member)
+                await _flush_items(early_items)
 
-        if tier2_groups and not stats.get("fail_fast"):
-            tier2_entries = list(tier2_groups.items())
-            tier2_raw = await self._translate_texts(
-                [p.masked_text for _, (p, _) in tier2_entries],
-                fmt="text",
+            tier1_5xx_indices: set[int] = set()
+            tier1_raw = await self._translate_texts(
+                [p.masked_text for _, (p, _) in tier1_entries],
+                fmt=self._primary_translate_fmt,
                 stats=stats,
+                failed_5xx_indices=tier1_5xx_indices,
+                on_chunk_done=_on_t1_chunk_done,
             )
-            for ((d_key, _masked), (plain_payload, members)), raw_mt in zip(
-                tier2_entries, tier2_raw
+            t1_post_flushed: list[TranslationItem] = []
+            for entry_idx, (((d_key, _masked), (payload, members)), raw_mt) in enumerate(
+                zip(tier1_entries, tier1_raw)
             ):
-                has_jp_leak_t2 = (
+                pending_members = [m for m in members if m.unit_id not in tier1_flushed_ids]
+                for m in members:
+                    if m.unit_id in tier1_flushed_ids:
+                        _emit_prog(1, m.file_name)
+                if not pending_members:
+                    continue
+                has_jp_leak_t1 = (
                     self.source_lang == "ja"
                     and raw_mt is not None
                     and _JP_SCRIPT_RE.search(raw_mt) is not None
                 )
                 if (
                     raw_mt is not None
-                    and not has_jp_leak_t2
-                    and _all_dummy_names_preserved(
-                        raw_mt, plain_payload.name_map, plain_payload.masked_text
-                    )
+                    and not has_jp_leak_t1
+                    and _all_dummy_names_preserved(raw_mt, payload.name_map, payload.masked_text)
                 ):
-                    unshielded_body = unshield_text(raw_mt, plain_payload, restore_norm=False)
+                    unshielded_body = unshield_text(raw_mt, payload, restore_norm=False)
                 else:
                     unshielded_body = None
-                for member, prev_issues in members:
+                for member in pending_members:
                     member_state = states_by_unit[member.unit_id]
-                    last_issues = (
+                    last_issues: tuple[ValidationIssue, ...] = (
                         (
                             ValidationIssue(
                                 layer=1,
                                 code="untranslated_jp_script",
-                                message="Tier 2 MT left Japanese script untranslated",
+                                message="Tier 1 MT left Japanese script untranslated",
                             ),
                         )
-                        if has_jp_leak_t2
-                        else prev_issues
+                        if has_jp_leak_t1
+                        else ()
                     )
                     if unshielded_body is not None:
                         if not _has_alnum_translation_body(
@@ -2361,7 +2337,7 @@ class BaseFreeTranslator:
                                 ValidationIssue(
                                     layer=1,
                                     code="empty_translation_body",
-                                    message="Tier 2 MT returned empty or non-alphanumeric body",
+                                    message="Tier 1 MT returned empty or non-alphanumeric body",
                                 ),
                             )
                         elif self.source_lang == "en" and (
@@ -2380,7 +2356,7 @@ class BaseFreeTranslator:
                                 ValidationIssue(
                                     layer=1,
                                     code="partial_english_first_sentence",
-                                    message="Tier 2 MT left first English sentence untranslated",
+                                    message="Tier 1 MT left first English sentence untranslated",
                                 ),
                             )
                         else:
@@ -2401,150 +2377,283 @@ class BaseFreeTranslator:
                                     candidate,
                                     protected_terms=self._effective_protected_terms(member),
                                 ):
-                                    last_issues = (
-                                        ValidationIssue(
-                                            layer=1,
-                                            code="qa_untranslated_exact",
-                                            message="Tier 2 MT echoed English source verbatim",
-                                        ),
-                                    )
-                                else:
-                                    stats["fallback_tier2"] += 1
                                     results_by_unit[member.unit_id] = TranslatedItemResult(
                                         unit_id=member.unit_id,
                                         source_text=member.source_text,
-                                        translated_text=candidate,
+                                        translated_text=member.source_text,
                                         origin="draft_mt",
-                                        qa_flags=("fallback_free_plain",),
+                                        qa_flags=("qa_untranslated_exact",),
+                                        quarantined=True,
+                                        issues=(
+                                            ValidationIssue(
+                                                layer=1,
+                                                code="qa_untranslated_exact",
+                                                message="Tier 1 MT echoed English source verbatim",
+                                            ),
+                                        ),
                                     )
+                                    stats["quarantined"] += 1
                                     _emit_prog(1, member.file_name)
                                     continue
-                            else:
-                                last_issues = validation.issues
+                                results_by_unit[member.unit_id] = TranslatedItemResult(
+                                    unit_id=member.unit_id,
+                                    source_text=member.source_text,
+                                    translated_text=candidate,
+                                    origin="draft_mt",
+                                )
+                                t1_post_flushed.append(member)
+                                _emit_prog(1, member.file_name)
+                                continue
+                            last_issues = validation.issues
 
-                    t3_key = (d_key, member_state.was_all_caps)
-                    tier3_groups.setdefault(t3_key, []).append((member, last_issues))
+                    if (
+                        (
+                            self.circuit_breaker.state != "open"
+                            or getattr(self, "_clients5_open_via_5xx", False)
+                        )
+                        and not stats.get("fail_fast")
+                        and not (raw_mt is None and entry_idx in tier1_5xx_indices)
+                    ):
+                        if self._enable_tier2_plain_fallback:
+                            plain_payload = self._shield_text_for_free(
+                                member_state.normalized_body,
+                                mode="free_plain",
+                                protected_terms=self._effective_protected_terms(member),
+                                bucket=member.bucket,
+                                ignore_case=member_state.was_all_caps,
+                            )
+                            t2_key = (d_key, plain_payload.masked_text)
+                            if t2_key not in tier2_groups:
+                                tier2_groups[t2_key] = (plain_payload, [])
+                            tier2_groups[t2_key][1].append((member, last_issues))
+                        else:
+                            t3_key = (d_key, member_state.was_all_caps)
+                            tier3_groups.setdefault(t3_key, []).append((member, last_issues))
+                    else:
+                        await _flush_items(t1_post_flushed)
+                        t1_post_flushed.clear()
+                        self._raise_if_breaker_exhausted()
+                        q_flags = (
+                            ("qa_untranslated_exact",)
+                            if any(iss.code == "qa_untranslated_exact" for iss in last_issues)
+                            else ("quarantined_fallback_en",)
+                        )
+                        results_by_unit[member.unit_id] = TranslatedItemResult(
+                            unit_id=member.unit_id,
+                            source_text=member.source_text,
+                            translated_text=member.source_text,
+                            origin="draft_mt",
+                            qa_flags=q_flags,
+                            quarantined=True,
+                            issues=last_issues,
+                        )
+                        stats["quarantined"] += 1
+                        _emit_prog(1, member.file_name)
+            await _flush_items(t1_post_flushed)
 
-        for members in tier3_groups.values():
-            rep, _ = members[0]
-            rep_state = states_by_unit[rep.unit_id]
-            tier3_body: str | None = None
-            tier3_issues: tuple[ValidationIssue, ...] = ()
-            if self.circuit_breaker.state != "open" and not stats.get("fail_fast"):
-                tier3_body, tier3_issues = await self._translate_tier3_body(
-                    rep,
-                    rep_state,
-                    stats,
-                    term_replacements=_build_jp_term_replacements(
-                        self.style_profile,
-                        self.source_lang,
-                        bucket=rep.bucket,
-                    ),
-                )
-            else:
-                self._raise_if_breaker_exhausted()
-            for member, prev_issues in members:
-                last_issues = tier3_issues if tier3_issues else prev_issues
-                if tier3_body is not None:
-                    member_state = states_by_unit[member.unit_id]
-                    candidate = self._restore_and_finalize(member, tier3_body, member_state)
-                    validation = validate_translation(
-                        member.source_text,
-                        candidate,
-                        bucket=member.bucket,
-                        source_lang=self.source_lang,
-                        custom_tags=self.custom_tags,
-                        enable_mz_slug_macros=self.enable_mz_slug_macros,
+            if tier2_groups and not stats.get("fail_fast"):
+                tier2_entries = list(tier2_groups.items())
+                for chunk_start in range(0, len(tier2_entries), _cache_chunk_size):
+                    t2_chunk = tier2_entries[chunk_start : chunk_start + _cache_chunk_size]
+                    t2_raw_chunk = await self._translate_texts(
+                        [p.masked_text for _, (p, _) in t2_chunk],
+                        fmt="text",
+                        stats=stats,
                     )
-                    if validation.valid:
-                        if self.source_lang == "ja" and is_strict_en_passthrough(
-                            member.source_text,
-                            candidate,
-                            protected_terms=self._effective_protected_terms(member),
+                    chunk_flushed_t2: list[TranslationItem] = []
+                    for ((d_key, _masked), (plain_payload, members)), raw_mt in zip(
+                        t2_chunk, t2_raw_chunk
+                    ):
+                        has_jp_leak_t2 = (
+                            self.source_lang == "ja"
+                            and raw_mt is not None
+                            and _JP_SCRIPT_RE.search(raw_mt) is not None
+                        )
+                        if (
+                            raw_mt is not None
+                            and not has_jp_leak_t2
+                            and _all_dummy_names_preserved(
+                                raw_mt, plain_payload.name_map, plain_payload.masked_text
+                            )
                         ):
-                            last_issues = (
-                                ValidationIssue(
-                                    layer=1,
-                                    code="qa_untranslated_exact",
-                                    message="Tier 3 MT echoed English source verbatim",
-                                ),
+                            unshielded_body = unshield_text(
+                                raw_mt, plain_payload, restore_norm=False
                             )
                         else:
-                            stats["fallback_tier3"] = stats.get("fallback_tier3", 0) + 1
-                            results_by_unit[member.unit_id] = TranslatedItemResult(
-                                unit_id=member.unit_id,
-                                source_text=member.source_text,
-                                translated_text=candidate,
-                                origin="draft_mt",
-                                qa_flags=("fallback_per_segment",),
+                            unshielded_body = None
+                        for member, prev_issues in members:
+                            member_state = states_by_unit[member.unit_id]
+                            last_issues = (
+                                (
+                                    ValidationIssue(
+                                        layer=1,
+                                        code="untranslated_jp_script",
+                                        message="Tier 2 MT left Japanese script untranslated",
+                                    ),
+                                )
+                                if has_jp_leak_t2
+                                else prev_issues
                             )
-                            _emit_prog(1, member.file_name)
-                            continue
-                    else:
-                        last_issues = validation.issues
-                self._raise_if_breaker_exhausted()
-                q_flags = (
-                    ("qa_untranslated_exact",)
-                    if any(iss.code == "qa_untranslated_exact" for iss in last_issues)
-                    else ("quarantined_fallback_en",)
-                )
-                results_by_unit[member.unit_id] = TranslatedItemResult(
-                    unit_id=member.unit_id,
-                    source_text=member.source_text,
-                    translated_text=member.source_text,
-                    origin="draft_mt",
-                    qa_flags=q_flags,
-                    quarantined=True,
-                    issues=last_issues,
-                )
-                _emit_prog(1, member.file_name)
+                            if unshielded_body is not None:
+                                if not _has_alnum_translation_body(
+                                    raw_mt,
+                                    unshielded_body,
+                                    member_state,
+                                    source_lang=self.source_lang,
+                                ):
+                                    last_issues = (
+                                        ValidationIssue(
+                                            layer=1,
+                                            code="empty_translation_body",
+                                            message=(
+                                                "Tier 2 MT returned empty or non-alphanumeric body"
+                                            ),
+                                        ),
+                                    )
+                                elif self.source_lang == "en" and (
+                                    _has_partial_english_first_sentence(
+                                        member_state,
+                                        unshielded_body,
+                                        self._effective_protected_terms(member),
+                                    )
+                                    or _has_partial_english_pause_clause(
+                                        member_state,
+                                        unshielded_body,
+                                        self._effective_protected_terms(member),
+                                    )
+                                ):
+                                    last_issues = (
+                                        ValidationIssue(
+                                            layer=1,
+                                            code="partial_english_first_sentence",
+                                            message=(
+                                                "Tier 2 MT left first English sentence untranslated"
+                                            ),
+                                        ),
+                                    )
+                                else:
+                                    candidate = self._restore_and_finalize(
+                                        member, unshielded_body, member_state
+                                    )
+                                    validation = validate_translation(
+                                        member.source_text,
+                                        candidate,
+                                        bucket=member.bucket,
+                                        source_lang=self.source_lang,
+                                        custom_tags=self.custom_tags,
+                                        enable_mz_slug_macros=self.enable_mz_slug_macros,
+                                    )
+                                    if validation.valid:
+                                        if self.source_lang == "ja" and is_strict_en_passthrough(
+                                            member.source_text,
+                                            candidate,
+                                            protected_terms=self._effective_protected_terms(member),
+                                        ):
+                                            last_issues = (
+                                                ValidationIssue(
+                                                    layer=1,
+                                                    code="qa_untranslated_exact",
+                                                    message=(
+                                                        "Tier 2 MT echoed English source verbatim"
+                                                    ),
+                                                ),
+                                            )
+                                        else:
+                                            stats["fallback_tier2"] += 1
+                                            results_by_unit[member.unit_id] = TranslatedItemResult(
+                                                unit_id=member.unit_id,
+                                                source_text=member.source_text,
+                                                translated_text=candidate,
+                                                origin="draft_mt",
+                                                qa_flags=("fallback_free_plain",),
+                                            )
+                                            chunk_flushed_t2.append(member)
+                                            _emit_prog(1, member.file_name)
+                                            continue
+                                    else:
+                                        last_issues = validation.issues
 
-        new_cache_entries: list[CacheEntry] = []
-        for sp_item in (*short_phrase_items, *nonverbal_items):
-            if self.cache is not None:
-                sp_res = results_by_unit[sp_item.unit_id]
-                new_cache_entries.append(
-                    CacheEntry(
-                        cache_key=self._build_key(sp_item, self._primary_shield_mode),
-                        source_hash=hash_source_text(sp_item.source_text),
-                        context_bucket=sp_item.bucket,
-                        speaker_id=sp_item.speaker,
-                        mode=self._primary_shield_mode,
-                        provider=self.provider_name,
-                        model_id=self.model_id,
-                        source_text=sp_item.source_text,
-                        translated_text=sp_res.translated_text,
-                        origin="draft_mt",
-                        qa_flags=sp_res.qa_flags,
-                        source_lang=self.source_lang,
+                            t3_key = (d_key, member_state.was_all_caps)
+                            tier3_groups.setdefault(t3_key, []).append((member, last_issues))
+                    await _flush_items(chunk_flushed_t2)
+
+            for members in tier3_groups.values():
+                rep, _ = members[0]
+                rep_state = states_by_unit[rep.unit_id]
+                tier3_body: str | None = None
+                tier3_issues: tuple[ValidationIssue, ...] = ()
+                if self.circuit_breaker.state != "open" and not stats.get("fail_fast"):
+                    tier3_body, tier3_issues = await self._translate_tier3_body(
+                        rep,
+                        rep_state,
+                        stats,
+                        term_replacements=_build_jp_term_replacements(
+                            self.style_profile,
+                            self.source_lang,
+                            bucket=rep.bucket,
+                        ),
                     )
-                )
-        for group in (*dedup_groups.values(), *multiline_groups.values()):
-            for member in group:
-                member_res = results_by_unit[member.unit_id]
-                if member_res.quarantined:
-                    stats["quarantined"] += 1
-                elif self.cache is not None:
-                    new_cache_entries.append(
-                        CacheEntry(
-                            cache_key=self._build_key(member, self._primary_shield_mode),
-                            source_hash=hash_source_text(member.source_text),
-                            context_bucket=member.bucket,
-                            speaker_id=member.speaker,
-                            mode=self._primary_shield_mode,
-                            provider=self.provider_name,
-                            model_id=self.model_id,
-                            source_text=member.source_text,
-                            translated_text=member_res.translated_text,
-                            origin="draft_mt",
-                            qa_flags=member_res.qa_flags,
+                else:
+                    self._raise_if_breaker_exhausted()
+                t3_flushed: list[TranslationItem] = []
+                for member, prev_issues in members:
+                    last_issues = tier3_issues if tier3_issues else prev_issues
+                    if tier3_body is not None:
+                        member_state = states_by_unit[member.unit_id]
+                        candidate = self._restore_and_finalize(member, tier3_body, member_state)
+                        validation = validate_translation(
+                            member.source_text,
+                            candidate,
+                            bucket=member.bucket,
                             source_lang=self.source_lang,
+                            custom_tags=self.custom_tags,
+                            enable_mz_slug_macros=self.enable_mz_slug_macros,
                         )
+                        if validation.valid:
+                            if self.source_lang == "ja" and is_strict_en_passthrough(
+                                member.source_text,
+                                candidate,
+                                protected_terms=self._effective_protected_terms(member),
+                            ):
+                                last_issues = (
+                                    ValidationIssue(
+                                        layer=1,
+                                        code="qa_untranslated_exact",
+                                        message="Tier 3 MT echoed English source verbatim",
+                                    ),
+                                )
+                            else:
+                                stats["fallback_tier3"] = stats.get("fallback_tier3", 0) + 1
+                                results_by_unit[member.unit_id] = TranslatedItemResult(
+                                    unit_id=member.unit_id,
+                                    source_text=member.source_text,
+                                    translated_text=candidate,
+                                    origin="draft_mt",
+                                    qa_flags=("fallback_per_segment",),
+                                )
+                                t3_flushed.append(member)
+                                _emit_prog(1, member.file_name)
+                                continue
+                        else:
+                            last_issues = validation.issues
+                    self._raise_if_breaker_exhausted()
+                    q_flags = (
+                        ("qa_untranslated_exact",)
+                        if any(iss.code == "qa_untranslated_exact" for iss in last_issues)
+                        else ("quarantined_fallback_en",)
                     )
-
-        if self.cache is not None and new_cache_entries:
-            async with self.cache.async_writer() as writer:
-                await writer.upsert_translations(new_cache_entries)
+                    results_by_unit[member.unit_id] = TranslatedItemResult(
+                        unit_id=member.unit_id,
+                        source_text=member.source_text,
+                        translated_text=member.source_text,
+                        origin="draft_mt",
+                        qa_flags=q_flags,
+                        quarantined=True,
+                        issues=last_issues,
+                    )
+                    stats["quarantined"] += 1
+                    _emit_prog(1, member.file_name)
+                await _flush_items(t3_flushed)
 
         ordered = tuple(results_by_unit[item.unit_id] for item in items)
         return BatchTranslationResult(results=ordered, stats=stats)
@@ -3013,6 +3122,7 @@ class FreeGoogleTranslator(BaseFreeTranslator):
         fmt: Literal["html", "text"],
         stats: dict[str, int],
         failed_5xx_indices: set[int] | None = None,
+        on_chunk_done: (Callable[[int, Sequence[str | None], bool], Awaitable[None]] | None) = None,
     ) -> list[str | None]:
         """Translate a sequence of masked strings; returns None on items blocked by errors."""
         if not texts:
@@ -3062,6 +3172,8 @@ class FreeGoogleTranslator(BaseFreeTranslator):
                     outputs[start_offset + idx] = val
                     if val is None and chunk_5xx and failed_5xx_indices is not None:
                         failed_5xx_indices.add(start_offset + idx)
+                if on_chunk_done is not None:
+                    await on_chunk_done(start_offset, translated_chunk, bool(chunk_5xx))
 
         await gather_or_cancel(
             [_run_chunk(start_offset, chunk) for start_offset, chunk in chunk_offsets]

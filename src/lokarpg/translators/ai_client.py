@@ -47,7 +47,7 @@ from lokarpg.translators.base import (
 if TYPE_CHECKING:
     from lokarpg.translators.free_google import ShortPhraseDict
 
-AIStage = Literal["profiler", "translator"]
+AIStage = Literal["profiler", "translator", "repair"]
 AIOutputFormat = Literal["auto", "json_schema", "jsonl", "plain_text"]
 
 PRICING_TABLE_DATE = "2026-12"
@@ -1508,8 +1508,12 @@ _OPENROUTER_REASONING_DISABLE_RE = re.compile(
     r")(?:$|[.\-:])"
 )
 _GROQ_QWEN3_RE = re.compile(r"^qwen/qwen3(?:$|[.\-:])")
+_OPENAI_COMPAT_QWEN3_RE = re.compile(
+    r"(?:^|[/:_-])qwen[-_]?3(?:\.\d+)?(?:$|[/:_-])",
+    re.IGNORECASE,
+)
 _THINKING_PARAM_ERR_RE = re.compile(
-    r"(?:thinking(?:_?(?:config|level|budget))?|enable_thinking"
+    r"(?:thinking(?:_?(?:config|level|budget))?|enable_thinking|chat_template_kwargs"
     r"|reasoning(?:[._](?:enabled|effort))?|include_reasoning)",
     re.IGNORECASE,
 )
@@ -1573,6 +1577,8 @@ def resolve_thinking_suppression(
     if provider == "openai_compat":
         if "gpt-6-luna" in lower_model:
             return ("reasoning", {"effort": "none"})
+        if _OPENAI_COMPAT_QWEN3_RE.search(lower_model) is not None:
+            return ("chat_template_kwargs", {"enable_thinking": False})
         return None
 
     if provider == "ollama":
@@ -1611,7 +1617,14 @@ def _strip_thinking_param(body: dict[str, Any], provider: AIProviderKind) -> boo
     if provider == "ollama":
         return body.pop("think", None) is not None
     removed = False
-    for key in ("thinking", "reasoning", "reasoning_effort", "include_reasoning"):
+    for key in (
+        "thinking",
+        "reasoning",
+        "reasoning_effort",
+        "include_reasoning",
+        "enable_thinking",
+        "chat_template_kwargs",
+    ):
         if key in body:
             body.pop(key, None)
             removed = True
@@ -2468,6 +2481,7 @@ class AIClient:
         json_schema: dict[str, Any] | None,
         schema_name: str,
         temperature_override: float | None = None,
+        max_tokens: int | None = None,
     ) -> tuple[str, dict[str, str], dict[str, Any]]:
         base_url = self.config.resolved_base_url()
         headers: dict[str, str] = {"Content-Type": "application/json"}
@@ -2486,6 +2500,7 @@ class AIClient:
         effective_temp = (
             self.config.temperature if temperature_override is None else temperature_override
         )
+        eff_max_tokens = max(1, int(max_tokens)) if max_tokens is not None else None
 
         if self.config.provider == "gemini":
             if secret:
@@ -2495,6 +2510,8 @@ class AIClient:
             gen_cfg: dict[str, Any] = {}
             if not is_gemini_3_or_4(self.config.model_id):
                 gen_cfg["temperature"] = effective_temp
+            if eff_max_tokens is not None:
+                gen_cfg["maxOutputTokens"] = eff_max_tokens
             if suppression is not None and suppression[0] == "generationConfig.thinkingConfig":
                 gen_cfg["thinkingConfig"] = suppression[1]
             if json_schema is not None:
@@ -2511,20 +2528,23 @@ class AIClient:
 
         if self.config.provider == "ollama":
             url = f"{base_url}/api/chat"
-            num_ctx = 16384 if stage == "profiler" else 8192
+            num_ctx = 16384 if stage == "profiler" else (4096 if stage == "repair" else 8192)
             messages: list[dict[str, str]] = []
             if system_prompt:
                 messages.append({"role": "system", "content": system_prompt})
             messages.append({"role": "user", "content": user_prompt})
+            options: dict[str, Any] = {
+                "num_ctx": num_ctx,
+                "temperature": effective_temp,
+            }
+            if eff_max_tokens is not None:
+                options["num_predict"] = eff_max_tokens
             body = {
                 "model": self.config.model_id,
                 "messages": messages,
                 "stream": False,
                 "keep_alive": "10m",
-                "options": {
-                    "num_ctx": num_ctx,
-                    "temperature": effective_temp,
-                },
+                "options": options,
             }
             if suppression is not None and suppression[0] == "think":
                 body["think"] = suppression[1]
@@ -2549,6 +2569,8 @@ class AIClient:
         }
         if not is_gemini_3_or_4(self.config.model_id):
             body["temperature"] = effective_temp
+        if eff_max_tokens is not None:
+            body["max_tokens"] = eff_max_tokens
         if suppression is not None:
             param_key, param_val = suppression
             body[param_key] = param_val
@@ -2736,6 +2758,8 @@ class AIClient:
         schema_name: str = "translation_batch",
         temperature_override: float | None = None,
         max_retries_override: int | None = None,
+        max_tokens: int | None = None,
+        timeout_override: float | None = None,
     ) -> AIChatResult:
         """Execute one chat completion request with circuit breaking and secret redaction."""
         if (
@@ -2754,6 +2778,7 @@ class AIClient:
             json_schema=json_schema,
             schema_name=schema_name,
             temperature_override=temperature_override,
+            max_tokens=max_tokens,
         )
         secret = self._secret_value()
         est_in_tokens, _ = count_tokens_estimate(
@@ -2761,9 +2786,12 @@ class AIClient:
             self.config.model_id,
         )
         user_tokens, _ = count_tokens_estimate(user_prompt, self.config.model_id)
-        est_out_tokens = (
-            int(user_tokens * 1.25) if stage == "translator" else int(user_tokens * 0.5)
-        )
+        if stage == "repair" and max_tokens is not None:
+            est_out_tokens = min(max(1, int(max_tokens)), max(64, int(user_tokens * 1.25)))
+        else:
+            est_out_tokens = (
+                int(user_tokens * 1.25) if stage == "translator" else int(user_tokens * 0.5)
+            )
         est_tokens = est_in_tokens + est_out_tokens
         eff_max_retries = (
             self.max_retries if max_retries_override is None else max(0, max_retries_override)
@@ -2858,13 +2886,18 @@ class AIClient:
                     self.telemetry.requests_count += 1
                     net_start = self._clock()
                     try:
+                        req_kwargs: dict[str, Any] = {
+                            "headers": req_headers,
+                            "json": body,
+                        }
+                        if timeout_override is not None:
+                            req_kwargs["timeout"] = timeout_override
                         resp = await _read_capped_response(
                             self._client,
                             "POST",
                             url,
                             max_bytes=_MAX_AI_RESPONSE_BYTES,
-                            headers=req_headers,
-                            json=body,
+                            **req_kwargs,
                         )
                     except TranslationBackendError:
                         active_pacer.reconcile_tokens(-est_tokens)

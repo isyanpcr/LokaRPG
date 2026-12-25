@@ -222,6 +222,7 @@ class ChromeBridgeTranslator(BaseFreeTranslator):
         fmt: Literal["html", "text"],
         stats: dict[str, int],
         failed_5xx_indices: set[int] | None = None,
+        on_chunk_done: (Callable[[int, Sequence[str | None], bool], Awaitable[None]] | None) = None,
     ) -> list[str | None]:
         if not texts:
             return []
@@ -268,6 +269,8 @@ class ChromeBridgeTranslator(BaseFreeTranslator):
 
             for idx, val in enumerate(translated):
                 outputs[offset + idx] = val
+            if on_chunk_done is not None:
+                await on_chunk_done(offset, translated, False)
             offset += len(chunk)
 
         return outputs

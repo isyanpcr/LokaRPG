@@ -322,6 +322,7 @@ class _StartJobBody(BaseModel):
     custom_qa_rules_yaml: str | None = Field(default=None, max_length=524_288)
     source_lang: Literal["auto", "en", "ja"] = "auto"
     jp_entity_mode: JpEntityMode = "default"
+    auto_repair: bool = True
 
     @field_validator("profile_yaml", "custom_glossary_yaml", "custom_qa_rules_yaml")
     @classmethod
@@ -1592,6 +1593,7 @@ def create_app(
             custom_qa_rules_yaml=body.custom_qa_rules_yaml,
             source_lang=body.source_lang,
             jp_entity_mode=body.jp_entity_mode,
+            auto_repair=body.auto_repair,
         )
 
     @app.post("/api/jobs/{job_id}/pause", response_model=JobSnapshot)

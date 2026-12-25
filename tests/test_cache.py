@@ -959,3 +959,100 @@ def test_unit_repairs_crud_batch_and_cascade_delete(tmp_path: Path) -> None:
         # Deleting parent job cascade-deletes all remaining unit_repairs rows.
         cache.delete_job("job-rep-1")
         assert cache.list_unit_repairs("job-rep-1") == []
+
+
+def test_wave2d_mark_unit_progress_delta_accuracy_and_reset(tmp_path: Path) -> None:
+    """Delta completed_units stays exact (zero COUNT(*) scan) for dup, re-mark, rollback, reset."""
+    db_path = tmp_path / "delta_progress.db"
+    with TranslationCache(db_path) as cache:
+        cache.create_job(
+            job_id="job-delta-1",
+            project_root=tmp_path / "game",
+            mode="free",
+            provider="google_free",
+            model_id="clients5",
+            config={},
+            total_units=4,
+        )
+        cache.register_job_units(
+            "job-delta-1",
+            [
+                UnitProgressRecord(
+                    job_id="job-delta-1",
+                    unit_id=f"u{i}",
+                    file_name="Map001.json",
+                    cache_key=f"k{i}",
+                    status="pending",
+                )
+                for i in range(4)
+            ],
+        )
+        assert cache.get_job("job-delta-1").completed_units == 0  # type: ignore[union-attr]
+
+        traced_sql: list[str] = []
+        cache._conn.set_trace_callback(traced_sql.append)
+        try:
+            # Duplicate unit_id in one batch (last-write-wins: pending -> translated).
+            cache.mark_unit_progress(
+                [
+                    UnitProgressRecord(
+                        job_id="job-delta-1",
+                        unit_id="u0",
+                        file_name="Map001.json",
+                        cache_key="k0",
+                        status="pending",
+                    ),
+                    UnitProgressRecord(
+                        job_id="job-delta-1",
+                        unit_id="u0",
+                        file_name="Map001.json",
+                        cache_key="k0",
+                        status="translated",
+                    ),
+                    UnitProgressRecord(
+                        job_id="job-delta-1",
+                        unit_id="u1",
+                        file_name="Map001.json",
+                        cache_key="k1",
+                        status="quarantined",
+                    ),
+                    # Brand-new unit not pre-registered via register_job_units.
+                    UnitProgressRecord(
+                        job_id="job-delta-1",
+                        unit_id="u99",
+                        file_name="Map001.json",
+                        cache_key="k99",
+                        status="skipped",
+                    ),
+                ]
+            )
+            assert cache.get_job("job-delta-1").completed_units == 3  # type: ignore[union-attr]
+
+            # Re-mark translated -> quarantined => delta 0; quarantined -> pending => delta -1.
+            cache.mark_unit_progress(
+                [
+                    UnitProgressRecord(
+                        job_id="job-delta-1",
+                        unit_id="u0",
+                        file_name="Map001.json",
+                        cache_key="k0",
+                        status="quarantined",
+                    ),
+                    UnitProgressRecord(
+                        job_id="job-delta-1",
+                        unit_id="u1",
+                        file_name="Map001.json",
+                        cache_key="k1",
+                        status="pending",
+                    ),
+                ]
+            )
+            assert cache.get_job("job-delta-1").completed_units == 2  # type: ignore[union-attr]
+
+            # Reset sets completed_units to 0 directly.
+            cache.reset_job_progress("job-delta-1")
+            assert cache.get_job("job-delta-1").completed_units == 0  # type: ignore[union-attr]
+        finally:
+            cache._conn.set_trace_callback(None)
+
+        assert not any("COUNT(*)" in sql.upper() for sql in traced_sql), traced_sql

@@ -4624,3 +4624,59 @@ def test_job_manager_free_ja_seeds_actors_and_unlocks_kanji_without_profile_yaml
     assert got["Map001:ev1:p0:cmd0:101:p0"] == "...!"
     assert got["Map001:ev1:p0:cmd2:101:speaker"] == "Kaito Aoi"
     assert got["Map001:ev1:p0:cmd2:101:p0"] == "Ya..."
+
+
+def test_wave2d_free_google_flushes_incremental_cache_before_midbatch_failure(
+    tmp_path: Path,
+) -> None:
+    """When chunk 2 fails mid-batch, chunk 1 translations are already persisted in cache.db."""
+    from lokarpg.core.cache import TranslationCache
+
+    db_path = tmp_path / "inc_free.db"
+    items = [
+        TranslationItem(
+            unit_id=f"u_{i:03d}",
+            file_name="Map001.json",
+            bucket="DIALOGUE",
+            source_text=f"Unique dialogue sentence number {i} arrives.",
+        )
+        for i in range(130)
+    ]
+    call_counter = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        import urllib.parse
+
+        call_counter["n"] += 1
+        if call_counter["n"] == 1:
+            parsed = urllib.parse.parse_qs(request.content.decode("utf-8"))
+            qs = parsed.get("q", [])
+            return httpx.Response(200, json=[f"Kalimat {idx}" for idx in range(len(qs))])
+        return httpx.Response(403, text="captcha blocked")
+
+    async def _run() -> None:
+        _, clk, slp = _instant_clock_and_sleep()
+        with TranslationCache(db_path) as cache:
+            async with FreeGoogleTranslator(
+                cache=cache,
+                transport=httpx.MockTransport(handler),
+                sleep_fn=slp,  # type: ignore[arg-type]
+                clock=clk,  # type: ignore[arg-type]
+                max_batch_items=25,
+                max_batch_chars=2000,
+                raise_on_breaker_exhausted=True,
+            ) as tr:
+                from lokarpg.translators.base import (
+                    CircuitBreakerOpenError,
+                    PauseableBackendError,
+                )
+
+                with pytest.raises((PauseableBackendError, CircuitBreakerOpenError)):
+                    await tr.translate_batch(items)
+
+    asyncio.run(_run())
+    with TranslationCache(db_path) as cache:
+        keys = [FreeGoogleTranslator(source_lang="en")._build_key(it, "free_html") for it in items]
+        saved = cache.get_translations_batch(keys)
+    assert len(saved) >= 25, f"Expected first chunk persisted before failure, got {len(saved)}"
+    assert len(saved) < len(items)

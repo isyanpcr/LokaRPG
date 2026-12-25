@@ -5366,6 +5366,7 @@ def test_cli_shares_token_bucket_pacer_between_stage1_and_stage2(
         output_dir=str(tmp_path / "out_data"),
         no_system=False,
         quiet=True,
+        no_auto_repair=True,
     )
     exit_code = asyncio.run(
         lokarpg_cli._run_translate_async(args, transport=httpx.MockTransport(handler))

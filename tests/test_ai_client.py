@@ -1054,3 +1054,165 @@ def test_429_rpm_quota_violation_is_not_payment_required() -> None:
 
     assert asyncio.run(run()) == "OK"
     assert calls == 2
+
+
+def test_wave2a_max_tokens_mapping_repair_stage_and_timeout_override() -> None:
+    """max_tokens=None omits limit keys; max_tokens=512 maps per provider; repair sets num_ctx."""
+    recorded: list[tuple[str, dict[str, object], object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        recorded.append((str(request.url), body, request.extensions.get("timeout")))
+        if "generateContent" in str(request.url):
+            return httpx.Response(
+                200,
+                json={"candidates": [{"content": {"parts": [{"text": "OK"}]}}]},
+            )
+        if "/api/chat" in str(request.url):
+            return httpx.Response(200, json={"message": {"content": "OK"}})
+        return httpx.Response(
+            200,
+            json={"choices": [{"finish_reason": "stop", "message": {"content": "OK"}}]},
+        )
+
+    async def run() -> None:
+        _, clk, slp = _fake_clock_and_sleep()
+        for cfg in (
+            AIProviderConfig(
+                provider="gemini",
+                model_id="gemini-2.5-flash",
+                api_keys=(SecretStr("AIzaWave2aTest00001"),),
+            ),
+            AIProviderConfig(
+                provider="openai_compat",
+                model_id="gpt-4o-mini",
+                base_url="https://api.example.com/v1",
+                api_keys=(SecretStr("sk-wave2a-test-0001"),),
+            ),
+            AIProviderConfig(
+                provider="ollama",
+                model_id="llama3.2:3b",
+                base_url="http://127.0.0.1:11434",
+            ),
+        ):
+            async with AIClient(
+                cfg,
+                transport=httpx.MockTransport(handler),
+                sleep_fn=slp,
+                clock=clk,
+                rng=lambda: 0.0,
+            ) as client:
+                await client.complete(
+                    system_prompt="s",
+                    user_prompt="u",
+                    stage="translator",
+                )
+                await client.complete(
+                    system_prompt="s",
+                    user_prompt="u",
+                    stage="repair",
+                    max_tokens=512,
+                    timeout_override=20.0,
+                )
+
+    asyncio.run(run())
+    assert len(recorded) == 6
+
+    # Gemini
+    gem_default, gem_repair = recorded[0][1], recorded[1][1]
+    assert "maxOutputTokens" not in gem_default.get("generationConfig", {})
+    assert gem_repair["generationConfig"]["maxOutputTokens"] == 512  # type: ignore[index]
+    assert recorded[1][2] is not None
+    assert recorded[1][2]["read"] == 20.0  # type: ignore[index]
+
+    # OpenAI-compat
+    oai_default, oai_repair = recorded[2][1], recorded[3][1]
+    assert "max_tokens" not in oai_default
+    assert oai_repair["max_tokens"] == 512
+
+    # Ollama native
+    oll_default, oll_repair = recorded[4][1], recorded[5][1]
+    assert "num_predict" not in oll_default["options"]  # type: ignore[operator]
+    assert oll_default["options"]["num_ctx"] == 8192  # type: ignore[index]
+    assert oll_repair["options"]["num_predict"] == 512  # type: ignore[index]
+    assert oll_repair["options"]["num_ctx"] == 4096  # type: ignore[index]
+
+
+def test_wave2a_openai_compat_qwen3_non_thinking_and_400_strip_retry() -> None:
+    """openai_compat Qwen3 disables thinking via chat_template_kwargs and strips on HTTP 400."""
+    from lokarpg.translators.ai_client import (
+        _strip_thinking_param,
+        clear_thinking_param_unsupported_cache,
+        resolve_thinking_suppression,
+    )
+
+    assert resolve_thinking_suppression("openai_compat", "Qwen/Qwen3-8B") == (
+        "chat_template_kwargs",
+        {"enable_thinking": False},
+    )
+    assert resolve_thinking_suppression("openai_compat", "qwen3.5-27b-instruct") == (
+        "chat_template_kwargs",
+        {"enable_thinking": False},
+    )
+    assert resolve_thinking_suppression("openai_compat", "gpt-6-luna") == (
+        "reasoning",
+        {"effort": "none"},
+    )
+    assert resolve_thinking_suppression("openai_compat", "gpt-4o-mini") is None
+
+    direct_body = {"enable_thinking": False, "model": "qwen3"}
+    assert _strip_thinking_param(direct_body, "openai_compat") is True
+    assert "enable_thinking" not in direct_body
+
+    ctk_body = {"chat_template_kwargs": {"enable_thinking": False}, "model": "qwen3"}
+    assert _strip_thinking_param(ctk_body, "openai_compat") is True
+    assert "chat_template_kwargs" not in ctk_body
+
+    clear_thinking_param_unsupported_cache()
+    try:
+        seen_bodies: list[dict[str, object]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            seen_bodies.append(body)
+            if "chat_template_kwargs" in body:
+                return httpx.Response(
+                    400,
+                    json={"error": {"message": "Unknown field: chat_template_kwargs"}},
+                )
+            return httpx.Response(
+                200,
+                json={"choices": [{"finish_reason": "stop", "message": {"content": "Halo!"}}]},
+            )
+
+        cfg = AIProviderConfig(
+            provider="openai_compat",
+            model_id="qwen3-8b",
+            base_url="https://api.example.com/v1",
+            api_keys=(SecretStr("sk-qwen3-test-00001"),),
+        )
+
+        async def run() -> str:
+            _, clk, slp = _fake_clock_and_sleep()
+            async with AIClient(
+                cfg,
+                transport=httpx.MockTransport(handler),
+                sleep_fn=slp,
+                clock=clk,
+                rng=lambda: 0.0,
+            ) as client:
+                res = await client.complete(
+                    system_prompt="s",
+                    user_prompt="u",
+                    stage="repair",
+                    max_tokens=256,
+                )
+                return res.text
+
+        assert asyncio.run(run()) == "Halo!"
+        assert len(seen_bodies) == 2
+        assert seen_bodies[0]["chat_template_kwargs"] == {"enable_thinking": False}
+        assert "chat_template_kwargs" not in seen_bodies[1]
+        assert seen_bodies[1]["max_tokens"] == 256
+    finally:
+        clear_thinking_param_unsupported_cache()
