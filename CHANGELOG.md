@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.4.5](https://github.com/isyanpcr/LokaRPG/compare/v0.4.4...v0.4.5) (2026-12-25)
+
+
+### Bug Fixes
+
+* **ci:** remove shebang from verify_dist_assets.py to satisfy ruff EXE001 on Linux ([e1fc233](https://github.com/isyanpcr/LokaRPG/commit/e1fc2334fb4c70d66e68dd26cfca0c427f1816f6))
+* **core:** wave 3 disk-streaming patch zip, targeted editor row patch with abort, and mz/mpp shielding ([f447310](https://github.com/isyanpcr/LokaRPG/commit/f4473103f7377408984ffcc6112d8fc08a529401))
+* **l10n,deps:** harden Hendrix CSV, QA/profiler guards, README anchor, and dep floors ([b5c0af7](https://github.com/isyanpcr/LokaRPG/commit/b5c0af7df2602c0193423808f41abd24b540ecb7))
+* **l10n:** wave 2 continuation quote guard, adjacent duplicate qa, tournament idioms, recurring profiler terms, and scroll hybrid routing ([9f21207](https://github.com/isyanpcr/LokaRPG/commit/9f2120782106f023d6445bd6597b7bf8cc9a7f5b))
+* **release:** wave 1 publish.yml PyPI trigger, LF-normalized hashes, and shared dist asset check ([fca9d58](https://github.com/isyanpcr/LokaRPG/commit/fca9d58fea275f335d7d3106c369a41c2fc521f0))
+
+
+### Documentation
+
+* **readme:** wave 4 trim README to compact anti-slop structure and sync v0.4.5 scope ([86754cf](https://github.com/isyanpcr/LokaRPG/commit/86754cf515f2c3f4834d1fcfebb4b1a81939e022))
+
 ## [0.4.4](https://github.com/isyanpcr/LokaRPG/compare/v0.4.3...v0.4.4) (2026-12-23)
 
 
