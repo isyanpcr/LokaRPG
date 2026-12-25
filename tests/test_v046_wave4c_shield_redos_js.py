@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from pathlib import Path
 
 import pytest
 
@@ -131,3 +132,26 @@ def test_w4c_match_js_template_expr_quote_aware_valid(expr: str) -> None:
 )
 def test_w4c_match_js_template_expr_rejects_malformed_linearly(bad_expr: str) -> None:
     assert _assert_fast(lambda: _match_js_template_expr(bad_expr, 0)) is None
+
+
+def test_w5c_custom_rules_blocks_sibling_branch_redos_and_relative_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pathlib import Path as _Path
+
+    from lokarpg.cli import _load_style_profile
+    from lokarpg.core.custom_rules import _infer_rpgmv_id_project_root, parse_custom_qa_rules_text
+
+    evil_yaml = 'qa_forbidden_words:\n  - name: evil\n    pattern: "' + ("(a|a)" * 22) + 'b"\n'
+    with pytest.raises(ValueError, match="branch|alternation|ReDoS|exceeds"):
+        _assert_fast(lambda: parse_custom_qa_rules_text(evil_yaml), limit_ms=50.0)
+
+    proj = tmp_path / "rel_proj"
+    work_dir = proj / ".rpgmv_id"
+    work_dir.mkdir(parents=True)
+    (work_dir / "style_profile.yaml").write_text("genre_and_tone: Heroik\n", encoding="utf-8")
+    monkeypatch.chdir(proj)
+    assert _infer_rpgmv_id_project_root(_Path(".rpgmv_id/custom_glossary.yaml")) == proj.resolve()
+    prof = _load_style_profile(_Path(".rpgmv_id/style_profile.yaml"))
+    assert prof is not None and prof.genre_and_tone == "Heroik"

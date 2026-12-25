@@ -67,7 +67,13 @@ All contributions must adhere to these repository standards (see `AGENTS.md` for
 - **100% SFW:** All examples, tests, issues, and PR descriptions must be strictly safe for work.
 - **No Secrets or API Keys:** Never hardcode credentials or expose API keys/tokens in code, logs, tests, or issues; always use `keyring`, `SecretStr`, or `sanitize_error_text`.
 
-## 6. Need Help?
+## 6. Automated Releases & PyPI Publishing
+
+- Set the repository secret `RELEASE_PLEASE_TOKEN` (fine-grained PAT or GitHub App token with `contents: write` and `pull-requests: write`) so GitHub Releases created by `release-please.yml` trigger `publish.yml` (`on: release: [published]`).
+- If `RELEASE_PLEASE_TOKEN` is unset, `release-please.yml` emits a warning and falls back to `GITHUB_TOKEN`, which will not trigger `publish.yml`.
+- Manual fallback: trigger **Publish to PyPI** via `workflow_dispatch` on the release tag `refs/tags/vX.Y.Z`.
+
+## 7. Need Help?
 
 - Ask questions or share ideas in [GitHub Discussions](https://github.com/isyanpcr/LokaRPG/discussions).
 - Review repository-specific technical guidelines in [`AGENTS.md`](AGENTS.md).

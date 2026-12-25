@@ -1019,19 +1019,23 @@ def _replace_file_with_retry(
             time.sleep(base_delay * (attempt + 1))
 
 
-def _write_json_atomic(path: Path, payload: Mapping[str, Any], *, prefix: str) -> None:
-    encoded = json.dumps(payload, ensure_ascii=False, indent=2)
+def _write_text_atomic(path: Path, content: str, *, prefix: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=prefix, suffix=".tmp", dir=path.parent)
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
-            handle.write(encoded)
+            handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
         _replace_file_with_retry(tmp_path, path)
     finally:
-        tmp_path.unlink(missing_ok=True)
+        with suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+
+
+def _write_json_atomic(path: Path, payload: Mapping[str, Any], *, prefix: str) -> None:
+    _write_text_atomic(path, json.dumps(payload, ensure_ascii=False, indent=2), prefix=prefix)
 
 
 def _write_artifacts_pointer(
@@ -1170,8 +1174,6 @@ class JobManager:
         return lock if lock is not None else self._lifecycle_lock
 
     def _broadcast(self, job: _ManagedJob, event_name: str, snapshot: JobSnapshot) -> None:
-        with self._snapshot_lock_for(job):
-            job.snapshot = snapshot
         payload = snapshot.model_dump_json()
         for queue in tuple(job.subscribers):
             if queue.full():
@@ -1469,6 +1471,12 @@ class JobManager:
         project_root = getattr(ws, "project_root", None)
         if project_root is not None:
             assert_safe_workspace_path(ws.db_path, project_root, label="cache.db")
+            for suffix in ("-wal", "-shm", "-journal"):
+                assert_safe_workspace_path(
+                    Path(f"{ws.db_path}{suffix}"),
+                    project_root,
+                    label=f"cache.db{suffix}",
+                )
         return TranslationCache(ws.db_path)
 
     def ensure_no_running_job(self, action_label: str = "mengubah pengaturan") -> None:
@@ -1635,6 +1643,10 @@ class JobManager:
                     continue
                 if job.subscribers:
                     continue
+                with self._artifact_rev_lock:
+                    rev_state = self._revision_registry.get(jid)
+                    if rev_state is not None and rev_state.pin_counts:
+                        continue
                 finished_at = getattr(job, "finished_at", None)
                 if finished_at is None:
                     job.finished_at = now
@@ -1663,6 +1675,9 @@ class JobManager:
             with self._artifact_rev_lock:
                 for jid in evicted_ids:
                     self._job_artifact_revs.pop(jid, None)
+                    cur_rev = self._revision_registry.get(jid)
+                    if cur_rev is None or not cur_rev.pin_counts:
+                        self._revision_registry.pop(jid, None)
             self._evict_old_scans(keep_scan_id=keep_scan_id)
 
     def _evict_old_scans(self, *, keep_scan_id: str | None = None) -> None:
@@ -3565,8 +3580,11 @@ class JobManager:
                         ws.project_root,
                         label="custom_glossary.yaml",
                     )
-                    ws.custom_glossary_path.parent.mkdir(parents=True, exist_ok=True)
-                    ws.custom_glossary_path.write_text(job.custom_glossary_yaml, encoding="utf-8")
+                    _write_text_atomic(
+                        ws.custom_glossary_path,
+                        job.custom_glossary_yaml,
+                        prefix=".glossary.",
+                    )
                 elif job.custom_glossary is None and (
                     ws.custom_glossary_path.is_symlink() or ws.custom_glossary_path.is_file()
                 ):
@@ -3589,8 +3607,11 @@ class JobManager:
                         ws.project_root,
                         label="custom_qa_rules.yaml",
                     )
-                    ws.custom_qa_rules_path.parent.mkdir(parents=True, exist_ok=True)
-                    ws.custom_qa_rules_path.write_text(job.custom_qa_rules_yaml, encoding="utf-8")
+                    _write_text_atomic(
+                        ws.custom_qa_rules_path,
+                        job.custom_qa_rules_yaml,
+                        prefix=".qa-rules.",
+                    )
                 elif job.custom_qa_rules is None and (
                     ws.custom_qa_rules_path.is_symlink() or ws.custom_qa_rules_path.is_file()
                 ):
@@ -4485,6 +4506,11 @@ class JobManager:
                 with suppress(RuntimeError):
                     loop.call_soon_threadsafe(_apply)
 
+            if self._should_abort_job(job):
+                await self._run_job_sync(job, cache.update_job_status, job_id, "cancelled")
+                self._update_snapshot(job, status="cancelled", phase="cancelled", phase_detail="")
+                return
+
             job.telemetry.phases["export"].start(
                 time.monotonic(), "Menyusun patch ZIP & Excel review..."
             )
@@ -4531,7 +4557,10 @@ class JobManager:
                             job, cache, interrupted_chunks, key_for_item
                         )
                 try:
-                    await _run_in_daemon_thread(cache.update_job_status, job_id, "cancelled")
+                    if job.worker is not None and not job.worker.is_stopped:
+                        await self._run_job_sync(job, cache.update_job_status, job_id, "cancelled")
+                    else:
+                        await _run_in_daemon_thread(cache.update_job_status, job_id, "cancelled")
                 except Exception:  # noqa: BLE001
                     logger.warning("Failed to persist cancelled status for job %s", job_id)
             self._update_snapshot(job, status="cancelled", phase="cancelled", phase_detail="")
@@ -4547,7 +4576,10 @@ class JobManager:
             self._append_job_event(job, f"Job gagal: {err_msg}", level="error")
             if cache is not None and created_in_db and not self.is_shutting_down:
                 try:
-                    await _run_in_daemon_thread(cache.update_job_status, job_id, "failed")
+                    if job.worker is not None and not job.worker.is_stopped:
+                        await self._run_job_sync(job, cache.update_job_status, job_id, "failed")
+                    else:
+                        await _run_in_daemon_thread(cache.update_job_status, job_id, "failed")
                 except Exception:  # noqa: BLE001
                     logger.warning("Failed to persist failed status for job %s", job_id)
             self._update_snapshot(
@@ -4562,18 +4594,27 @@ class JobManager:
             if cache is not None:
                 if worker is not None:
                     if not worker.is_busy and worker.is_queue_empty and not worker.is_stopped:
-                        with suppress(Exception):
+                        try:
                             await worker.run(cache.close)
+                        except BaseException:  # noqa: BLE001
+                            if not worker.submit_best_effort(cache.close):
+                                with suppress(Exception):
+                                    cache.close()
                     elif not worker.is_stopped:
                         # Queue close behind in-flight work so SQLite closes on its owning thread.
-                        worker.submit_best_effort(cache.close)
+                        if not worker.submit_best_effort(cache.close):
+                            with suppress(Exception):
+                                cache.close()
                     else:
                         # Worker already stopped; close directly to avoid WinError 32 handle leaks.
                         with suppress(Exception):
                             cache.close()
                 elif not self.is_shutting_down:
-                    with suppress(Exception):
+                    try:
                         await _run_in_daemon_thread(cache.close)
+                    except BaseException:  # noqa: BLE001
+                        with suppress(Exception):
+                            cache.close()
                 else:
                     with suppress(Exception):
                         cache.close()
@@ -5118,7 +5159,50 @@ class JobManager:
             )
 
         target_key = "xlsx_collapsed" if (artifact == "xlsx" and collapsed) else artifact
-        async with job.artifact_lock:
+
+        def _needs_rebuild_unlocked() -> bool:
+            base_missing = (
+                not job.snapshot.artifacts_ready
+                or job.snapshot.artifacts_dirty
+                or artifact not in job.artifact_paths
+                or not job.artifact_paths[artifact].is_file()
+            )
+            col_missing = target_key == "xlsx_collapsed" and (
+                "xlsx_collapsed" not in job.artifact_paths
+                or not job.artifact_paths["xlsx_collapsed"].is_file()
+            )
+            return base_missing or col_missing
+
+        def _pin_locked() -> tuple[Path, str, str, Callable[[], None]]:
+            artifact_path = job.artifact_paths.get(target_key)
+            if artifact_path is None or not artifact_path.is_file():
+                raise JobConflictError("Artefak tidak tersedia; silakan muat ulang.")
+            artifact_root = os.path.normpath(str(job.artifact_dir.resolve()))
+            resolved_artifact = artifact_path.resolve()
+            resolved_str = os.path.normpath(str(resolved_artifact))
+            if os.path.commonpath([artifact_root, resolved_str]) != artifact_root:
+                raise JobConflictError("Resolved artifact path escaped job artifact directory")
+
+            with self._artifact_rev_lock:
+                rev_state = self._get_revision_state_locked(job_id)
+                active_rev = rev_state.current_rev
+            release_pin = (
+                self.pin_artifact_revision(job_id, active_rev) if active_rev > 0 else (lambda: None)
+            )
+            filename, media_type = _ARTIFACT_META[artifact]
+            return resolved_artifact, filename, media_type, release_pin
+
+        if not _needs_rebuild_unlocked():
+            async with job.artifact_lock:
+                if not _needs_rebuild_unlocked():
+                    return _pin_locked()
+
+        # Acquire L1 db_lock -> L2 artifact_lock before rebuilding dirty/missing artifacts.
+        async with self._get_db_lock(job.workspace.db_path), job.artifact_lock:
+            if self.has_active_job_for_db(job.workspace.db_path, exclude_job_id=job_id):
+                raise JobConflictError(
+                    "Artefak tidak dapat disusun saat job lain pada DB yang sama masih aktif."
+                )
             rebuilt_base = False
             if (
                 not job.snapshot.artifacts_ready
@@ -5154,25 +5238,7 @@ class JobManager:
                 job.artifact_paths["xlsx_collapsed"] = collapsed_path
             if rebuilt_base:
                 self._broadcast(job, "snapshot", job.snapshot)
-
-            artifact_path = job.artifact_paths.get(target_key)
-            if artifact_path is None or not artifact_path.is_file():
-                raise JobConflictError("Artefak tidak tersedia; silakan muat ulang.")
-            artifact_root = os.path.normpath(str(job.artifact_dir.resolve()))
-            resolved_artifact = artifact_path.resolve()
-            resolved_str = os.path.normpath(str(resolved_artifact))
-            if os.path.commonpath([artifact_root, resolved_str]) != artifact_root:
-                raise JobConflictError("Resolved artifact path escaped job artifact directory")
-
-            with self._artifact_rev_lock:
-                rev_state = self._get_revision_state_locked(job_id)
-                active_rev = rev_state.current_rev
-            release_pin = (
-                self.pin_artifact_revision(job_id, active_rev) if active_rev > 0 else (lambda: None)
-            )
-
-        filename, media_type = _ARTIFACT_META[artifact]
-        return resolved_artifact, filename, media_type, release_pin
+            return _pin_locked()
 
     async def get_artifact_path(
         self,
@@ -5193,7 +5259,21 @@ class JobManager:
     async def get_job_summary(self, job_id: str) -> WebJobSummary:
         """Return structured coverage report, QA flags, and EN->ID sample preview rows."""
         job = self._require_editable_job(job_id)
-        async with job.artifact_lock:
+        if (
+            job.summary is not None
+            and job.snapshot.artifacts_ready
+            and not job.snapshot.artifacts_dirty
+        ):
+            async with job.artifact_lock:
+                if (
+                    job.summary is not None
+                    and job.snapshot.artifacts_ready
+                    and not job.snapshot.artifacts_dirty
+                ):
+                    return job.summary
+
+        # Acquire L1 db_lock -> L2 artifact_lock before rebuilding summary/artifacts.
+        async with self._get_db_lock(job.workspace.db_path), job.artifact_lock:
             if (
                 job.summary is None
                 or not job.snapshot.artifacts_ready
@@ -5201,6 +5281,10 @@ class JobManager:
             ):
                 if self.is_shutting_down:
                     raise JobConflictError("Server sedang dimatikan.")
+                if self.has_active_job_for_db(job.workspace.db_path, exclude_job_id=job_id):
+                    raise JobConflictError(
+                        "Ringkasan tidak dapat disusun saat job lain pada DB sama masih aktif."
+                    )
                 try:
                     await _run_in_daemon_thread(
                         self._build_artifacts_sync,
@@ -5697,10 +5781,10 @@ class JobManager:
         source_lang = job.resolved_source_lang
         style_profile = job.style_profile
         protected_db = tuple(ws.profile.database.protected_terms)
-        script_leak_exempt = (
-            tuple(ws.profile.database.terms_by_table.get("Actors", ()))
-            if source_lang == "ja"
-            else None
+        script_leak_exempt = build_script_leak_exempt_terms(
+            ws.profile.database.terms_by_table,
+            style_profile,
+            source_lang,
         )
         profile_key = (
             (style_profile.profile_hash(), style_profile.glossary_hash())
@@ -5734,16 +5818,19 @@ class JobManager:
         if unit is None:
             raise UnitNotFoundError(f"Unknown unit_id: {unit_id}")
 
+        enable_mz_slug = ws.profile.engine != "mv"
+        custom_tags = ws.profile.plugins.custom_text_macros
         validation = validate_translation(
             unit.source_text,
             translated_text,
             bucket=unit.bucket,
             source_lang=job.resolved_source_lang,
+            custom_tags=custom_tags,
+            enable_mz_slug_macros=enable_mz_slug,
         )
         if not validation.valid:
             raise EditorValidationError([iss.message for iss in validation.issues])
 
-        custom_tags = ws.profile.plugins.custom_text_macros
         extra_forbidden = job.custom_qa_rules.qa_forbidden_words if job.custom_qa_rules else ()
 
         def _save_sync() -> EditorUnitMutationResponse:
@@ -5763,6 +5850,8 @@ class JobManager:
                 _qa_context=qa_ctx,
                 extra_forbidden_words=extra_forbidden,
                 source_lang=job.resolved_source_lang,
+                custom_tags=custom_tags,
+                enable_mz_slug_macros=enable_mz_slug,
             )
             with self._open_workspace_cache(ws) as cache:
                 cache.upsert_translations([entry], allow_overwrite_human=True)
@@ -6350,15 +6439,12 @@ class JobManager:
                 tasks.append(job.task)
 
         if tasks:
-            try:
-                await asyncio.wait_for(
-                    asyncio.gather(*tasks, return_exceptions=True),
-                    timeout=0.4,
-                )
-            except TimeoutError:
-                for task in tasks:
+            _done, pending = await asyncio.wait(tasks, timeout=0.4)
+            if pending:
+                for task in pending:
                     task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
+                # asyncio.wait returns after timeout even if a task swallows CancelledError.
+                await asyncio.wait(pending, timeout=0.5)
 
         for worker in workers:
             worker.stop()

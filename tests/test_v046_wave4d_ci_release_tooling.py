@@ -142,3 +142,62 @@ def test_w4d_run_bat_checks_security_floors_without_packaging() -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_w5d_publish_release_cve_comment_and_run_bat_edge_cases() -> None:
+    pub_text = (WORKFLOWS / "publish.yml").read_text(encoding="utf-8")
+    assert "$ErrorActionPreference = 'Stop'" in pub_text
+    assert "$PSNativeCommandUseErrorActionPreference = $true" in pub_text
+
+    rp_text = (WORKFLOWS / "release-please.yml").read_text(encoding="utf-8")
+    assert "${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}" in rp_text
+    assert "::warning::" in rp_text
+    assert "RELEASE_PLEASE_TOKEN" in (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
+
+    pyproject_text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert "CVE-2026-137940" in pyproject_text
+    assert "Brotli" in pyproject_text or "CVE-2026-111497" not in pyproject_text
+
+    run_bat = (ROOT / "run.bat").read_text(encoding="utf-8")
+    # Existing .venv\Scripts\python.exe must be checked before global python / py -3 lookup.
+    assert run_bat.index('if exist ".venv\\Scripts\\python.exe"') < run_bat.index('set "PY_CMD="')
+    # Upgrade deps warns & continues offline if core imports already succeeded.
+    upgrade_block = run_bat[run_bat.index("\n:upgrade_deps") : run_bat.index("\n:refresh_meta")]
+    assert "goto :install_failed" not in upgrade_block
+    assert "PERINGATAN" in upgrade_block
+
+    # Security floor snippet rejects 13.0.0a1, accepts 13.0, and catches PackageNotFoundError.
+    floor_line = next(
+        line
+        for line in run_bat.splitlines()
+        if "starlette" in line and "importlib.metadata" in line
+    )
+    m = re.search(r'-c\s+"([^"]+)"', floor_line)
+    assert m is not None
+    snippet = m.group(1)
+
+    for fake_ver, expected_rc in (
+        ("13.0.0a1", 1),
+        ("13.0.0rc1", 1),
+        ("13.0", 0),
+        ("13.0.0", 0),
+        ("MISSING", 1),
+    ):
+        harness = (
+            "import importlib.metadata as m\n"
+            f"_fake = {fake_ver!r}\n"
+            "_orig = m.version\n"
+            "def _v(n):\n"
+            "  if n == 'pillow':\n"
+            "    if _fake == 'MISSING': raise m.PackageNotFoundError(n)\n"
+            "    return _fake\n"
+            "  return _orig(n)\n"
+            "m.version = _v\n" + snippet
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", harness],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == expected_rc, (fake_ver, proc.returncode, proc.stderr)

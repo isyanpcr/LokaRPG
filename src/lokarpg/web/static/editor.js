@@ -627,6 +627,8 @@
         return "Reset ke Teks Asli";
       case "quarantined":
         return "Reset ke Karantina";
+      case "untranslated":
+        return "Reset ke Belum Diterjemahkan";
       default:
         return "Reset ke Mesin";
     }
@@ -645,6 +647,8 @@
         return "Baris dikembalikan ke teks asli (dilewati).";
       case "quarantined":
         return "Baris dikembalikan ke status karantina.";
+      case "untranslated":
+        return "Baris dikembalikan ke status belum diterjemahkan.";
       default:
         return "Baris dikembalikan ke hasil terjemahan mesin.";
     }
@@ -1220,7 +1224,9 @@
       }
       const nextUnits = Array.isArray(data.units) ? data.units : [];
       const nextTotal = Number(data.total_filtered || 0);
-      if (
+      if (nextTotal === 0) {
+        editorState.offset = 0;
+      } else if (
         !retriedClamp &&
         nextTotal > 0 &&
         editorState.offset >= nextTotal &&

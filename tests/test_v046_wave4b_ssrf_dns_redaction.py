@@ -108,7 +108,7 @@ async def test_w4b_pinned_dns_transport_pins_once_pools_per_host_and_closes() ->
         assert r2.status_code == 200
         # Pooled per (scheme, host, port, pinned_ip) -> only 1 inner transport created for same host
         assert len(created_transports) == 1
-        assert len(dns_calls) == 2
+        assert len(dns_calls) == 1
 
         req = seen_requests[0]
         assert req.url.host == "93.184.216.34"
@@ -134,7 +134,9 @@ async def test_w4b_clients_disable_redirects_and_preserve_mock_transport() -> No
     from lokarpg.translators._http import PinnedDNSTransport
 
     cfg = AIProviderConfig(
-        provider="gemini", model_id="gemini-2.5-flash", api_key="AIzaTestKey1234"  # gitleaks:allow
+        provider="gemini",
+        model_id="gemini-2.5-flash",
+        api_key="AIzaTestKey1234",  # gitleaks:allow
     )
     # Default transport -> PinnedDNSTransport + follow_redirects=False
     async with AIClient(cfg) as default_ai:
@@ -181,7 +183,9 @@ async def test_w4b_no_160_byte_response_body_oracle_leak() -> None:
     # PaymentRequiredError must not echo raw upstream body snippet
     pay_canary = "BILLING_INTERNAL_ACCOUNT_ID_998877"
     cfg = AIProviderConfig(
-        provider="deepseek", model_id="deepseek-chat", api_key="sk-testpay123456"  # gitleaks:allow
+        provider="deepseek",
+        model_id="deepseek-chat",
+        api_key="sk-testpay123456",  # gitleaks:allow
     )
     pay_tr = httpx.MockTransport(
         lambda req: httpx.Response(402, text=f"Insufficient balance for {pay_canary}")
@@ -242,3 +246,150 @@ def test_w4b_sanitize_error_text_closes_redacted_adjacent_bypasses_and_cli_extra
         extra_secrets=[custom_key],
     )
     assert custom_key not in cause
+
+
+def test_w5c_blocked_ip_v4_translated_and_zero_net() -> None:
+    from lokarpg.translators._http import is_blocked_ip
+
+    assert is_blocked_ip(ipaddress.ip_address("::ffff:0:169.254.169.254")) is True
+    assert is_blocked_ip(ipaddress.ip_address("::ffff:0:10.0.0.1")) is True
+    assert is_blocked_ip(ipaddress.ip_address("0.0.0.1")) is True
+    assert is_blocked_ip(ipaddress.ip_address("0.1.2.3")) is True
+
+
+@pytest.mark.anyio
+async def test_w5c_pinned_dns_ttl_multi_ip_fallback_and_lru_refcount() -> None:
+    import asyncio
+
+    from lokarpg.translators._http import PinnedDNSTransport
+
+    now = [100.0]
+    dns_calls = 0
+
+    class _FallbackTransport(httpx.AsyncBaseTransport):
+        def __init__(self) -> None:
+            self.closed = False
+
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            if request.url.host == "203.0.113.1":
+                raise httpx.ConnectError("first IP unreachable", request=request)
+            return httpx.Response(200, json={"ip": request.url.host}, request=request)
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    async def _resolver(host: str, port: int) -> list[tuple[Any, ...]]:
+        nonlocal dns_calls
+        dns_calls += 1
+        return [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.1", port)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port)),
+        ]
+
+    tr = PinnedDNSTransport(
+        transport_factory=_FallbackTransport,
+        resolver=_resolver,
+        dns_ttl_seconds=30.0,
+        clock=lambda: now[0],
+    )
+    async with httpx.AsyncClient(transport=tr, follow_redirects=False) as client:
+        r1 = await client.get("https://fb.example.test/v1")
+        assert r1.status_code == 200 and r1.json()["ip"] == "93.184.216.34"
+        assert dns_calls == 1
+        r2 = await client.get("https://fb.example.test/v1")
+        assert r2.status_code == 200
+        assert dns_calls == 1
+        now[0] += 31.0
+        r3 = await client.get("https://fb.example.test/v1")
+        assert r3.status_code == 200
+        assert dns_calls == 2
+
+    # LRU eviction must wait until active refcount drops to 0 before calling aclose().
+    started = asyncio.Event()
+    release = asyncio.Event()
+    closed_hosts: list[str] = []
+
+    class _SlowPoolTransport(httpx.AsyncBaseTransport):
+        def __init__(self, idx: int) -> None:
+            self._idx = idx
+            self.closed = False
+
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            if self._idx == 1:
+                started.set()
+                await release.wait()
+            return httpx.Response(200, json={"idx": self._idx}, request=request)
+
+        async def aclose(self) -> None:
+            self.closed = True
+            closed_hosts.append(str(self._idx))
+
+    seq = [0]
+
+    def _slow_factory() -> httpx.AsyncBaseTransport:
+        seq[0] += 1
+        return _SlowPoolTransport(seq[0])
+
+    async def _distinct_resolver(host: str, port: int) -> list[tuple[Any, ...]]:
+        ip = "93.184.216.34" if host == "h1.test" else "93.184.216.35"
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
+
+    lru_tr = PinnedDNSTransport(
+        max_pool_entries=1,
+        transport_factory=_slow_factory,
+        resolver=_distinct_resolver,
+    )
+    async with httpx.AsyncClient(transport=lru_tr, follow_redirects=False) as client:
+        t1 = asyncio.create_task(client.get("https://h1.test/slow"))
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        r_evict = await client.get("https://h2.test/fast")
+        assert r_evict.status_code == 200
+        assert "1" not in closed_hosts, "evicted transport closed while request still in-flight"
+        release.set()
+        assert (await t1).status_code == 200
+        assert "1" in closed_hosts
+
+
+@pytest.mark.anyio
+async def test_w5c_free_google_uses_pinned_dns_transport_by_default() -> None:
+    from lokarpg.translators._http import PinnedDNSTransport
+
+    async with FreeGoogleTranslator() as free_tr:
+        assert isinstance(free_tr._client._transport, PinnedDNSTransport)
+
+
+def test_w5c_sanitize_bearer_redacted_short_tail_and_no_raw_body_oracle() -> None:
+    import asyncio
+
+    from lokarpg.translators.ai_client import _has_tiktoken
+    from lokarpg.translators.base import TranslationBackendError
+
+    assert sanitize_error_text("Authorization: Bearer [REDACTED]1234") == (
+        "Authorization: Bearer [REDACTED]"
+    )
+    assert sanitize_error_text("Bearer [REDACTED]1234") == "Bearer [REDACTED]"
+    assert sanitize_error_text("Authorization: Bearer [REDACTED]") == (
+        "Authorization: Bearer [REDACTED]"
+    )
+    assert hasattr(_has_tiktoken, "cache_info")
+
+    secret_canary = "CANARY_INTERNAL_BODY_XYZ"
+
+    def _err_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={"error": {"message": secret_canary, "param": "bad_field"}},
+        )
+
+    async def _run() -> None:
+        cfg = AIProviderConfig(
+            provider="openai_compat",
+            model_id="gpt-4o-mini",
+            api_key="sk-test-oracle-key",  # gitleaks:allow
+        )
+        async with AIClient(cfg, transport=httpx.MockTransport(_err_handler)) as client:
+            with pytest.raises(TranslationBackendError) as exc_info:
+                await client.complete(system_prompt="s", user_prompt="u", stage="translate")
+        assert secret_canary not in str(exc_info.value)
+
+    asyncio.run(_run())

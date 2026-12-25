@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import sqlite3
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -1056,3 +1057,125 @@ def test_wave2d_mark_unit_progress_delta_accuracy_and_reset(tmp_path: Path) -> N
             cache._conn.set_trace_callback(None)
 
         assert not any("COUNT(*)" in sql.upper() for sql in traced_sql), traced_sql
+
+
+def test_w5a_reset_job_progress_deletes_unit_repairs_atomically(tmp_path: Path) -> None:
+    """reset_job_progress must delete unit_repairs for that job within the same reset action."""
+    from lokarpg.core.models import UnitRepairRecord
+
+    db_path = tmp_path / "reset_repairs.db"
+    with TranslationCache(db_path) as cache:
+        cache.create_job("j-reset-1", tmp_path, "ai", "openai_compat", "m", {})
+        cache.create_job("j-reset-2", tmp_path, "ai", "openai_compat", "m", {})
+        cache.mark_unit_progress(
+            [
+                UnitProgressRecord(
+                    job_id="j-reset-1",
+                    unit_id="u0",
+                    file_name="Map001.json",
+                    cache_key="k0",
+                    status="translated",
+                )
+            ]
+        )
+        cache.upsert_unit_repairs(
+            [
+                UnitRepairRecord(
+                    job_id="j-reset-1",
+                    unit_id="u0",
+                    source_lang="en",
+                    source_hash="h0",
+                    status="accepted",
+                    origin_tier="mt",
+                    original_text="old",
+                    repaired_text="new",
+                    provider="openai_compat",
+                    model="m",
+                    prompt_version="repair-v1",
+                    attempts=1,
+                ),
+                UnitRepairRecord(
+                    job_id="j-reset-2",
+                    unit_id="u0",
+                    source_lang="en",
+                    source_hash="h0",
+                    status="accepted",
+                    origin_tier="mt",
+                    original_text="old2",
+                    repaired_text="new2",
+                    provider="openai_compat",
+                    model="m",
+                    prompt_version="repair-v1",
+                    attempts=1,
+                ),
+            ]
+        )
+        changed = cache.reset_job_progress("j-reset-1")
+        assert changed == 1
+        assert cache.list_unit_repairs("j-reset-1") == []
+        assert len(cache.list_unit_repairs("j-reset-2")) == 1
+
+
+def test_w5b_closed_cache_raises_runtime_error_and_async_writer_waits_executor(
+    tmp_path: Path,
+) -> None:
+    """Closed TranslationCache raises RuntimeError; AsyncCacheWriter waits for executor."""
+    import asyncio
+    import threading
+    import time
+
+    from lokarpg.core import cache as cache_mod
+
+    db_path = tmp_path / "closed_guard.db"
+    c = TranslationCache(db_path)
+    c.close()
+
+    with pytest.raises(RuntimeError, match="closed"):
+        c.get_translation("k")
+    with pytest.raises(RuntimeError, match="closed"):
+        c.update_job_status("j", "running")
+
+    # AsyncCacheWriter.close() cancelled mid-thread must wait for in-flight thread to exit.
+    c2 = TranslationCache(tmp_path / "writer_sync.db")
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    orig_exec = cache_mod._execute_write_batch
+
+    def _slow_exec(cache_obj: TranslationCache, batch: Any) -> Any:
+        entered.set()
+        release.wait(timeout=2.0)
+        try:
+            return orig_exec(cache_obj, batch)
+        finally:
+            finished.set()
+
+    async def _run() -> None:
+        writer = c2.async_writer()
+        await writer.__aenter__()
+        orig = cache_mod._execute_write_batch
+        cache_mod._execute_write_batch = _slow_exec  # type: ignore[assignment]
+        try:
+            submit_task = asyncio.create_task(writer.flush())
+            assert await asyncio.to_thread(entered.wait, 2.0)
+            close_task = asyncio.create_task(writer.close())
+            await asyncio.sleep(0.05)
+
+            def _release_soon() -> None:
+                time.sleep(0.12)
+                release.set()
+
+            threading.Thread(target=_release_soon, daemon=True).start()
+            close_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await close_task
+            assert finished.is_set(), (
+                "writer.close() returned while executor thread was still running"
+            )
+            submit_task.cancel()
+            await asyncio.gather(submit_task, return_exceptions=True)
+        finally:
+            cache_mod._execute_write_batch = orig  # type: ignore[assignment]
+            c2.close()
+
+    asyncio.run(_run())

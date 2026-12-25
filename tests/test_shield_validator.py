@@ -2593,3 +2593,23 @@ def test_wave1c_indonesian_yaml_false_positive_guards() -> None:
         i.code == "qa_forbidden_word"
         for i in check_unit_qa(u_magic, "Gawai sihir kuno.", force_no_lingua=True)
     )
+
+
+def test_w5a_fullwidth_jp_escape_roundtrips_postedit_and_validate() -> None:
+    """Fullwidth JP escapes (＼Ｃ［２］) tokenize as ESCAPE_COLOR and survive PostEditor."""
+    from lokarpg.core.shield import tokenize_mv_escapes
+    from lokarpg.l10n.en_id.postedit import PostEditor
+
+    src = "＼Ｃ［２］テスト＼Ｃ［０］"
+    toks = tokenize_mv_escapes(src)
+    assert [t.kind for t in toks] == ["ESCAPE_COLOR", "TEXT", "ESCAPE_COLOR"]
+    assert toks[0].raw == "＼Ｃ［２］"
+    assert toks[2].raw == "＼Ｃ［０］"
+
+    pe = PostEditor(source_lang="ja")
+    for mode in ("ai", "free_html", "free_plain"):
+        payload = shield_text(src, mode=mode)
+        unshielded = unshield_text(payload.masked_text, payload)
+        edited = pe.postedit(unshielded, source_text=src, source_lang="ja")
+        res = validate_translation(src, edited, source_lang="ja")
+        assert res.valid is True, (mode, edited, res.issues)

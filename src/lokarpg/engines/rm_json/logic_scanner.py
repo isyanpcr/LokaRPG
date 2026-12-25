@@ -19,7 +19,10 @@ from lokarpg.engines.rm_json.inspector import (
     _can_start_js_regex,
     _check_json_nesting_depth,
     _ensure_within_base,
+    _is_reparse_or_symlink,
     _skip_js_regex,
+    find_child_ci,
+    iter_json_files_ci,
     read_mv_json,
 )
 
@@ -56,7 +59,7 @@ def _is_js_quote_prefix_keyword(code: str, quote_pos: int) -> bool:
     return code[start + 1 : end] in _JS_QUOTE_PREFIX_KEYWORDS
 
 
-_MAP_FILE_RE = re.compile(r"^Map\d{3,}\.json$")
+_MAP_FILE_RE = re.compile(r"^Map\d{3,}\.json$", re.IGNORECASE)
 _NOTE_TABLES: tuple[str, ...] = (*DATABASE_TABLES, "Tilesets")
 _TRIVIAL_LITERAL_RE = re.compile(
     r"^(?:[+-]?\d+(?:\.\d+)?|true|false|null|undefined)$",
@@ -833,8 +836,8 @@ def scan_project_logic(
     data_dir = profile.data_dir
     resolved_data_dir = data_dir.resolve()
 
-    for path in sorted(data_dir.glob("*.json")):
-        if path.is_symlink() or path.exists():
+    for path in iter_json_files_ci(data_dir):
+        if _is_reparse_or_symlink(path) or path.exists():
             _ensure_within_base(path, resolved_data_dir, path.name)
         if not path.is_file():
             continue
@@ -850,44 +853,21 @@ def scan_project_logic(
                 map_data=map_data,
             )
 
-    common_path = data_dir / "CommonEvents.json"
-    if common_path.is_symlink() or common_path.exists():
-        _ensure_within_base(common_path, resolved_data_dir, common_path.name)
-    if common_path.is_file():
-        common_events = _read_cached_json(common_path, json_cache, read_fn)
-        if isinstance(common_events, list):
-            for idx, entry in enumerate(common_events):
-                if isinstance(entry, dict) and isinstance(entry.get("list"), list):
-                    ce_id = entry.get("id", idx)
-                    _scan_command_list(
-                        entry["list"],
-                        "CommonEvents.json",
-                        f"commonEvents[{ce_id}]",
-                        f"CommonEvents:ce{ce_id}",
-                        protected,
-                        hits,
-                        counts,
-                        index_sensitive,
-                        mz_plugin_counts=mz_plugin_counts,
-                    )
-
-    troops_path = data_dir / "Troops.json"
-    if troops_path.is_symlink() or troops_path.exists():
-        _ensure_within_base(troops_path, resolved_data_dir, troops_path.name)
-    if troops_path.is_file():
-        troops = _read_cached_json(troops_path, json_cache, read_fn)
-        if isinstance(troops, list):
-            for idx, troop in enumerate(troops):
-                if not isinstance(troop, dict) or not isinstance(troop.get("pages"), list):
-                    continue
-                troop_id = troop.get("id", idx)
-                for page_idx, page in enumerate(troop["pages"]):
-                    if isinstance(page, dict) and isinstance(page.get("list"), list):
+    common_path = find_child_ci(data_dir, "CommonEvents.json", want_dir=False)
+    if common_path is not None:
+        if _is_reparse_or_symlink(common_path) or common_path.exists():
+            _ensure_within_base(common_path, resolved_data_dir, common_path.name)
+        if common_path.is_file():
+            common_events = _read_cached_json(common_path, json_cache, read_fn)
+            if isinstance(common_events, list):
+                for idx, entry in enumerate(common_events):
+                    if isinstance(entry, dict) and isinstance(entry.get("list"), list):
+                        ce_id = entry.get("id", idx)
                         _scan_command_list(
-                            page["list"],
-                            "Troops.json",
-                            f"troops[{troop_id}].pages[{page_idx}]",
-                            f"Troops:tr{troop_id}:p{page_idx}",
+                            entry["list"],
+                            "CommonEvents.json",
+                            f"commonEvents[{ce_id}]",
+                            f"CommonEvents:ce{ce_id}",
                             protected,
                             hits,
                             counts,
@@ -895,9 +875,36 @@ def scan_project_logic(
                             mz_plugin_counts=mz_plugin_counts,
                         )
 
+    troops_path = find_child_ci(data_dir, "Troops.json", want_dir=False)
+    if troops_path is not None:
+        if _is_reparse_or_symlink(troops_path) or troops_path.exists():
+            _ensure_within_base(troops_path, resolved_data_dir, troops_path.name)
+        if troops_path.is_file():
+            troops = _read_cached_json(troops_path, json_cache, read_fn)
+            if isinstance(troops, list):
+                for idx, troop in enumerate(troops):
+                    if not isinstance(troop, dict) or not isinstance(troop.get("pages"), list):
+                        continue
+                    troop_id = troop.get("id", idx)
+                    for page_idx, page in enumerate(troop["pages"]):
+                        if isinstance(page, dict) and isinstance(page.get("list"), list):
+                            _scan_command_list(
+                                page["list"],
+                                "Troops.json",
+                                f"troops[{troop_id}].pages[{page_idx}]",
+                                f"Troops:tr{troop_id}:p{page_idx}",
+                                protected,
+                                hits,
+                                counts,
+                                index_sensitive,
+                                mz_plugin_counts=mz_plugin_counts,
+                            )
+
     for table in _NOTE_TABLES:
-        table_path = data_dir / f"{table}.json"
-        if table_path.is_symlink() or table_path.exists():
+        table_path = find_child_ci(data_dir, f"{table}.json", want_dir=False)
+        if table_path is None:
+            continue
+        if _is_reparse_or_symlink(table_path) or table_path.exists():
             _ensure_within_base(table_path, resolved_data_dir, table_path.name)
         if not table_path.is_file():
             continue
@@ -932,11 +939,15 @@ def scan_project_logic(
                 counts,
             )
 
-    plugins_dir = profile.app_root / "js" / "plugins"
-    if plugins_dir.is_dir():
+    js_dir = find_child_ci(profile.app_root, "js", want_dir=True)
+    plugins_dir = find_child_ci(js_dir, "plugins", want_dir=True) if js_dir is not None else None
+    if plugins_dir is not None and plugins_dir.is_dir():
         resolved_plugins_dir = plugins_dir.resolve()
         for plugin_name in profile.plugins.active_plugins:
-            plugin_js = (plugins_dir / f"{plugin_name}.js").resolve()
+            candidate_js = find_child_ci(plugins_dir, f"{plugin_name}.js", want_dir=False)
+            if candidate_js is None:
+                continue
+            plugin_js = candidate_js.resolve()
             if not plugin_js.is_relative_to(resolved_plugins_dir) or not plugin_js.is_file():
                 continue
             if plugin_js.stat().st_size > MAX_PLUGIN_JS_BYTES:

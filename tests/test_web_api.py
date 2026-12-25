@@ -3433,6 +3433,7 @@ async def test_w5a_glossary_parse_and_serialize_contract() -> None:
                         "mode": "keep",
                         "confidence": "high",
                         "category": "Locations",
+                        "origin": "profile",
                     },
                     {
                         "source": "Kuro",
@@ -3440,6 +3441,7 @@ async def test_w5a_glossary_parse_and_serialize_contract() -> None:
                         "mode": "keep",
                         "confidence": "low",
                         "category": "Actors",
+                        "origin": "profile",
                     },
                 ],
                 "dirty": True,
@@ -3499,6 +3501,15 @@ async def test_w5a_glossary_parse_and_serialize_contract() -> None:
                         "edited": True,
                     },
                     {
+                        "source": "Zephyria",
+                        "target": "Zephyria",
+                        "mode": "keep",
+                        "confidence": "high",
+                        "category": "Locations",
+                        "origin": "profile",
+                        "edited": False,
+                    },
+                    {
                         "source": "Kuro",
                         "target": "KuroEditedIgnore",
                         "mode": "translate",
@@ -3541,3 +3552,59 @@ def test_import_xlsx_for_job_rejects_oversized_bytes() -> None:
     mgr = JobManager()
     with pytest.raises(UploadTooLargeError):
         asyncio.run(mgr.import_xlsx_for_job("job-any", b"x" * (MAX_XLSX_BYTES + 1)))
+
+
+@pytest.mark.anyio
+async def test_w5d_glossary_serialize_deletes_unedited_profile_term() -> None:
+    """Deleting an unedited origin='profile' term returns changed=True and drops it."""
+    app = create_app(port=18470, session_token="w5d-tok")
+    headers = {
+        "Origin": "http://127.0.0.1:18470",
+        "X-Local-Token": "w5d-tok",
+    }
+    profile_yaml = (
+        "genre_and_tone: Fantasy\n"
+        "glossary:\n"
+        "  Zephyria:\n"
+        "    target: Zefiria\n"
+        "    mode: translate\n"
+        "    confidence: high\n"
+        "    category: Locations\n"
+        "  Kuro:\n"
+        "    target: Kuro\n"
+        "    mode: keep\n"
+        "    confidence: low\n"
+        "    category: Actors\n"
+    )
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:18470",
+        ) as client,
+    ):
+        resp = await client.post(
+            "/api/glossary/serialize",
+            headers=headers,
+            json={
+                "target": "profile",
+                "base_yaml": profile_yaml,
+                "glossary": [
+                    {
+                        "source": "Zephyria",
+                        "target": "Zefiria",
+                        "mode": "translate",
+                        "confidence": "high",
+                        "category": "Locations",
+                        "origin": "profile",
+                        "edited": False,
+                    }
+                ],
+                "dirty": True,
+            },
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["changed"] is True
+        assert "Kuro" not in data["yaml"]
+        assert "Zephyria" in data["yaml"]

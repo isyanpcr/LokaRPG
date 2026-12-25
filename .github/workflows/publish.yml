@@ -133,6 +133,8 @@ jobs:
       - name: Install built wheel and verify CLI & assets on Windows
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           python -m venv $env:TEMP\wheel-smoke
           $whl = (Get-ChildItem dist\*.whl | Select-Object -First 1).FullName
           & "$env:TEMP\wheel-smoke\Scripts\python.exe" -m pip install $whl

@@ -6,6 +6,7 @@ import json
 import math
 import re
 import unicodedata
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -668,7 +669,7 @@ class TextWidthMeasurer:
         self._font_path = font_path_override or profile.font.font_path
         self._font_cache: dict[int, Any] = {}
         self._max_actor_name_cache: dict[int, str] = {}
-        self._measure_cache: dict[tuple[int, str], float] = {}
+        self._measure_cache: OrderedDict[tuple[int, str], float] = OrderedDict()
         self._fallback = force_fallback or self._font_path is None
         self._actor_names_by_id = profile.database.actor_names_by_id
         self._currency_unit = profile.currency_unit or "G"
@@ -717,6 +718,7 @@ class TextWidthMeasurer:
         cache_key = (size, text)
         cached = self._measure_cache.get(cache_key)
         if cached is not None:
+            self._measure_cache.move_to_end(cache_key)
             return cached
 
         font = None if self._fallback else self._load_font(size)
@@ -735,8 +737,8 @@ class TextWidthMeasurer:
                     for ch in text
                 )
 
-        if len(self._measure_cache) >= _MEASURE_CACHE_MAX_SIZE:
-            self._measure_cache.clear()
+        while len(self._measure_cache) >= _MEASURE_CACHE_MAX_SIZE:
+            self._measure_cache.popitem(last=False)
         self._measure_cache[cache_key] = width
         return width
 
@@ -1523,8 +1525,19 @@ def paginate_dialogue_lines(
         for line in content_lines:
             if line == "" and not cur_page and raw_pages:
                 continue
-            cur_page.append(line)
             page_limit = max(1, max_rows - 1) if (standalone_namebox and raw_pages) else max_rows
+            if (
+                _STANDALONE_NAMEBOX_RE.match(line) is not None
+                and cur_page
+                and len(cur_page) >= page_limit - 1
+            ):
+                while len(cur_page) > 1 and cur_page[-1] == "":
+                    cur_page.pop()
+                if cur_page:
+                    raw_pages.append(cur_page)
+                cur_page = [line]
+                continue
+            cur_page.append(line)
             if len(cur_page) >= page_limit:
                 while len(cur_page) > 1 and cur_page[-1] == "":
                     cur_page.pop()
@@ -1561,12 +1574,13 @@ def paginate_dialogue_lines(
     enable_mz_slug = measurer._enable_mz_slug_macros if measurer is not None else True
     final_pages: list[tuple[str, ...]] = []
 
+    active_standalone_namebox = standalone_namebox
     for page_idx, page_lines in enumerate(raw_pages):
         work_lines = list(page_lines)
         content_idx = 0
         if page_idx > 0:
-            if standalone_namebox:
-                work_lines.insert(0, standalone_namebox)
+            if active_standalone_namebox and _STANDALONE_NAMEBOX_RE.match(work_lines[0]) is None:
+                work_lines.insert(0, active_standalone_namebox)
                 content_idx = 1 if len(work_lines) > 1 else 0
             style_carry = _format_style_carry(active_color, size_steps, explicit_fs)
             if leading_namebox or style_carry:
@@ -1581,6 +1595,9 @@ def paginate_dialogue_lines(
                 and not _MV_ALIGN_CODE_RE.search(work_lines[content_idx])
             ):
                 work_lines[content_idx] = f"{active_align}{work_lines[content_idx]}"
+        for raw_line in page_lines:
+            if _STANDALONE_NAMEBOX_RE.match(raw_line) is not None:
+                active_standalone_namebox = raw_line
 
         is_last_page = page_idx == len(raw_pages) - 1
         if not is_last_page:
@@ -1659,7 +1676,11 @@ def _check_lines_overflow(
         if line == "":
             continue
         width, cur_size = measurer.measure_tokens(
-            tokenize_mv_escapes(line, custom_tags=measurer._custom_tags),
+            tokenize_mv_escapes(
+                line,
+                custom_tags=measurer._custom_tags,
+                enable_mz_slug_macros=measurer._enable_mz_slug_macros,
+            ),
             base_font_size=cur_size,
         )
         if width > max_width + _WIDTH_EPSILON:
@@ -1850,22 +1871,23 @@ def apply_layout(
 
         if word_wrap_active:
             sim_rows = 0
-            sim_font_size = block_config.font_size
-            for line in combined_lines:
-                if line == "":
-                    sim_rows += 1
-                    continue
-                for sub_line in line.split("\n"):
-                    if sub_line == "":
+            if disabled_reason is not None:
+                sim_font_size = block_config.font_size
+                for line in combined_lines:
+                    if line == "":
                         sim_rows += 1
                         continue
-                    vis_rows, sim_font_size = _simulate_wordwrap_visual_lines(
-                        sub_line,
-                        max_width=max_w,
-                        measurer=measurer,
-                        font_size=sim_font_size,
-                    )
-                    sim_rows += len(vis_rows)
+                    for sub_line in line.split("\n"):
+                        if sub_line == "":
+                            sim_rows += 1
+                            continue
+                        vis_rows, sim_font_size = _simulate_wordwrap_visual_lines(
+                            sub_line,
+                            max_width=max_w,
+                            measurer=measurer,
+                            font_size=sim_font_size,
+                        )
+                        sim_rows += len(vis_rows)
         else:
             sim_rows = len(combined_lines)
             _check_lines_overflow(
