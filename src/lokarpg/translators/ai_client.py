@@ -17,6 +17,7 @@ import urllib.parse
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Literal, Self
 
 import httpx
@@ -411,6 +412,10 @@ def get_provider_catalog_payload() -> dict[str, Any]:
 
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
 _CODE_FENCE_RE = re.compile(r"^```(?:jsonl?|text)?\s*|\s*```$", re.IGNORECASE)
+_BEARER_REDACTED_TAIL_RE = re.compile(
+    r"(Bearer\s+\[REDACTED\])(?:(?!%26)[^\s,;}\]\"'&)])+",
+    re.IGNORECASE,
+)
 _SECRET_TOKEN_RE = re.compile(
     r"(?:Bearer\s+(?!\[REDACTED\](?:[\s,;}\]\"'&)]|%26|$))"
     r"(?:\[REDACTED\]|(?!%26)[^\s,;}\]\"'&)]){6,}"
@@ -1715,6 +1720,7 @@ def sanitize_error_text(
         lambda m: f"{m.group(1)}{m.group(2) or ''}{sentinel}@",
         cleaned,
     )
+    cleaned = _BEARER_REDACTED_TAIL_RE.sub(r"\1", cleaned)
     cleaned = _SECRET_TOKEN_RE.sub(sentinel, cleaned)
     cleaned = _QUERY_TOKEN_RE.sub(lambda m: f"{m.group(1)}{sentinel}", cleaned)
     cleaned = _HEADER_KV_RE.sub(lambda m: f"{m.group(1)}{sentinel}", cleaned)
@@ -1749,6 +1755,7 @@ def _lookup_pricing(provider: AIProviderKind, model_id: str) -> _ModelPricing:
     return _PROVIDER_DEFAULT_PRICING[provider]
 
 
+@lru_cache(maxsize=1)
 def _has_tiktoken() -> bool:
     return importlib.util.find_spec("tiktoken") is not None
 
@@ -1883,7 +1890,7 @@ def estimate_translation_cost(
             rpd_limit=rpd_limit,
         )
 
-    default_batch_size = recommended_batch_sizing(est_cfg).max_batch_items
+    default_batch_size = recommended_batch_sizing(est_cfg, source_lang=source_lang).max_batch_items
     eff_batch = max(1, batch_size if batch_size is not None else default_batch_size)
     num_batches = math.ceil(len(texts) / eff_batch)
     estimated_requests = 1 + num_batches
@@ -3105,13 +3112,8 @@ class AIClient:
                             retryable=False,
                             fail_fast=True,
                         )
-                    snippet = sanitize_error_text(
-                        resp.text,
-                        active_secret,
-                        extra_secrets=self._all_secret_values(active_secret),
-                    )[:200]
                     raise TranslationBackendError(
-                        f"AI provider HTTP {resp.status_code}: {snippet}",
+                        f"AI provider HTTP {resp.status_code}: model or endpoint not found",
                         status_code=resp.status_code,
                         retryable=False,
                         fail_fast=True,
@@ -3119,34 +3121,14 @@ class AIClient:
 
                 if resp.status_code >= 500 or resp.status_code != 200:
                     active_pacer.reconcile_tokens(-est_tokens)
-                    detail_text = ""
-                    if resp.status_code == 400:
-                        err_payload = _unwrap_error_payload(resp)
-                        if isinstance(err_payload, dict):
-                            err_param = err_payload.get("param")
-                            err_msg = err_payload.get("message")
-                            parts: list[str] = []
-                            if isinstance(err_param, str) and err_param.strip():
-                                parts.append(f"param={err_param.strip()}")
-                            if isinstance(err_msg, str) and err_msg.strip():
-                                parts.append(err_msg.strip())
-                            if parts:
-                                detail_text = sanitize_error_text(
-                                    " - ".join(parts),
-                                    active_secret,
-                                    extra_secrets=self._all_secret_values(active_secret),
-                                )[:240]
-                    snippet = (
-                        detail_text
-                        or sanitize_error_text(
-                            resp.text,
-                            active_secret,
-                            extra_secrets=self._all_secret_values(active_secret),
-                        )[:200]
-                    )
                     is_auth_err = _is_auth_key_error(resp.status_code, resp.text)
+                    reason = (
+                        "authentication error"
+                        if is_auth_err
+                        else ("server error" if resp.status_code >= 500 else "request rejected")
+                    )
                     http_err = TranslationBackendError(
-                        f"AI provider HTTP {resp.status_code}: {snippet}",
+                        f"AI provider HTTP {resp.status_code}: {reason}",
                         status_code=resp.status_code,
                         retryable=resp.status_code >= 500,
                         # Keep 401 pauseable for Web resume; ai_translator already re-raises 401.

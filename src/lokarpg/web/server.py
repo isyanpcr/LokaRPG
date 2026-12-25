@@ -1552,7 +1552,17 @@ def create_app(
 
             profile_items = [item for item in body.glossary if item.origin == "profile"]
             has_edited_profile_term = any(item.edited for item in profile_items)
-            if base_profile is not None and not has_edited_profile_term:
+            incoming_profile_keys = {
+                item.source.strip() for item in profile_items if item.source.strip()
+            }
+            removed_profile_term = base_profile is not None and incoming_profile_keys != set(
+                base_profile.glossary.keys()
+            )
+            if (
+                base_profile is not None
+                and not has_edited_profile_term
+                and not removed_profile_term
+            ):
                 new_glossary: dict[str, GlossaryTerm] = dict(base_profile.glossary)
             else:
                 new_glossary = {}

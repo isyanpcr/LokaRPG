@@ -1371,7 +1371,7 @@
       return;
     }
     const pageInert = Boolean(confirmModalOpen || glossaryDrawerIsOpen);
-    document.querySelectorAll("header, main").forEach((el) => {
+    document.querySelectorAll("header, nav.stepper, #active-config-bar, main").forEach((el) => {
       if (el) {
         el.inert = pageInert;
       }
@@ -6439,6 +6439,7 @@
       if (panelChars) {
         panelChars.classList.toggle("hidden", next !== "chars");
       }
+      renderGlossaryDrawerTables();
     }
 
     function renderGlossaryTermsTable() {
@@ -6608,9 +6609,14 @@
       }
     }
 
+    let glossarySearchTimer = null;
+
     function renderGlossaryDrawerTables() {
-      renderGlossaryTermsTable();
-      renderGlossaryCharsTable();
+      if (glossaryDrawerState.activeTab === "chars") {
+        renderGlossaryCharsTable();
+      } else {
+        renderGlossaryTermsTable();
+      }
     }
 
     async function closeGlossaryDrawer(force = false) {
@@ -6633,6 +6639,10 @@
       }
       if (glossaryDrawerState.abortCtrl && typeof glossaryDrawerState.abortCtrl.abort === "function") {
         glossaryDrawerState.abortCtrl.abort();
+      }
+      if (glossarySearchTimer !== null) {
+        clearTimeout(glossarySearchTimer);
+        glossarySearchTimer = null;
       }
       glossaryDrawerState.abortCtrl = null;
       glossaryDrawerState.open = false;
@@ -6906,7 +6916,13 @@
     if (drawerSearchEl) {
       drawerSearchEl.addEventListener("input", () => {
         glossaryDrawerState.search = drawerSearchEl.value || "";
-        renderGlossaryDrawerTables();
+        if (glossarySearchTimer !== null) {
+          clearTimeout(glossarySearchTimer);
+        }
+        glossarySearchTimer = setTimeout(() => {
+          glossarySearchTimer = null;
+          renderGlossaryDrawerTables();
+        }, 150);
       });
     }
     const drawerAddBtn = byId("btn-glossary-drawer-add");
@@ -6967,6 +6983,14 @@
     const confirmBackdropEl = byId("app-confirm-backdrop");
     if (confirmBackdropEl) {
       confirmBackdropEl.addEventListener("click", () => closeConfirmModal(false));
+    }
+    const confirmModalEl = byId("app-confirm-modal");
+    if (confirmModalEl) {
+      confirmModalEl.addEventListener("click", (ev) => {
+        if (ev && ev.target === confirmModalEl) {
+          closeConfirmModal(false);
+        }
+      });
     }
     const confirmCancelBtn = byId("btn-app-confirm-cancel");
     if (confirmCancelBtn) {

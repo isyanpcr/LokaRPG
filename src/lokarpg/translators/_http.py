@@ -6,9 +6,11 @@ import asyncio
 import ipaddress
 import socket
 import ssl
+import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
@@ -23,9 +25,11 @@ _CLOUD_METADATA_IPS: frozenset[ipaddress.IPv4Address | ipaddress.IPv6Address] = 
 )
 _AWS_IPV6_IMDS_NET = ipaddress.IPv6Network("fd00:ec2::/64")
 _CGNAT_NET = ipaddress.IPv4Network("100.64.0.0/10")
+_IPV4_THIS_HOST_NET = ipaddress.IPv4Network("0.0.0.0/8")
 _IPV6_NAT64_WELL_KNOWN_NET = ipaddress.IPv6Network("64:ff9b::/96")
 _IPV6_NAT64_LOCAL_NET = ipaddress.IPv6Network("64:ff9b:1::/48")
 _IPV6_COMPAT_V4_NET = ipaddress.IPv6Network("::/96")
+_IPV6_V4_TRANSLATED_NET = ipaddress.IPv6Network("::ffff:0:0:0/96")
 
 
 def is_blocked_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
@@ -40,12 +44,15 @@ def is_blocked_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool
             return True
         if ip_obj in _IPV6_NAT64_WELL_KNOWN_NET or ip_obj in _IPV6_NAT64_LOCAL_NET:
             return True
+        if ip_obj in _IPV6_V4_TRANSLATED_NET:
+            return True
         if ip_obj in _IPV6_COMPAT_V4_NET and not ip_obj.is_loopback:
             return True
         return ip_obj.is_link_local or ip_obj.is_unspecified
     return (
         ip_obj.is_link_local
         or ip_obj.is_unspecified
+        or ip_obj in _IPV4_THIS_HOST_NET
         or ip_obj in _CLOUD_METADATA_IPS
         or ip_obj in _CGNAT_NET
     )
@@ -67,8 +74,15 @@ def _parse_ip_address(raw: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address
         return None
 
 
+@dataclass
+class _PoolEntry:
+    transport: httpx.AsyncBaseTransport
+    refcount: int = 0
+    pending_close: bool = False
+
+
 class PinnedDNSTransport(httpx.AsyncBaseTransport):
-    """Async httpx transport that resolves DNS once, blocks SSRF IPs, and pins per-host pools."""
+    """Async transport with SSRF-validated DNS TTL cache, IP fallback, and refcounted pools."""
 
     def __init__(
         self,
@@ -76,23 +90,34 @@ class PinnedDNSTransport(httpx.AsyncBaseTransport):
         max_pool_entries: int = 32,
         verify: ssl.SSLContext | str | bool = True,
         http2: bool = False,
+        dns_ttl_seconds: float = 45.0,
+        keepalive_expiry: float = 60.0,
+        clock: Callable[[], float] | None = None,
         transport_factory: Callable[[], httpx.AsyncBaseTransport] | None = None,
         resolver: Callable[[str, int], Awaitable[Sequence[Any]]] | None = None,
     ) -> None:
         self._max_pool_entries = max(1, max_pool_entries)
         self._verify = verify
         self._http2 = http2
+        self._dns_ttl_seconds = max(0.0, float(dns_ttl_seconds))
+        self._keepalive_expiry = max(1.0, float(keepalive_expiry))
+        self._clock = clock or time.monotonic
         self._transport_factory = transport_factory
         self._resolver = resolver
-        self._pool: OrderedDict[tuple[str, str, int, str], httpx.AsyncBaseTransport] = OrderedDict()
+        self._pool: OrderedDict[tuple[str, str, int, str], _PoolEntry] = OrderedDict()
+        self._dns_cache: dict[tuple[str, int], tuple[float, tuple[str, ...]]] = {}
         self._pool_lock = asyncio.Lock()
 
     def _create_inner_transport(self) -> httpx.AsyncBaseTransport:
         if self._transport_factory is not None:
             return self._transport_factory()
-        return httpx.AsyncHTTPTransport(verify=self._verify, http2=self._http2)
+        return httpx.AsyncHTTPTransport(
+            verify=self._verify,
+            http2=self._http2,
+            limits=httpx.Limits(keepalive_expiry=self._keepalive_expiry),
+        )
 
-    async def _resolve_and_validate(self, host: str, port: int) -> str:
+    async def _resolve_and_validate(self, host: str, port: int) -> tuple[str, ...]:
         clean_host = host.strip()
         if clean_host.startswith("[") and clean_host.endswith("]"):
             clean_host = clean_host[1:-1]
@@ -103,7 +128,14 @@ class PinnedDNSTransport(httpx.AsyncBaseTransport):
         if direct_ip is not None:
             if is_blocked_ip(direct_ip):
                 raise httpx.ConnectError(f"Blocked IP address: {direct_ip}")
-            return str(direct_ip)
+            return (str(direct_ip),)
+
+        cache_key = (clean_host.lower(), port)
+        now = self._clock()
+        if self._dns_ttl_seconds > 0:
+            cached = self._dns_cache.get(cache_key)
+            if cached is not None and now < cached[0]:
+                return cached[1]
 
         try:
             if self._resolver is not None:
@@ -135,36 +167,51 @@ class PinnedDNSTransport(httpx.AsyncBaseTransport):
 
         if not resolved_ips:
             raise httpx.ConnectError(f"DNS resolution returned no usable addresses: {clean_host}")
-        return resolved_ips[0]
+        ip_tuple = tuple(resolved_ips)
+        if self._dns_ttl_seconds > 0:
+            self._dns_cache[cache_key] = (self._clock() + self._dns_ttl_seconds, ip_tuple)
+        return ip_tuple
 
-    async def _get_pooled_transport(
+    async def _acquire_pooled_entry(
         self,
         key: tuple[str, str, int, str],
-    ) -> httpx.AsyncBaseTransport:
-        evicted: list[httpx.AsyncBaseTransport] = []
+    ) -> _PoolEntry:
+        evicted_idle: list[httpx.AsyncBaseTransport] = []
         async with self._pool_lock:
             existing = self._pool.get(key)
             if existing is not None:
+                existing.refcount += 1
                 self._pool.move_to_end(key)
                 return existing
-            transport = self._create_inner_transport()
-            self._pool[key] = transport
+            entry = _PoolEntry(transport=self._create_inner_transport(), refcount=1)
+            self._pool[key] = entry
             while len(self._pool) > self._max_pool_entries:
-                _, old_tr = self._pool.popitem(last=False)
-                evicted.append(old_tr)
-        for old_tr in evicted:
+                _, old_entry = self._pool.popitem(last=False)
+                old_entry.pending_close = True
+                if old_entry.refcount == 0:
+                    evicted_idle.append(old_entry.transport)
+        for old_tr in evicted_idle:
             with suppress(Exception):
                 await old_tr.aclose()
-        return transport
+        return entry
+
+    async def _release_pooled_entry(self, entry: _PoolEntry) -> None:
+        to_close: httpx.AsyncBaseTransport | None = None
+        async with self._pool_lock:
+            entry.refcount = max(0, entry.refcount - 1)
+            if entry.pending_close and entry.refcount == 0:
+                to_close = entry.transport
+        if to_close is not None:
+            with suppress(Exception):
+                await to_close.aclose()
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         orig_host = request.url.host
         scheme = request.url.scheme.lower()
         default_port = 443 if scheme == "https" else 80
         port = request.url.port or default_port
-        pinned_ip = await self._resolve_and_validate(orig_host, port)
+        resolved_ips = await self._resolve_and_validate(orig_host, port)
 
-        pinned_url = request.url.copy_with(host=pinned_ip)
         headers = request.headers.copy()
         if "host" not in headers:
             host_display = f"[{orig_host}]" if ":" in orig_host else orig_host
@@ -174,22 +221,39 @@ class PinnedDNSTransport(httpx.AsyncBaseTransport):
         if scheme == "https":
             extensions.setdefault("sni_hostname", str(orig_host))
 
-        pinned_request = httpx.Request(
-            method=request.method,
-            url=pinned_url,
-            headers=headers,
-            stream=request.stream,
-            extensions=extensions,
-        )
-        pool_key = (scheme, orig_host.lower(), port, pinned_ip)
-        inner = await self._get_pooled_transport(pool_key)
-        return await inner.handle_async_request(pinned_request)
+        last_exc: Exception | None = None
+        for idx, pinned_ip in enumerate(resolved_ips):
+            pinned_url = request.url.copy_with(host=pinned_ip)
+            pinned_request = httpx.Request(
+                method=request.method,
+                url=pinned_url,
+                headers=headers,
+                stream=request.stream,
+                extensions=extensions,
+            )
+            pool_key = (scheme, orig_host.lower(), port, pinned_ip)
+            entry = await self._acquire_pooled_entry(pool_key)
+            try:
+                return await entry.transport.handle_async_request(pinned_request)
+            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                last_exc = exc
+                if idx + 1 >= len(resolved_ips):
+                    raise
+            finally:
+                await self._release_pooled_entry(entry)
+        assert last_exc is not None
+        raise last_exc
 
     async def aclose(self) -> None:
+        to_close: list[httpx.AsyncBaseTransport] = []
         async with self._pool_lock:
-            transports = list(self._pool.values())
+            entries = list(self._pool.values())
             self._pool.clear()
-        for tr in transports:
+            for entry in entries:
+                entry.pending_close = True
+                if entry.refcount == 0:
+                    to_close.append(entry.transport)
+        for tr in to_close:
             with suppress(Exception):
                 await tr.aclose()
 

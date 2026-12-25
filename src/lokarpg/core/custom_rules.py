@@ -200,6 +200,8 @@ def _validate_regex_safety(pattern: str, *, label: str) -> None:
         return count
 
     optional_branch_count = 0
+    total_branch_count = 0
+    branch_product = 1
     unbounded_repeat_count = 0
     variable_quantifier_count = 0
     has_too_many_adjacent_vars = False
@@ -211,8 +213,8 @@ def _validate_regex_safety(pattern: str, *, label: str) -> None:
         allow_optional_branch: bool = False,
         depth: int,
     ) -> tuple[bool, bool, bool, int, int, bool]:
-        nonlocal optional_branch_count, unbounded_repeat_count
-        nonlocal variable_quantifier_count, has_too_many_adjacent_vars
+        nonlocal optional_branch_count, total_branch_count, branch_product
+        nonlocal unbounded_repeat_count, variable_quantifier_count, has_too_many_adjacent_vars
         if depth > _MAX_REGEX_AST_DEPTH:
             raise ValueError(
                 f"Regex in {label} exceeds maximum AST depth of {_MAX_REGEX_AST_DEPTH}"
@@ -303,6 +305,10 @@ def _validate_regex_safety(pattern: str, *, label: str) -> None:
             elif op == sre_constants.BRANCH:
                 if in_repeat and not allow_optional_branch:
                     raise ValueError(f"Alternation inside repeats is not allowed in {label}")
+                total_branch_count += 1
+                branch_product *= max(1, len(av[1]))
+                if total_branch_count > 12 or branch_product > 1024:
+                    raise ValueError(f"Regex in {label} exceeds global alternation branch budget")
                 for branch in av[1]:
                     b_start, b_end, b_nullable, b_start_var, b_end_var, b_bridge = _walk(
                         branch,
@@ -616,8 +622,14 @@ def parse_custom_glossary_text(
 def _infer_rpgmv_id_project_root(path: Path) -> Path | None:
     parts = path.parts
     for idx, part in enumerate(parts):
-        if part.casefold() == ".rpgmv_id" and idx > 0:
-            return Path(*parts[:idx])
+        if part.casefold() == ".rpgmv_id":
+            if idx > 0:
+                return Path(*parts[:idx])
+            resolved_parts = path.resolve().parts
+            for r_idx, r_part in enumerate(resolved_parts):
+                if r_part.casefold() == ".rpgmv_id" and r_idx > 0:
+                    return Path(*resolved_parts[:r_idx])
+            return None
     return None
 
 

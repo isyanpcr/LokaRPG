@@ -199,14 +199,21 @@ def _load_style_profile(
         inferred_root = project_root
         if inferred_root is None:
             for idx, part in enumerate(profile_path.parts):
-                if part.casefold() == ".rpgmv_id" and idx > 0:
-                    inferred_root = Path(*profile_path.parts[:idx])
+                if part.casefold() == ".rpgmv_id":
+                    if idx > 0:
+                        inferred_root = Path(*profile_path.parts[:idx])
+                    else:
+                        resolved_parts = profile_path.resolve().parts
+                        for r_idx, r_part in enumerate(resolved_parts):
+                            if r_part.casefold() == ".rpgmv_id" and r_idx > 0:
+                                inferred_root = Path(*resolved_parts[:r_idx])
+                                break
                     break
         if inferred_root is not None:
             from lokarpg.web.security import MAX_RULES_YAML_BYTES, read_bounded_workspace_text
 
             raw_yaml = read_bounded_workspace_text(
-                profile_path,
+                profile_path if profile_path.is_absolute() else inferred_root / profile_path,
                 inferred_root,
                 max_bytes=MAX_RULES_YAML_BYTES,
                 encoding="utf-8",
@@ -529,6 +536,13 @@ async def _run_translate_async(
         is_default=not bool(args.db),
         label="cache.db",
     )
+    for suffix in ("-wal", "-shm", "-journal"):
+        _assert_safe_cli_workspace_path(
+            Path(f"{db_path}{suffix}"),
+            game_dir,
+            is_default=not bool(args.db),
+            label=f"cache.db{suffix}",
+        )
     profile_path = _assert_safe_cli_workspace_path(
         Path(args.profile) if args.profile else work_dir / "style_profile.yaml",
         game_dir,
@@ -1057,7 +1071,10 @@ async def _run_translate_async(
                             if len(active_cfg.resolved_api_keys()) > 1
                             else None
                         )
-                        sizing = recommended_batch_sizing(active_cfg)
+                        sizing = recommended_batch_sizing(
+                            active_cfg,
+                            source_lang=resolved_source_lang,
+                        )
                         try:
                             if mode == "ai":
                                 if style_profile is None:
@@ -1337,21 +1354,44 @@ async def _run_translate_async(
                                         "Terjemah",
                                         detail=f"{mode_display} ({active_cfg.provider})",
                                     )
-                                    if free_sub:
+
+                                    async def _run_free_lane(
+                                        cur_free: Sequence[Any] = free_sub,
+                                    ) -> None:
+                                        if not cur_free:
+                                            return
                                         for chunk_start in range(
-                                            0, len(free_sub), _CLI_FREE_CHUNK_SIZE
+                                            0, len(cur_free), _CLI_FREE_CHUNK_SIZE
                                         ):
-                                            free_chunk = free_sub[
+                                            free_chunk = cur_free[
                                                 chunk_start : chunk_start + _CLI_FREE_CHUNK_SIZE
                                             ]
                                             free_res = await _invoke_free(free_tr, free_chunk)
                                             for r in free_res.results:
                                                 results_by_unit[r.unit_id] = r
                                             _mark_chunk_progress(free_chunk)
-                                    if ai_sub:
-                                        ai_res = await _invoke_ai(ai_tr, ai_sub)
+
+                                    async def _run_ai_lane(
+                                        cur_ai: Sequence[Any] = ai_sub,
+                                    ) -> None:
+                                        if not cur_ai:
+                                            return
+                                        ai_res = await _invoke_ai(ai_tr, cur_ai)
                                         for r in ai_res.results:
                                             results_by_unit[r.unit_id] = r
+
+                                    lane_tasks = [
+                                        asyncio.create_task(_run_free_lane()),
+                                        asyncio.create_task(_run_ai_lane()),
+                                    ]
+                                    try:
+                                        await asyncio.gather(*lane_tasks)
+                                    except BaseException:
+                                        for t in lane_tasks:
+                                            if not t.done():
+                                                t.cancel()
+                                        await asyncio.gather(*lane_tasks, return_exceptions=True)
+                                        raise
                             repair_ai_cfg = active_cfg
                             repair_pacer = shared_pacer
                             repair_key_pool = shared_key_pool
@@ -1621,6 +1661,13 @@ def _cmd_export(
         is_default=not bool(args.db),
         label="cache.db",
     )
+    for suffix in ("-wal", "-shm", "-journal"):
+        _assert_safe_cli_workspace_path(
+            Path(f"{db_path}{suffix}"),
+            game_dir,
+            is_default=not bool(args.db),
+            label=f"cache.db{suffix}",
+        )
     profile_path = _assert_safe_cli_workspace_path(
         Path(args.profile) if args.profile else work_dir / "style_profile.yaml",
         game_dir,
@@ -1793,7 +1840,12 @@ def _cmd_export(
             written_files.append(("MTool JSON", str(mtool_path)))
 
         if sys_report is None:
-            sys_path = project_profile.data_dir / "System.json"
+            from lokarpg.engines.rm_json.inspector import find_child_ci
+
+            sys_path = (
+                find_child_ci(project_profile.data_dir, "System.json", want_dir=False)
+                or project_profile.data_dir / "System.json"
+            )
             protected_commands, skip_all_commands = resolve_system_command_protection(
                 project_profile,
                 sys_path,
@@ -1912,6 +1964,13 @@ def _cmd_import_xlsx(args: argparse.Namespace) -> int:
         is_default=not bool(args.db),
         label="cache.db",
     )
+    for suffix in ("-wal", "-shm", "-journal"):
+        _assert_safe_cli_workspace_path(
+            Path(f"{db_path}{suffix}"),
+            game_dir,
+            is_default=not bool(args.db),
+            label=f"cache.db{suffix}",
+        )
     req_source_lang = str(getattr(args, "source", "auto") or "auto")
     profile = inspect_project(game_dir, source_lang=req_source_lang)
     parsed = extract_project(profile, source_lang="auto")
@@ -1950,6 +2009,13 @@ def _cmd_import_mtool(args: argparse.Namespace) -> int:
         is_default=not bool(args.db),
         label="cache.db",
     )
+    for suffix in ("-wal", "-shm", "-journal"):
+        _assert_safe_cli_workspace_path(
+            Path(f"{db_path}{suffix}"),
+            game_dir,
+            is_default=not bool(args.db),
+            label=f"cache.db{suffix}",
+        )
     req_source_lang = str(getattr(args, "source", "auto") or "auto")
     profile = inspect_project(game_dir, source_lang=req_source_lang)
     parsed = extract_project(profile, source_lang="auto")

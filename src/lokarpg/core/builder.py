@@ -12,6 +12,7 @@ import zipfile
 import zlib
 from collections import Counter, defaultdict, deque
 from collections.abc import Collection, Mapping, Sequence
+from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, get_args
@@ -453,9 +454,9 @@ def build_patch_zip(
         rel_prefix = "data"
     if rel_prefix in ("", "."):
         rel_prefix = "data"
-    if parsed.profile.engine == "mz" and rel_prefix not in (
+    if parsed.profile.engine == "mz" and rel_prefix.casefold() not in (
         "data",
-        "Contents/Resources/app.nw/data",
+        "contents/resources/app.nw/data",
     ):
         raise OutputBuildError(f"RPG Maker MZ patch requires 'data' prefix, got {rel_prefix!r}")
 
@@ -567,11 +568,16 @@ def build_patch_zip(
                 }
                 candidate_names = sorted(set(captured_events) | set(staged_files))
 
+                db_allowed_cf = {
+                    name.casefold(): fields
+                    for name, fields in _DATABASE_MESSAGE_ALLOWED_FIELDS.items()
+                }
                 for file_name in candidate_names:
-                    if file_name == "MapInfos.json":
+                    file_name_cf = file_name.casefold()
+                    if file_name_cf == "mapinfos.json":
                         continue
-                    orig_file = src_data_dir / file_name
-                    if not orig_file.is_file():
+                    orig_file = inspector.find_child_ci(src_data_dir, file_name, want_dir=False)
+                    if orig_file is None or not orig_file.is_file():
                         continue
                     orig_bytes = _read_bytes_capped(orig_file, inspector.MAX_JSON_FILE_BYTES)
                     captured = captured_events.pop(file_name, None)
@@ -587,12 +593,12 @@ def build_patch_zip(
                     if orig_sha == patched_sha:
                         continue
 
-                    if file_name == "System.json":
+                    if file_name_cf == "system.json":
                         _verify_system_data_invariants(
                             decode_mv_json_bytes(orig_bytes, orig_file),
                             decode_mv_json_bytes(patched_bytes, staged_files[file_name]),
                         )
-                    elif file_name in _DATABASE_MESSAGE_ALLOWED_FIELDS:
+                    elif file_name_cf in db_allowed_cf:
                         patched_db_data = (
                             captured.patched_data
                             if captured is not None
@@ -602,7 +608,7 @@ def build_patch_zip(
                             decode_mv_json_bytes(orig_bytes, orig_file),
                             patched_db_data,
                             file_name,
-                            _DATABASE_MESSAGE_ALLOWED_FIELDS[file_name],
+                            db_allowed_cf[file_name_cf],
                         )
                     elif captured is not None:
                         _verify_event_data_invariants(
@@ -1349,13 +1355,16 @@ def export_review_xlsx(
         out = output_path.resolve()
         out.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp_name = tempfile.mkstemp(prefix=".lokarpg-", suffix=".tmp", dir=out.parent)
-        os.close(fd)
         tmp_path = Path(tmp_name)
         try:
-            wb.save(tmp_path)
+            with os.fdopen(fd, "wb") as handle:
+                wb.save(handle)
+                handle.flush()
+                os.fsync(handle.fileno())
             _replace_with_retry(tmp_path, out)
         finally:
-            tmp_path.unlink(missing_ok=True)
+            with suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
         return out
     finally:
         wb.close()
@@ -1372,6 +1381,7 @@ def _should_skip_existing_import(
     human_tm: Mapping[tuple[str, str], CacheEntry],
     non_human_texts: Mapping[tuple[str, str], set[str]],
     unit_manual_key: str | None = None,
+    accepted_repair_text: str | None = None,
     is_shared_collision: bool = False,
     is_quarantined: bool = False,
 ) -> bool:
@@ -1390,6 +1400,8 @@ def _should_skip_existing_import(
     # Do not let non-human matches suppress rescuing quarantined or keyless units.
     if is_quarantined:
         return False
+    if accepted_repair_text is not None:
+        return dst_str == accepted_repair_text
     existing_job = existing_entries.get(job_key) if job_key else None
     if existing_job is not None and existing_job.translated_text == dst_str:
         return True
@@ -1421,6 +1433,7 @@ def import_review_xlsx(
             return 0
 
         prog_map = {}
+        effective_job_id: str | None = job_id
         if job_id is not None:
             prog_map = cache.get_unit_progress_map(job_id)
         elif parsed is not None:
@@ -1429,6 +1442,7 @@ def import_review_xlsx(
                 prefer_completed=True,
             )
             if latest_job is not None:
+                effective_job_id = latest_job.job_id
                 prog_map = cache.get_unit_progress_map(latest_job.job_id)
 
         required = ("unit_id", "bucket", "speaker", "source_en", "translation_id")
@@ -1508,6 +1522,8 @@ def import_review_xlsx(
         candidates: list[tuple[str, str, str, str, str, str, str, str | None]] = []
         lookup_keys: list[str] = []
         sig_distinct_dsts: dict[tuple[str, str, str], set[str]] = defaultdict(set)
+        enable_mz_slug = parsed.profile.engine != "mv" if parsed is not None else True
+        custom_tags = parsed.profile.plugins.custom_text_macros if parsed is not None else ()
         for uid_str, (_sheet_title, row_tuple) in seen_by_uid.items():
             if uid_str in conflicted_uids:
                 continue
@@ -1517,6 +1533,8 @@ def import_review_xlsx(
                 dst_str,
                 bucket=_coerce_bucket(bucket_str),
                 source_lang=source_lang,
+                custom_tags=custom_tags,
+                enable_mz_slug_macros=enable_mz_slug,
             )
             if not validation.valid:
                 logger.warning(
@@ -1580,6 +1598,15 @@ def import_review_xlsx(
     ]
     human_tm = cache.lookup_human_tm_batch(tm_keys, source_lang=source_lang)
     non_human_texts = cache.lookup_non_human_texts_batch(tm_keys, source_lang=source_lang)
+    accepted_repairs = (
+        cache.get_unit_repairs_batch(
+            effective_job_id,
+            source_lang,
+            [(uid_str, hash_source_text(src_str)) for uid_str, _, _, src_str, *_ in candidates],
+        )
+        if effective_job_id is not None
+        else {}
+    )
 
     to_upsert: list[CacheEntry] = []
     imported_units = 0
@@ -1596,12 +1623,21 @@ def import_review_xlsx(
         prog_record = prog_map.get(uid_str)
         is_quarantined = prog_record is not None and prog_record.status == "quarantined"
         src_hash = hash_source_text(src_str)
+        repair_rec = accepted_repairs.get((uid_str, src_hash))
+        accepted_repair_text = (
+            repair_rec.repaired_text
+            if repair_rec is not None
+            and repair_rec.status == "accepted"
+            and repair_rec.repaired_text is not None
+            else None
+        )
         is_shared_collision = len(sig_distinct_dsts[(speaker_str, bucket_str, src_str)]) > 1
         if _should_skip_existing_import(
             dst_str,
             src_hash=src_hash,
             bucket_str=bucket_str,
             unit_manual_key=unit_manual_key,
+            accepted_repair_text=accepted_repair_text,
             manual_key=manual_key,
             job_key=job_key,
             is_shared_collision=is_shared_collision,
@@ -1644,7 +1680,7 @@ def import_review_xlsx(
                     speaker_id=speaker_str,
                     mode="human",
                     provider="manual",
-                    model_id="xlsx",
+                    model_id="xlsx_unit" if key == unit_manual_key else "xlsx",
                     source_text=src_str,
                     translated_text=dst_str,
                     origin="human_edit",
@@ -1731,7 +1767,12 @@ def import_mtool_json(
             continue
         val = val.replace("\r\n", "\n").replace("\r", "\n")
         validation = validate_translation(
-            unit.source_text, val, bucket=unit.bucket, source_lang=source_lang
+            unit.source_text,
+            val,
+            bucket=unit.bucket,
+            source_lang=source_lang,
+            custom_tags=parsed.profile.plugins.custom_text_macros,
+            enable_mz_slug_macros=(parsed.profile.engine != "mv"),
         )
         if not validation.valid:
             logger.warning(

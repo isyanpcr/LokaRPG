@@ -577,6 +577,7 @@ class AsyncCacheWriter:
         )
         self._task: asyncio.Task[None] | None = None
         self._active_batch: list[tuple[str, Any, bool, asyncio.Future[Any] | None]] | None = None
+        self._in_flight_done: threading.Event | None = None
         self._closed = False
 
     async def __aenter__(self) -> Self:
@@ -640,6 +641,11 @@ class AsyncCacheWriter:
             if fut is not None and not fut.done():
                 fut.set_result(results[idx])
 
+    def _wait_in_flight_executor(self) -> None:
+        ev = self._in_flight_done
+        if ev is not None and not ev.is_set():
+            ev.wait(timeout=5.0)
+
     async def close(self) -> None:
         if self._closed:
             return
@@ -660,6 +666,7 @@ class AsyncCacheWriter:
             raise
         finally:
             try:
+                self._wait_in_flight_executor()
                 if self._is_drain_sync_overridden():
                     self._drain_pending_sync()
                 else:
@@ -732,8 +739,17 @@ class AsyncCacheWriter:
         self,
         batch: list[tuple[str, Any, bool, asyncio.Future[Any] | None]],
     ) -> None:
+        done_ev = threading.Event()
+        self._in_flight_done = done_ev
+
+        def _run_batch() -> list[Any]:
+            try:
+                return _execute_write_batch(self._cache, batch)
+            finally:
+                done_ev.set()
+
         try:
-            results = await asyncio.to_thread(_execute_write_batch, self._cache, batch)
+            results = await asyncio.to_thread(_run_batch)
         except (sqlite3.Error, OSError, ValueError, TypeError, RuntimeError) as exc:
             _resolve_unfinished_futures(batch, exc)
         except BaseException as exc:
@@ -746,6 +762,9 @@ class AsyncCacheWriter:
             for idx, (_, _, _, fut) in enumerate(batch):
                 if fut is not None and not fut.done():
                     fut.set_result(results[idx])
+        finally:
+            if done_ev.is_set() and self._in_flight_done is done_ev:
+                self._in_flight_done = None
 
 
 _BASE_DRAIN_PENDING_SYNC = AsyncCacheWriter._drain_pending_sync
@@ -916,9 +935,14 @@ class TranslationCache:
                     self._conn.execute("ROLLBACK;")
                 raise
 
+    def _ensure_open_locked(self) -> None:
+        if self._closed:
+            raise RuntimeError("TranslationCache is closed")
+
     def get_pragmas(self) -> dict[str, Any]:
         """Inspect active SQLite PRAGMA settings."""
         with self._lock:
+            self._ensure_open_locked()
             return {
                 "journal_mode": self._conn.execute("PRAGMA journal_mode;").fetchone()[0],
                 "synchronous": self._conn.execute("PRAGMA synchronous;").fetchone()[0],
@@ -929,6 +953,7 @@ class TranslationCache:
 
     def _run_write_tx(self, fn: Callable[[sqlite3.Connection], Any]) -> Any:
         with self._lock:
+            self._ensure_open_locked()
             self._conn.execute("BEGIN IMMEDIATE;")
             try:
                 result = fn(self._conn)
@@ -1060,6 +1085,7 @@ class TranslationCache:
     def get_translation(self, cache_key: str) -> CacheEntry | None:
         """Fetch one cached translation by composite cache_key."""
         with self._lock:
+            self._ensure_open_locked()
             row = self._conn.execute(
                 "SELECT * FROM translations WHERE cache_key = ?;",
                 (cache_key,),
@@ -1073,6 +1099,7 @@ class TranslationCache:
             return {}
         results: dict[str, CacheEntry] = {}
         with self._lock:
+            self._ensure_open_locked()
             for start in range(0, len(unique_keys), _SQLITE_MAX_PARAMS):
                 chunk = unique_keys[start : start + _SQLITE_MAX_PARAMS]
                 placeholders = ",".join("?" for _ in chunk)
@@ -1091,11 +1118,13 @@ class TranslationCache:
     ) -> CacheEntry | None:
         """Look up latest human_edit translation across runs for source_hash + bucket."""
         with self._lock:
+            self._ensure_open_locked()
             if source_lang is None:
                 row = self._conn.execute(
                     """
                     SELECT * FROM translations
                     WHERE source_hash = ? AND context_bucket = ? AND +origin = 'human_edit'
+                      AND model_id NOT IN ('editor', 'xlsx_unit')
                     ORDER BY updated_at DESC, rowid DESC
                     LIMIT 1;
                     """,
@@ -1106,6 +1135,7 @@ class TranslationCache:
                     """
                     SELECT * FROM translations
                     WHERE source_hash = ? AND context_bucket = ? AND +origin = 'human_edit'
+                      AND model_id NOT IN ('editor', 'xlsx_unit')
                       AND source_lang = ?
                     ORDER BY updated_at DESC, rowid DESC
                     LIMIT 1;
@@ -1137,7 +1167,8 @@ class TranslationCache:
                 # Unary + avoids scanning all human_edit rows via idx_translations_human_edits.
                 f"""
                 SELECT *, rowid AS _rowid FROM translations
-                WHERE source_hash IN ({placeholders}) AND +origin = 'human_edit'{lang_clause};
+                WHERE source_hash IN ({placeholders}) AND +origin = 'human_edit'
+                  AND model_id NOT IN ('editor', 'xlsx_unit'){lang_clause};
                 """,
                 params,
             )
@@ -1159,6 +1190,7 @@ class TranslationCache:
     ) -> dict[tuple[str, str], CacheEntry]:
         """Look up latest human_edit translations across runs for `(source_hash, bucket)` pairs."""
         with self._lock:
+            self._ensure_open_locked()
             return self._lookup_human_tm_batch_locked(keys, source_lang=source_lang)
 
     def lookup_non_human_texts_batch(
@@ -1175,6 +1207,7 @@ class TranslationCache:
         out: dict[tuple[str, str], set[str]] = {}
         lang_clause = " AND source_lang = ?" if source_lang is not None else ""
         with self._lock:
+            self._ensure_open_locked()
             for start in range(0, len(unique_hashes), _SQLITE_SNAPSHOT_CHUNK_SIZE):
                 chunk = unique_hashes[start : start + _SQLITE_SNAPSHOT_CHUNK_SIZE]
                 placeholders = ",".join("?" for _ in chunk)
@@ -1206,6 +1239,7 @@ class TranslationCache:
     ) -> ResolutionSnapshot:
         """Read progress, translations, human TM, and accepted repairs in one WAL snapshot."""
         with self._lock:
+            self._ensure_open_locked()
             self._conn.execute("BEGIN DEFERRED;")
             try:
                 progress_map: dict[str, UnitProgressRecord] = {}
@@ -1570,6 +1604,7 @@ class TranslationCache:
     def get_job(self, job_id: str) -> JobRecord | None:
         """Return persisted JobRecord if present."""
         with self._lock:
+            self._ensure_open_locked()
             row = self._conn.execute(
                 "SELECT * FROM jobs WHERE job_id = ?;",
                 (job_id,),
@@ -1579,6 +1614,7 @@ class TranslationCache:
     def get_resumable_units(self, job_id: str) -> tuple[UnitProgressRecord, ...]:
         """Return all pending units for a job in original registration order."""
         with self._lock:
+            self._ensure_open_locked()
             rows = self._conn.execute(
                 """
                 SELECT * FROM job_unit_progress
@@ -1592,6 +1628,7 @@ class TranslationCache:
     def list_job_progress(self, job_id: str) -> tuple[UnitProgressRecord, ...]:
         """Return all unit progress rows for a job in registration order."""
         with self._lock:
+            self._ensure_open_locked()
             rows = self._conn.execute(
                 """
                 SELECT * FROM job_unit_progress
@@ -1619,6 +1656,7 @@ class TranslationCache:
                 "UPDATE jobs SET completed_units = 0, updated_at = ? WHERE job_id = ?;",
                 (now, job_id),
             )
+            conn.execute("DELETE FROM unit_repairs WHERE job_id = ?;", (job_id,))
             return int(cur.rowcount)
 
         return int(self._run_write_tx(_reset))
@@ -1643,6 +1681,7 @@ class TranslationCache:
             else "updated_at DESC, rowid DESC"
         )
         with self._lock:
+            self._ensure_open_locked()
             row = self._conn.execute(
                 f"""
                 SELECT * FROM jobs
@@ -1673,6 +1712,7 @@ class TranslationCache:
     ) -> dict[tuple[str, str], CacheEntry]:
         """Return latest human_edit CacheEntry per `(source_hash, context_bucket)`."""
         with self._lock:
+            self._ensure_open_locked()
             if source_lang is None:
                 rows = self._conn.execute(
                     """
@@ -1702,6 +1742,7 @@ class TranslationCache:
     ) -> dict[tuple[str, str], set[str]]:
         """Return existing non-human translated strings indexed by `(source_hash, bucket)`."""
         with self._lock:
+            self._ensure_open_locked()
             if source_lang is None:
                 rows = self._conn.execute(
                     """
@@ -1769,6 +1810,7 @@ class TranslationCache:
     ) -> UnitRepairRecord | None:
         """Fetch a single QA repair record by composite primary key."""
         with self._lock:
+            self._ensure_open_locked()
             row = self._conn.execute(
                 """
                 SELECT * FROM unit_repairs
@@ -1791,6 +1833,7 @@ class TranslationCache:
         eff_lang = source_lang or "en"
         out: dict[tuple[str, str], UnitRepairRecord] = {}
         with self._lock:
+            self._ensure_open_locked()
             for start in range(0, len(unique_keys), _REPAIR_BATCH_CHUNK_SIZE):
                 chunk = unique_keys[start : start + _REPAIR_BATCH_CHUNK_SIZE]
                 values_clause = ", ".join("(?, ?)" for _ in chunk)
@@ -1829,6 +1872,7 @@ class TranslationCache:
             params.append(status)
         where_sql = " AND ".join(clauses)
         with self._lock:
+            self._ensure_open_locked()
             rows = self._conn.execute(
                 f"SELECT * FROM unit_repairs WHERE {where_sql} ORDER BY rowid ASC;",
                 params,

@@ -2851,19 +2851,30 @@ def _normalize_custom_tags(custom_tags: Iterable[str]) -> frozenset[str]:
     return frozenset(out)
 
 
+_FULLWIDTH_ESCAPE_TRANS = str.maketrans(
+    "ＡＢＣＤＥＦＧＨＩＪＫＬＭＮＯＰＱＲＳＴＵＶＷＸＹＺ"
+    "ａｂｃｄｅｆｇｈｉｊｋｌｍｎｏｐｑｒｓｔｕｖｗｘｙｚ"
+    "０１２３４５６７８９［］",
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789[]",
+)
+
+
 def _find_fullwidth_escape_slice_end(text: str, pos: int) -> int:
     """Bound fullwidth escape slicing so delimited codes >128 chars match in O(n) time."""
     n = len(text)
     scan = pos + 1
-    while scan < n and scan - (pos + 1) < 20 and text[scan].isascii() and text[scan].isalnum():
+    while scan < n and scan - (pos + 1) < 20:
+        ch = text[scan].translate(_FULLWIDTH_ESCAPE_TRANS)
+        if not (ch.isascii() and ch.isalnum()):
+            break
         scan += 1
     if scan < n and scan > pos + 1:
-        opener = text[scan]
+        opener = text[scan].translate(_FULLWIDTH_ESCAPE_TRANS)
         if opener == "[":
             b_depth = 1
             cur = scan + 1
             while cur < n and b_depth > 0:
-                c = text[cur]
+                c = text[cur].translate(_FULLWIDTH_ESCAPE_TRANS)
                 if c in ("\r", "\n"):
                     return -1
                 if c == "[":
@@ -2917,7 +2928,7 @@ def _match_escape_at(
         slice_end = _find_fullwidth_escape_slice_end(text, pos)
         if slice_end == -1:
             return None
-        norm_slice = "\\" + text[pos + 1 : slice_end]
+        norm_slice = "\\" + text[pos + 1 : slice_end].translate(_FULLWIDTH_ESCAPE_TRANS)
         norm_tok = _match_escape_at(
             norm_slice,
             0,

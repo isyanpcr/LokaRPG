@@ -275,10 +275,9 @@ def test_ai_client_sends_extra_params_redacts_safe_config_and_formats_400() -> N
             with pytest.raises(TranslationBackendError) as exc_info:
                 await client.complete(system_prompt="sys", user_prompt="hello", stage="translator")
             msg = str(exc_info.value)
-            assert "top_k" in msg
-            assert "Unsupported value" in msg
+            assert "HTTP 400" in msg
             assert "sk-leak-check-999" not in msg
-            assert "[REDACTED]" in msg
+            assert "Unsupported value" not in msg
 
     asyncio.run(exercise())
     assert captured_bodies[0]["model"] == "custom-model"

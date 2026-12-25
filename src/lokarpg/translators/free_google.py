@@ -2724,12 +2724,18 @@ class FreeGoogleTranslator(BaseFreeTranslator):
             enable_mz_slug_macros=enable_mz_slug_macros,
         )
         self._owns_client = client is None
-        self._client = client or httpx.AsyncClient(
-            transport=transport,
-            timeout=request_timeout,
-            headers={"User-Agent": "Mozilla/5.0"},
-            follow_redirects=False,
-        )
+        if client is not None:
+            self._client = client
+        else:
+            from lokarpg.translators._http import PinnedDNSTransport
+
+            effective_transport = transport if transport is not None else PinnedDNSTransport()
+            self._client = httpx.AsyncClient(
+                transport=effective_transport,
+                timeout=request_timeout,
+                headers={"User-Agent": "Mozilla/5.0"},
+                follow_redirects=False,
+            )
         self._gtx_circuit_breaker = CircuitBreaker(
             failure_threshold=self.circuit_breaker.failure_threshold,
             cooldown_seconds=self.circuit_breaker.cooldown_seconds,

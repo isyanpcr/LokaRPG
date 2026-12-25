@@ -1297,3 +1297,17 @@ async def test_wave_c_scroll_credits_skipped_in_cost_profiler_and_hybrid_export(
             assert row[dst_idx]
     finally:
         wb.close()
+
+
+def test_w5c_cost_estimator_passes_source_lang_to_batch_sizing() -> None:
+    """JP Gemini cost estimation must use JP batch size (50), not default EN (35)."""
+    from lokarpg.translators.ai_client import estimate_translation_cost
+
+    # 100 JP items: 50/batch -> 1 + 2 = 3 requests; 35/batch -> 1 + 3 = 4 requests.
+    est = estimate_translation_cost(
+        ["勇者よ、行け。"] * 100,
+        provider="gemini",
+        model_id="gemini-2.5-flash",
+        source_lang="ja",
+    )
+    assert est.estimated_requests == 3

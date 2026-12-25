@@ -313,3 +313,147 @@ def test_w4a_inspector_and_parser_case_insensitive_parity(tmp_path: Path) -> Non
     with pytest.raises(NotMVProjectError) as exc_info:
         inspect_project(enigma_dir)
     assert exc_info.value.code == "enigma_bundle_detected"
+
+
+def test_w5a_case_insensitive_logic_shield_inject_and_mz_patch_zip(tmp_path: Path) -> None:
+    """Mixed-case MZ project protects logic literals and survives inject_project + patch ZIP."""
+    from lokarpg.core.builder import build_patch_zip
+    from lokarpg.engines.rm_json.parser import inject_project
+
+    root = tmp_path / "mz_mixed"
+    data_dir = root / "Data"
+    js_dir = root / "js"
+    data_dir.mkdir(parents=True)
+    js_dir.mkdir(parents=True)
+    (js_dir / "rmmz_core.js").write_text("// mz core", encoding="utf-8")
+    (data_dir / "System.JSON").write_text(
+        json.dumps(
+            {
+                "gameTitle": "Mixed MZ",
+                "currencyUnit": "G",
+                "terms": {"commands": ["Fight"], "basic": [], "params": [], "messages": {}},
+                "variables": ["", "Flag"],
+                "switches": ["", "Switch1"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (data_dir / "MapInfos.JSON").write_text(
+        json.dumps([None, {"id": 1, "name": "Square"}]),
+        encoding="utf-8",
+    )
+    (data_dir / "Map001.JSON").write_text(
+        json.dumps(
+            {
+                "displayName": "Square",
+                "events": [
+                    None,
+                    {
+                        "id": 1,
+                        "name": "NPC",
+                        "pages": [
+                            {
+                                "list": [
+                                    {
+                                        "code": 111,
+                                        "indent": 0,
+                                        "parameters": [
+                                            12,
+                                            "$gameVariables.value(1) === 'MAGIC_KEY'",
+                                        ],
+                                    },
+                                    {"code": 101, "indent": 1, "parameters": ["", 0, 0, 2, ""]},
+                                    {"code": 401, "indent": 1, "parameters": ["MAGIC_KEY"]},
+                                    {"code": 101, "indent": 1, "parameters": ["", 0, 0, 2, ""]},
+                                    {"code": 401, "indent": 1, "parameters": ["Hello mixed MZ!"]},
+                                    {"code": 412, "indent": 0, "parameters": []},
+                                    {"code": 0, "indent": 0, "parameters": []},
+                                ]
+                            }
+                        ],
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (data_dir / "CommonEvents.JSON").write_text(
+        json.dumps(
+            [
+                None,
+                {
+                    "id": 1,
+                    "name": "CE1",
+                    "list": [
+                        {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2, ""]},
+                        {"code": 401, "indent": 0, "parameters": ["Common line!"]},
+                        {"code": 0, "indent": 0, "parameters": []},
+                    ],
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+    (data_dir / "Skills.JSON").write_text(
+        json.dumps(
+            [
+                None,
+                {
+                    "id": 1,
+                    "name": "Strike",
+                    "note": "",
+                    "message1": " casts %1!",
+                    "message2": "",
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+    (data_dir / "Actors.JSON").write_text(
+        json.dumps([None, {"id": 1, "name": "Harold", "nickname": "Hero", "note": ""}]),
+        encoding="utf-8",
+    )
+
+    profile = inspect_project(root)
+    assert profile.engine == "mz"
+    assert profile.data_dir.name == "Data"
+
+    parsed = extract_project(profile, source_lang="en")
+    assert "MAGIC_KEY" in parsed.logic_scan.protected_literals
+    magic_units = [u for u in parsed.units if u.source_text == "MAGIC_KEY"]
+    assert magic_units and all(u.protected_logic for u in magic_units)
+
+    translations = {
+        u.unit_id: f"ID: {u.source_text}"
+        for u in parsed.units
+        if not u.protected_logic and not u.unsupported
+    }
+    out_data = tmp_path / "out_data"
+    inject_project(parsed, translations, output_data_dir=out_data, translate_system=True)
+    assert (out_data / "System.json").is_file()
+
+    zip_path = tmp_path / "patch.zip"
+    build_patch_zip(parsed, translations, zip_path, translate_system=True)
+    assert zip_path.is_file()
+    with zipfile.ZipFile(zip_path) as zf:
+        names_cf = {name.casefold() for name in zf.namelist()}
+        assert "data/map001.json" in names_cf
+
+
+@pytest.mark.anyio
+async def test_w5c_sqlite_sidecar_symlink_rejected(tmp_path: Path) -> None:
+    """Symlinked .rpgmv_id/cache.db-wal pointing outside project root must be rejected."""
+    project_root = _make_minimal_mv_project(tmp_path / "wal_game")
+    work_dir = project_root / ".rpgmv_id"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    outside_wal = tmp_path / "outside.wal"
+    outside_wal.write_bytes(b"")
+    wal_link = work_dir / "cache.db-wal"
+    try:
+        os.symlink(outside_wal, wal_link)
+    except (OSError, NotImplementedError):
+        pytest.skip("File symlink creation requires privilege on this host")
+
+    ws = SimpleNamespace(project_root=project_root, db_path=work_dir / "cache.db")
+    with pytest.raises(ValueError, match="symlink|junction|escapes"):
+        JobManager._open_workspace_cache(ws)  # type: ignore[arg-type]

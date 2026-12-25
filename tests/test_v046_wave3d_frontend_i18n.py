@@ -277,7 +277,7 @@ global.document = {
   querySelector: (sel) => (sel === "header" ? headerEl : sel === "main" ? mainEl : null),
   querySelectorAll: (sel) => {
     if (sel === ".btn-open-glossary-drawer") return [openTrigger];
-    if (sel === "header, main") return [headerEl, mainEl];
+    if (sel.includes("header") && sel.includes("main")) return [headerEl, mainEl];
     return [];
   },
   createElement: (tag) => makeEl("", { tagName: tag.toUpperCase() }),
@@ -734,3 +734,27 @@ eval(code);
         check=False,
     )
     assert proc.returncode == 0, f"editor.js probe failed:\n{proc.stdout}\n{proc.stderr}"
+
+
+def test_w5d_frontend_modal_inert_untranslated_offset_and_glossary_debounce() -> None:
+    app_src = APP_JS.read_text(encoding="utf-8")
+    ed_src = EDITOR_JS.read_text(encoding="utf-8")
+    css_src = STYLES_CSS.read_text(encoding="utf-8")
+
+    # 1. Confirm modal click outside card closes modal (not blocked by z-index 221 wrapper).
+    modal_css = css_src[css_src.index(".confirm-modal {") :][:250]
+    assert "pointer-events: none" in modal_css and "ev.target === confirmModalEl" in app_src
+
+    # 2. syncBackgroundInert covers stepper nav and active config bar.
+    assert 'querySelectorAll("header, nav.stepper, #active-config-bar, main")' in app_src
+
+    # 3. editor.js resets offset=0 when total_filtered === 0.
+    assert "nextTotal === 0" in ed_src and "editorState.offset = 0" in ed_src
+
+    # 4. editor.js handles base_tier === 'untranslated' distinctly.
+    assert 'case "untranslated":' in ed_src
+
+    # 5. Glossary search debounces input, clears timer on close, and renders only active tab.
+    assert "clearTimeout(" in app_src and "glossarySearchTimer" in app_src
+    drawer_tables_slice = app_src[app_src.index("function renderGlossaryDrawerTables(") :][:300]
+    assert "activeTab" in drawer_tables_slice

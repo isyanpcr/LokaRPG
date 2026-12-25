@@ -108,6 +108,105 @@ def test_write_json_atomic_calls_fsync_and_retry(
     assert json.loads(out.read_text(encoding="utf-8")) == {"rev": 1}
 
 
+def test_w5b_export_review_xlsx_fsync_and_original_error_on_save_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os as _os
+
+    import openpyxl
+
+    from lokarpg.core.builder import export_review_xlsx
+    from lokarpg.core.models import (
+        DatabaseTerms,
+        FontInfo,
+        LogicScanReport,
+        ParsedProject,
+        PluginFlags,
+        ProjectProfile,
+        TextUnit,
+    )
+
+    profile = ProjectProfile(
+        project_root=tmp_path,
+        app_root=tmp_path,
+        data_dir=tmp_path / "data",
+        engine="mv",
+        game_title="FsyncXlsx",
+        plugins=PluginFlags(),
+        font=FontInfo(),
+        database=DatabaseTerms(),
+    )
+    unit = TextUnit(
+        unit_id="u1",
+        file_name="Map001.json",
+        bucket="DIALOGUE",
+        source_text="Hello",
+        location="Map001:ev1:0",
+    )
+    parsed = ParsedProject(profile=profile, units=(unit,), logic_scan=LogicScanReport())
+
+    fsync_calls = 0
+    real_fsync = _os.fsync
+
+    def _spy_fsync(fd: int) -> None:
+        nonlocal fsync_calls
+        fsync_calls += 1
+        real_fsync(fd)
+
+    monkeypatch.setattr("lokarpg.core.builder.os.fsync", _spy_fsync)
+    out = tmp_path / "review.xlsx"
+    export_review_xlsx(parsed, {"u1": "Halo"}, out)
+    assert fsync_calls >= 1
+    assert out.is_file()
+
+    # On save error, original RuntimeError must propagate (not masked by WinError 32 on unlink).
+    orig_wb_factory = openpyxl.Workbook
+
+    def _failing_wb(*args: Any, **kwargs: Any) -> Any:
+        wb = orig_wb_factory(*args, **kwargs)
+        orig_save = wb.save
+
+        def _boom(target: Any) -> None:
+            if isinstance(target, (str, Path)):
+                # Simulate openpyxl leaving ZipFile open before raising on write_data.
+                import zipfile as _zf
+
+                _zf.ZipFile(target, "w")
+            raise RuntimeError("disk_full_simulated")
+
+        wb.save = _boom
+        del orig_save
+        return wb
+
+    monkeypatch.setattr(openpyxl, "Workbook", _failing_wb)
+    with pytest.raises(RuntimeError, match="disk_full_simulated"):
+        export_review_xlsx(parsed, {"u1": "Halo"}, tmp_path / "fail.xlsx")
+
+
+def test_w5b_write_text_atomic_fsyncs_and_retries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os as _os
+
+    from lokarpg.web.job_manager import _write_text_atomic
+
+    fsync_calls = 0
+    real_fsync = _os.fsync
+
+    def _spy_fsync(fd: int) -> None:
+        nonlocal fsync_calls
+        fsync_calls += 1
+        real_fsync(fd)
+
+    monkeypatch.setattr("lokarpg.web.job_manager.os.fsync", _spy_fsync)
+    out = tmp_path / "custom_glossary.yaml"
+    _write_text_atomic(out, "glossary: {}\n", prefix=".glossary.")
+    assert fsync_calls >= 1
+    assert out.read_text(encoding="utf-8") == "glossary: {}\n"
+
+
 @pytest.mark.anyio
 async def test_pinned_file_response_releases_pin_on_stream_cancel_and_gc(tmp_path: Path) -> None:
     sample = tmp_path / "sample.r1.zip"

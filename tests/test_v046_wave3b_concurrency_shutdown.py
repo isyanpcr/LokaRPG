@@ -307,3 +307,166 @@ async def test_run_job_finally_closes_cache_directly_when_worker_already_stopped
     # Ensure DB file can be deleted cleanly on Windows (proves OS handle is closed).
     job.workspace.db_path.unlink()
     assert not job.workspace.db_path.exists()
+
+
+@pytest.mark.anyio
+async def test_w5b_artifact_rebuild_checks_db_conflict_and_lock_order(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    game_root = _copy_fixture_game(tmp_path / "game")
+    jm = JobManager(keepalive_interval=0.05)
+    scan = await jm.register_scan(project_path=game_root)
+    ws = jm._get_workspace(scan.scan_id)
+
+    j_done = _make_managed_job(game_root, job_id="j-done", status="completed")
+    j_done.workspace = ws
+    j_done.snapshot = j_done.snapshot.model_copy(
+        update={"artifacts_ready": False, "artifacts_dirty": True}
+    )
+    j_active = _make_managed_job(game_root, job_id="j-active", status="running")
+    j_active.workspace = ws
+    jm._jobs["j-done"] = j_done
+    jm._jobs["j-active"] = j_active
+
+    order: list[str] = []
+
+    class _TrackedAsyncLock:
+        def __init__(self, label: str) -> None:
+            self._label = label
+            self._lock = asyncio.Lock()
+
+        async def __aenter__(self) -> None:
+            await self._lock.acquire()
+            order.append(self._label)
+
+        async def __aexit__(self, *_exc: object) -> None:
+            self._lock.release()
+
+    monkeypatch.setattr(jm, "_get_db_lock", lambda _p: _TrackedAsyncLock("db_lock"))
+    j_done.artifact_lock = _TrackedAsyncLock("artifact_lock")  # type: ignore[assignment]
+
+    from lokarpg.web.job_manager import JobConflictError
+
+    with pytest.raises(JobConflictError):
+        await jm.acquire_pinned_artifact("j-done", "zip")
+    assert order == ["db_lock", "artifact_lock"]
+
+    order.clear()
+    with pytest.raises(JobConflictError):
+        await jm.get_job_summary("j-done")
+    assert order == ["db_lock", "artifact_lock"]
+    await jm.shutdown()
+
+
+@pytest.mark.anyio
+async def test_w5b_shutdown_second_gather_times_out_for_stubborn_task(tmp_path: Path) -> None:
+    import time
+
+    jm = JobManager(keepalive_interval=0.05)
+    job = _make_managed_job(tmp_path, job_id="j-stubborn", status="running")
+
+    stop_stubborn = False
+
+    async def _stubborn() -> None:
+        while not stop_stubborn:
+            try:
+                await asyncio.sleep(5.0)
+            except asyncio.CancelledError:
+                if stop_stubborn:
+                    raise
+                await asyncio.sleep(5.0)
+
+    job.task = asyncio.create_task(_stubborn())
+    jm._jobs["j-stubborn"] = job
+    await asyncio.sleep(0.02)
+
+    t0 = time.monotonic()
+    await jm.shutdown()
+    elapsed = time.monotonic() - t0
+    assert elapsed < 2.0
+    stop_stubborn = True
+    if not job.task.done():
+        job.task.cancel()
+        await asyncio.gather(job.task, return_exceptions=True)
+
+
+@pytest.mark.anyio
+async def test_w5b_prune_skips_pinned_job_and_cleans_revision_registry(tmp_path: Path) -> None:
+    jm = JobManager(keepalive_interval=0.05)
+    jm.max_retained_terminal_jobs = 0
+    jm.terminal_job_ttl_seconds = 0
+    j_pin = _make_managed_job(tmp_path, job_id="j-pin", status="completed")
+    j_old = _make_managed_job(tmp_path, job_id="j-old", status="completed")
+    jm._jobs["j-pin"] = j_pin
+    jm._jobs["j-old"] = j_old
+    rel_pin = jm.pin_artifact_revision("j-pin", 1)
+    jm._get_revision_state_locked("j-old")
+
+    jm._prune_terminal_jobs()
+    assert "j-pin" in jm._jobs
+    assert "j-old" not in jm._jobs
+    assert "j-old" not in jm._revision_registry
+
+    rel_pin()
+    jm._prune_terminal_jobs()
+    assert "j-pin" not in jm._jobs
+    assert "j-pin" not in jm._revision_registry
+    await jm.shutdown()
+
+
+def test_w5b_broadcast_does_not_overwrite_newer_snapshot(tmp_path: Path) -> None:
+    jm = JobManager(keepalive_interval=0.05)
+    job = _make_managed_job(tmp_path, job_id="j-bcast", status="running")
+    newer = job.snapshot.model_copy(update={"phase_detail": "NEW"})
+    older = job.snapshot.model_copy(update={"phase_detail": "OLD"})
+    job.snapshot = newer
+    jm._broadcast(job, "progress", older)
+    assert job.snapshot.phase_detail == "NEW"
+
+
+@pytest.mark.anyio
+async def test_w5b_run_job_finally_closes_cache_when_worker_run_cancelled(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    worker = _DaemonJobWorker("w5b-cancel-close")
+    job = _make_managed_job(tmp_path, job_id="j-cancel-close", status="queued")
+    job.worker = worker
+    jm = JobManager()
+    jm._jobs[job.snapshot.job_id] = job
+
+    opened_caches: list[TranslationCache] = []
+    orig_cache_cls = TranslationCache
+
+    def _tracking_cache(path: Path) -> TranslationCache:
+        inst = orig_cache_cls(path)
+        opened_caches.append(inst)
+        return inst
+
+    monkeypatch.setattr("lokarpg.web.job_manager.TranslationCache", _tracking_cache)
+    orig_run = worker.run
+
+    async def _cancel_on_close(fn: Any, *args: Any, **kwargs: Any) -> Any:
+        if getattr(fn, "__name__", "") == "close":
+            raise asyncio.CancelledError("cancel during close")
+        return await orig_run(fn, *args, **kwargs)
+
+    orig_run_job_sync = jm._run_job_sync
+
+    async def _cancel_after_open(cur_job: Any, fn: Any, *args: Any, **kwargs: Any) -> Any:
+        res = await orig_run_job_sync(cur_job, fn, *args, **kwargs)
+        if opened_caches:
+            job.cancel_flag.set()
+        return res
+
+    monkeypatch.setattr(jm, "_run_job_sync", _cancel_after_open)
+    monkeypatch.setattr(worker, "run", _cancel_on_close)
+
+    await jm._run_job(job)
+    if worker.thread.is_alive():
+        worker.thread.join(timeout=2.0)
+    assert opened_caches
+    assert opened_caches[0]._closed is True
+    job.workspace.db_path.unlink()
+    assert not job.workspace.db_path.exists()

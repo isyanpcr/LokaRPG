@@ -140,3 +140,109 @@ def test_wave1c_mv_measurer_measures_bracket_words_nonzero(tmp_path: Path) -> No
     measurer = TextWidthMeasurer(mv_profile, force_fallback=True)
     assert measurer.measure_line("[laughs]") > 0.0
     assert measurer.measure_line("[enter]") > 0.0
+
+
+def test_w5a_paginate_dialogue_tracks_mid_block_standalone_namebox() -> None:
+    """Page 2 must carry the latest mid-block standalone namebox, not lines[0]."""
+    from lokarpg.core.layout import paginate_dialogue_lines
+
+    pages = paginate_dialogue_lines(
+        [
+            r"\n<Alice>",
+            "Line 1 from Alice",
+            "Line 2 from Alice",
+            r"\n<Bob>",
+            "Line 1 from Bob",
+            "Line 2 from Bob",
+        ],
+        max_rows=4,
+    )
+    assert len(pages) == 2
+    assert pages[0][-1] != r"\n<Bob>"
+    assert pages[1][0] == r"\n<Bob>"
+    assert "Line 1 from Bob" in pages[1]
+    assert "Line 2 from Bob" in pages[1]
+
+
+def test_w5a_apply_layout_wordwrap_simulates_once_and_lru_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """apply_layout simulates wordwrap once when pagination is enabled and uses LRU cache."""
+    from collections import OrderedDict
+
+    import lokarpg.core.layout as layout_mod
+    from lokarpg.core.layout import TextWidthMeasurer, apply_layout
+    from lokarpg.core.models import (
+        CommandLocation,
+        DatabaseTerms,
+        DialogueBlock,
+        FontInfo,
+        LogicScanReport,
+        ParsedProject,
+        PluginFlags,
+        ProjectProfile,
+        TextSegment,
+        TextUnit,
+    )
+
+    profile = ProjectProfile(
+        project_root=tmp_path,
+        app_root=tmp_path,
+        data_dir=tmp_path / "data",
+        engine="mv",
+        game_title="WWOnce",
+        plugins=PluginFlags(yep_message_core=True),
+        font=FontInfo(),
+        database=DatabaseTerms(),
+    )
+    measurer = TextWidthMeasurer(profile, force_fallback=True)
+    assert isinstance(measurer._measure_cache, OrderedDict)
+
+    text = "<WordWrap>" + (
+        "Ini kalimat yang sangat panjang sekali untuk memastikan word wrap dan paginasi "
+        "berjalan normal. " * 3
+    )
+    u = TextUnit(
+        unit_id="u_ww",
+        file_name="Map001.json",
+        bucket="DIALOGUE",
+        source_text="Very long text " * 10,
+        location="Map001:ev1:p0",
+    )
+    block = DialogueBlock(
+        block_id="Map001:ev1:p0:cmd0",
+        location=CommandLocation(
+            file_name="Map001.json",
+            container_kind="map_event",
+            owner_id=1,
+            page_index=0,
+        ),
+        header_index=0,
+        header_parameters=("", 0, 0, 2),
+        indent=0,
+        line_start_index=1,
+        line_end_index=2,
+        speaker="NARRATOR",
+        has_choices_after=False,
+        paragraphs=(u.source_text,),
+        unit_ids=("u_ww",),
+        segments=(TextSegment(unit_id="u_ww", original_lines=(u.source_text,)),),
+    )
+    parsed = ParsedProject(
+        profile=profile,
+        units=(u,),
+        dialogue_blocks=(block,),
+        logic_scan=LogicScanReport(),
+    )
+    sim_calls = 0
+    orig_sim = layout_mod._simulate_wordwrap_visual_lines
+
+    def _spy_sim(*args: object, **kwargs: object) -> object:
+        nonlocal sim_calls
+        sim_calls += 1
+        return orig_sim(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(layout_mod, "_simulate_wordwrap_visual_lines", _spy_sim)
+    apply_layout(parsed, {"u_ww": text}, force_fallback_font=True)
+    assert sim_calls == 1

@@ -1250,8 +1250,10 @@ def _extract_database_messages(
     read_fn = _read_json if _read_json is not None else read_mv_json
     resolved_data_dir = data_dir.resolve()
     for file_name, fields in _DATABASE_MESSAGE_FIELDS:
-        db_path = data_dir / file_name
-        if db_path.is_symlink() or db_path.exists():
+        db_path = find_child_ci(data_dir, file_name, want_dir=False)
+        if db_path is None:
+            continue
+        if _is_reparse_or_symlink(db_path) or db_path.exists():
             _ensure_within_base(db_path, resolved_data_dir, db_path.name)
         if not db_path.is_file():
             continue
@@ -1863,9 +1865,15 @@ def inject_project(
     orig_snapshots: dict[str, EventStructureSnapshot | None] = {}
     dirty_files: set[str] = set()
 
+    enable_mz_slug = parsed.profile.engine != "mv"
+    custom_tags = parsed.profile.plugins.custom_text_macros
+
     def ensure_loaded(file_name: str) -> Any:
         if file_name not in loaded_files:
-            data = read_mv_json(src_dir / file_name, allowed_base=src_dir.resolve())
+            resolved_src = find_child_ci(src_dir, file_name, want_dir=False) or (
+                src_dir / file_name
+            )
+            data = read_mv_json(resolved_src, allowed_base=src_dir.resolve())
             if capture_injected is not None:
                 orig_snapshots[file_name] = snapshot_event_structure(data, file_name)
             loaded_files[file_name] = data
@@ -1907,6 +1915,8 @@ def inject_project(
             cand,
             bucket="UI_MENU",
             source_lang=source_lang,
+            custom_tags=custom_tags,
+            enable_mz_slug_macros=enable_mz_slug,
         ).valid:
             continue
         data = ensure_loaded("Actors.json")
@@ -1955,6 +1965,8 @@ def inject_project(
             cand,
             bucket="UI_MENU",
             source_lang=source_lang,
+            custom_tags=custom_tags,
+            enable_mz_slug_macros=enable_mz_slug,
         ).valid:
             continue
         data = ensure_loaded(unit.file_name)
@@ -2004,6 +2016,8 @@ def inject_project(
                     cand_speaker,
                     bucket="UI_MENU",
                     source_lang=source_lang,
+                    custom_tags=custom_tags,
+                    enable_mz_slug_macros=enable_mz_slug,
                 ).valid
             ):
                 speaker_translation = cand_speaker
@@ -2093,7 +2107,9 @@ def inject_project(
             )
 
     if translate_system:
-        sys_path = src_dir / "System.json"
+        sys_path = find_child_ci(src_dir, "System.json", want_dir=False) or (
+            src_dir / "System.json"
+        )
         protected_commands, skip_all_commands = resolve_system_command_protection(
             parsed.profile,
             sys_path,
