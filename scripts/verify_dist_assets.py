@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Verify wheel and sdist archives contain all required LokaRPG package assets."""
 
 from __future__ import annotations
