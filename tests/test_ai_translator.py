@@ -6842,10 +6842,15 @@ def test_hotfix_d2_prompt_rules_collective_repair_row_context_and_profiler_claus
 
 
 def test_hotfix_d3_pause_prompt_guard_and_forbidden_format_critical_repair() -> None:
-    """Hotfix D3: <Y#> pause guard in _build_prompts and qa_forbidden_format auto-repair."""
-    from lokarpg.translators.ai_translator import _CRITICAL_REPAIR_QA_CODES
+    """Hotfix D3 + Wave 1B: <Y#> pause guard and qa_glued_escape_clitic critical repair."""
+    from lokarpg.translators.ai_translator import (
+        _CRITICAL_REPAIR_QA_CODES,
+        _UNIVERSAL_CRITICAL_QA_CODES,
+    )
 
-    assert "qa_forbidden_format" in _CRITICAL_REPAIR_QA_CODES
+    assert "qa_glued_escape_clitic" in _CRITICAL_REPAIR_QA_CODES
+    assert "qa_glued_escape_clitic" in _UNIVERSAL_CRITICAL_QA_CODES
+    assert "qa_forbidden_format" not in _CRITICAL_REPAIR_QA_CODES
 
     cfg = AIProviderConfig(
         provider="openai_compat",
@@ -6864,10 +6869,10 @@ def test_hotfix_d3_pause_prompt_guard_and_forbidden_format_critical_repair() -> 
         body = json.loads(request.content.decode("utf-8"))
         seen_system_prompts.append(body["messages"][0]["content"])
         if call_idx == 1:
-            # First pass returns a corrupted stutter/forbidden format string ("me-resss-but").
-            reply = json.dumps({"translations": [{"id": 0, "text": "Dia me-resss-but pedang."}]})
+            # First pass returns a structural glued escape clitic ("<N1>ku") -> critical repair.
+            reply = json.dumps({"translations": [{"id": 0, "text": "Itu milik <N1>ku sekarang."}]})
         else:
-            reply = json.dumps({"translations": [{"id": 0, "text": "Dia merebut pedang."}]})
+            reply = json.dumps({"translations": [{"id": 0, "text": "Itu milik <N1> ku sekarang."}]})
         return httpx.Response(
             200,
             json={"choices": [{"finish_reason": "stop", "message": {"content": reply}}]},
@@ -6888,7 +6893,7 @@ def test_hotfix_d3_pause_prompt_guard_and_forbidden_format_critical_repair() -> 
                 [
                     TranslationItem(
                         unit_id="d3_ff_1",
-                        source_text="He seized the sword.",
+                        source_text=r"That belongs to \N[1] right now.",
                         bucket="DIALOGUE",
                         speaker="Hero",
                     )
@@ -6897,7 +6902,7 @@ def test_hotfix_d3_pause_prompt_guard_and_forbidden_format_critical_repair() -> 
 
     res = asyncio.run(run())
     assert call_idx == 2
-    assert res.results[0].translated_text == "Dia merebut pedang."
+    assert res.results[0].translated_text == r"Itu milik \N[1] ku sekarang."
     sys_prompt = seen_system_prompts[0]
     assert "<Y#>" in sys_prompt
     assert "pause" in sys_prompt.lower()

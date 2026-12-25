@@ -797,3 +797,165 @@ def test_async_cache_writer_close_drains_on_loop_with_thread_offload(tmp_path: P
                 assert all(tid != loop_thread for tid in exec_threads)
 
     asyncio.run(run())
+
+
+def test_schema_v2_migration_preserves_legacy_v0_data(tmp_path: Path) -> None:
+    """Opening a legacy user_version=0 DB upgrades in-place to v2 without losing rows."""
+    db_path = tmp_path / "legacy_v0.db"
+    with contextlib.closing(sqlite3.connect(db_path)) as raw_conn:
+        raw_conn.executescript(
+            """
+            CREATE TABLE translations (
+                cache_key TEXT PRIMARY KEY,
+                source_hash TEXT NOT NULL,
+                context_bucket TEXT NOT NULL,
+                speaker_id TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                source_text TEXT NOT NULL,
+                translated_text TEXT NOT NULL,
+                origin TEXT NOT NULL CHECK(origin IN ('draft_mt', 'ai_cerdas', 'human_edit')),
+                qa_flags TEXT NOT NULL DEFAULT '[]',
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE jobs (
+                job_id TEXT PRIMARY KEY,
+                project_root TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                config_json TEXT NOT NULL,
+                total_units INTEGER NOT NULL,
+                completed_units INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            INSERT INTO translations VALUES (
+                'k-legacy', 'h-legacy', 'DIALOGUE', 'NARRATOR', 'ai', 'gemini', 'g-flash',
+                'Hello', 'Halo', 'ai_cerdas', '[]', '2026-01-01T00:00:00Z'
+            );
+            INSERT INTO jobs VALUES (
+                'job-legacy', '/game', 'ai', 'gemini', 'g-flash', 'completed',
+                '{}', 1, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'
+            );
+            PRAGMA user_version = 0;
+            """
+        )
+        raw_conn.commit()
+
+    with TranslationCache(db_path) as cache:
+        pragmas = cache.get_pragmas()
+        assert pragmas["user_version"] == 2
+        preserved = cache.get_translation("k-legacy")
+        assert preserved is not None
+        assert preserved.translated_text == "Halo"
+        assert preserved.source_lang == "en"
+        assert cache.get_job("job-legacy") is not None
+
+    with contextlib.closing(sqlite3.connect(db_path)) as raw_conn:
+        tables = {
+            row[0]
+            for row in raw_conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        indexes = {
+            row[0]
+            for row in raw_conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index'"
+            ).fetchall()
+        }
+        assert "unit_repairs" in tables
+        assert "idx_unit_repairs_job_lang_status" in indexes
+
+
+def test_unit_repairs_crud_batch_and_cascade_delete(tmp_path: Path) -> None:
+    """unit_repairs supports upsert, point/chunked batch lookup, filters, delete, and cascade."""
+    from lokarpg.core.models import UnitRepairRecord
+
+    db_path = tmp_path / "repairs.db"
+    with TranslationCache(db_path) as cache:
+        assert cache.get_pragmas()["user_version"] == 2
+        cache.create_job(
+            job_id="job-rep-1",
+            project_root=tmp_path / "game",
+            mode="ai",
+            provider="openai",
+            model_id="gpt-4o-mini",
+            config={},
+            total_units=450,
+        )
+
+        # Upsert > 400 rows to verify chunked batch lookup stays under SQLite param limits.
+        records = [
+            UnitRepairRecord(
+                job_id="job-rep-1",
+                unit_id=f"u{i}",
+                source_lang="ja" if i % 2 == 0 else "en",
+                source_hash=f"hash-{i}",
+                status="accepted" if i % 3 == 0 else "rejected",
+                origin_tier="ai_cerdas",
+                original_text=f"orig-{i}",
+                repaired_text=f"fixed-{i}" if i % 3 == 0 else None,
+                qa_flags_before=("qa_script_leak",),
+                qa_flags_after=() if i % 3 == 0 else ("qa_script_leak",),
+                provider="openai",
+                model="gpt-4o-mini",
+                prompt_version="repair-v1",
+                attempts=1,
+            )
+            for i in range(420)
+        ]
+        written = cache.upsert_unit_repairs(records)
+        assert written == 420
+
+        # Point lookup + update upsert preserves created_at and updates status/attempts.
+        rec0 = cache.get_unit_repair("job-rep-1", "u0", "ja", "hash-0")
+        assert rec0 is not None
+        assert rec0.status == "accepted"
+        assert rec0.repaired_text == "fixed-0"
+        assert rec0.qa_flags_before == ("qa_script_leak",)
+        assert rec0.qa_flags_after == ()
+        assert rec0.created_at != ""
+
+        cache.upsert_unit_repairs(
+            [
+                rec0.model_copy(
+                    update={
+                        "status": "failed",
+                        "attempts": 2,
+                        "last_error": "timeout",
+                    }
+                )
+            ]
+        )
+        rec0_updated = cache.get_unit_repair("job-rep-1", "u0", "ja", "hash-0")
+        assert rec0_updated is not None
+        assert rec0_updated.status == "failed"
+        assert rec0_updated.attempts == 2
+        assert rec0_updated.last_error == "timeout"
+
+        # Chunked batch lookup (>400 pairs) returns all requested keys.
+        ja_keys = [(f"u{i}", f"hash-{i}") for i in range(0, 420, 2)]
+        batch_map = cache.get_unit_repairs_batch("job-rep-1", "ja", ja_keys)
+        assert len(batch_map) == len(ja_keys)
+        assert batch_map[("u0", "hash-0")].status == "failed"
+
+        # Test >400 keys in a single batch lookup directly.
+        many_keys = [(f"u{i}", f"hash-{i}") for i in range(420)]
+        ja_many = cache.get_unit_repairs_batch("job-rep-1", "ja", many_keys)
+        assert len(ja_many) == 210
+
+        # Filtered listing and scoped deletion.
+        failed_ja = cache.list_unit_repairs("job-rep-1", source_lang="ja", status="failed")
+        assert [r.unit_id for r in failed_ja] == ["u0"]
+        deleted_en = cache.delete_unit_repairs("job-rep-1", source_lang="en")
+        assert deleted_en == 210
+        assert cache.list_unit_repairs("job-rep-1", source_lang="en") == []
+        assert len(cache.list_unit_repairs("job-rep-1", source_lang="ja")) == 210
+
+        # Deleting parent job cascade-deletes all remaining unit_repairs rows.
+        cache.delete_job("job-rep-1")
+        assert cache.list_unit_repairs("job-rep-1") == []

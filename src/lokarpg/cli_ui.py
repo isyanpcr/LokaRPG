@@ -46,6 +46,9 @@ QA_FLAG_LABELS: dict[str, str] = {
     "qa_repetition": "Kata atau frasa berulang tidak wajar",
     "qa_forbidden_word": "Mengandung kata yang dilarang",
     "qa_forbidden_format": "Format penulisan tidak sesuai aturan",
+    "qa_glued_escape_clitic": "Klitik menempel pada kode teks game",
+    "qa_cjk_punct_residual": "Tanda baca CJK/Jepang masih tersisa",
+    "qa_csv_formula_prefix": "Awalan formula spreadsheet di sel CSV",
     "qa_end_punctuation_mismatch": "Tanda baca akhir kalimat berbeda",
     "qa_emoji_parity": "Jumlah simbol/emoji tidak cocok",
     "qa_choice_condition_leak": "Kode syarat pilihan ikut tampil",
@@ -342,7 +345,16 @@ def group_qa_flagged_rows(
                 preview=preview,
             )
         )
-    grouped.sort(key=lambda g: (not g.is_quarantine, -g.count))
+    from lokarpg.core.qa import classify_qa_flags_severity
+
+    _sev_rank = {"high": 3, "medium": 2, "low": 1}
+    grouped.sort(
+        key=lambda g: (
+            not g.is_quarantine,
+            -_sev_rank.get(classify_qa_flags_severity(g.flags), 3),
+            -g.count,
+        )
+    )
     return grouped
 
 

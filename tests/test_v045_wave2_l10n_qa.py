@@ -390,3 +390,48 @@ def test_v045_light_polish_regressions(tmp_path: Path) -> None:
         )
     }
     assert "qa_adjacent_duplicate_word" in bad_flags
+
+
+def test_wave1b_qa_csv_formula_prefix_non_destructive() -> None:
+    """Hendrix CSV formula-leading translations flag qa_csv_formula_prefix (medium)."""
+    assert get_qa_flag_severity("qa_csv_formula_prefix") == "medium"
+
+    u_csv_bad = TextUnit(
+        unit_id="ext_csv:game_messages.csv:r2",
+        file_name="game_messages.csv",
+        bucket="DIALOGUE",
+        source_text="Click here to open the shop.",
+        location="game_messages.csv:row2:en",
+    )
+    bad_codes = {
+        i.code
+        for i in check_unit_qa(
+            u_csv_bad,
+            '=HYPERLINK("http://evil","Buka toko")',
+            force_no_lingua=True,
+        )
+    }
+    assert "qa_csv_formula_prefix" in bad_codes
+
+    # Matching source stat prefix (+10% ATK -> +10% Serangan) must not false-positive.
+    u_csv_stat = TextUnit(
+        unit_id="ext_csv:game_messages.csv:r3",
+        file_name="game_messages.csv",
+        bucket="UI_MENU",
+        source_text="+10% ATK",
+        location="game_messages.csv:row3:en",
+    )
+    stat_codes = {
+        i.code
+        for i in check_unit_qa(
+            u_csv_stat,
+            "+10% Serangan",
+            force_no_lingua=True,
+        )
+    }
+    assert "qa_csv_formula_prefix" not in stat_codes
+
+    # Non-CSV units never emit qa_csv_formula_prefix.
+    u_map = _make_unit("map_eq", "Equal sign display.")
+    map_codes = {i.code for i in check_unit_qa(u_map, "=Tanda sama dengan.", force_no_lingua=True)}
+    assert "qa_csv_formula_prefix" not in map_codes

@@ -75,7 +75,15 @@ def test_qa_jp_script_leak_catches_source_chars_and_spares_symbols_and_dnt() -> 
     assert _detect_script_leak("薬草を使う", "Gunakan 薬草", source_lang="ja") is not None
     assert _detect_script_leak("人々", "Orang 々", source_lang="ja") is not None
     assert _detect_script_leak("テスト", "Tes・・・♪♥", source_lang="ja") is None
-    assert _detect_script_leak("テスト", "Tes゠ok", source_lang="ja") is not None
+    # U+30A0 (゠) is CJK punctuation -> routed to medium qa_cjk_punct_residual.
+    punct_issues = check_unit_qa(
+        _make_unit("テスト"),
+        "Tes゠ok",
+        source_lang="ja",
+        force_no_lingua=True,
+        only_codes=frozenset({"qa_script_leak", "qa_cjk_punct_residual"}),
+    )
+    assert [iss.code for iss in punct_issues] == ["qa_cjk_punct_residual"]
 
     unit = _make_unit("クロノは元気だ。")
     issues = check_unit_qa(

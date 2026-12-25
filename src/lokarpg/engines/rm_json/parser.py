@@ -1370,7 +1370,10 @@ def extract_project(
     if is_external:
         from lokarpg.engines.rm_json.external_l10n import extract_hendrix_csv
 
-        ext_units, _ = extract_hendrix_csv(profile)
+        ext_units, _ = extract_hendrix_csv(
+            profile,
+            protected_literals=scan.protected_literals,
+        )
         return ParsedProject(
             profile=profile,
             logic_scan=scan,

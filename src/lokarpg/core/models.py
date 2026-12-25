@@ -760,6 +760,33 @@ class UnitProgressRecord(BaseModel):
     updated_at: str = ""
 
 
+UnitRepairStatus = Literal["accepted", "rejected", "failed", "skipped"]
+
+
+class UnitRepairRecord(BaseModel):
+    """Per-unit QA repair attempt record persisted in SQLite `unit_repairs`."""
+
+    model_config = ConfigDict(frozen=True)
+
+    job_id: str
+    unit_id: str
+    source_lang: str = "en"
+    source_hash: str
+    status: UnitRepairStatus = "rejected"
+    origin_tier: str = ""
+    original_text: str = ""
+    repaired_text: str | None = None
+    qa_flags_before: tuple[str, ...] = ()
+    qa_flags_after: tuple[str, ...] = ()
+    provider: str = ""
+    model: str = ""
+    prompt_version: str = ""
+    attempts: int = 0
+    last_error: str | None = None
+    created_at: str = ""
+    updated_at: str = ""
+
+
 class TranslationItem(BaseModel):
     """Input unit handed to a TranslatorBackend implementation."""
 
@@ -1341,6 +1368,9 @@ QAFlagCode = Literal[
     "qa_repetition",
     "qa_forbidden_word",
     "qa_forbidden_format",
+    "qa_glued_escape_clitic",
+    "qa_cjk_punct_residual",
+    "qa_csv_formula_prefix",
     "qa_end_punctuation_mismatch",
     "qa_emoji_parity",
     "qa_hapax_consonant_anomaly",

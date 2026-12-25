@@ -274,3 +274,126 @@ def test_ja_battle_log_short_phrases_hit_and_validate(phrase: str) -> None:
     assert hit is not None, f"Missing BATTLE_LOG template for {phrase!r}"
     res = validate_translation(phrase, hit, bucket="BATTLE_LOG", source_lang="ja")
     assert res.valid, f"Validation failed for {phrase!r} -> {hit!r}: {res.errors}"
+
+
+def test_wave1b_cjk_punct_residual_separated_from_script_leak() -> None:
+    """Residual CJK punctuation triggers medium qa_cjk_punct_residual, not high qa_script_leak."""
+    from lokarpg.core.qa import get_qa_flag_severity
+
+    assert get_qa_flag_severity("qa_cjk_punct_residual") == "medium"
+    assert get_qa_flag_severity("qa_script_leak") == "high"
+
+    u = TextUnit(
+        unit_id="u_cjk_punct",
+        file_name="Map001.json",
+        bucket="DIALOGUE",
+        source_text="【重要】テスト。",
+        location="Map001:ev1:0",
+    )
+    issues = check_unit_qa(
+        u,
+        "【Penting】Tes selesai。",
+        source_lang="ja",
+        force_no_lingua=True,
+    )
+    codes = {i.code for i in issues}
+    assert "qa_cjk_punct_residual" in codes
+    assert "qa_script_leak" not in codes
+
+    # Middle dot U+30FB remains excluded from both script leak and CJK punctuation residual.
+    u_dot = TextUnit(
+        unit_id="u_dot",
+        file_name="Map001.json",
+        bucket="DIALOGUE",
+        source_text="テスト・完了",
+        location="Map001:ev1:1",
+    )
+    dot_issues = check_unit_qa(
+        u_dot,
+        "Tes・selesai",
+        source_lang="ja",
+        force_no_lingua=True,
+        only_codes=frozenset({"qa_script_leak", "qa_cjk_punct_residual"}),
+    )
+    assert dot_issues == []
+
+
+def test_wave1b_unicode_18_ext_j_and_cn_tw_zh_detection_and_qa() -> None:
+    """Unicode 18.0.0 Ext J + Radicals/Bopomofo/Kana-Ext are detected, and CN/TW stays zh."""
+    from lokarpg.core.script_detect import (
+        CJK_SCRIPT_RE,
+        detect_project_source_lang,
+        evaluate_source_lang_mismatch,
+        is_cjk_script_char,
+    )
+
+    for ch in (
+        "\U000323b0",
+        "\U0003347f",
+        "\u2e80",
+        "\u3105",
+        "\u31c0",
+        "\U0001aff0",
+        "\U0001b001",
+    ):
+        assert is_cjk_script_char(ch) is True, hex(ord(ch))
+        assert CJK_SCRIPT_RE.search(ch) is not None, hex(ord(ch))
+    assert is_cjk_script_char("\u30fb") is False
+    assert is_cjk_script_char("【") is False
+
+    # Ext J character leaking into translation triggers qa_script_leak without unicodedata.category.
+    u_extj = TextUnit(
+        unit_id="u_extj",
+        file_name="Map001.json",
+        bucket="DIALOGUE",
+        source_text="古文字\U000323b0",
+        location="Map001:ev1:2",
+    )
+    extj_codes = {
+        i.code
+        for i in check_unit_qa(
+            u_extj,
+            "Teks kuno \U000323b0",
+            source_lang="ja",
+            force_no_lingua=True,
+            only_codes=frozenset({"qa_script_leak"}),
+        )
+    }
+    assert "qa_script_leak" in extj_codes
+
+    # Simplified Chinese with 1 stray default-plugin Japanese kana still detects as zh.
+    cn_texts = [f"这是第{i}个测试句子，请确认购买装备。" for i in range(25)] + ["アイテム"]
+    lang_cn, counts_cn = detect_project_source_lang(cn_texts)
+    assert lang_cn == "zh"
+    mm_cn = evaluate_source_lang_mismatch("en", lang_cn, counts_cn)
+    assert mm_cn["level"] == "unsupported_script"
+
+    # Pure Traditional Chinese (TW/HK, 0 kana, 0 simplified markers, >= 10 Han lines) detects as zh.
+    tw_texts = [f"勇者踏上冒險旅途第{i}章，守護王國和平。" for i in range(15)]
+    lang_tw, counts_tw = detect_project_source_lang(tw_texts)
+    assert lang_tw == "zh"
+    assert evaluate_source_lang_mismatch("en", lang_tw, counts_tw)["level"] == "unsupported_script"
+
+    # check_unit_qa in zh mode checks Han passthrough/leak/punct without triggering EN heuristics.
+    u_zh = TextUnit(
+        unit_id="u_zh",
+        file_name="Map001.json",
+        bucket="DIALOGUE",
+        source_text="勇者拿起长剑出发。",
+        location="Map001:ev1:3",
+    )
+    zh_same = {i.code for i in check_unit_qa(u_zh, "勇者拿起长剑出发。", source_lang="zh")}
+    assert "qa_untranslated_exact" in zh_same
+    assert "qa_still_english" not in zh_same
+    assert "qa_high_english_overlap" not in zh_same
+
+    zh_ok = check_unit_qa(
+        u_zh,
+        "Pahlawan mengambil pedang panjang lalu berangkat.",
+        source_lang="zh",
+        force_no_lingua=True,
+    )
+    assert not any(
+        i.code in ("qa_still_english", "qa_high_english_overlap", "qa_untranslated_exact")
+        for i in zh_ok
+    )

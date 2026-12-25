@@ -93,3 +93,50 @@ def test_disabled_pagination_preserves_all_lines_in_one_page() -> None:
     lines = tuple(f"Line {number}" for number in range(1, 7))
 
     assert paginate_dialogue_lines(lines, allow_pagination=False) == (lines,)
+
+
+def test_wave1c_paginate_relative_fs_tracks_cumulative_size() -> None:
+    """Relative \\FS[+4]...\\FS[-4] cancels to base size and must not emit \\FS[-4] on page 2."""
+    lines = [
+        r"\FS[+4]Big \FS[-4]normal",
+        "Line 2",
+        "Line 3",
+        "Line 4",
+        "Page 2 starts here",
+    ]
+    pages = paginate_dialogue_lines(lines, max_rows=4, base_font_size=28)
+    assert len(pages) == 2
+    assert r"\FS[-4]" not in pages[1][0]
+    assert pages[1][0] == "Page 2 starts here"
+
+    # Net +4 relative size (+6 then -2) carries effective absolute size \FS[32].
+    lines_net = [
+        r"\FS[+6]Huge \FS[-2]Medium",
+        "Line 2",
+        "Line 3",
+        "Line 4",
+        "Page 2 medium",
+    ]
+    pages_net = paginate_dialogue_lines(lines_net, max_rows=4, base_font_size=28)
+    assert len(pages_net) == 2
+    assert pages_net[1][0].startswith(r"\FS[32]")
+
+
+def test_wave1c_mv_measurer_measures_bracket_words_nonzero(tmp_path: Path) -> None:
+    """TextWidthMeasurer on MV engine must measure [laughs]/[enter] as non-zero text width."""
+    from lokarpg.core.layout import TextWidthMeasurer
+    from lokarpg.core.models import DatabaseTerms, FontInfo, PluginFlags, ProjectProfile
+
+    mv_profile = ProjectProfile(
+        project_root=tmp_path,
+        app_root=tmp_path / "www",
+        data_dir=tmp_path / "www" / "data",
+        engine="mv",
+        game_title="MV Test",
+        plugins=PluginFlags(),
+        font=FontInfo(),
+        database=DatabaseTerms(),
+    )
+    measurer = TextWidthMeasurer(mv_profile, force_fallback=True)
+    assert measurer.measure_line("[laughs]") > 0.0
+    assert measurer.measure_line("[enter]") > 0.0

@@ -98,8 +98,12 @@
     const bridge = getBridge();
     const shared =
       bridge && typeof bridge.getQaFlagLabels === "function" ? bridge.getQaFlagLabels() : null;
-    if (shared && typeof shared === "object") {
-      return Object.assign({}, shared, EDITOR_FLAG_LABELS);
+    const extra =
+      bridge && typeof bridge.getExtraFlagLabels === "function"
+        ? bridge.getExtraFlagLabels()
+        : null;
+    if ((shared && typeof shared === "object") || (extra && typeof extra === "object")) {
+      return Object.assign({}, extra || {}, shared || {}, EDITOR_FLAG_LABELS);
     }
     return EDITOR_FLAG_LABELS;
   }

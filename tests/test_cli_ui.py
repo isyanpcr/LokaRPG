@@ -375,6 +375,40 @@ def test_qa_dedup_grouping_and_gamer_friendly_labels() -> None:
     assert grp.location_summary == "Map001:ev7:p0.list[6, 20, 34, 48]"
     assert grp.reason_summary == "Dialog terasa agak formal/kaku"
 
+    # Severity ordering: high groups precede medium, which precede low regardless of count.
+    mixed_items = [
+        {
+            "file_name": "Map001.json",
+            "location": "Map001:ev1:0",
+            "flags": ("qa_adj_sekali_warning",),
+            "translation_id": "Kecil sekali.",
+        },
+        {
+            "file_name": "Map001.json",
+            "location": "Map001:ev1:1",
+            "flags": ("qa_adj_sekali_warning",),
+            "translation_id": "Kecil sekali.",
+        },
+        {
+            "file_name": "Map001.json",
+            "location": "Map001:ev1:2",
+            "flags": ("qa_glossary_mismatch",),
+            "translation_id": "Pedang besi.",
+        },
+        {
+            "file_name": "Map001.json",
+            "location": "Map001:ev1:3",
+            "flags": ("qa_glued_escape_clitic",),
+            "translation_id": r"Milik \N[1]ku.",
+        },
+    ]
+    ordered = group_qa_flagged_rows([], mixed_items)
+    assert [g.flags for g in ordered] == [
+        ("qa_glued_escape_clitic",),
+        ("qa_glossary_mismatch",),
+        ("qa_adj_sekali_warning",),
+    ]
+
 
 def test_export_summary_mv_vs_mz_and_cp1252_no_color_safety(
     tmp_path: Path,
@@ -423,6 +457,47 @@ def test_export_summary_mv_vs_mz_and_cp1252_no_color_safety(
     mz_out.flush()
     assert rc_mz == 0
     mz_text = mz_buf.getvalue().decode("cp1252")
+    assert "data/" in mz_text
+
+    # Export with QA-flagged translation shows Tinggi / Sedang / Rendah breakdown.
+    from lokarpg.core.cache import hash_source_text
+    from lokarpg.core.models import CacheEntry
+    from lokarpg.engines.rm_json.inspector import inspect_project
+    from lokarpg.engines.rm_json.parser import extract_project
+
+    mz_parsed = extract_project(inspect_project(mz_dir))
+    first_unit = next(u for u in mz_parsed.units if not u.protected_logic and not u.unsupported)
+    with TranslationCache(mz_db) as cache:
+        cache.upsert_translations(
+            [
+                CacheEntry(
+                    cache_key="human-qa-key-1",
+                    source_hash=hash_source_text(first_unit.source_text),
+                    context_bucket=first_unit.bucket,
+                    speaker_id=first_unit.speaker,
+                    mode="human",
+                    provider="human",
+                    model_id="human",
+                    source_text=first_unit.source_text,
+                    translated_text=r"Milik \N[1]ku sekarang.",
+                    origin="human_edit",
+                    source_lang="en",
+                )
+            ]
+        )
+    qa_buf = io.BytesIO()
+    qa_out = io.TextIOWrapper(qa_buf, encoding="cp1252")
+    with monkeypatch.context() as m:
+        m.setattr(sys, "stdout", qa_out)
+        rc_qa = cli_main(
+            ["export", str(mz_dir), "--db", str(mz_db), "--zip", str(tmp_path / "mz_qa.zip")]
+        )
+    qa_out.flush()
+    assert rc_qa == 0
+    qa_text = qa_buf.getvalue().decode("cp1252")
+    assert "Tinggi:" in qa_text
+    assert "Sedang:" in qa_text
+    assert "Rendah:" in qa_text
     assert "\x1b[" not in mz_text
     assert "data/" in mz_text
     assert "www/data/" not in mz_text

@@ -447,7 +447,7 @@ def test_strip_escapes_formatting_vs_printing_and_glued_escape_clitic() -> None:
     u_fs_ok = _make_unit("fs_ok", r"Use \fs[24]Potion\fr now!")
     assert check_unit_qa(u_fs_ok, r"Pakai \fs[24]mu sekarang!") == []
 
-    # Text-printing escapes with glued clitics still flag qa_forbidden_format.
+    # Text-printing escapes with glued clitics now flag qa_glued_escape_clitic (high).
     for bad_text in (
         r"Itu milik \N[1]mu sekarang.",
         r"Itu milik \P[1]ku sekarang.",
@@ -459,7 +459,8 @@ def test_strip_escapes_formatting_vs_printing_and_glued_escape_clitic() -> None:
     ):
         u_bad = _make_unit("prt_bad", "Check your item status right now.")
         flags = {i.code for i in check_unit_qa(u_bad, bad_text)}
-        assert "qa_forbidden_format" in flags, bad_text
+        assert "qa_glued_escape_clitic" in flags, bad_text
+        assert "qa_forbidden_format" not in flags, bad_text
 
 
 def test_kaomoji_mask_prevents_qa_false_positives() -> None:

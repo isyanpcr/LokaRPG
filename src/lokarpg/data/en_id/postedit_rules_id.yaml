@@ -380,14 +380,15 @@ calques:
       - pattern: "Tidak ada efek"
         replacement: "Tidak mempan"
     UI_MENU:
-      - pattern: "Lengkapi"
+      - pattern: '^\s*Lengkapi\s*$'
         replacement: "Pasang"
+        regex: true
 
 interjections_and_honorifics:
   - pattern: "Hey"
     replacement: "Hei"
     preserve_initial_case: true
-  - pattern: '(?<!\bgood[ \t])(?<![\w-])Lord(?![\w-])(?![ \t]+(?:of|the|in|and|to|for)\b)'
+  - pattern: '(?<!\b(?:ice|old|sea|sky|sun|war)[ \t])(?<!\b(?:bone|dark|evil|fire|good|high|iron|lich|moon|time|true)[ \t])(?<!\b(?:beast|blood|chaos|death|demon|dread|false|grand|great|night|storm|under|young)[ \t])(?<!\b(?:dragon|fallen|forest|shadow)[ \t])(?<!\b(?:abyssal|ancient|crimson|thunder|vampire)[ \t])(?<![\w-])Lord(?![\w-])(?![ \t]+(?:of|the|in|and|to|for)\b)'
     replacement: "Tuan"
     regex: true
     preserve_initial_case: true

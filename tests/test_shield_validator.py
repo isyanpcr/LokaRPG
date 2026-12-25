@@ -2480,3 +2480,116 @@ def test_broken_bracket_prefix_check_equivalence_and_linear_perf() -> None:
     assert any(t.kind == "ESCAPE_CORE" and t.raw == "[hero]" for t in space_toks)
     assert not any(t.kind == "ESCAPE_CORE" and t.raw == "[hero]" for t in bs_toks)
     assert elapsed < 1.0, f"broken bracket prefix check took {elapsed:.4f}s"
+
+
+def test_wave1c_extended_bracket_escapes_and_rgba_colors() -> None:
+    """\\ALIGN, \\MX, \\MY, \\TA[center], #RRGGBBAA, and rgb/rgba are tokenized & preserved."""
+    samples = (
+        r"\ALIGN[center]Welcome!",
+        r"\ALIGN[right]Score",
+        r"\TA[center]Title",
+        r"\TA[left]Body",
+        r"\MX[20]Hello",
+        r"\MY[-10]Hello",
+        r"\C[#FF0000FF]Red\C[0]",
+        r"\C[rgba(255, 0, 0, 0.5)]Half\C[0]",
+        r"\OC[rgb(10,20,30)]Outlined",
+    )
+    for src in samples:
+        toks = tokenize_mv_escapes(src)
+        non_text = [t for t in toks if t.kind != "TEXT"]
+        assert non_text, f"Expected escape token in {src!r}, got {toks!r}"
+        payload = shield_text(src, mode="ai")
+        restored = unshield_text(payload.masked_text, payload)
+        assert restored == src
+        assert validate_translation(src, restored).valid is True
+
+
+def test_wave1c_free_plain_thousands_grouped_sentinel_restores() -> None:
+    """4-digit free_plain sentinels restore even when MT inserts thousands dots or commas."""
+    src = r"You gained \V[1] EXP!"
+    payload = shield_text(src, mode="free_plain")
+    digit_keys = [k for k in payload.inline_map if k.isdigit() and len(k) == 4]
+    assert digit_keys, f"Expected 4-digit sentinel in {payload.inline_map!r}"
+    sentinel = digit_keys[0]
+    for sep in (".", ",", " "):
+        grouped = f"{sentinel[:-3]}{sep}{sentinel[-3:]}"
+        mt_out = payload.masked_text.replace(sentinel, grouped)
+        restored = unshield_text(mt_out, payload)
+        assert restored == src, (sep, mt_out, restored)
+
+
+def test_wave1c_mv_disables_mz_slug_macros_across_pipeline() -> None:
+    """When enable_mz_slug_macros=False (MV), [laughs]/[cough]/[enter] remain plain TEXT."""
+    from lokarpg.core.models import TextUnit
+    from lokarpg.core.qa import check_unit_qa
+    from lokarpg.l10n.en_id.postedit import PostEditor
+
+    norm = normalize_for_translation("[cough]", enable_mz_slug_macros=False)
+    assert norm.skip_translation is False
+    assert norm.normalized_body == "[cough]"
+
+    sh = shield_text("[laughs] Funny!", mode="ai", enable_mz_slug_macros=False)
+    assert "[laughs]" in sh.masked_text
+
+    val = validate_translation(
+        "[laughs] Funny!",
+        "[tertawa] Lucu!",
+        enable_mz_slug_macros=False,
+    )
+    assert val.valid is True, val.issues
+
+    pe = PostEditor()
+    assert (
+        pe.postedit(
+            "[laughs] Hey!",
+            source_text="[laughs] Hey!",
+            enable_mz_slug_macros=False,
+        )
+        == "[laughs] Hei!"
+    )
+
+    u = TextUnit(
+        unit_id="mv_slug",
+        file_name="Map001.json",
+        bucket="DIALOGUE",
+        source_text="[laughs] Funny!",
+        location="Map001:ev1:0",
+    )
+    qa_issues = check_unit_qa(
+        u,
+        "[tertawa] Lucu!",
+        force_no_lingua=True,
+        enable_mz_slug_macros=False,
+    )
+    assert not any(i.code == "qa_tag_leak" for i in qa_issues)
+
+
+def test_wave1c_indonesian_yaml_false_positive_guards() -> None:
+    """Demon Lord, Lengkapi misimu, and Gawai sihir kuno are preserved while true hits work."""
+    from lokarpg.core.models import TextUnit
+    from lokarpg.core.qa import check_unit_qa
+    from lokarpg.l10n.en_id.postedit import PostEditor
+
+    pe = PostEditor()
+    assert pe.postedit("Defeat the Demon Lord!", bucket="DIALOGUE") == "Defeat the Demon Lord!"
+    assert pe.postedit("Dark Lord rises.", bucket="DIALOGUE") == "Dark Lord rises."
+    assert pe.postedit("Hey, Lord Aldric!", bucket="DIALOGUE") == "Hei, Tuan Aldric!"
+
+    assert pe.postedit("Lengkapi", bucket="UI_MENU") == "Pasang"
+    assert pe.postedit("Lengkapi misimu", bucket="UI_MENU") == "Lengkapi misimu"
+
+    assert pe.postedit("Gawai sihir kuno", bucket="DIALOGUE") == "Gawai sihir kuno"
+    assert pe.postedit("Buka gawai baru", bucket="DIALOGUE") == "Buka HP baru"
+
+    u_magic = TextUnit(
+        unit_id="gawai_magic",
+        file_name="Map001.json",
+        bucket="DIALOGUE",
+        source_text="An ancient magical artifact.",
+        location="Map001:ev1:0",
+    )
+    assert not any(
+        i.code == "qa_forbidden_word"
+        for i in check_unit_qa(u_magic, "Gawai sihir kuno.", force_no_lingua=True)
+    )

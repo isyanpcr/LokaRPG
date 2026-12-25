@@ -32,7 +32,15 @@ from lokarpg.core.models import (
     is_active_keep_glossary_term,
     is_exempt_keep_category,
 )
-from lokarpg.core.script_detect import detect_project_source_lang, has_translatable_script
+from lokarpg.core.script_detect import (
+    CJK_PUNCT_RE,
+    CJK_SCRIPT_RE,
+    detect_project_source_lang,
+    has_translatable_script,
+    is_han_codepoint,
+    is_hiragana_codepoint,
+    is_katakana_codepoint,
+)
 from lokarpg.core.shield import (
     _ACTOR_KANJI_SUFFIXES,
     is_common_english_term,
@@ -45,6 +53,7 @@ from lokarpg.core.shield import (
     tokenize_mv_escapes,
 )
 from lokarpg.core.validator import find_tag_leak_issues
+from lokarpg.engines.rm_json.external_l10n import has_csv_formula_prefix
 from lokarpg.l10n.en_id.postedit import (
     DEFAULT_AMBIGUOUS_DEITY_NYA_STEMS,
     DEFAULT_DEITY_NYA_WHITELIST,
@@ -63,10 +72,13 @@ QA_FLAG_SEVERITY: dict[QAFlagCode, QASeverity] = {
     "qa_choice_condition_leak": "high",
     "qa_lost_number": "high",
     "qa_midword_truncation": "high",
-    "qa_forbidden_format": "high",
+    "qa_glued_escape_clitic": "high",
     "qa_script_leak": "high",
     "qa_untranslated_exact": "high",
     "qa_still_english": "high",
+    "qa_forbidden_format": "medium",
+    "qa_cjk_punct_residual": "medium",
+    "qa_csv_formula_prefix": "medium",
     "qa_high_english_overlap": "medium",
     "qa_glossary_mismatch": "medium",
     "qa_pronoun_mix": "medium",
@@ -175,11 +187,7 @@ _MULTI_Q_RE = re.compile(r"\?{2,}")
 _BANG_RE = re.compile(r"!+")
 _ELLIPSIS_RE = re.compile(r"(?:\.\.\.|…)")
 _END_PUNCT_RE = re.compile(r"(?:[.!?]+|(?<!-)-{1,2}|\u2014|\u2015|~|\uff5e|\u301c)$")
-_JP_LEAK_RE = re.compile(
-    r"[\u3000-\u3002\u3005-\u3007\u3010\u3011\u3040-\u309F\u30A0-\u30FA\u30FC-\u30FF"
-    r"\u31F0-\u31FF\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\uFF01\uFF66-\uFF9F"
-    r"\U00020000-\U0002A6DF]"
-)
+_JP_LEAK_RE = CJK_SCRIPT_RE
 _JP_KATAKANA_BOUNDARY = r"[\u30A1-\u30FA\u30FC-\u30FF\u31F0-\u31FF\uFF66-\uFF9F]"
 _JP_KANJI_BOUNDARY = r"[\u3005\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]"
 _ACTOR_KANJI_SUFFIX_CLASS = "".join(_ACTOR_KANJI_SUFFIXES)
@@ -535,13 +543,11 @@ def _foreign_script_of_char(ch: str) -> str | None:
         return "Devanagari" if unicodedata.category(ch)[0] in ("L", "M") else None
     if 0x0E00 <= cp <= 0x0E7F:
         return "Thai" if unicodedata.category(ch)[0] in ("L", "M") else None
-    if 0x3040 <= cp <= 0x309F:
-        return "Hiragana" if unicodedata.category(ch).startswith("L") else None
-    if 0x30A0 <= cp <= 0x30FF or 0x31F0 <= cp <= 0x31FF or 0xFF65 <= cp <= 0xFF9F:
-        return "Katakana" if unicodedata.category(ch).startswith("L") else None
-    if 0x4E00 <= cp <= 0x9FFF or 0x3400 <= cp <= 0x4DBF or 0xF900 <= cp <= 0xFAFF:
-        return "Han"
-    if 0x20000 <= cp <= 0x2A6DF:
+    if is_hiragana_codepoint(cp):
+        return "Hiragana"
+    if is_katakana_codepoint(cp):
+        return "Katakana"
+    if is_han_codepoint(cp):
         return "Han"
     if 0xAC00 <= cp <= 0xD7AF or 0x1100 <= cp <= 0x11FF or 0x3130 <= cp <= 0x318F:
         return "Hangul" if unicodedata.category(ch).startswith("L") else None
@@ -592,11 +598,12 @@ def _detect_script_leak(
     if not plain_dst_eval or plain_dst_eval.isascii():
         return None
     jp_leak_msg: str | None = None
-    if source_lang == "ja":
+    if source_lang in ("ja", "zh"):
         jp_hits = _JP_LEAK_RE.findall(plain_dst_eval)
         if jp_hits:
             sample_str = "".join(list(dict.fromkeys(jp_hits))[:6])
-            jp_leak_msg = f"Unexpected Japanese script leak detected: {sample_str!r}"
+            label = "Chinese" if source_lang == "zh" else "Japanese"
+            jp_leak_msg = f"Unexpected {label} script leak detected: {sample_str!r}"
     src_foreign_chars = {ch for ch in plain_src_eval if _foreign_script_of_char(ch) is not None}
     # Avoid duplicating JP script findings already reported above.
     jp_scripts: frozenset[str] = (
@@ -3480,6 +3487,7 @@ def check_unit_qa(
     extra_forbidden_words: Sequence[str | Mapping[str, Any]] = (),
     source_lang: str = "en",
     custom_tags: Sequence[str] = (),
+    enable_mz_slug_macros: bool = True,
 ) -> list[QAIssue]:
     """Run deterministic EN->ID QA checks on one unit and return any issues."""
     if source_lang == "auto":
@@ -3494,8 +3502,13 @@ def check_unit_qa(
     src_tokens = tokenize_mv_escapes(
         strip_ruby_tags(source_text_eval) if source_lang == "ja" else source_text_eval,
         custom_tags=custom_tags,
+        enable_mz_slug_macros=enable_mz_slug_macros,
     )
-    dst_tokens = tokenize_mv_escapes(translated_text, custom_tags=custom_tags)
+    dst_tokens = tokenize_mv_escapes(
+        translated_text,
+        custom_tags=custom_tags,
+        enable_mz_slug_macros=enable_mz_slug_macros,
+    )
     plain_src = _strip_escapes_from_tokens(src_tokens)
     choice_cond_issue = (
         _check_choice_condition_leak(unit, translated_text, source_text=source_text_eval)
@@ -3566,7 +3579,9 @@ def check_unit_qa(
     dst_body_clean = _mask_kaomoji(dst_body)
     is_dst_empty = not plain_dst or (
         not _ALNUM_RE.search(dst_body_clean)
-        and not (source_lang == "ja" and has_translatable_script(dst_body_clean, "ja"))
+        and not (
+            source_lang in ("ja", "zh") and has_translatable_script(dst_body_clean, source_lang)
+        )
     )
     if is_dst_empty:
         add("qa_empty_translation", "Translated plain text is empty")
@@ -3748,6 +3763,16 @@ def check_unit_qa(
                 elif _matches_strict_en_passthrough(src_check_eval, dst_check_eval, raw_src_words):
                     # Keep qa_still_english/overlap off in ja mode so short acronyms stay clean.
                     add("qa_untranslated_exact", "Translation matches English source verbatim")
+    elif source_lang == "zh":
+        if _want("qa_untranslated_exact") and not is_nonverbal:
+            src_zh_norm = _WHITESPACE_RE.sub(" ", src_check_eval).strip().casefold()
+            dst_zh_norm = _WHITESPACE_RE.sub(" ", dst_check_eval).strip().casefold()
+            if src_zh_norm:
+                if _JP_LEAK_RE.search(src_zh_norm) is not None:
+                    if src_zh_norm == dst_zh_norm:
+                        add("qa_untranslated_exact", "Translation matches Chinese source verbatim")
+                elif _matches_strict_en_passthrough(src_check_eval, dst_check_eval, raw_src_words):
+                    add("qa_untranslated_exact", "Translation matches English source verbatim")
     elif want_lang and not is_nonverbal:
         if _matches_strict_en_passthrough(src_body_eval, dst_body_clean, raw_src_words):
             add("qa_untranslated_exact", "Translation matches English source verbatim")
@@ -3836,7 +3861,7 @@ def check_unit_qa(
     if _want("qa_length_ratio") and not is_nonverbal and src_body_eval:
         src_len = len(src_body_eval)
         ratio = len(dst_body_clean) / src_len
-        if source_lang == "ja":
+        if source_lang in ("ja", "zh"):
             kanji_ratio = len(_KANJI_CHAR_RE.findall(src_body_eval)) / src_len
             if src_len >= 25:
                 ja_min, ja_max = 0.80, min(4.80, 3.80 + 1.50 * kanji_ratio)
@@ -4090,7 +4115,11 @@ def check_unit_qa(
             break
 
     # 6. Zero-tolerance forbidden words / calques (run on protected-term-masked plain text).
-    need_forbidden_rules = _want("qa_forbidden_word") or _want("qa_forbidden_format")
+    need_forbidden_rules = (
+        _want("qa_forbidden_word")
+        or _want("qa_forbidden_format")
+        or _want("qa_glued_escape_clitic")
+    )
     if need_forbidden_rules:
         word_patterns, plain_formats, raw_formats = _load_forbidden_rules(
             str(DEFAULT_FORBIDDEN_WORDS_PATH)
@@ -4206,8 +4235,8 @@ def check_unit_qa(
                 severity="warning",
             )
 
-    # 7. Zero-tolerance forbidden formats (raw escapes vs plain masked text).
-    if _want("qa_forbidden_format"):
+    # 7. Forbidden formats: structural glued escape clitics (high) vs spelling lints (medium).
+    if _want("qa_glued_escape_clitic"):
         for rule_name, pat in raw_formats:
             if rule_name == "glued_escape_clitic":
                 glued_hit = _find_glued_escape_clitic(dst_tokens)
@@ -4216,11 +4245,18 @@ def check_unit_qa(
                     if str_match is not None:
                         glued_hit = str_match.group(0)
                 if glued_hit is not None:
-                    add("qa_forbidden_format", f"Forbidden raw format {rule_name!r}: {glued_hit!r}")
+                    add(
+                        "qa_glued_escape_clitic",
+                        f"Forbidden raw format {rule_name!r}: {glued_hit!r}",
+                    )
                 continue
             hit = pat.search(translated_text)
             if hit is not None:
-                add("qa_forbidden_format", f"Forbidden raw format {rule_name!r}: {hit.group(0)!r}")
+                add(
+                    "qa_glued_escape_clitic",
+                    f"Forbidden raw format {rule_name!r}: {hit.group(0)!r}",
+                )
+    if _want("qa_forbidden_format"):
         for rule_name, pat in plain_formats:
             if rule_name == "hyphen_suffixed_loanword":
                 for hit in pat.finditer(dst_masked):
@@ -4299,8 +4335,11 @@ def check_unit_qa(
                 f"Lowercase pronoun after sentence/speaker boundary: {joined}",
             )
 
-    if _want("qa_script_leak") and not is_skipped_ja_scroll_credit:
-        if source_lang == "ja":
+    need_script_eval = (
+        _want("qa_script_leak") or _want("qa_cjk_punct_residual")
+    ) and not is_skipped_ja_scroll_credit
+    if need_script_eval:
+        if source_lang in ("ja", "zh"):
             sl_extra_sp = (
                 None
                 if (
@@ -4340,13 +4379,35 @@ def check_unit_qa(
             dst_script_eval = _mask_kaomoji(dst_sl_masked)
         else:
             dst_script_eval = plain_dst_eval
-        script_leak_detail = _detect_script_leak(
-            plain_src_eval,
-            dst_script_eval,
-            source_lang=source_lang,
-        )
-        if script_leak_detail is not None:
-            add("qa_script_leak", script_leak_detail)
+        if _want("qa_script_leak"):
+            script_leak_detail = _detect_script_leak(
+                plain_src_eval,
+                dst_script_eval,
+                source_lang=source_lang,
+            )
+            if script_leak_detail is not None:
+                add("qa_script_leak", script_leak_detail)
+        if _want("qa_cjk_punct_residual") and source_lang in ("ja", "zh"):
+            cjk_punct_hits = CJK_PUNCT_RE.findall(dst_script_eval)
+            if cjk_punct_hits:
+                sample_punct = "".join(list(dict.fromkeys(cjk_punct_hits))[:6])
+                add(
+                    "qa_cjk_punct_residual",
+                    f"Residual CJK/fullwidth punctuation detected: {sample_punct!r}",
+                )
+
+    if (
+        _want("qa_csv_formula_prefix")
+        and unit.unit_id.startswith("ext_csv:")
+        and has_csv_formula_prefix(translated_text)
+    ):
+        src_lead = unit.source_text.lstrip(" \t\r\n")
+        dst_lead = translated_text.lstrip(" \t\r\n")
+        if not (src_lead and dst_lead and src_lead[0] == dst_lead[0] and src_lead[0] in ("+", "-")):
+            add(
+                "qa_csv_formula_prefix",
+                f"CSV cell starts with spreadsheet formula trigger: {dst_lead[:12]!r}",
+            )
 
     if _want("qa_pronoun_mix"):
         pronoun_mix_detail = _detect_pronoun_mix(dst_check_eval)
@@ -4535,6 +4596,7 @@ def run_qa(
     eff_custom_tags: Sequence[str] = (
         parsed.profile.plugins.custom_text_macros if custom_tags is None else tuple(custom_tags)
     )
+    enable_mz_slug = getattr(parsed.profile, "engine", "mv") != "mv"
     if source_lang == "auto":
         source_lang, _ = detect_project_source_lang(
             u.source_text for u in parsed.units if not u.protected_logic and not u.unsupported
@@ -4590,6 +4652,7 @@ def run_qa(
                 extra_forbidden_words=extra_forbidden_words,
                 source_lang=source_lang,
                 custom_tags=eff_custom_tags,
+                enable_mz_slug_macros=enable_mz_slug,
             )
             qa_unit_cache[cache_key] = (
                 list(unit_issues),
