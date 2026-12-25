@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 
 _DEFAULT_WEB_HOST = "127.0.0.1"
 _DEFAULT_WEB_PORT = 18470
+_CLI_FREE_CHUNK_SIZE = 160
 _FALLBACK_SECRET_RE = re.compile(
     r"(AIza[0-9A-Za-z_\-]{12,}|sk-[A-Za-z0-9_\-]{10,}|gsk_[A-Za-z0-9_\-]{10,})"
 )
@@ -747,6 +748,41 @@ async def _run_translate_async(
                     kw["on_cooldown_wait"] = _on_ai_cooldown
                 return ai_tr.translate_batch(sub, **kw)
 
+            def _mark_chunk_progress(chunk_items: Sequence[Any]) -> None:
+                chunk_updates: list[UnitProgressRecord] = []
+                for it in chunk_items:
+                    res = results_by_unit.get(it.unit_id)
+                    if res is None:
+                        continue
+                    is_noise = normalize_for_translation(
+                        it.source_text,
+                        bucket=it.bucket,
+                        custom_tags=project_profile.plugins.custom_text_macros,
+                        enable_mz_slug_macros=(project_profile.engine != "mv"),
+                        source_lang=resolved_source_lang,
+                    ).skip_translation
+                    if res.quarantined:
+                        c_status: JobUnitStatus = "quarantined"
+                        c_detail = ",".join(res.qa_flags) if res.qa_flags else "quarantined"
+                    elif is_noise:
+                        c_status = "skipped"
+                        c_detail = "skip_translation"
+                    else:
+                        c_status = "translated"
+                        c_detail = None
+                    chunk_updates.append(
+                        UnitProgressRecord(
+                            job_id=job_id,
+                            unit_id=it.unit_id,
+                            file_name=it.file_name,
+                            cache_key=key_for_item[it.unit_id],
+                            status=c_status,
+                            error_detail=c_detail,
+                        )
+                    )
+                if chunk_updates:
+                    cache.mark_unit_progress(chunk_updates)
+
             def _create_job_with_units(
                 *,
                 job_mode: str,
@@ -888,11 +924,37 @@ async def _run_translate_async(
                         progress.start_stage(
                             3, "Terjemah", detail=f"{mode_display} - {len(active_items)} teks"
                         )
-                        batch_res = await _invoke_free(free_tr, active_items)
-                        results_by_unit = {r.unit_id: r for r in batch_res.results}
+                        results_by_unit = {}
+                        merged_free_stats: dict[str, int] = {}
+                        for chunk_start in range(0, len(active_items), _CLI_FREE_CHUNK_SIZE):
+                            free_chunk = active_items[
+                                chunk_start : chunk_start + _CLI_FREE_CHUNK_SIZE
+                            ]
+                            chunk_res = await _invoke_free(free_tr, free_chunk)
+                            for r in chunk_res.results:
+                                results_by_unit[r.unit_id] = r
+                            for stat_k, stat_v in chunk_res.stats.items():
+                                merged_free_stats[stat_k] = merged_free_stats.get(stat_k, 0) + int(
+                                    stat_v
+                                )
+                            _mark_chunk_progress(free_chunk)
+                        from lokarpg.core.models import BatchTranslationResult
+
+                        batch_res = BatchTranslationResult(
+                            results=tuple(
+                                results_by_unit[it.unit_id]
+                                for it in active_items
+                                if it.unit_id in results_by_unit
+                            ),
+                            stats=merged_free_stats,
+                        )
                 else:
                     assert ai_cfg is not None
                     cfg_chain = [ai_cfg, *fallback_cfgs]
+                    repair_ai_cfg = ai_cfg
+                    repair_pacer: Any = None
+                    repair_key_pool: Any = None
+                    repair_style_profile = None
                     style_profile = (
                         None if source_lang_flipped else _load_style_profile(profile_path)
                     )
@@ -1192,13 +1254,24 @@ async def _run_translate_async(
                                         detail=f"{mode_display} ({active_cfg.provider})",
                                     )
                                     if free_sub:
-                                        free_res = await _invoke_free(free_tr, free_sub)
-                                        for r in free_res.results:
-                                            results_by_unit[r.unit_id] = r
+                                        for chunk_start in range(
+                                            0, len(free_sub), _CLI_FREE_CHUNK_SIZE
+                                        ):
+                                            free_chunk = free_sub[
+                                                chunk_start : chunk_start + _CLI_FREE_CHUNK_SIZE
+                                            ]
+                                            free_res = await _invoke_free(free_tr, free_chunk)
+                                            for r in free_res.results:
+                                                results_by_unit[r.unit_id] = r
+                                            _mark_chunk_progress(free_chunk)
                                     if ai_sub:
                                         ai_res = await _invoke_ai(ai_tr, ai_sub)
                                         for r in ai_res.results:
                                             results_by_unit[r.unit_id] = r
+                            repair_ai_cfg = active_cfg
+                            repair_pacer = shared_pacer
+                            repair_key_pool = shared_key_pool
+                            repair_style_profile = style_profile
                             break
                         except (
                             PauseableBackendError,
@@ -1292,6 +1365,37 @@ async def _run_translate_async(
                         "Coba ulangi dengan penyedia AI lain atau periksa log hasil terjemahan.",
                     )
                     return 1
+                if (
+                    mode in ("ai", "hybrid")
+                    and not bool(getattr(args, "no_auto_repair", False))
+                    and repair_ai_cfg is not None
+                ):
+                    try:
+                        from lokarpg.translators.ai_client import AIClient
+                        from lokarpg.translators.auto_repair import run_auto_repair_pass
+
+                        async with AIClient(
+                            repair_ai_cfg,
+                            transport=transport,
+                            pacer=repair_pacer,
+                            key_pool=repair_key_pool,
+                        ) as repair_client:
+                            await run_auto_repair_pass(
+                                parsed,
+                                cache,
+                                ai_client=repair_client,
+                                job_id=job_id,
+                                source_lang=resolved_source_lang,
+                                style_profile=repair_style_profile,
+                                extra_forbidden_words=(
+                                    custom_qa_rules.qa_forbidden_words if custom_qa_rules else ()
+                                ),
+                            )
+                    except Exception as exc:  # noqa: BLE001
+                        progress.notify(
+                            f"Auto-repair QA dilewati (non-fatal): {sanitize_error_text(str(exc))}",
+                            kind="warn",
+                        )
                 cache.update_job_status(job_id, "completed")
             except (PauseableBackendError, TranslationBackendError, CircuitBreakerOpenError) as exc:
                 if not _is_pauseable_cli_error(exc):
@@ -1379,7 +1483,12 @@ async def _run_translate_async(
     return 0
 
 
-def _cmd_export(args: argparse.Namespace) -> int:
+def _cmd_export(
+    args: argparse.Namespace,
+    *,
+    _job_id: str | None = None,
+    _repair_summary: Any = None,
+) -> int:
     import json
     import tempfile
 
@@ -1486,9 +1595,29 @@ def _cmd_export(args: argparse.Namespace) -> int:
         style_profile = _load_style_profile(profile_path)
 
         with TranslationCache(db_path) as cache:
+            resolved_repair_summary = _repair_summary
             raw_translations, quarantined_items = _resolve_cached_translations(
-                parsed, cache, source_lang=export_source_lang
+                parsed,
+                cache,
+                job_id=_job_id,
+                source_lang=export_source_lang,
             )
+            if resolved_repair_summary is None:
+                eff_job_id = _job_id
+                if eff_job_id is None:
+                    latest_job = cache.get_latest_job_for_project(
+                        parsed.profile.project_root,
+                        prefer_completed=True,
+                    )
+                    eff_job_id = latest_job.job_id if latest_job is not None else None
+                if eff_job_id is not None:
+                    repair_rows = cache.list_unit_repairs(
+                        eff_job_id, source_lang=export_source_lang
+                    )
+                    if repair_rows:
+                        from lokarpg.translators.auto_repair import summarize_unit_repairs
+
+                        resolved_repair_summary = summarize_unit_repairs(repair_rows)
 
         progress.start_stage(4, "Cek Kualitas")
         font_override = Path(args.font) if args.font else None
@@ -1553,6 +1682,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
                 quarantined_unit_ids=quarantined_ids,
                 quarantined_items=quarantined_items,
                 collapsed=bool(getattr(args, "collapsed_review", False)),
+                repair_summary=resolved_repair_summary,
             )
             written_files.append(("Excel Review", str(xlsx_path)))
 
@@ -2088,6 +2218,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--profile",
         default=None,
         help="Berkas profil gaya bahasa & sapaan tokoh (style_profile.yaml)",
+    )
+    tr_qa.add_argument(
+        "--no-auto-repair",
+        action="store_true",
+        default=False,
+        help="Lewati perbaikan otomatis QA berbasis AI setelah terjemahan selesai",
     )
 
     tr_adv = p_tr.add_argument_group("Tampilan & Lanjutan")

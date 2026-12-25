@@ -474,6 +474,7 @@ async def test_web_job_manager_persists_temperature_and_extra_params_across_resu
                 "base_url": "http://127.0.0.1:1234/v1",
                 "temperature": 0.65,
                 "extra_params": {"top_p": 0.88, "stream": True},
+                "auto_repair": False,
             },
         )
         assert start_resp.status_code == 200
@@ -634,7 +635,15 @@ def test_cli_temperature_extra_params_and_resume_inheritance(
 
     phase["pause"] = False
     rc_resume = cli_main(
-        ["translate", str(game_root), "--resume", job_id, "--db", str(db_path)],
+        [
+            "translate",
+            str(game_root),
+            "--resume",
+            job_id,
+            "--db",
+            str(db_path),
+            "--no-auto-repair",
+        ],
         transport=httpx.MockTransport(cli_handler),
     )
     assert rc_resume == 0

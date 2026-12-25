@@ -32,6 +32,7 @@ from lokarpg.core.models import (
 SCHEMA_USER_VERSION: int = 2
 _SQLITE_MAX_PARAMS = 500
 _REPAIR_BATCH_CHUNK_SIZE = 400
+_DONE_PROGRESS_STATUSES: frozenset[str] = frozenset({"translated", "quarantined", "skipped"})
 _DEFAULT_POSTEDIT_RULES_PATH = EN_ID_DATA_DIR / "postedit_rules_id.yaml"
 _DEFAULT_FORBIDDEN_WORDS_PATH = EN_ID_DATA_DIR / "forbidden_words_id.yaml"
 _DEFAULT_SHORT_PHRASES_PATH = EN_ID_DATA_DIR / "short_phrases_id.json"
@@ -1263,6 +1264,42 @@ class TranslationCache:
         if not updates:
             return
         now = _utc_now_iso()
+        # Deduplicate per (job_id, unit_id) with last-write-wins so deltas never double-count.
+        deduped_by_key: dict[tuple[str, str], UnitProgressRecord] = {}
+        for u in updates:
+            deduped_by_key[(u.job_id, u.unit_id)] = u
+        deduped = list(deduped_by_key.values())
+
+        by_job: dict[str, list[UnitProgressRecord]] = {}
+        for u in deduped:
+            by_job.setdefault(u.job_id, []).append(u)
+
+        deltas: dict[str, int] = {}
+        read_chunk_size = _SQLITE_MAX_PARAMS - 1
+        for job_id, job_updates in by_job.items():
+            prev_status_by_uid: dict[str, str] = {}
+            unit_ids = [u.unit_id for u in job_updates]
+            for start in range(0, len(unit_ids), read_chunk_size):
+                chunk = unit_ids[start : start + read_chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                for row in conn.execute(
+                    f"""
+                    SELECT unit_id, status FROM job_unit_progress
+                    WHERE job_id = ? AND unit_id IN ({placeholders});
+                    """,
+                    [job_id, *chunk],
+                ):
+                    prev_status_by_uid[str(row[0])] = str(row[1])
+            delta = 0
+            for u in job_updates:
+                was_done = prev_status_by_uid.get(u.unit_id) in _DONE_PROGRESS_STATUSES
+                is_done = u.status in _DONE_PROGRESS_STATUSES
+                if is_done and not was_done:
+                    delta += 1
+                elif was_done and not is_done:
+                    delta -= 1
+            deltas[job_id] = delta
+
         rows = [
             (
                 u.job_id,
@@ -1273,7 +1310,7 @@ class TranslationCache:
                 u.error_detail,
                 u.updated_at or now,
             )
-            for u in updates
+            for u in deduped
         ]
         conn.executemany(
             """
@@ -1289,7 +1326,16 @@ class TranslationCache:
             """,
             rows,
         )
-        self._sync_completed_units(conn, [u.job_id for u in updates], now)
+        for job_id, delta in deltas.items():
+            conn.execute(
+                """
+                UPDATE jobs
+                SET completed_units = MAX(0, completed_units + ?),
+                    updated_at = ?
+                WHERE job_id = ?;
+                """,
+                (delta, now, job_id),
+            )
 
     def mark_unit_progress(self, updates: Sequence[UnitProgressRecord]) -> None:
         """Update per-unit status and recompute job completed_units atomically."""
@@ -1382,7 +1428,10 @@ class TranslationCache:
                 """,
                 (now, job_id),
             )
-            self._sync_completed_units(conn, (job_id,), now)
+            conn.execute(
+                "UPDATE jobs SET completed_units = 0, updated_at = ? WHERE job_id = ?;",
+                (now, job_id),
+            )
             return int(cur.rowcount)
 
         return int(self._run_write_tx(_reset))

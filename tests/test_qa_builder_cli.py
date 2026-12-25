@@ -5112,3 +5112,139 @@ def test_w4a1_export_glossary_template_source_auto(tmp_path: Path) -> None:
     dummy_tpl = tmp_path / "dummy_tpl.yaml"
     assert cli_main(["export", str(dummy_dir), "--export-glossary-template", str(dummy_tpl)]) == 0
     assert "(EN -> ID)" in dummy_tpl.read_text(encoding="utf-8")
+
+
+def test_wave2d_cli_free_mode_chunks_over_160_and_persists_progress_midrun(
+    tmp_path: Path,
+) -> None:
+    """CLI free mode chunks >160 items and commits job_unit_progress after chunk 1."""
+    import asyncio
+
+    from lokarpg.core.cache import TranslationCache
+
+    game = _copy_fixture_game(tmp_path / "big_mv")
+    map_path = game / "www" / "data" / "Map001.json"
+    if not map_path.is_file():
+        map_path = game / "data" / "Map001.json"
+    events = [None]
+    for ev_i in range(1, 181):
+        events.append(
+            {
+                "id": ev_i,
+                "name": f"EV{ev_i:03d}",
+                "note": "",
+                "pages": [
+                    {
+                        "conditions": {},
+                        "directionFix": False,
+                        "image": {},
+                        "list": [
+                            {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2]},
+                            {
+                                "code": 401,
+                                "indent": 0,
+                                "parameters": [f"Hero visits unique house number {ev_i} today."],
+                            },
+                            {"code": 0, "indent": 0, "parameters": []},
+                        ],
+                        "moveFrequency": 3,
+                        "moveRoute": {
+                            "list": [{"code": 0, "parameters": []}],
+                            "repeat": True,
+                            "skippable": False,
+                            "wait": False,
+                        },
+                        "moveSpeed": 3,
+                        "moveType": 0,
+                        "priorityType": 1,
+                        "stepAnime": False,
+                        "through": False,
+                        "trigger": 0,
+                        "walkAnime": True,
+                    }
+                ],
+                "x": 0,
+                "y": 0,
+            }
+        )
+    map_path.write_text(json.dumps({"events": events}, ensure_ascii=False), encoding="utf-8")
+
+    db_path = tmp_path / "big_free.db"
+    batches = {"seen": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        import urllib.parse
+
+        parsed = urllib.parse.parse_qs(request.content.decode("utf-8"))
+        qs = parsed.get("q", [])
+        if not qs:
+            return httpx.Response(200, json=[])
+        batches["seen"] += sum(1 for q in qs if "unique house" in q)
+        if batches["seen"] > 160:
+            raise KeyboardInterrupt("simulated Ctrl+C after chunk 1")
+        return httpx.Response(
+            200,
+            json=[q.replace("Hero visits", "Pahlawan mengunjungi") for q in qs],
+        )
+
+    transport = httpx.MockTransport(handler)
+    from lokarpg.cli import _run_translate_async, build_parser
+
+    parser = build_parser()
+    args = parser.parse_args(
+        ["translate", str(game), "--mode", "free", "--db", str(db_path), "--yes"]
+    )
+    with pytest.raises(KeyboardInterrupt):
+        asyncio.run(_run_translate_async(args, transport=transport))
+
+    with TranslationCache(db_path) as cache:
+        job = cache.get_latest_job_for_project(game)
+        assert job is not None
+        assert job.completed_units >= 160
+        assert job.completed_units < job.total_units
+
+
+def test_wave2c_export_review_xlsx_writes_custom_doc_props_roundtrip(tmp_path: Path) -> None:
+    """export_review_xlsx writes 6 auto-repair custom_doc_props readable via read_only=True."""
+    import openpyxl
+
+    game = _copy_fixture_game(tmp_path / "xlsx_props_game")
+    parsed = extract_project(inspect_project(game))
+    out_xlsx = tmp_path / "review_props.xlsx"
+    summary = {
+        "attempted": 12,
+        "accepted": 7,
+        "rejected": 3,
+        "failed": 2,
+        "skipped": 4,
+        "aborted_reason": "",
+    }
+    export_review_xlsx(parsed, {}, out_xlsx, repair_summary=summary)
+
+    wb = openpyxl.load_workbook(out_xlsx, read_only=True)
+    try:
+        props = {p.name: p.value for p in wb.custom_doc_props.props}
+    finally:
+        wb.close()
+
+    assert props["lokarpg_repair_attempted"] == 12
+    assert props["lokarpg_repair_accepted"] == 7
+    assert props["lokarpg_repair_rejected"] == 3
+    assert props["lokarpg_repair_failed"] == 2
+    assert props["lokarpg_repair_skipped"] == 4
+    assert props["lokarpg_repair_aborted_reason"] == "none"
+
+    # Non-empty aborted_reason round-trips verbatim.
+    out_xlsx_abort = tmp_path / "review_props_abort.xlsx"
+    export_review_xlsx(
+        parsed,
+        {},
+        out_xlsx_abort,
+        repair_summary={**summary, "aborted_reason": "transient_breaker_open"},
+    )
+    wb2 = openpyxl.load_workbook(out_xlsx_abort, read_only=True)
+    try:
+        props2 = {p.name: p.value for p in wb2.custom_doc_props.props}
+    finally:
+        wb2.close()
+    assert props2["lokarpg_repair_aborted_reason"] == "transient_breaker_open"

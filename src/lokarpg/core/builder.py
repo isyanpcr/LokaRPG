@@ -1130,6 +1130,7 @@ def export_review_xlsx(
     quarantine_reasons: Mapping[str, str] | None = None,
     quarantine_candidates: Mapping[str, str] | None = None,
     collapsed: bool = False,
+    repair_summary: Any = None,
 ) -> Path:
     """Export formula-safe `.xlsx` with exclusive `Review` and `Quarantined` sheets."""
     reason_map: dict[str, str] = {}
@@ -1294,6 +1295,52 @@ def export_review_xlsx(
                     )
                     for val in vals
                 ]
+            )
+
+        if repair_summary is not None:
+            from openpyxl.packaging.custom import IntProperty, StringProperty
+
+            def _rs_val(key: str, default: Any) -> Any:
+                if isinstance(repair_summary, Mapping):
+                    return repair_summary.get(key, default)
+                return getattr(repair_summary, key, default)
+
+            aborted = str(_rs_val("aborted_reason", "") or "").strip() or "none"
+            wb.custom_doc_props.append(
+                IntProperty(
+                    name="lokarpg_repair_attempted",
+                    value=int(_rs_val("attempted", 0) or 0),
+                )
+            )
+            wb.custom_doc_props.append(
+                IntProperty(
+                    name="lokarpg_repair_accepted",
+                    value=int(_rs_val("accepted", 0) or 0),
+                )
+            )
+            wb.custom_doc_props.append(
+                IntProperty(
+                    name="lokarpg_repair_rejected",
+                    value=int(_rs_val("rejected", 0) or 0),
+                )
+            )
+            wb.custom_doc_props.append(
+                IntProperty(
+                    name="lokarpg_repair_failed",
+                    value=int(_rs_val("failed", 0) or 0),
+                )
+            )
+            wb.custom_doc_props.append(
+                IntProperty(
+                    name="lokarpg_repair_skipped",
+                    value=int(_rs_val("skipped", 0) or 0),
+                )
+            )
+            wb.custom_doc_props.append(
+                StringProperty(
+                    name="lokarpg_repair_aborted_reason",
+                    value=aborted,
+                )
             )
 
         out = output_path.resolve()
@@ -1779,15 +1826,18 @@ def resolve_cached_translations(
     *,
     job_id: str | None = None,
     source_lang: str = "en",
+    out_winner_tiers: dict[str, str] | None = None,
 ) -> tuple[dict[str, str], list[CoverageQuarantinedItem]]:
     """Resolve effective cached translations and quarantined items respecting human edits."""
     if job_id is not None:
+        resolved_job_id: str | None = job_id
         prog_map = cache.get_unit_progress_map(job_id)
     else:
         latest_job = cache.get_latest_job_for_project(
             parsed.profile.project_root,
             prefer_completed=True,
         )
+        resolved_job_id = latest_job.job_id if latest_job else None
         prog_map = cache.get_unit_progress_map(latest_job.job_id) if latest_job else {}
 
     job_entries = cache.get_translations_batch([rec.cache_key for rec in prog_map.values()])
@@ -1797,9 +1847,11 @@ def resolve_cached_translations(
     quarantined_items: list[CoverageQuarantinedItem] = []
 
     manual_keys: dict[str, tuple[str, str, str]] = {}
+    unit_source_hashes: dict[str, str] = {}
     for unit in parsed.units:
         if unit.protected_logic or unit.unsupported:
             continue
+        unit_source_hashes[unit.unit_id] = hash_source_text(unit.source_text)
         k_unit_xlsx = _build_unit_manual_xlsx_key(
             unit.unit_id,
             unit.speaker,
@@ -1838,30 +1890,48 @@ def resolve_cached_translations(
     manual_batch = cache.get_translations_batch(
         [key for triple in manual_keys.values() for key in triple]
     )
+    repair_lookup = (
+        cache.get_unit_repairs_batch(
+            resolved_job_id,
+            source_lang,
+            list(unit_source_hashes.items()),
+        )
+        if resolved_job_id is not None and unit_source_hashes
+        else {}
+    )
 
     for unit in parsed.units:
         if unit.protected_logic or unit.unsupported:
             continue
+        shash = unit_source_hashes[unit.unit_id]
         k_unit_xlsx, k_xlsx, k_mtool = manual_keys[unit.unit_id]
         unit_xlsx_hit = manual_batch.get(k_unit_xlsx)
         if unit_xlsx_hit is not None:
             translations[unit.unit_id] = unit_xlsx_hit.translated_text
+            if out_winner_tiers is not None:
+                out_winner_tiers[unit.unit_id] = "human"
             continue
 
         prog = prog_map.get(unit.unit_id)
         job_entry: CacheEntry | None = job_entries.get(prog.cache_key) if prog else None
         if job_entry is not None and job_entry.origin == "human_edit":
             translations[unit.unit_id] = job_entry.translated_text
+            if out_winner_tiers is not None:
+                out_winner_tiers[unit.unit_id] = "human"
             continue
 
         manual_hit = manual_batch.get(k_xlsx) or manual_batch.get(k_mtool)
         if manual_hit is not None:
             translations[unit.unit_id] = manual_hit.translated_text
+            if out_winner_tiers is not None:
+                out_winner_tiers[unit.unit_id] = "human"
             continue
 
-        tm_hit = human_tm.get((hash_source_text(unit.source_text), unit.bucket))
+        tm_hit = human_tm.get((shash, unit.bucket))
         if tm_hit is not None:
             translations[unit.unit_id] = tm_hit.translated_text
+            if out_winner_tiers is not None:
+                out_winner_tiers[unit.unit_id] = "human"
             continue
 
         if prog is not None and prog.status == "skipped":
@@ -1870,6 +1940,8 @@ def resolve_cached_translations(
                 source_lang=source_lang,
                 job_entry_text=job_entry.translated_text if job_entry is not None else None,
             )
+            if out_winner_tiers is not None:
+                out_winner_tiers[unit.unit_id] = "skipped"
             continue
 
         if prog is not None and prog.status == "quarantined":
@@ -1881,9 +1953,24 @@ def resolve_cached_translations(
                     reason=prog.error_detail or "quarantined",
                 )
             )
+            if out_winner_tiers is not None:
+                out_winner_tiers[unit.unit_id] = "quarantined"
+            continue
+
+        repair_hit = repair_lookup.get((unit.unit_id, shash))
+        if (
+            repair_hit is not None
+            and repair_hit.status == "accepted"
+            and repair_hit.repaired_text is not None
+        ):
+            translations[unit.unit_id] = repair_hit.repaired_text
+            if out_winner_tiers is not None:
+                out_winner_tiers[unit.unit_id] = "repair"
             continue
 
         if job_entry is not None:
             translations[unit.unit_id] = job_entry.translated_text
+            if out_winner_tiers is not None:
+                out_winner_tiers[unit.unit_id] = "mt"
 
     return translations, quarantined_items

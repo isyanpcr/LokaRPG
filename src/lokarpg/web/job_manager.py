@@ -495,6 +495,8 @@ class _ManagedJob:
     source_lang: str = "auto"
     resolved_source_lang: str = "en"
     jp_entity_mode: str = "default"
+    auto_repair: bool = True
+    repair_summary: Any = None
     profile_is_synthetic_custom: bool = False
     backend_dirty: bool = False
     source_lang_reset_pending: bool = False
@@ -1660,6 +1662,7 @@ class JobManager:
         custom_qa_rules_yaml: str | None = None,
         source_lang: str = "auto",
         jp_entity_mode: str = "default",
+        auto_repair: bool = True,
     ) -> JobSnapshot:
         """Register a non-blocking job in `preparing` phase and launch its daemon worker."""
         if self.is_shutting_down:
@@ -1891,6 +1894,7 @@ class JobManager:
                 source_lang=source_lang,
                 resolved_source_lang=resolved_source_lang,
                 jp_entity_mode=jp_entity_mode,
+                auto_repair=auto_repair,
                 worker=worker,
                 worker_thread=worker.thread,
                 loop=loop,
@@ -3089,6 +3093,7 @@ class JobManager:
         )
         emit("exporting", "Menulis laporan cakupan, Delta Patch & review.xlsx...", 99)
         export_delta_patch(ws.parsed, raw_translations, delta_path)
+        repair_summary = getattr(job, "repair_summary", None)
         export_review_xlsx(
             ws.parsed,
             raw_translations,
@@ -3096,6 +3101,7 @@ class JobManager:
             qa_report=qa_report,
             quarantined_unit_ids=quarantined_ids,
             quarantined_items=quarantined_items,
+            repair_summary=repair_summary,
         )
         export_mtool_json(ws.parsed, raw_translations, mtool_path)
         cov = build_coverage_report(
@@ -3138,6 +3144,11 @@ class JobManager:
             "phase_steps": [
                 step.model_dump(mode="json") for step in telemetry_fields["phase_steps"]
             ],
+            "auto_repair": (
+                repair_summary.model_dump(mode="json")
+                if hasattr(repair_summary, "model_dump")
+                else repair_summary
+            ),
         }
         _write_json_atomic(telemetry_path, telemetry_payload, prefix=".telemetry.")
 
@@ -4089,6 +4100,57 @@ class JobManager:
                 self._update_snapshot(job, status="cancelled", phase="cancelled", phase_detail="")
                 return
 
+            if (
+                job.mode in ("ai", "hybrid")
+                and job.auto_repair
+                and ai_cfg is not None
+                and not self._should_abort_job(job)
+            ):
+                try:
+                    from lokarpg.translators.auto_repair import run_auto_repair_pass
+
+                    self._update_snapshot(
+                        job,
+                        event_name="progress",
+                        phase="qa",
+                        phase_detail="Menjalankan auto-repair QA (best-effort)...",
+                    )
+                    async with AIClient(
+                        ai_cfg,
+                        transport=self.transport,
+                        pacer=shared_pacer,
+                        key_pool=shared_key_pool,
+                    ) as repair_client:
+                        job.repair_summary = await run_auto_repair_pass(
+                            ws.parsed,
+                            cache,
+                            ai_client=repair_client,
+                            job_id=job_id,
+                            source_lang=job.resolved_source_lang,
+                            style_profile=job.style_profile,
+                            extra_forbidden_words=(
+                                job.custom_qa_rules.qa_forbidden_words
+                                if job.custom_qa_rules
+                                else ()
+                            ),
+                            cancel_event=job.cancel_event,
+                        )
+                    if job.repair_summary is not None and job.repair_summary.attempted > 0:
+                        self._append_job_event(
+                            job,
+                            f"Auto-repair QA: {job.repair_summary.accepted} diterima / "
+                            f"{job.repair_summary.attempted} dicoba",
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Auto-repair QA failed non-fatally for job %s: %s",
+                        job_id,
+                        sanitize_error_text(
+                            str(exc).strip() or type(exc).__name__,
+                            extra_secrets=self.credential_store.iter_active_secrets(),
+                        ),
+                    )
+
             loop = asyncio.get_running_loop()
 
             def _emit_build_phase(phase_code: str, detail: str, pct: int) -> None:
@@ -4887,6 +4949,16 @@ class JobManager:
             for u in eligible
         }
         manual_entries = cache.get_translations_batch(list(manual_keys.values()))
+        unit_hashes = {u.unit_id: hash_source_text(u.source_text) for u in eligible}
+        repair_entries = (
+            cache.get_unit_repairs_batch(
+                job_id,
+                job.resolved_source_lang,
+                list(unit_hashes.items()),
+            )
+            if unit_hashes
+            else {}
+        )
 
         rows: list[dict[str, Any]] = []
         effective_translations: dict[str, str] = {}
@@ -4895,6 +4967,7 @@ class JobManager:
             job_entry = job_entries.get(prog.cache_key) if prog else None
             manual_key = manual_keys[unit.unit_id]
             manual_entry = manual_entries.get(manual_key)
+            repair_entry = repair_entries.get((unit.unit_id, unit_hashes[unit.unit_id]))
 
             if prog is not None and prog.status == "skipped":
                 machine_text = resolve_skipped_unit_text(
@@ -4924,10 +4997,20 @@ class JobManager:
                 translated_text = ""
                 origin = "quarantined"
                 is_quarantined = True
+            elif job_entry is not None and job_entry.origin == "human_edit":
+                translated_text = job_entry.translated_text
+                origin = job_entry.origin
+                is_edited = True
+            elif (
+                repair_entry is not None
+                and repair_entry.status == "accepted"
+                and repair_entry.repaired_text is not None
+            ):
+                translated_text = repair_entry.repaired_text
+                origin = "ai_repair"
             elif job_entry is not None:
                 translated_text = job_entry.translated_text
                 origin = job_entry.origin
-                is_edited = job_entry.origin == "human_edit"
             else:
                 translated_text = ""
                 origin = "untranslated"

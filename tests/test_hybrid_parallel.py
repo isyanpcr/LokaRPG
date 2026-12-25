@@ -812,7 +812,12 @@ async def test_job_manager_shares_token_bucket_pacer_between_stage1_and_stage2(
         keepalive_interval=0.05,
     )
     scan = await jm.register_scan(project_path=game_root, provider="gemini")
-    snap = await jm.start_job(scan_id=scan.scan_id, mode="hybrid", provider="gemini")
+    snap = await jm.start_job(
+        scan_id=scan.scan_id,
+        mode="hybrid",
+        provider="gemini",
+        auto_repair=False,
+    )
     managed = jm._get_job(snap.job_id)
     assert managed.task is not None
     await asyncio.wait_for(managed.task, timeout=10.0)

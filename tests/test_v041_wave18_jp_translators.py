@@ -730,7 +730,15 @@ def test_free_google_term_replacements_tier1_tier2_tier3_and_source_lang(monkeyp
             super().__init__(*args, **kwargs)
             self.calls = 0
 
-        async def _translate_texts(self, texts, *, fmt, stats, failed_5xx_indices=None):  # type: ignore[no-untyped-def]
+        async def _translate_texts(  # type: ignore[no-untyped-def]
+            self,
+            texts,
+            *,
+            fmt,
+            stats,
+            failed_5xx_indices=None,
+            on_chunk_done=None,
+        ):
             self.calls += 1
             if fmt == "html":
                 return [None for _ in texts]
