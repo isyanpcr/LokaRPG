@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.4.7](https://github.com/isyanpcr/LokaRPG/compare/v0.4.6...v0.4.7) (2026-12-26)
+
+
+### Bug Fixes
+
+* clear daemon worker busy flag before resolving future and stabilize CI tests ([8d64e2a](https://github.com/isyanpcr/LokaRPG/commit/8d64e2a90a79217a2748e9daa4fc1cf3dd6e2611))
+* harden v0.4.7 runtime, security, UX, and JP-&gt;ID translation pipeline ([8ff0888](https://github.com/isyanpcr/LokaRPG/commit/8ff0888a72bc893952050bede88bb075c1706d02))
+* normalize Windows extended-length prefix in assert_safe_workspace_path ([790865a](https://github.com/isyanpcr/LokaRPG/commit/790865a2bb5803b69c7d27208f0181acd7479865))
+* resolve canonical workspace path in assert_safe_workspace_path on Windows Python 3.11 ([304fd9f](https://github.com/isyanpcr/LokaRPG/commit/304fd9f9588b1a250205d54dbc9987649509ec9a))
+
 ## [0.4.6](https://github.com/isyanpcr/LokaRPG/compare/v0.4.5...v0.4.6) (2026-12-25)
 
 
