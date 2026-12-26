@@ -257,25 +257,31 @@ async def test_mem2_prepare_sync_cancel_closes_opened_cache(tmp_path: Path) -> N
     jm = JobManager()
     summary = await jm.register_scan(project_path=game_dir)
     opened: list[TranslationCache] = []
+    cancelled_jobs: list[_ManagedJob] = []
     orig_open = jm._open_workspace_cache
-    job_ref: list[_ManagedJob] = []
 
     def _spy_open(ws: _WorkspaceEntry) -> TranslationCache:
         c = orig_open(ws)
         opened.append(c)
-        if job_ref:
-            job_ref[0].cancel_flag.set()
-            job_ref[0].cancel_event.set()
+        with jm._lifecycle_lock:
+            target_job = next(
+                (j for j in jm._jobs.values() if j.workspace is ws),
+                None,
+            )
+        assert target_job is not None
+        target_job.cancel_flag.set()
+        target_job.cancel_event.set()
+        cancelled_jobs.append(target_job)
         return c
 
     with patch.object(jm, "_open_workspace_cache", side_effect=_spy_open):
         job_snap = await jm.start_job(scan_id=summary.scan_id, mode="free")
         job = jm._get_job(job_snap.job_id)
-        job_ref.append(job)
         if job.task is not None:
             await job.task
 
     assert len(opened) == 1
+    assert cancelled_jobs == [job]
     assert opened[0]._closed is True
     await jm.shutdown()
 
