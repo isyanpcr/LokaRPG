@@ -118,6 +118,7 @@ def test_frontend_static_contracts_zero_window_confirm_and_csp_hygiene() -> None
     assert "summaryLoadSeq" in sum_slice
 
 
+@pytest.mark.node
 def test_node_probe_app_js_409_code_and_glossary_drawer_fixes() -> None:
     node_bin = shutil.which("node")
     if not node_bin:
@@ -421,6 +422,7 @@ eval(code);
     assert proc.returncode == 0, f"app.js probe failed:\n{proc.stdout}\n{proc.stderr}"
 
 
+@pytest.mark.node
 def test_node_probe_editor_js_reset_gate_fr409_pagination_clamp_and_confirm() -> None:
     node_bin = shutil.which("node")
     if not node_bin:

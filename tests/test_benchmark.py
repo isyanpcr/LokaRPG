@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import importlib.util
 import json
-import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -30,15 +29,23 @@ EXPECTED_CATEGORIES = {
 }
 
 
-def _load_runner_module() -> ModuleType:
-    if not RUNNER_PATH.is_file():
-        raise FileNotFoundError(f"Missing benchmark runner: {RUNNER_PATH}")
-    spec = importlib.util.spec_from_file_location("rpgmv_benchmark_runner", RUNNER_PATH)
+def _load_script_module(
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    script_path: Path,
+) -> ModuleType:
+    if not script_path.is_file():
+        raise FileNotFoundError(f"Missing benchmark script: {script_path}")
+    spec = importlib.util.spec_from_file_location(name, script_path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = mod
+    monkeypatch.setitem(sys.modules, spec.name, mod)
     spec.loader.exec_module(mod)
     return mod
+
+
+def _load_runner_module(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+    return _load_script_module(monkeypatch, "rpgmv_benchmark_runner", RUNNER_PATH)
 
 
 def test_benchmark_dataset_schema_and_reference_quality() -> None:
@@ -94,9 +101,9 @@ def test_benchmark_dataset_schema_and_reference_quality() -> None:
     assert seen_cats == EXPECTED_CATEGORIES
 
 
-def test_compute_chrf_scores_meaningfully() -> None:
+def test_compute_chrf_scores_meaningfully(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify pure-Python chrF score handles exact match, layout newlines, and degradation."""
-    mod = _load_runner_module()
+    mod = _load_runner_module(monkeypatch)
     assert mod.compute_chrf("Aku sedang belajar.", "Aku sedang belajar.") == 100.0
     assert mod.compute_chrf("", "Aku sedang belajar.") == 0.0
     wrapped_score = mod.compute_chrf(
@@ -112,23 +119,16 @@ def test_compute_chrf_scores_meaningfully() -> None:
     assert good > weak
 
 
-def test_offline_benchmark_runner_and_cli_artifacts(tmp_path: Path) -> None:
+def test_offline_benchmark_runner_and_cli_artifacts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     """Verify offline benchmark executes all 3 pipelines cleanly and outputs valid JSON/MD."""
-    _load_runner_module()
-    proc = subprocess.run(
-        [
-            sys.executable,
-            str(RUNNER_PATH),
-            "--offline",
-            "--output-dir",
-            str(tmp_path),
-        ],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=False,
-    )
-    assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+    mod = _load_runner_module(monkeypatch)
+    rc = mod.main(["--offline", "--output-dir", str(tmp_path)])
+    captured = capsys.readouterr()
+    assert rc == 0, f"stderr={captured.err}\nstdout={captured.out}"
 
     results_file = tmp_path / "results.json"
     report_file = tmp_path / "REPORT.md"
@@ -174,7 +174,11 @@ def test_offline_benchmark_runner_and_cli_artifacts(tmp_path: Path) -> None:
     assert r"\n<Raka>" in escape_row
 
 
-def test_mv_bench_game_fixture_and_real_tool_evaluator_offline(tmp_path: Path) -> None:
+def test_mv_bench_game_fixture_and_real_tool_evaluator_offline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     """Verify mv_bench_game fixture & offline real-tool evaluator metrics and safety gates."""
     from lokarpg.engines.rm_json.inspector import inspect_project
     from lokarpg.engines.rm_json.parser import extract_project
@@ -191,24 +195,10 @@ def test_mv_bench_game_fixture_and_real_tool_evaluator_offline(tmp_path: Path) -
     assert profile.plugins.mpp_choice_ex is True
     assert parsed.logic_scan.occurrences
 
-    real_runner = REPO_ROOT / "benchmarks" / "run_real_tools_benchmark.py"
-    if not real_runner.is_file():
-        raise FileNotFoundError(f"Missing real-tool benchmark runner: {real_runner}")
-
-    proc = subprocess.run(
-        [
-            sys.executable,
-            str(real_runner),
-            "--offline",
-            "--output-dir",
-            str(tmp_path),
-        ],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=False,
-    )
-    assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+    real_mod = _load_real_bench_module(monkeypatch, name="rpgmv_real_bench_runner")
+    rc = real_mod.main(["--offline", "--output-dir", str(tmp_path)])
+    captured = capsys.readouterr()
+    assert rc == 0, f"stderr={captured.err}\nstdout={captured.out}"
     payload = json.loads((tmp_path / "results.json").read_text(encoding="utf-8"))
     assert payload["mode"] == "offline"
     tools = {t["key"]: t for t in payload["tools"]}
@@ -225,12 +215,6 @@ def test_mv_bench_game_fixture_and_real_tool_evaluator_offline(tmp_path: Path) -
     assert (tmp_path / "REPORT.md").is_file()
 
     # Verify _rmtree_force deletes read-only .git pack-style artifacts cleanly on Windows.
-    spec = importlib.util.spec_from_file_location("rpgmv_real_bench_runner", real_runner)
-    assert spec is not None and spec.loader is not None
-    real_mod = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = real_mod
-    spec.loader.exec_module(real_mod)
-
     ro_root = tmp_path / "ro_clone"
     pack_dir = ro_root / ".git" / "objects" / "pack"
     pack_dir.mkdir(parents=True)
@@ -241,16 +225,15 @@ def test_mv_bench_game_fixture_and_real_tool_evaluator_offline(tmp_path: Path) -
     assert not ro_root.exists()
 
 
-def test_blind_judge_pack_anonymizes_and_excludes_tool_leaks(tmp_path: Path) -> None:
+def test_blind_judge_pack_anonymizes_and_excludes_tool_leaks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     """Offline blind judge exporter builds 30 shuffled anonymous items without tool leaks."""
     judge_script = REPO_ROOT / "benchmarks" / "export_judge_pack.py"
     assert judge_script.is_file()
-
-    spec = importlib.util.spec_from_file_location("rpgmv_export_judge_pack", judge_script)
-    assert spec is not None and spec.loader is not None
-    judge_mod = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = judge_mod
-    spec.loader.exec_module(judge_mod)
+    judge_mod = _load_script_module(monkeypatch, "rpgmv_export_judge_pack", judge_script)
 
     dataset = json.loads(DATASET_PATH.read_text(encoding="utf-8"))
     raw_outs = {r["id"]: f"[raw] {r['reference_id']}" for r in dataset}
@@ -388,35 +371,22 @@ def test_blind_judge_pack_anonymizes_and_excludes_tool_leaks(tmp_path: Path) -> 
             assert st["wins"] + st["ties"] + st["losses"] == st["count"]
 
     # CLI integration with --offline --export-judge-pack produces all 4 artifacts safely.
-    real_runner = REPO_ROOT / "benchmarks" / "run_real_tools_benchmark.py"
     cli_dir = tmp_path / "cli_run"
-    proc = subprocess.run(
-        [
-            sys.executable,
-            str(real_runner),
-            "--offline",
-            "--export-judge-pack",
-            "--output-dir",
-            str(cli_dir),
-        ],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=False,
-    )
-    assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+    real_mod = _load_real_bench_module(monkeypatch, name="rpgmv_real_bench_judge")
+    rc = real_mod.main(["--offline", "--export-judge-pack", "--output-dir", str(cli_dir)])
+    captured = capsys.readouterr()
+    assert rc == 0, f"stderr={captured.err}\nstdout={captured.out}"
     assert (cli_dir / "blind_judge_pack.md").is_file()
     assert (cli_dir / "blind_judge_key.json").is_file()
 
 
-def _load_real_bench_module() -> ModuleType:
+def _load_real_bench_module(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    name: str = "rpgmv_real_bench_v030",
+) -> ModuleType:
     real_runner = REPO_ROOT / "benchmarks" / "run_real_tools_benchmark.py"
-    spec = importlib.util.spec_from_file_location("rpgmv_real_bench_v030", real_runner)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = mod
-    spec.loader.exec_module(mod)
-    return mod
+    return _load_script_module(monkeypatch, name, real_runner)
 
 
 def test_v030_benchmark_raw_ai_mode_and_stored_competitors_offline(
@@ -427,7 +397,7 @@ def test_v030_benchmark_raw_ai_mode_and_stored_competitors_offline(
     from lokarpg.translators.ai_client import AIProviderConfig
 
     monkeypatch.setattr(AIProviderConfig, "resolved_rpm_limit", lambda self: None)
-    mod = _load_real_bench_module()
+    mod = _load_real_bench_module(monkeypatch)
     out_dir = tmp_path / "v030_out"
     payload = mod.run_v030_benchmark(
         modes=("hybrid", "ai", "raw_ai"),
@@ -485,7 +455,7 @@ def test_v030_benchmark_shares_pacer_and_records_rate_limit_stats(
     from lokarpg.translators.ai_client import AIClient, AIProviderConfig
     from lokarpg.translators.base import TokenBucketPacer
 
-    mod = _load_real_bench_module()
+    mod = _load_real_bench_module(monkeypatch)
     base_transport = mod._create_offline_benchmark_transport()
     calls = {"count": 0}
 
@@ -535,22 +505,18 @@ def test_v030_benchmark_shares_pacer_and_records_rate_limit_stats(
     assert run_stats["batch_retries"] <= 1
 
 
-def _load_real_collector_module() -> ModuleType:
+def _load_real_collector_module(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     collector_path = REPO_ROOT / "benchmarks" / "collect_real_benchmark.py"
-    spec = importlib.util.spec_from_file_location("lokarpg_collect_real_bench", collector_path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = mod
-    spec.loader.exec_module(mod)
-    return mod
+    return _load_script_module(monkeypatch, "lokarpg_collect_real_bench", collector_path)
 
 
 def test_collect_real_benchmark_anonymizes_and_renders_markdown(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Collector strips game_title and quarantined_items while keeping aggregate metrics."""
-    mod = _load_real_collector_module()
+    mod = _load_real_collector_module(monkeypatch)
     export_dir = tmp_path / "web_exports" / "job-1"
     export_dir.mkdir(parents=True)
 
@@ -677,9 +643,12 @@ def test_collect_real_benchmark_anonymizes_and_renders_markdown(
     assert capsys.readouterr().out == md_out
 
 
-def test_collect_real_benchmark_upsert_replaces_same_run_key(tmp_path: Path) -> None:
+def test_collect_real_benchmark_upsert_replaces_same_run_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Re-running collector with identical run key updates entry without duplication."""
-    mod = _load_real_collector_module()
+    mod = _load_real_collector_module(monkeypatch)
     export_dir = tmp_path / "web_exports" / "job-upsert"
     export_dir.mkdir(parents=True)
     out_json = tmp_path / "real_games_results.json"
@@ -732,3 +701,76 @@ def test_collect_real_benchmark_upsert_replaces_same_run_key(tmp_path: Path) -> 
     assert store["entries"][0]["translated_percent"] == 100.0
     assert store["entries"][0]["elapsed_seconds"] == 42.5
     assert store["entries"][0]["notes"] == "Re-run updated"
+
+
+@pytest.mark.real_pacing
+def test_offline_benchmarks_bypass_real_sleeps(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Offline benchmark helpers must not invoke real wall-clock sleeps even with real_pacing."""
+    import asyncio
+    import shutil
+
+    import httpx
+    from pydantic import SecretStr
+
+    from lokarpg.translators.base import TokenBucketPacer
+
+    bench_mod = _load_runner_module(monkeypatch)
+    real_mod = _load_real_bench_module(monkeypatch)
+
+    real_sleep_calls: list[float] = []
+    orig_sleep = asyncio.sleep
+
+    async def spy_sleep(delay: float, *a: Any, **kw: Any) -> None:
+        if delay > 0:
+            real_sleep_calls.append(delay)
+        await orig_sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", spy_sleep)
+
+    # Offline clients5 chunk retry must not wait on wall-clock backoff.
+    attempts = {"n": 0}
+
+    def retry_once(request: httpx.Request) -> httpx.Response:
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            return httpx.Response(429, text="rate limited")
+        return httpx.Response(200, json=["Halo"])
+
+    async def exercise_chunks() -> list[str]:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(retry_once)) as client:
+            return await bench_mod._post_clients5_text_chunks(client, ["Hello"], offline=True)
+
+    assert asyncio.run(exercise_chunks()) == ["Halo"]
+    assert real_sleep_calls == []
+
+    # Offline v0.3.0 AI mode uses virtual pacer time so wait stats remain accurate without sleeping.
+    seen_pacers: list[TokenBucketPacer] = []
+    orig_acquire = TokenBucketPacer.acquire
+
+    async def spy_acquire(self: TokenBucketPacer, *a: Any, **kw: Any) -> float:
+        seen_pacers.append(self)
+        return await orig_acquire(self, *a, **kw)
+
+    monkeypatch.setattr(TokenBucketPacer, "acquire", spy_acquire)
+
+    work_game = tmp_path / "offline_v030_game"
+    shutil.copytree(real_mod.DEFAULT_MV_BENCH_GAME, work_game)
+    asyncio.run(
+        real_mod._run_lokarpg_v030_mode(
+            work_game,
+            mode="ai",
+            cache_db_path=tmp_path / "cache.db",
+            profile_path=tmp_path / "style.yaml",
+            provider="gemini",
+            model_id="gemini-3.5-flash-lite",
+            api_key=SecretStr("AIzaFakeOfflineBench12345"),
+            register=None,
+            offline=True,
+        )
+    )
+    assert seen_pacers
+    assert seen_pacers[0].total_wait_seconds > 0.0
+    assert real_sleep_calls == []

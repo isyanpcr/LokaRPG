@@ -30,6 +30,7 @@ from pydantic import SecretStr
 from starlette.datastructures import Headers, MutableHeaders, QueryParams
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from lokarpg._paths import WORKSPACE_DIR_NAMES_CF
 from lokarpg.core.models import AIProviderKind, CredentialSource, CredentialStatus, MaskedKeyInfo
 from lokarpg.engines.rm_json.inspector import find_child_ci, resolve_mv_layout
 from lokarpg.translators.ai_client import ENV_KEY_BY_PROVIDER, sanitize_error_text
@@ -57,6 +58,11 @@ _SECURITY_HEADERS: dict[str, str] = {
     "X-Frame-Options": "DENY",
     "Referrer-Policy": "no-referrer",
     "Cache-Control": "no-store, no-cache, must-revalidate",
+    "Content-Security-Policy": (
+        "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; "
+        "img-src 'self' data:; connect-src 'self'; object-src 'none'; "
+        "base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+    ),
 }
 
 
@@ -94,36 +100,42 @@ def resolve_static_asset_path(
     return allowlist.get(normalized)
 
 
+class InputValidationError(ValueError):
+    """Raised when user-supplied Web API input or configuration fails validation."""
+
+
 def validate_local_mv_project_path(raw_path: str) -> Path:
     """Canonicalize and validate a local unpacked RPG Maker MV project directory."""
     if not isinstance(raw_path, str):
         raise TypeError("Project path must be a string")
     if "\x00" in raw_path:
-        raise ValueError("Project path contains invalid null byte")
+        raise InputValidationError("Project path contains invalid null byte")
     cleaned = raw_path.strip()
     if not cleaned:
-        raise ValueError("Project path must not be empty")
+        raise InputValidationError("Project path must not be empty")
     if ".." in Path(cleaned).parts:
-        raise ValueError("Path traversal segments ('..') are not allowed in project path")
+        raise InputValidationError("Path traversal segments ('..') are not allowed in project path")
 
     expanded = os.path.expanduser(cleaned)
     # Reject UNC and Windows device-namespace paths before normpath/resolve trigger SMB probes.
     for candidate in (cleaned, expanded):
         if candidate[:2].replace("\\", "/") == "//" or candidate.startswith(("\\??\\", "/??/")):
-            raise ValueError("UNC or network paths are not allowed for local project path")
+            raise InputValidationError(
+                "UNC or network paths are not allowed for local project path"
+            )
 
     normalized_str = os.path.normpath(expanded)
     try:
         resolved = Path(normalized_str).resolve(strict=True)
     except OSError as exc:
-        raise ValueError(f"Project directory does not exist: {cleaned}") from exc
+        raise InputValidationError(f"Project directory does not exist: {cleaned}") from exc
     if not resolved.is_dir():
-        raise ValueError(f"Project path is not a directory: {resolved}")
+        raise InputValidationError(f"Project path is not a directory: {resolved}")
 
     _, data_dir = resolve_mv_layout(resolved)
     sys_file = find_child_ci(data_dir, "System.json", want_dir=False)
     if sys_file is None or not sys_file.is_file():
-        raise ValueError(f"RPG Maker MV/MZ System.json not found in {data_dir}")
+        raise InputValidationError(f"RPG Maker MV/MZ System.json not found in {data_dir}")
     return resolved
 
 
@@ -168,29 +180,29 @@ def assert_safe_workspace_path(
             continue
     cur = root_resolved
     if rel is None:
-        raise ValueError(f"{label} escapes project directory: {path}")
+        raise InputValidationError(f"{label} escapes project directory: {path}")
     for part in rel.parts:
         if part in ("", "."):
             continue
         if part == "..":
             if cur == root_resolved:
-                raise ValueError(f"{label} escapes project directory: {path}")
+                raise InputValidationError(f"{label} escapes project directory: {path}")
             cur = cur.parent
             continue
         cur = cur / part
         if _is_reparse_or_symlink(cur):
-            raise ValueError(f"{label} traverses symlink or junction: {cur}")
+            raise InputValidationError(f"{label} traverses symlink or junction: {cur}")
 
     resolved = path.resolve()
     if not resolved.is_relative_to(root_resolved):
-        raise ValueError(f"{label} escapes project directory: {path}")
+        raise InputValidationError(f"{label} escapes project directory: {path}")
 
     if max_bytes is not None and resolved.exists():
         if _is_reparse_or_symlink(resolved):
-            raise ValueError(f"{label} traverses symlink or junction: {resolved}")
+            raise InputValidationError(f"{label} traverses symlink or junction: {resolved}")
         st = os.lstat(resolved)
         if stat.S_ISREG(st.st_mode) and st.st_size > max_bytes:
-            raise ValueError(f"{label} exceeds maximum size ({max_bytes} bytes): {path}")
+            raise InputValidationError(f"{label} exceeds maximum size ({max_bytes} bytes): {path}")
     return resolved
 
 
@@ -212,7 +224,7 @@ def read_bounded_workspace_text(
     with resolved.open("rb") as handle:
         raw = handle.read(max_bytes + 1)
     if len(raw) > max_bytes:
-        raise ValueError(f"{label} exceeds maximum size ({max_bytes} bytes): {path}")
+        raise InputValidationError(f"{label} exceeds maximum size ({max_bytes} bytes): {path}")
     return raw.decode(encoding)
 
 
@@ -497,10 +509,10 @@ class CredentialStore:
     ) -> Literal["session", "keyring"]:
         """Store a single primary API key in session memory or OS keyring."""
         if provider == "ollama":
-            raise ValueError("Ollama runs locally and does not use API keys")
+            raise InputValidationError("Ollama runs locally and does not use API keys")
         cleaned = api_key.strip()
         if not cleaned:
-            raise ValueError("API key must not be empty")
+            raise InputValidationError("API key must not be empty")
         mode = self._normalize_persist(persist)
         entry = _StoredKeyEntry(id=f"k-{secrets.token_hex(4)}", secret=SecretStr(cleaned))
         with self._lock:
@@ -526,10 +538,10 @@ class CredentialStore:
     ) -> MaskedKeyInfo:
         """Append an API key to a provider's pool (capped at 10 keys)."""
         if provider == "ollama":
-            raise ValueError("Ollama runs locally and does not use API keys")
+            raise InputValidationError("Ollama runs locally and does not use API keys")
         cleaned = api_key.strip()
         if not cleaned:
-            raise ValueError("API key must not be empty")
+            raise InputValidationError("API key must not be empty")
         clean_label = (label or "").strip()[:48]
         mode = self._normalize_persist(persist)
         with self._lock:
@@ -550,7 +562,7 @@ class CredentialStore:
                             )
                 total_stored = len(sess_entries) + len(kr_entries)
                 if total_stored >= MAX_KEYS_PER_PROVIDER:
-                    raise ValueError(
+                    raise InputValidationError(
                         f"Maksimal {MAX_KEYS_PER_PROVIDER} API key per provider ({provider})."
                     )
                 new_entry = _StoredKeyEntry(
@@ -581,7 +593,7 @@ class CredentialStore:
         """Remove a single key from session or OS keyring pool by `key_id`."""
         target_id = key_id.strip()
         if not target_id:
-            raise ValueError("key_id must not be empty")
+            raise InputValidationError("key_id must not be empty")
         with self._lock:
             sess_entries = list(self._session.get(provider, ()))
             new_sess = [e for e in sess_entries if e.id != target_id]
@@ -598,7 +610,7 @@ class CredentialStore:
             if len(new_kr) != len(kr_entries):
                 self._write_keyring_entries(provider, new_kr)
                 return
-        raise ValueError(f"Unknown key_id {key_id!r} for provider {provider!r}")
+        raise InputValidationError(f"Unknown key_id {key_id!r} for provider {provider!r}")
 
     def _collect_entries(
         self,
@@ -793,13 +805,18 @@ def _validate_zip_member_path(raw_name: str) -> PurePosixPath | None:
         raise UnsafeArchiveError(f"Unsafe absolute or backslash path in archive: {raw_name!r}")
     if ":" in raw_name:
         raise UnsafeArchiveError(f"Colon or drive/ADS path not allowed in archive: {raw_name!r}")
+    if any(ch in raw_name for ch in '<>"|?*'):
+        raise UnsafeArchiveError(
+            f"Windows illegal filename character not allowed in archive: {raw_name!r}"
+        )
     posix = PurePosixPath(raw_name)
     if not posix.parts or any(part in ("..", ".", "") for part in posix.parts):
         raise UnsafeArchiveError(f"Unsafe directory or traversal path in archive: {raw_name!r}")
     for part in posix.parts:
-        if part.casefold() == ".rpgmv_id":
+        part_cf = part.casefold()
+        if part_cf in WORKSPACE_DIR_NAMES_CF:
             raise UnsafeArchiveError(
-                f"Internal workspace directory '.rpgmv_id' not allowed in archive: {raw_name!r}"
+                f"Internal workspace directory {part_cf!r} not allowed in archive: {raw_name!r}"
             )
         if part.rstrip(" .") != part:
             raise UnsafeArchiveError(
@@ -850,6 +867,34 @@ def safe_extract_zip(
 
     try:
         zf_cm = zipfile.ZipFile(source, "r")
+    except (zipfile.BadZipFile, RuntimeError, NotImplementedError, zlib.error, EOFError) as exc:
+        raise UnsafeArchiveError(f"Invalid or unsupported ZIP archive: {exc}") from exc
+
+    # Re-open legacy Japanese ZIPs (no UTF-8 flag 0x800, non-ASCII names) with CP932 metadata.
+    needs_cp932 = False
+    try:
+        for info in zf_cm.infolist():
+            if (info.flag_bits & 0x800) == 0 and any(ord(ch) > 127 for ch in info.filename):
+                needs_cp932 = True
+                break
+        if needs_cp932:
+            zf_cm.close()
+            if isinstance(source, io.BytesIO):
+                source.seek(0)
+            try:
+                zf_cm = zipfile.ZipFile(source, "r", metadata_encoding="cp932")
+            except (
+                UnicodeDecodeError,
+                ValueError,
+                zipfile.BadZipFile,
+                RuntimeError,
+                NotImplementedError,
+                zlib.error,
+                EOFError,
+            ):
+                if isinstance(source, io.BytesIO):
+                    source.seek(0)
+                zf_cm = zipfile.ZipFile(source, "r")
     except (zipfile.BadZipFile, RuntimeError, NotImplementedError, zlib.error, EOFError) as exc:
         raise UnsafeArchiveError(f"Invalid or unsupported ZIP archive: {exc}") from exc
 
@@ -975,6 +1020,14 @@ class LocalSecurityMiddleware:
             return
 
         headers = Headers(scope=scope)
+        if headers.get("sec-fetch-site", "").strip().lower() == "cross-site":
+            resp = JSONResponse(
+                {"detail": "Forbidden Cross-Site Request"},
+                status_code=403,
+                headers=_SECURITY_HEADERS,
+            )
+            await resp(scope, receive, send)
+            return
         origins = headers.getlist("origin")
         if any(origin not in self.allowed_origins for origin in origins):
             resp = JSONResponse(

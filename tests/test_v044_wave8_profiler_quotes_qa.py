@@ -103,6 +103,7 @@ def test_inspector_filters_developer_slot_notes_and_keeps_valid_actors(tmp_path:
                 {"id": 6, "name": "9S", "nickname": ""},
                 {"id": 7, "name": "スズミン", "nickname": ""},
                 {"id": 8, "name": "夜川涼巳", "nickname": ""},
+                {"id": 9, "name": "よんねこ1_1", "nickname": ""},
             ],
             ensure_ascii=False,
         ),
@@ -110,7 +111,7 @@ def test_inspector_filters_developer_slot_notes_and_keeps_valid_actors(tmp_path:
     )
     profile = inspect_project(tmp_path)
     actors = profile.database.terms_by_table.get("Actors", ())
-    for bad in ("150まで使用できる", "テスト用キャラ", "未使用", "Actor_01"):
+    for bad in ("150まで使用できる", "テスト用キャラ", "未使用", "Actor_01", "よんねこ1_1"):
         assert bad not in actors
     for good in ("2B", "9S", "スズミン", "夜川涼巳"):
         assert good in actors

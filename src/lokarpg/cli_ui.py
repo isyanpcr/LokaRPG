@@ -57,6 +57,7 @@ QA_FLAG_LABELS: dict[str, str] = {
     "qa_adjacent_duplicate_word": "Kata berulang bersebelahan",
     "qa_tag_leak": "Kode game bocor ke teks",
     "qa_script_leak": "Aksara asing tersisa",
+    "qa_polarity_inversion": "Makna menang/kalah terbalik",
     "qa_pronoun_mix": "Kata sapaan/ganti orang tidak konsisten",
     "qa_midword_truncation": "Ada kata yang terpotong di tengah",
     "qa_cek_kata_warning": "Kata tidak baku terdeteksi",

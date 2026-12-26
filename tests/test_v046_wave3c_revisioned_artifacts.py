@@ -358,7 +358,9 @@ async def test_revisioned_artifacts_pinning_gc_and_clean_download_headers(tmp_pa
         dl = await client.get(f"/api/jobs/{job_id}/download/zip", headers=HEADERS)
         assert dl.status_code == 200
         assert dl.headers.get("cache-control") == "no-store"
-        assert 'filename="patch-id.zip"' in dl.headers.get("content-disposition", "")
+        assert 'filename="Chronicles_of_Silverbrook_patch_id.zip"' in dl.headers.get(
+            "content-disposition", ""
+        )
 
         # Collapsed xlsx also uses .r1 name and is recorded in pointer.
         dl_col = await client.get(

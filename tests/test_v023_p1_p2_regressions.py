@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import re
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -44,7 +43,6 @@ from lokarpg.translators.ai_client import AIProviderConfig
 from lokarpg.translators.ai_translator import AITranslator, translation_items_from_parsed
 from lokarpg.translators.free_google import DEFAULT_SHORT_PHRASES_PATH, ShortPhraseDict
 from lokarpg.web.security import validate_local_mv_project_path
-from lokarpg.web.server import create_app
 
 
 def _ai_json_resp(translations: list[dict[str, Any]]) -> httpx.Response:
@@ -431,37 +429,6 @@ def test_ai_translator_short_phrases_dedup_retry_feedback_and_qa_retry(tmp_path:
     assert qa_fail_res.results[0].quarantined is False
     assert qa_fail_res.results[0].translated_text == r"Please wait \N[1] at the gate."
     assert qa_fail_res.stats["quarantined"] == 0
-
-
-@pytest.mark.anyio
-async def test_web_ui_step4_step5_polish_preserves_csp_and_no_innerhtml() -> None:
-    app = create_app(port=18470, session_token="p2-tok-456")
-    transport = httpx.ASGITransport(app=app)
-
-    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:18470") as client:
-        root = await client.get("/")
-        assert root.status_code == 200
-        csp = root.headers.get("content-security-policy", "")
-        assert "default-src 'self'" in csp
-        assert "'unsafe-inline'" not in csp
-
-        html = root.text
-        assert 'id="live-stage-title"' in html
-        assert 'id="live-stage-desc"' in html
-        assert 'id="cov-asset-note"' in html
-        assert not re.search(r"\son[a-z]+\s*=", html, re.IGNORECASE)
-        assert not re.search(r"<[a-z][^>]*\sstyle\s*=", html, re.IGNORECASE)
-
-        js_resp = await client.get("/static/app.js")
-        assert js_resp.status_code == 200
-        js_text = js_resp.text
-        assert "innerHTML" not in js_text
-        assert not re.search(r"https?://", js_text, re.IGNORECASE)
-        assert "live-stage-title" in js_text
-        assert "live-stage-desc" in js_text
-        assert "cov-asset-note" in js_text
-        assert "commands_skipped_asset_bound" in js_text
-        assert "Terjemahan Selesai" in js_text
 
 
 def test_layout_resolution_supports_three_folder_levels_and_loose_data_dir(tmp_path: Path) -> None:

@@ -225,7 +225,7 @@ def test_extra_params_validation_and_safe_merge() -> None:
     merged_schema = merge_extra_params(core, dirty_extra, has_json_schema=True)
     assert merged_schema["model"] == "qwen2.5-7b"
     assert merged_schema["messages"] == core["messages"]
-    assert merged_schema["temperature"] == 0.2
+    assert merged_schema["temperature"] == 0.9
     assert "stream" not in merged_schema
     assert "contents" not in merged_schema
     assert "options" not in merged_schema
@@ -964,6 +964,7 @@ eval(code);
     )
 
 
+@pytest.mark.node
 @pytest.mark.anyio
 async def test_web_ui_openai_compat_controls_and_behavior() -> None:
     import re

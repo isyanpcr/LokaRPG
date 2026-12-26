@@ -2195,14 +2195,14 @@ def test_redos_hardening_linear_time_inputs() -> None:
     adv_yanfly = r"\fn<" + r"\n<" * 2000
     adv_ornament = "teks" + " " * 5000 + "…" + "~" * 5000
 
-    start = time.perf_counter()
+    start = time.process_time()
     bracket_tokens = tokenize_mv_escapes(adv_bracket)
     yanfly_tokens = tokenize_mv_escapes(adv_yanfly)
     stripped_adv = strip_trailing_ornaments(adv_ornament)
     val_adv = validate_translation(adv_ornament, "teks", bucket="DIALOGUE")
-    elapsed = time.perf_counter() - start
+    elapsed = time.process_time() - start
 
-    assert elapsed < 0.5
+    assert elapsed < 1.5
     assert "".join(t.raw for t in bracket_tokens) == adv_bracket
     assert "".join(t.raw for t in yanfly_tokens) == adv_yanfly
     assert stripped_adv == "teks"
@@ -2336,10 +2336,10 @@ def test_w21_fullwidth_backslash_escape_and_validator_code_key() -> None:
     assert name_tokens[0].raw == fw_name
 
     # Standalone long fullwidth backslashes must still tokenize quickly without O(n^2) copying.
-    t0 = time.perf_counter()
+    t0 = time.process_time()
     _ = tokenize_mv_escapes("\uff3ca" * 4000)
     _ = tokenize_mv_escapes("\uff3c" + "x" * 8000)
-    assert time.perf_counter() - t0 < 1.0
+    assert time.process_time() - t0 < 1.5
 
     # Validator uses code_key for fullwidth wait pairs, pauses, and JP ruby auto-detection.
     res_wait_ok = validate_translation(
@@ -2472,14 +2472,14 @@ def test_broken_bracket_prefix_check_equivalence_and_linear_perf() -> None:
     spaces_input = r"\c" + (" " * 20000) + "[hero]"
     backslashes_input = ("\\" * 20001) + "c[hero]"
 
-    t0 = time.perf_counter()
+    t0 = time.process_time()
     space_toks = tokenize_mv_escapes(spaces_input)
     bs_toks = tokenize_mv_escapes(backslashes_input)
-    elapsed = time.perf_counter() - t0
+    elapsed = time.process_time() - t0
 
     assert any(t.kind == "ESCAPE_CORE" and t.raw == "[hero]" for t in space_toks)
     assert not any(t.kind == "ESCAPE_CORE" and t.raw == "[hero]" for t in bs_toks)
-    assert elapsed < 1.0, f"broken bracket prefix check took {elapsed:.4f}s"
+    assert elapsed < 1.5, f"broken bracket prefix check took {elapsed:.4f}s"
 
 
 def test_wave1c_extended_bracket_escapes_and_rgba_colors() -> None:

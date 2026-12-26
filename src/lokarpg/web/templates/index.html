@@ -39,7 +39,7 @@
         </div>
       </div>
       <div class="topbar-meta">
-        <span class="status-dot-badge" id="status-connection">Berjalan Offline (Lokal)</span>
+        <span class="status-dot-badge" id="status-connection" role="status" aria-live="polite">Berjalan Offline (Lokal)</span>
         <span class="version-label">v__APP_VERSION__</span>
         <button
           id="btn-theme-toggle"
@@ -587,7 +587,7 @@
               <strong class="stat-value" id="live-retries">0</strong>
             </div>
             <div class="stat-cell">
-              <span class="stat-label">Perlu Dicek</span>
+              <span class="stat-label">Karantina</span>
               <strong class="stat-value" id="live-quarantined">0</strong>
             </div>
             <div class="stat-cell">
@@ -740,7 +740,7 @@
               <span class="stat-sublabel hidden" id="cov-qa-breakdown"></span>
             </div>
             <div class="stat-cell">
-              <span class="stat-label">Perlu Dicek</span>
+              <span class="stat-label">Karantina</span>
               <strong class="stat-value" id="cov-quarantined">0</strong>
             </div>
             <div class="stat-cell">
@@ -799,7 +799,7 @@
                 <polyline points="7 10 12 15 17 10" />
                 <line x1="12" y1="15" x2="12" y2="3" />
               </svg>
-              Unduh patch-id.zip
+              Unduh Patch (.zip)
             </button>
             <button id="btn-open-editor" type="button" class="btn btn-soft btn-lg">
               Edit Terjemahan
@@ -808,7 +808,7 @@
               Kamus &amp; Tokoh
             </button>
           </div>
-          <p id="install-guide-box" class="quiet-note">Panduan pasang: cadangkan folder data asli, lalu ekstrak patch-id.zip ke folder utama game.</p>
+          <p id="install-guide-box" class="quiet-note">Panduan pasang: cadangkan folder data asli, lalu ekstrak file <code>&lt;NamaGame&gt;_patch_id.zip</code> ke folder utama game.</p>
 
           <details id="secondary-exports" class="disclosure">
             <summary>Format Lain &amp; Review Manual (Excel)</summary>
@@ -824,7 +824,7 @@
                 <span>Gabungkan teks yang sama dalam satu baris</span>
               </label>
               <div class="section-divider"></div>
-              <p class="hint">Edit kolom <code>translation_id</code> di <code>review.xlsx</code>, lalu unggah kembali untuk memperbarui <code>patch-id.zip</code> tanpa menimpa hasil edit manual Anda.</p>
+              <p class="hint">Edit kolom <code>translation_id</code> di <code>review.xlsx</code>, lalu unggah kembali untuk memperbarui <code>&lt;NamaGame&gt;_patch_id.zip</code> tanpa menimpa hasil edit manual Anda.</p>
               <div class="input-group">
                 <input id="input-import-xlsx" type="file" accept=".xlsx" aria-label="Pilih file review.xlsx yang sudah diedit" />
                 <button id="btn-import-xlsx" type="button" class="btn btn-soft">Terapkan Perubahan Excel</button>
@@ -902,41 +902,46 @@
 
               <div class="editor-main">
                 <div class="editor-toolbar">
-                  <div class="pill-group compact editor-status-pills" role="group" aria-label="Filter status terjemahan">
-                    <button type="button" class="choice-pill editor-status-pill" data-status="all" aria-pressed="true">Semua</button>
-                    <button type="button" class="choice-pill editor-status-pill" data-status="edited" aria-pressed="false">Diedit</button>
-                    <button type="button" class="choice-pill editor-status-pill" data-status="flagged" aria-pressed="false">Perlu Cek</button>
-                    <button type="button" class="choice-pill editor-status-pill" data-status="translated" aria-pressed="false">Hasil Mesin</button>
+                  <div class="editor-toolbar-row">
+                    <div class="pill-group compact editor-status-pills" role="group" aria-label="Filter status terjemahan">
+                      <button type="button" class="choice-pill editor-status-pill" data-status="all" aria-pressed="true">Semua</button>
+                      <button type="button" class="choice-pill editor-status-pill" data-status="edited" aria-pressed="false">Diedit</button>
+                      <button type="button" class="choice-pill editor-status-pill" data-status="flagged" aria-pressed="false">Perlu Cek</button>
+                      <button type="button" class="choice-pill editor-status-pill" data-status="quarantined" aria-pressed="false">Karantina</button>
+                      <button type="button" class="choice-pill editor-status-pill" data-status="translated" aria-pressed="false">Hasil Mesin</button>
+                    </div>
+                    <div class="pill-group compact editor-triage-pills" role="group" aria-label="Filter prioritas catatan kualitas">
+                      <button type="button" class="choice-pill editor-flag-pill is-sev-high" id="btn-editor-flag-high" data-flag="__high__" aria-pressed="false">Tinggi</button>
+                      <button type="button" class="choice-pill editor-flag-pill is-sev-medium" id="btn-editor-flag-medium" data-flag="__medium__" aria-pressed="false">Sedang</button>
+                      <button type="button" class="choice-pill editor-flag-pill is-sev-low" id="btn-editor-flag-low" data-flag="__low__" aria-pressed="false">Rendah</button>
+                    </div>
                   </div>
-                  <div class="pill-group compact editor-triage-pills" role="group" aria-label="Filter prioritas catatan kualitas">
-                    <button type="button" class="choice-pill editor-flag-pill is-sev-high" id="btn-editor-flag-high" data-flag="__high__" aria-pressed="false">Tinggi</button>
-                    <button type="button" class="choice-pill editor-flag-pill is-sev-medium" id="btn-editor-flag-medium" data-flag="__medium__" aria-pressed="false">Sedang</button>
-                    <button type="button" class="choice-pill editor-flag-pill is-sev-low" id="btn-editor-flag-low" data-flag="__low__" aria-pressed="false">Rendah</button>
+                  <div class="editor-toolbar-row">
+                    <select id="editor-flag-filter" aria-label="Filter catatan kualitas">
+                      <option value="">Semua baris</option>
+                    </select>
+                    <input
+                      id="editor-text-search"
+                      type="text"
+                      placeholder="Cari teks..."
+                      aria-label="Cari teks"
+                      autocomplete="off"
+                    />
+                    <button
+                      id="btn-editor-replace-toggle"
+                      type="button"
+                      class="btn btn-soft btn-compact"
+                      aria-expanded="false"
+                    >
+                      Ganti Massal
+                    </button>
+                    <button id="btn-editor-undo" type="button" class="btn btn-soft btn-compact" disabled>
+                      Undo
+                    </button>
+                    <button id="btn-editor-reset-scope" type="button" class="btn btn-text-danger btn-compact">
+                      Reset File
+                    </button>
                   </div>
-                  <select id="editor-flag-filter" aria-label="Filter catatan kualitas">
-                    <option value="">Semua baris</option>
-                  </select>
-                  <input
-                    id="editor-text-search"
-                    type="text"
-                    placeholder="Cari teks..."
-                    aria-label="Cari teks"
-                    autocomplete="off"
-                  />
-                  <button
-                    id="btn-editor-replace-toggle"
-                    type="button"
-                    class="btn btn-soft btn-compact"
-                    aria-expanded="false"
-                  >
-                    Ganti Massal
-                  </button>
-                  <button id="btn-editor-undo" type="button" class="btn btn-soft btn-compact" disabled>
-                    Undo
-                  </button>
-                  <button id="btn-editor-reset-scope" type="button" class="btn btn-text-danger btn-compact">
-                    Reset File
-                  </button>
                 </div>
 
                 <div

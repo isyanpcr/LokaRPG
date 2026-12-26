@@ -39,8 +39,9 @@ replacements:
   - pattern: "luring"
     replacement: "offline"
     preserve_initial_case: true
-  - pattern: "laman"
+  - pattern: '(?<![\w-])laman(?![ \t]+(?:istana|rumah|depan|belakang|kerajaan|kastil|kuil|gedung|sekolah|taman)\b)(?![\w-])'
     replacement: "situs"
+    regex: true
     preserve_initial_case: true
   - pattern: "pranala"
     replacement: "link"
@@ -255,7 +256,7 @@ qa_forbidden_words:
   - '\bpos-?el\b'
   - '\baplikasi\s+percakapan\b'
   - '\bluring\b'
-  - '\blaman\b'
+  - '\blaman\b(?![ \t]+(?:istana|rumah|depan|belakang|kerajaan|kastil|kuil|gedung|sekolah|taman)\b)'
   - '\bpranala\b'
   - '\btetikus\b'
   - '\bpapan\s+(?:ketik|tombol)\b'

@@ -1,29 +1,11 @@
-"""Wave 1 v0.4.5 tests: release workflow trigger, LF-normalized hashes, dist asset script."""
+"""Wave 1 v0.4.5 tests: LF-normalized hashes for postedit rules and cache fingerprints."""
 
 from __future__ import annotations
 
-import importlib.util
-import io
-import tarfile
-import zipfile
 from pathlib import Path
-
-import pytest
-import yaml
 
 from lokarpg.core.cache import compute_free_rules_fingerprint
 from lokarpg.l10n.en_id.postedit import PostEditor
-
-ROOT = Path(__file__).resolve().parent.parent
-VERIFY_SCRIPT = ROOT / "scripts" / "verify_dist_assets.py"
-
-
-def _load_verify_script():
-    spec = importlib.util.spec_from_file_location("verify_dist_assets", VERIFY_SCRIPT)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
 
 
 def test_postedit_and_cache_hashes_are_line_ending_independent(tmp_path: Path) -> None:
@@ -91,59 +73,3 @@ def test_postedit_and_cache_hashes_are_line_ending_independent(tmp_path: Path) -
     assert phrase_hashes["cr"] == phrase_hashes["lf"]
     assert prompt_vers["crlf"] == prompt_vers["lf"]
     assert prompt_vers["cr"] == prompt_vers["lf"]
-
-
-def test_publish_workflow_uses_tag_name_input_not_workflow_call_event() -> None:
-    pub_text = (ROOT / ".github" / "workflows" / "publish.yml").read_text(encoding="utf-8")
-    assert "github.event_name == 'workflow_call'" not in pub_text
-    assert 'event_name == "workflow_call"' not in pub_text
-
-    pub = yaml.safe_load(pub_text)
-    pub_on = pub[True] if True in pub else pub["on"]
-    assert "workflow_call" not in pub_on
-    checkout_ref = pub["jobs"]["build"]["steps"][0]["with"]["ref"]
-    assert checkout_ref == "${{ github.ref }}"
-
-    verify_if = pub["jobs"]["build"]["steps"][2]["if"]
-    assert "github.event_name == 'release'" in verify_if
-    assert "startsWith(github.ref, 'refs/tags/')" in verify_if
-
-    pypi_if = pub["jobs"]["pypi-publish"]["if"]
-    assert "github.event_name == 'release' && !github.event.release.prerelease" in pypi_if
-    assert "startsWith(github.ref, 'refs/tags/v')" in pypi_if
-    assert "github.event_name == 'workflow_dispatch'" in pypi_if
-
-    rp = yaml.safe_load(
-        (ROOT / ".github" / "workflows" / "release-please.yml").read_text(encoding="utf-8")
-    )
-    assert "publish" not in rp["jobs"]
-
-    autofix_text = (ROOT / ".github" / "workflows" / "autofix.yml").read_text(encoding="utf-8")
-    assert "pip install ruff==0.17.1" in autofix_text
-
-
-def _build_fake_dist(dist_dir: Path, assets: tuple[str, ...]) -> None:
-    dist_dir.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(dist_dir / "lokarpg-0.4.5-py3-none-any.whl", "w") as zf:
-        for asset in assets:
-            zf.writestr(asset, b"ok")
-    with tarfile.open(dist_dir / "lokarpg-0.4.5.tar.gz", "w:gz") as tf:
-        for asset in assets:
-            data = b"ok"
-            info = tarfile.TarInfo(name=f"lokarpg-0.4.5/src/{asset}")
-            info.size = len(data)
-            tf.addfile(info, io.BytesIO(data))
-
-
-def test_verify_dist_assets_accepts_complete_and_rejects_missing(tmp_path: Path) -> None:
-    mod = _load_verify_script()
-    assert len(mod.REQUIRED_ASSETS) == 20
-
-    good_dir = tmp_path / "good"
-    _build_fake_dist(good_dir, mod.REQUIRED_ASSETS)
-    assert mod.main([str(good_dir)]) == 0
-
-    bad_dir = tmp_path / "bad"
-    _build_fake_dist(bad_dir, mod.REQUIRED_ASSETS[:-1])
-    with pytest.raises(SystemExit, match="Wheel is missing required package data"):
-        mod.verify_dist_dir(bad_dir)

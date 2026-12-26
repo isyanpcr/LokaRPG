@@ -29,7 +29,7 @@ Key security boundaries for LokaRPG include:
 - API key and secret handling (`keyring`, Pydantic `SecretStr`, `sanitize_error_text`). When the OS keyring backend is unavailable or fails, storage falls back to in-memory `session` mode (cleared when the server stops) and credential-write endpoints return `downgraded: true` so the Web UI displays an explicit warning.
 - Custom `--glossary` / `--qa-rules` JSON/YAML parsing (alias-bomb limits, file-size limits, AST ReDoS checks)
 - Regex safety in shielding, validation, QA, and post-editing pipelines
-- Safe extraction and building of `patch-id.zip`, `review.xlsx`, and `patch-delta.json`
+- Safe extraction and building of `<NamaGame>_patch_id.zip`, `review.xlsx`, and `patch-delta.json`
 
 ## Response Timeline
 

@@ -694,9 +694,10 @@ def test_import_xlsx_preserves_untouched_drafts_and_speaker_specificity(tmp_path
         untouched_entry = cache.get_translations_batch([prog_map[u_untouched.unit_id].cache_key])[
             prog_map[u_untouched.unit_id].cache_key
         ]
-        assert edit_entry.origin == "human_edit"
-        assert edit_entry.translated_text == "Suntingan khusus editor"
+        assert edit_entry.origin == "draft_mt"
         assert untouched_entry.origin == "draft_mt"
+        resolved_after, _ = resolve_cached_translations(parsed, cache)
+        assert resolved_after[u_edit.unit_id] == "Suntingan khusus editor"
 
     # Speaker-specific manual XLSX edits must beat speaker-agnostic human_tm.
     sp_db = tmp_path / "speaker_tm.db"
@@ -948,7 +949,7 @@ def test_cli_free_short_phrases_register_ai_mode_and_error_guards(
         )
         == 0
     )
-    default_profile = game_root / ".rpgmv_id" / "style_profile.yaml"
+    default_profile = game_root / ".lokarpg" / "style_profile.yaml"
     assert default_profile.is_file()
     with TranslationCache(db_ai) as ai_cache:
         job = ai_cache.get_latest_job_for_project(game_root, prefer_completed=True)
@@ -2051,8 +2052,8 @@ def test_import_review_xlsx_explicit_job_id_targets_exact_job(tmp_path: Path) ->
         assert imported == 1
         entry_a = cache.get_translation(key_a)
         assert entry_a is not None
-        assert entry_a.origin == "human_edit"
-        assert entry_a.translated_text == "Suntingan Job A"
+        assert entry_a.origin != "human_edit"
+        assert entry_a.translated_text == "Draf AI awal"
         resolved_a, _ = resolve_cached_translations(parsed, cache, job_id="job-a")
         assert resolved_a[target_unit.unit_id] == "Suntingan Job A"
 
@@ -4498,7 +4499,7 @@ def test_cli_translate_multi_provider_fallback_flag(
         transport=httpx.MockTransport(handler),
     )
     assert rc == 0
-    assert (game_copy / ".rpgmv_id" / "style_profile.yaml").is_file()
+    assert (game_copy / ".lokarpg" / "style_profile.yaml").is_file()
 
     with TranslationCache(db_path) as cache:
         job = cache.get_latest_job_for_project(game_copy)

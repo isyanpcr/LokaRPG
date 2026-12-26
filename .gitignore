@@ -11,6 +11,7 @@ build/
 
 # Tooling & workspace state
 .serena/
+.lokarpg/
 .rpgmv_id/
 
 # Secrets & local state

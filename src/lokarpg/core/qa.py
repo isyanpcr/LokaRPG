@@ -74,6 +74,7 @@ QA_FLAG_SEVERITY: dict[QAFlagCode, QASeverity] = {
     "qa_midword_truncation": "high",
     "qa_glued_escape_clitic": "high",
     "qa_script_leak": "high",
+    "qa_polarity_inversion": "high",
     "qa_untranslated_exact": "high",
     "qa_still_english": "high",
     "qa_forbidden_format": "medium",
@@ -1441,6 +1442,11 @@ _LOANWORDS: frozenset[str] = frozenset(
         "stretching",
         "korsleting",
         "korslet",
+        "konslet",
+        "konsleting",
+        "smartphone",
+        "partner",
+        "throttling",
         "matcha",
         "pvp",
         "pve",
@@ -3727,17 +3733,22 @@ def check_unit_qa(
         _WORD_RE.findall(plain_dst_eval) if (want_lang or _want("qa_repetition")) else []
     )
     if want_lang:
-        dst_check_eval_titles = _mask_embedded_en_titles(
-            dst_tokens,
-            plain_src,
-            dst_check_eval,
-            force_no_lingua=force_no_lingua,
-        )
         src_no_sfx, _ = strip_asterisk_sfx(src_check_eval)
         raw_src_words = _WORD_RE.findall(_POSSESSIVE_S_RE.sub("", src_no_sfx))
         src_words = _strip_loanwords(raw_src_words)
-        dst_masked_words = _WORD_RE.findall(_POSSESSIVE_S_RE.sub("", dst_check_eval_titles))
-        dst_words = _strip_loanwords(dst_masked_words)
+        if source_lang == "en":
+            dst_check_eval_titles = _mask_embedded_en_titles(
+                dst_tokens,
+                plain_src,
+                dst_check_eval,
+                force_no_lingua=force_no_lingua,
+            )
+            dst_masked_words = _WORD_RE.findall(_POSSESSIVE_S_RE.sub("", dst_check_eval_titles))
+            dst_words = _strip_loanwords(dst_masked_words)
+        else:
+            dst_check_eval_titles = dst_check_eval
+            dst_masked_words = []
+            dst_words = []
     else:
         dst_check_eval_titles = dst_check_eval
         raw_src_words = []
@@ -4409,6 +4420,11 @@ def check_unit_qa(
                 f"CSV cell starts with spreadsheet formula trigger: {dst_lead[:12]!r}",
             )
 
+    if _want("qa_polarity_inversion") and source_lang == "ja":
+        polarity_detail = _detect_polarity_inversion(plain_src, plain_dst)
+        if polarity_detail is not None:
+            add("qa_polarity_inversion", polarity_detail)
+
     if _want("qa_pronoun_mix"):
         pronoun_mix_detail = _detect_pronoun_mix(dst_check_eval)
         if pronoun_mix_detail is not None:
@@ -4420,6 +4436,56 @@ def check_unit_qa(
             add("qa_midword_truncation", trunc_detail)
 
     return issues
+
+
+_JA_VICTORY_SRC_RE = re.compile(r"(?:勝利|優勝)")
+_JA_VICTORY_NEGATED_RE = re.compile(
+    r"(?:勝利|優勝)(?:できな(?:い|かった|く|けれ|ず)|しな(?:い|かった)|しません(?:でした)?"
+    r"|せず|ならず|を(?:逃|失|譲|奪われ|阻まれ|許し|献上|諦め)"
+    r"|(?:は|なんて|など)?(?:無理|不可能|遠い|程遠い|届かな))|勝てな(?:い|かった)"
+)
+_JA_ENEMY_VICTORY_RE = re.compile(
+    r"(?:敵|相手|魔王|ボス|奴|ヤツ|あいつ|彼ら|君|きみ|お前|おまえ|あんた|あなた)[のが](?:勝利|優勝)"
+)
+_JA_DEFEAT_OR_NON_OUTCOME_RE = re.compile(
+    r"(?:敗北|敗退|敗れ|負け|倒され|やられ"
+    r"|勝利(?:条件|報酬|ポーズ|BGM|画面|演出|数)"
+    r"|優勝(?:賞品|候補|決定戦|回数|賞金))"
+)
+_ID_DEFEAT_WORD_RE = re.compile(r"\b(?:dikalahkan|kekalahan|kalah)\b", re.IGNORECASE)
+_ID_NEGATED_DEFEAT_RE = re.compile(
+    r"\b(?:tidak|tak|gak|nggak|bukan|belum|tanpa|jangan)\s+"
+    r"(?:(?:pernah|sampai|akan|bisa)\s+)?(?:kalah|dikalahkan|terkalahkan|kekalahan)\b",
+    re.IGNORECASE,
+)
+_ID_VICTORY_WORD_RE = re.compile(
+    r"\b(?:menang|memenangkan|dimenangkan|pemenang|kemenangan|juara|menjuarai|berjaya|kejayaan|tak\s+terkalahkan)\b",
+    re.IGNORECASE,
+)
+
+
+def _detect_polarity_inversion(plain_src: str, plain_dst: str) -> str | None:
+    """Detect JA victory source translated as ID defeat without negation or victory terms."""
+    if not plain_src or not plain_dst or _JA_VICTORY_SRC_RE.search(plain_src) is None:
+        return None
+    if (
+        _JA_VICTORY_NEGATED_RE.search(plain_src) is not None
+        or _JA_ENEMY_VICTORY_RE.search(plain_src) is not None
+        or _JA_DEFEAT_OR_NON_OUTCOME_RE.search(plain_src) is not None
+    ):
+        return None
+    if (
+        _ID_VICTORY_WORD_RE.search(plain_dst) is not None
+        or _ID_NEGATED_DEFEAT_RE.search(plain_dst) is not None
+    ):
+        return None
+    hit = _ID_DEFEAT_WORD_RE.search(plain_dst)
+    if hit is None:
+        return None
+    return (
+        f"Victory/defeat polarity inverted: source states victory but translation uses "
+        f"{hit.group(0)!r}"
+    )
 
 
 def _normalize_hapax_token(raw_token: str) -> str:

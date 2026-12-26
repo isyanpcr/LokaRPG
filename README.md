@@ -8,25 +8,25 @@
 
 <div align="center">
 
-Alat lokalisasi game RPG Maker MV &amp; MZ (`EN/JP → ID`) yang menjaga logika event tetap aman dan teks tidak terpotong.
+Alat lokalisasi game RPG Maker MV & MZ (`EN/JP → ID`) yang menjaga logika event tetap aman dan teks tidak terpotong.
 
 <a href="https://pypi.org/project/lokarpg/"><img src="https://img.shields.io/pypi/v/lokarpg?color=16A34A&label=PyPI&logo=pypi&logoColor=white" alt="PyPI" /></a>
 <a href="https://github.com/isyanpcr/LokaRPG/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/isyanpcr/LokaRPG/ci.yml?branch=main&label=CI" alt="CI" height="20" /></a>
-<img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white" alt="Python 3.11+" />
+<img src="https://img.shields.io/badge/Python-3.11--3.14-3776AB?logo=python&logoColor=white" alt="Python 3.11-3.14" />
 <a href="https://github.com/isyanpcr/LokaRPG/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MIT-15803D" alt="License: MIT" /></a>
 <a href="https://www.bestpractices.dev/projects/17939"><img src="https://www.bestpractices.dev/projects/17939/badge" alt="OpenSSF Best Practices" /></a>
 
-[Fitur](#kenapa-lokarpg) · [Cara Pakai](#cara-pakai) · [Benchmark](#benchmark-nyata) · [Lisensi](#developer--lisensi)
+[Fitur](#kenapa-lokarpg) · [Cara Pakai](#cara-pakai) · [Pratinjau](#pratinjau-web-ui) · [Instalasi](#instalasi) · [Engine](#dukungan-engine--format) · [Benchmark](#benchmark-nyata) · [Roadmap](#roadmap)
 
 </div>
 
 ## Kenapa LokaRPG?
 
 - **Aman untuk event dan save game:** escape code, variabel, nama karakter, pilihan bercabang, dan `MapInfos.json` dilindungi agar patch tidak merusak skrip.
-- **Anti-terpotong otomatis:** lebar font diukur langsung dan dialog panjang dibungkus maksimal 4 baris per kotak.
-- **Bahasa Indonesia natural:** post-editing merapikan pronoun, calque kaku, dan tanda baca, dengan audit QA otomatis plus dukungan glosarium/aturan kustom (`--glossary`, `--qa-rules`).
+- **Anti-terpotong otomatis:** lebar font diukur langsung dan dialog panjang dibungkus maksimal 4 baris per kotak, termasuk saat pergantian *standalone namebox* di tengah dialog.
+- **Bahasa Indonesia natural & QA ketat:** post-editing merapikan pronoun, calque kaku, spasi kurung, dan tanda baca, dilengkapi audit QA, auto-repair selektif, serta glosarium dan aturan kustom (`--glossary`, `--qa-rules`).
 - **Fleksibel (`$0` sampai AI lokal):** pilih Mode Gratis (Google Web / Chrome-Edge on-device), Mode Hybrid, AI cloud/OpenAI-compatible, atau Ollama lokal.
-- **Tinggal klik lewat Web UI lokal:** jalankan di browser sendiri tanpa mengunggah file game, lengkap dengan editor 2-panel pasca-terjemah dan ekspor `patch-id.zip`, `review.xlsx`, serta `patch-delta.json`.
+- **Tinggal klik lewat Web UI lokal:** jalankan di browser sendiri tanpa mengunggah file game, lengkap dengan editor 2-panel pasca-terjemah dan ekspor `<NamaGame>_patch_id.zip`, `review.xlsx`, serta `patch-delta.json`.
 
 ## Pratinjau Web UI
 
@@ -38,45 +38,83 @@ Alat lokalisasi game RPG Maker MV &amp; MZ (`EN/JP → ID`) yang menjaga logika 
 |---|---|
 | <img src="docs/previews/01_pilih_game_light.png" alt="Pilih Game (Tema Terang)" width="100%" /> | <img src="docs/previews/05_pilih_game_dark.png" alt="Pilih Game (Tema Gelap)" width="100%" /> |
 
-| Sebelum (`EN`) | Sesudah (`ID`, aman escape &amp; 4 baris) |
+| Sebelum (`EN` / `JP`) | Sesudah (`ID`, aman escape & 4 baris) |
 |---|---|
 | `\C[6]Elder Rowan:\C[0] You hold \N[1]'s ancient crest. Bring \V[12] sunstones before nightfall.` | `\C[6]Tetua Rowan:\C[0] Kamu memegang lambang kuno milik \N[1]. Bawa \V[12] batu surya sebelum senja.` |
 | `Shopkeeper: Welcome to \C[1]Dawnforge\C[0]! Gold: \G. Need herbs for \N[1]?` | `Penjaga Toko: Selamat datang di \C[1]FajarTempa\C[0]! Emas: \G. Butuh ramuan untuk \N[1]?` |
+| `%1は沈黙している…` | `%1 sedang terdiam...` |
+
+## Instalasi
+
+> **Prasyarat singkat:**
+> - **Python:** `3.11` sampai `3.14` (wajib untuk instalasi PyPI dan dari source).
+> - **Ruang disk:** `~1 GB` untuk instalasi standar LokaRPG, atau `10-15 GB` jika memakai Ollama beserta satu model lokal.
+> - **Koneksi:** Instalasi awal, Google Web, dan AI cloud membutuhkan koneksi internet. Pemrosesan **100% offline** tersedia lewat Chrome/Edge on-device atau Ollama setelah model terunduh.
+
+### 1. Windows Tanpa Terminal (Paling Mudah)
+
+1. Unduh paket ZIP terbaru dari [itch.io LokaRPG](https://isyanpcr.itch.io/lokarpg).
+2. Ekstrak seluruh isi arsip ke folder yang mudah diakses (misalnya `Documents\LokaRPG`).
+3. Klik ganda `Jalankan-LokaRPG.bat`, lalu tunggu browser terbuka otomatis.
+
+### 2. Via PyPI: Windows, macOS, Linux (Disarankan)
+
+```bash
+# Pasang LokaRPG
+pip install lokarpg
+
+# Jalankan Web UI lokal
+lokarpg web
+
+# Alternatif tanpa install permanen (butuh uv)
+uvx lokarpg web
+
+# Perbarui ke versi terbaru
+pip install -U lokarpg
+```
+
+### 3. Dari Source (Developer / Kontributor)
+
+```bash
+git clone https://github.com/isyanpcr/LokaRPG.git
+cd LokaRPG
+```
+
+- **Windows:** klik ganda atau jalankan [`run.bat`](https://github.com/isyanpcr/LokaRPG/blob/main/run.bat) (otomatis menyiapkan `.venv`, memasang dependensi, dan membuka Web UI).
+- **Linux / macOS:**
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
+lokarpg web
+```
 
 ## Cara Pakai
 
-> **Koneksi:** Instalasi awal, **Mode Gratis** (Google Web), dan AI cloud membutuhkan koneksi internet. Untuk pemrosesan **100% offline** setelah model terunduh, gunakan Chrome/Edge on-device atau [Mode Offline (Ollama)](#mode-offline-ollama).
+> **Catatan koneksi:** Mode Gratis (Google Web) dan AI cloud membutuhkan koneksi internet. Untuk alur **100% offline** setelah model terunduh, gunakan Chrome/Edge on-device atau [Mode Offline (Ollama)](#mode-offline-ollama). Jika belum memasang LokaRPG, lihat bagian [Instalasi](#instalasi) (`pip install lokarpg` atau `run.bat` di Windows).
 
-### Instalasi &amp; Jalankan
+### Alur Cepat Web UI
 
-- **PyPI (disarankan, Python `3.11+`):** `pip install lokarpg` lalu jalankan `lokarpg web` (atau langsung via `uvx lokarpg web`).
-- **Windows QuickStart (tanpa terminal):** unduh paket ZIP di [itch.io LokaRPG](https://isyanpcr.itch.io/lokarpg), ekstrak, lalu buka `Jalankan-LokaRPG.bat`.
-- **Dari source:** `git clone https://github.com/isyanpcr/LokaRPG.git`, lalu jalankan [`run.bat`](https://github.com/isyanpcr/LokaRPG/blob/main/run.bat) di Windows.
+1. Jalankan `lokarpg web` (atau `Jalankan-LokaRPG.bat` / `run.bat`), lalu biarkan browser membuka antarmuka lokal `http://127.0.0.1:18470`.
+2. Pilih folder game RPG Maker MV atau MZ (atau unggah arsip data) lalu klik pindai.
+3. Pilih mode terjemahan (Gratis, Hybrid, AI Cloud, atau Ollama), atur bahasa sumber (`auto`, `en`, `ja`) dan gaya bahasa, lalu mulai proses.
+4. Tinjau hasil di **Editor 2-panel** (gunakan filter **Karantina** / **Perlu Cek**, edit manual, atau klik **Tolak Perbaikan AI** bila perlu), lalu unduh `<NamaGame>_patch_id.zip`.
 
-| Mode | Biaya | Koneksi | Catatan |
+### Memilih Mode Terjemahan
+
+| Mode | Biaya | Koneksi | Cocok Untuk |
 |---|---|---|---|
 | **Gratis Google Web** | `$0` | Butuh internet | Uji cepat tanpa API key |
 | **Gratis Chrome/Edge On-Device** | `$0` | **100% offline** setelah unduh model | Chrome 138+ / Edge 148+, tanpa batas `429` |
-| **Hybrid / AI Cloud** | Free tier / BYOK | Butuh internet | Kualitas dialog paling natural dengan biaya hemat |
-| **AI Lokal (Ollama / LM Studio)** | `$0` | **100% offline** setelah unduh model | Privasi penuh di PC sendiri |
+| **Hybrid / AI Cloud** | Free tier / BYOK | Butuh internet | Dialog paling natural dengan biaya hemat (Gemini, OpenRouter, DeepSeek, Groq, OpenAI-compat) |
+| **AI Lokal (Ollama / LM Studio)** | `$0` | **100% offline** setelah unduh model | Privasi penuh di PC sendiri tanpa kuota API |
 
-**Dukungan engine (`v0.4.5`):**
-- **RPG Maker MV (`www/data/`):** dukungan penuh `EN/JP → ID`, escape/ruby JP, `YEP_*`/`MOG_*`/`MPP_ChoiceEX`/`MPP_MessageEX`, `System.json`, dan `BATTLE_LOG`.
-- **RPG Maker MZ (`data/`):** dukungan `EN/JP → ID`, `VisuMZ_*`, `101[4]` speakerName, `System.json → advanced`, `BATTLE_LOG`, dan shielding `${...}`. Plugin command `357`/`657` tetap read-only demi keamanan runtime.
-- **VX Ace / XP:** direncanakan pada roadmap `v1.0`. Ekstrak `patch-id.zip` ke folder utama game setelah mencadangkan data asli.
+### Memasang Patch ke Game
 
-<details>
-<summary>Pakai lewat CLI (`lokarpg` / alias `mv-id`)</summary>
-
-```bash
-lokarpg scan "<game_dir>" --provider gemini
-lokarpg translate "<game_dir>" --mode free --register santai
-lokarpg translate "<game_dir>" --source ja --mode hybrid --provider gemini --glossary glossary.yaml --qa-rules qa_rules.yaml
-lokarpg export "<game_dir>" --zip out/patch-id.zip --delta out/patch-delta.json --xlsx out/review.xlsx --collapsed-review
-lokarpg apply-delta "<game_v1_1>" out/patch-delta.json --out out/patch-v1_1.zip
-```
-
-</details>
+1. **Cadangkan** folder `data/` (MZ) atau `www/data/` (MV) sebelum menimpa file apa pun.
+2. Ekstrak `<NamaGame>_patch_id.zip` ke folder utama game (tempat file eksekusi game berada).
+3. Untuk berbagi terjemahan ke komunitas tanpa menyertakan aset developer game, bagikan file **`patch-delta.json`** agar pemain lain bisa menerapkan patch lewat `lokarpg apply-delta`.
 
 ### Mode Offline (Ollama)
 
@@ -90,6 +128,35 @@ lokarpg apply-delta "<game_v1_1>" out/patch-delta.json --out out/patch-v1_1.zip
 3. Pilih provider **Ollama** di Web UI (Mode AI), atau jalankan `lokarpg translate "<game_dir>" --mode ai --provider ollama --model gemma4:12b`.
 
 - **Estimasi disk:** `~1 GB` untuk instalasi standar LokaRPG, atau `10-15 GB` jika menyertakan Ollama beserta satu model lokal.
+
+<details>
+<summary>Pakai lewat CLI (<code>lokarpg</code> / alias <code>mv-id</code>)</summary>
+
+```bash
+# Pindai game & estimasi biaya
+lokarpg scan "<game_dir>" --provider gemini
+
+# Terjemah Mode Gratis (EN -> ID)
+lokarpg translate "<game_dir>" --mode free --register santai
+
+# Terjemah Mode Hybrid (JP -> ID) dengan glosarium & aturan QA kustom
+lokarpg translate "<game_dir>" --source ja --mode hybrid --provider gemini --glossary glossary.yaml --qa-rules qa_rules.yaml
+
+# Ekspor paket patch ZIP, delta komunitas, dan Excel review
+lokarpg export "<game_dir>" --zip out/NamaGame_patch_id.zip --delta out/patch-delta.json --xlsx out/review.xlsx --collapsed-review
+
+# Terapkan patch-delta.json ke versi game terbaru
+lokarpg apply-delta "<game_v1_1>" out/patch-delta.json --out out/patch-v1_1.zip
+```
+
+</details>
+
+## Dukungan Engine & Format
+
+- **RPG Maker MV (`www/data/`):** dukungan penuh `EN/JP → ID`, escape/ruby JP, `YEP_*`, `MOG_*`, `MPP_ChoiceEX`, `MPP_MessageEX`, `System.json`, dan `BATTLE_LOG`.
+- **RPG Maker MZ (`data/`):** dukungan `EN/JP → ID`, `VisuMZ_*`, `101[4]` speakerName, `System.json → advanced`, `BATTLE_LOG`, dan shielding `${...}`. Plugin command `357`/`657` tetap read-only demi keamanan runtime.
+- **Format impor / ekspor:** `<NamaGame>_patch_id.zip` (siap pakai lokal), `patch-delta.json` (distribusi komunitas aman), `review.xlsx` (koreksi manusia di Excel), **Hendrix CSV** (fallback `utf-8-sig` aman untuk karakter di luar CP932), dan **MTool JSON**.
+- **VX Ace / XP:** direncanakan pada roadmap `v1.0`.
 
 ## Benchmark Nyata
 
@@ -106,21 +173,21 @@ Rincian lengkap dan benchmark game nyata RPG Maker MZ (`Game-A`, `975` unit) ter
 
 ## Roadmap
 
-- [x] **`v0.2`:** RPG Maker MV (`EN → ID`), Mode Gratis &amp; AI, Web UI lokal, Layout 4 baris, QA.
+- [x] **`v0.2`:** RPG Maker MV (`EN → ID`), Mode Gratis & AI, Web UI lokal, Layout 4 baris, QA.
 - [x] **`v0.3`:** RPG Maker MZ, Mode Hybrid, Ollama lokal, Pause/Resume, telemetry.
-- [x] **`v0.4.5` (Saat ini):** Chrome on-device, editor 2-panel, `JP → ID`, streaming patch ZIP, hardening shielding &amp; QA.
+- [x] **`v0.4.7` (Saat ini):** Chrome on-device, editor 2-panel + kontrol **Tolak Perbaikan AI**, `JP → ID` Hybrid/auto-repair terparalel, Hendrix CSV fallback `utf-8-sig`, shared transport & reservasi pacer, serta dukungan Python `3.14`.
 - [ ] **`v0.5`:** Cakupan field `JP → ID` lanjutan, `ZH → ID`, serta plugin command MZ `357`/`657`.
 - [ ] **`v1.0`:** Lintas keluarga RPG Maker (`EN / JP / ZH → ID`).
 
 Riwayat perubahan lengkap ada di [`CHANGELOG.md`](https://github.com/isyanpcr/LokaRPG/blob/main/CHANGELOG.md).
 
-## Developer &amp; Lisensi
+## Developer, Keamanan & Lisensi
 
 <details>
 <summary>Perintah verifikasi developer</summary>
 
 ```bash
-pytest -v
+pytest -q
 ruff check .
 ruff format --check .
 node --check src/lokarpg/web/static/app.js
@@ -131,4 +198,4 @@ node --check src/lokarpg/web/static/editor.js
 
 Laporkan celah keamanan sesuai [`SECURITY.md`](https://github.com/isyanpcr/LokaRPG/blob/main/SECURITY.md). Repositori: [github.com/isyanpcr/LokaRPG](https://github.com/isyanpcr/LokaRPG).
 
-Dirilis di bawah [MIT License](https://github.com/isyanpcr/LokaRPG/blob/main/LICENSE). Jangan mendistribusikan ulang `patch-id.zip` maupun berkas `data/*.json` asli milik developer game; bagikan terjemahan komunitas dalam format `patch-delta.json`.
+Dirilis di bawah [MIT License](https://github.com/isyanpcr/LokaRPG/blob/main/LICENSE). Jangan mendistribusikan ulang `<NamaGame>_patch_id.zip` maupun berkas `data/*.json` asli milik developer game; bagikan terjemahan komunitas dalam format `patch-delta.json`.

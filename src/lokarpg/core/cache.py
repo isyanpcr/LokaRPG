@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import hashlib
 import json
 import os
@@ -11,7 +12,9 @@ import sqlite3
 import threading
 import time
 import urllib.parse
+import uuid
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -321,6 +324,219 @@ def hash_canonical_json(data: Any) -> str:
     return canonical_json_sha256(data)
 
 
+class JobLockConflictError(RuntimeError):
+    """Raised when another active process already holds the workspace `.job.lock`."""
+
+
+def is_pid_alive(pid: int) -> bool:
+    """Return True if a local OS process with `pid` appears to be alive."""
+    if type(pid) is not int or pid <= 0:
+        return False
+    if os.name == "nt":
+        process_query_limited_info = 0x1000
+        still_active = 259
+        error_access_denied = 5
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.GetExitCodeProcess.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_ulong),
+        ]
+        kernel32.GetExitCodeProcess.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+        handle = kernel32.OpenProcess(process_query_limited_info, False, pid)
+        if not handle:
+            return ctypes.get_last_error() == error_access_denied
+        try:
+            exit_code = ctypes.c_ulong(0)
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False
+            return int(exit_code.value) == still_active
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _read_lock_metadata(lock_path: Path) -> dict[str, Any] | None:
+    try:
+        raw = lock_path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    try:
+        data = json.loads(raw)
+    except (ValueError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _has_live_job_lock(
+    lock_path: Path,
+    *,
+    ignore_current_pid: bool = False,
+) -> bool:
+    if not lock_path.exists():
+        return False
+    meta = _read_lock_metadata(lock_path)
+    if meta is None:
+        return False
+    pid = meta.get("pid")
+    if not (isinstance(pid, int) and not isinstance(pid, bool)):
+        return False
+    if ignore_current_pid and pid == os.getpid():
+        return False
+    return is_pid_alive(pid)
+
+
+class WorkspaceJobLock:
+    """Windows-safe advisory `.job.lock` file guarding a game workspace."""
+
+    def __init__(
+        self,
+        project_root: Path,
+        *,
+        source: str = "cli",
+        work_dir: Path | None = None,
+    ) -> None:
+        from lokarpg._paths import resolve_game_work_dir
+        from lokarpg.web.security import assert_safe_workspace_path
+
+        self.project_root = project_root.resolve()
+        self.work_dir = (
+            work_dir
+            if work_dir is not None
+            else resolve_game_work_dir(self.project_root, validate=True)
+        )
+        self.lock_path = self.work_dir / ".job.lock"
+        assert_safe_workspace_path(self.lock_path, self.project_root, label=".job.lock")
+        self.source = source
+        self._token = uuid.uuid4().hex
+        self._acquired = False
+
+    def acquire(self) -> Self:
+        from lokarpg.web.security import assert_safe_workspace_path
+
+        assert_safe_workspace_path(self.lock_path, self.project_root, label=".job.lock")
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(
+            {
+                "pid": os.getpid(),
+                "token": self._token,
+                "started_at": _utc_now_iso(),
+                "source": self.source,
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        for attempt in range(3):
+            try:
+                fd = os.open(
+                    str(self.lock_path),
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                )
+            except FileExistsError:
+                meta = _read_lock_metadata(self.lock_path)
+                if meta is None:
+                    # Wait briefly in case another process just created an empty lock file.
+                    for _ in range(5):
+                        try:
+                            stat = self.lock_path.stat()
+                        except OSError:
+                            break
+                        age = max(0.0, time.time() - stat.st_mtime)
+                        if age >= 2.0:
+                            break
+                        time.sleep(0.05)
+                        meta = _read_lock_metadata(self.lock_path)
+                        if meta is not None:
+                            break
+                        if stat.st_size > 0:
+                            break
+                holder_pid = meta.get("pid") if meta else None
+                if (
+                    isinstance(holder_pid, int)
+                    and not isinstance(holder_pid, bool)
+                    and is_pid_alive(holder_pid)
+                ):
+                    holder_src = meta.get("source", "lain") if meta else "lain"
+                    raise JobLockConflictError(
+                        f"Proyek sedang dikunci oleh proses {holder_src} aktif (PID {holder_pid})."
+                    ) from None
+                if meta is None:
+                    try:
+                        stat = self.lock_path.stat()
+                        if stat.st_size == 0 and max(0.0, time.time() - stat.st_mtime) < 2.0:
+                            raise JobLockConflictError(
+                                "Proyek sedang dikunci oleh proses lain yang sedang dimulai."
+                            ) from None
+                    except OSError:
+                        pass
+                with suppress(OSError):
+                    self.lock_path.unlink(missing_ok=True)
+                if attempt == 2:
+                    raise JobLockConflictError("Gagal mengambil alih .job.lock stale.") from None
+                continue
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(payload)
+                    handle.flush()
+            except BaseException:
+                with suppress(OSError):
+                    self.lock_path.unlink(missing_ok=True)
+                raise
+            self._acquired = True
+            return self
+        raise JobLockConflictError("Gagal membuat .job.lock.")
+
+    def release(self) -> None:
+        if not self._acquired:
+            return
+        self._acquired = False
+        meta = _read_lock_metadata(self.lock_path)
+        if meta is None or meta.get("token") != self._token:
+            return
+        with suppress(OSError):
+            self.lock_path.unlink(missing_ok=True)
+
+    def __enter__(self) -> Self:
+        return self.acquire()
+
+    def __exit__(self, *_exc: object) -> None:
+        self.release()
+
+
+def _normalize_qa_forbidden_for_key(
+    qa_forbidden_words: Sequence[Any] | set[str] | frozenset[str] | None,
+) -> list[str]:
+    if not qa_forbidden_words:
+        return []
+    out: set[str] = set()
+    for entry in qa_forbidden_words:
+        if isinstance(entry, str):
+            cleaned = entry.strip()
+            if cleaned:
+                out.add(cleaned)
+        elif isinstance(entry, Mapping):
+            out.add(
+                json.dumps(
+                    dict(entry),
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    allow_nan=False,
+                )
+            )
+    return sorted(out)
+
+
 def build_cache_key(
     mode: str,
     provider: str,
@@ -334,9 +550,14 @@ def build_cache_key(
     normalized_source: str,
     *,
     source_lang: str = "en",
+    temperature: float | None = None,
+    extra_params: Mapping[str, Any] | None = None,
+    enable_mz_slug_macros: bool = True,
+    qa_forbidden_words: Sequence[Any] | set[str] | frozenset[str] | None = None,
+    base_url: str | None = None,
 ) -> str:
     """Build a collision-free SHA-256 cache key across all translation dimensions."""
-    key_parts = [
+    key_parts: list[Any] = [
         mode,
         provider,
         model_id,
@@ -350,6 +571,31 @@ def build_cache_key(
     ]
     if source_lang != "en":
         key_parts.append(source_lang)
+    # Only append non-default knobs so legacy default hashes stay byte-for-byte identical.
+    if temperature is not None:
+        temp_val = round(float(temperature), 6)
+        if temp_val != 0.2:
+            key_parts.append(["temp", temp_val])
+    if extra_params:
+        key_parts.append(
+            [
+                "extra",
+                json.dumps(
+                    dict(extra_params),
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    allow_nan=False,
+                ),
+            ]
+        )
+    if not enable_mz_slug_macros:
+        key_parts.append(["mz_slug", False])
+    norm_forbidden = _normalize_qa_forbidden_for_key(qa_forbidden_words)
+    if norm_forbidden:
+        key_parts.append(["qa_forb", norm_forbidden])
+    if base_url and base_url.strip():
+        key_parts.append(["base_url", base_url.strip().rstrip("/")])
     payload = json.dumps(
         key_parts,
         ensure_ascii=False,
@@ -569,9 +815,16 @@ def _resolve_unfinished_futures(
 class AsyncCacheWriter:
     """Single-writer asyncio.Queue coordinator preventing SQLite lock contention."""
 
-    def __init__(self, cache: TranslationCache, *, max_batch_size: int = 64) -> None:
+    def __init__(
+        self,
+        cache: TranslationCache,
+        *,
+        max_batch_size: int = 64,
+        close_timeout: float = 5.0,
+    ) -> None:
         self._cache = cache
         self._max_batch_size = max(1, max_batch_size)
+        self._close_timeout = max(0.01, float(close_timeout))
         self._queue: asyncio.Queue[tuple[str, Any, bool, asyncio.Future[Any] | None] | None] = (
             asyncio.Queue()
         )
@@ -646,10 +899,16 @@ class AsyncCacheWriter:
         if ev is not None and not ev.is_set():
             ev.wait(timeout=5.0)
 
-    async def close(self) -> None:
+    async def _wait_in_flight_executor_async(self) -> None:
+        ev = self._in_flight_done
+        if ev is not None and not ev.is_set():
+            await asyncio.to_thread(ev.wait, 5.0)
+
+    async def close(self, *, timeout: float | None = None) -> None:
         if self._closed:
             return
         self._closed = True
+        eff_timeout = self._close_timeout if timeout is None else max(0.01, float(timeout))
         task = self._task
         if task is None:
             if self._is_drain_sync_overridden():
@@ -659,14 +918,18 @@ class AsyncCacheWriter:
             return
         try:
             self._queue.put_nowait(None)
-            await task
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=eff_timeout)
+            except TimeoutError:
+                task.cancel()
+                await asyncio.wait({task}, timeout=min(1.0, eff_timeout))
         except BaseException:
             task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+            await asyncio.wait({task}, timeout=min(1.0, eff_timeout))
             raise
         finally:
             try:
-                self._wait_in_flight_executor()
+                await self._wait_in_flight_executor_async()
                 if self._is_drain_sync_overridden():
                     self._drain_pending_sync()
                 else:
@@ -1286,34 +1549,55 @@ class TranslationCache:
                     ):
                         entries[row["cache_key"]] = _row_to_cache_entry(row)
 
+                has_human_edits = (
+                    bool(tm_keys)
+                    and self._conn.execute(
+                        "SELECT 1 FROM translations WHERE origin = 'human_edit' LIMIT 1;"
+                    ).fetchone()
+                    is not None
+                )
                 human_tm = (
                     self._lookup_human_tm_batch_locked(tm_keys, source_lang=source_lang)
-                    if tm_keys
+                    if has_human_edits
                     else {}
                 )
 
                 repairs: dict[tuple[str, str], UnitRepairRecord] = {}
                 if job_id is not None and repair_keys:
-                    uniq_repairs = list(dict.fromkeys(repair_keys))
                     eff_lang = source_lang or "en"
-                    repair_chunk = min(_REPAIR_BATCH_CHUNK_SIZE, _SQLITE_SNAPSHOT_CHUNK_SIZE // 2)
-                    for start in range(0, len(uniq_repairs), repair_chunk):
-                        chunk = uniq_repairs[start : start + repair_chunk]
-                        values_clause = ", ".join("(?, ?)" for _ in chunk)
-                        flat_params: list[Any] = [job_id, eff_lang]
-                        for uid, shash in chunk:
-                            flat_params.append(uid)
-                            flat_params.append(shash)
-                        for row in self._conn.execute(
-                            f"""
-                            SELECT * FROM unit_repairs
+                    has_repairs = (
+                        self._conn.execute(
+                            """
+                            SELECT 1 FROM unit_repairs
                             WHERE job_id = ? AND source_lang = ?
-                              AND (unit_id, source_hash) IN (VALUES {values_clause});
+                            LIMIT 1;
                             """,
-                            flat_params,
-                        ):
-                            rec = _row_to_unit_repair_record(row)
-                            repairs[(rec.unit_id, rec.source_hash)] = rec
+                            (job_id, eff_lang),
+                        ).fetchone()
+                        is not None
+                    )
+                    if has_repairs:
+                        uniq_repairs = list(dict.fromkeys(repair_keys))
+                        repair_chunk = min(
+                            _REPAIR_BATCH_CHUNK_SIZE, _SQLITE_SNAPSHOT_CHUNK_SIZE // 2
+                        )
+                        for start in range(0, len(uniq_repairs), repair_chunk):
+                            chunk = uniq_repairs[start : start + repair_chunk]
+                            values_clause = ", ".join("(?, ?)" for _ in chunk)
+                            flat_params: list[Any] = [job_id, eff_lang]
+                            for uid, shash in chunk:
+                                flat_params.append(uid)
+                                flat_params.append(shash)
+                            for row in self._conn.execute(
+                                f"""
+                                SELECT * FROM unit_repairs
+                                WHERE job_id = ? AND source_lang = ?
+                                  AND (unit_id, source_hash) IN (VALUES {values_clause});
+                                """,
+                                flat_params,
+                            ):
+                                rec = _row_to_unit_repair_record(row)
+                                repairs[(rec.unit_id, rec.source_hash)] = rec
 
                 self._conn.execute("COMMIT;")
             except BaseException:
@@ -1577,6 +1861,151 @@ class TranslationCache:
         """Transition a translation job to a new lifecycle status."""
         self._run_write_tx(lambda conn: self._update_job_status_in_tx(conn, job_id, status))
 
+    def recover_stale_running_jobs(
+        self,
+        work_dir: Path | None = None,
+        *,
+        project_root: Path | None = None,
+        ignore_current_pid: bool = False,
+    ) -> int:
+        """Mark stale `'running'` jobs as `'paused'` when no live `.job.lock` holder exists."""
+        check_dir = work_dir
+        if check_dir is None and project_root is not None:
+            from lokarpg._paths import resolve_game_work_dir
+
+            check_dir = resolve_game_work_dir(project_root, validate=True)
+        if check_dir is not None:
+            lock_path = check_dir / ".job.lock"
+            if project_root is not None:
+                from lokarpg.web.security import assert_safe_workspace_path
+
+                assert_safe_workspace_path(lock_path, project_root.resolve(), label=".job.lock")
+            if _has_live_job_lock(lock_path, ignore_current_pid=ignore_current_pid):
+                return 0
+        now = _utc_now_iso()
+
+        def _recover(conn: sqlite3.Connection) -> int:
+            cur = conn.execute(
+                "UPDATE jobs SET status = 'paused', updated_at = ? WHERE status = 'running';",
+                (now,),
+            )
+            return int(cur.rowcount)
+
+        return int(self._run_write_tx(_recover))
+
+    def replace_job_units(
+        self,
+        job_id: str,
+        units: Sequence[UnitProgressRecord],
+        *,
+        mode: str | None = None,
+        provider: str | None = None,
+        model_id: str | None = None,
+        config: Mapping[str, Any] | str | None = None,
+    ) -> None:
+        """Atomically replace a job's unit progress rows without deleting the parent job row."""
+        for u in units:
+            if u.job_id != job_id:
+                raise ValueError(
+                    f"Unit {u.unit_id!r} belongs to job {u.job_id!r}, expected {job_id!r}"
+                )
+        config_json = self._serialize_job_config(config) if config is not None else None
+        now = _utc_now_iso()
+        rows = [
+            (
+                job_id,
+                u.unit_id,
+                u.file_name,
+                u.cache_key,
+                u.status,
+                u.error_detail,
+                u.updated_at or now,
+            )
+            for u in units
+        ]
+
+        new_unit_ids = {u.unit_id for u in units}
+        new_source_lang: str | None = None
+        if isinstance(config, Mapping):
+            raw_lang = config.get("source_lang")
+            if isinstance(raw_lang, str) and raw_lang.strip():
+                new_source_lang = raw_lang.strip()
+        elif isinstance(config, str) and config.strip():
+            with suppress(ValueError, json.JSONDecodeError):
+                parsed_cfg = json.loads(config)
+                if isinstance(parsed_cfg, dict):
+                    raw_lang = parsed_cfg.get("source_lang")
+                    if isinstance(raw_lang, str) and raw_lang.strip():
+                        new_source_lang = raw_lang.strip()
+
+        def _replace(conn: sqlite3.Connection) -> None:
+            exists = conn.execute(
+                "SELECT config_json FROM jobs WHERE job_id = ?;",
+                (job_id,),
+            ).fetchone()
+            if exists is None:
+                raise ValueError(f"Job not found: {job_id}")
+            eff_source_lang = new_source_lang
+            if eff_source_lang is None and exists[0]:
+                with suppress(ValueError, json.JSONDecodeError):
+                    prev_cfg = json.loads(exists[0])
+                    if isinstance(prev_cfg, dict):
+                        raw_lang = prev_cfg.get("source_lang")
+                        if isinstance(raw_lang, str) and raw_lang.strip():
+                            eff_source_lang = raw_lang.strip()
+            conn.execute("DELETE FROM job_unit_progress WHERE job_id = ?;", (job_id,))
+            if rows:
+                conn.executemany(
+                    """
+                    INSERT INTO job_unit_progress (
+                        job_id, unit_id, file_name, cache_key, status, error_detail, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    rows,
+                )
+            if not new_unit_ids:
+                conn.execute("DELETE FROM unit_repairs WHERE job_id = ?;", (job_id,))
+            else:
+                if eff_source_lang is not None:
+                    conn.execute(
+                        "DELETE FROM unit_repairs WHERE job_id = ? AND source_lang != ?;",
+                        (job_id, eff_source_lang),
+                    )
+                existing_repair_uids = {
+                    row[0]
+                    for row in conn.execute(
+                        "SELECT DISTINCT unit_id FROM unit_repairs WHERE job_id = ?;",
+                        (job_id,),
+                    ).fetchall()
+                }
+                stale_repair_uids = existing_repair_uids - new_unit_ids
+                if stale_repair_uids:
+                    conn.executemany(
+                        "DELETE FROM unit_repairs WHERE job_id = ? AND unit_id = ?;",
+                        [(job_id, uid) for uid in stale_repair_uids],
+                    )
+            set_clauses = ["total_units = ?", "completed_units = 0", "updated_at = ?"]
+            params: list[Any] = [len(rows), now]
+            if mode is not None:
+                set_clauses.append("mode = ?")
+                params.append(mode)
+            if provider is not None:
+                set_clauses.append("provider = ?")
+                params.append(provider)
+            if model_id is not None:
+                set_clauses.append("model_id = ?")
+                params.append(model_id)
+            if config_json is not None:
+                set_clauses.append("config_json = ?")
+                params.append(config_json)
+            params.append(job_id)
+            conn.execute(
+                f"UPDATE jobs SET {', '.join(set_clauses)} WHERE job_id = ?;",
+                params,
+            )
+
+        self._run_write_tx(_replace)
+
     def update_job_config(
         self,
         job_id: str,
@@ -1639,8 +2068,13 @@ class TranslationCache:
             ).fetchall()
             return tuple(_row_to_progress_record(r) for r in rows)
 
-    def reset_job_progress(self, job_id: str) -> int:
-        """Reset all unit progress rows for a job to pending and sync completed count."""
+    def reset_job_progress(
+        self,
+        job_id: str,
+        *,
+        unit_keys: Mapping[str, str] | None = None,
+    ) -> int:
+        """Reset all unit progress rows for a job to pending and optionally sync cache keys."""
         now = _utc_now_iso()
 
         def _reset(conn: sqlite3.Connection) -> int:
@@ -1652,6 +2086,15 @@ class TranslationCache:
                 """,
                 (now, job_id),
             )
+            if unit_keys:
+                conn.executemany(
+                    """
+                    UPDATE job_unit_progress
+                    SET cache_key = ?, updated_at = ?
+                    WHERE job_id = ? AND unit_id = ?;
+                    """,
+                    [(ckey, now, job_id, uid) for uid, ckey in unit_keys.items()],
+                )
             conn.execute(
                 "UPDATE jobs SET completed_units = 0, updated_at = ? WHERE job_id = ?;",
                 (now, job_id),

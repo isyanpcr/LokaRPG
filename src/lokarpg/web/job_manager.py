@@ -6,6 +6,7 @@ import asyncio
 import contextvars
 import hashlib
 import hmac
+import importlib.util
 import inspect
 import json
 import logging
@@ -27,6 +28,11 @@ from typing import Any, Literal
 import httpx
 
 from lokarpg import __version__ as _LOKARPG_VERSION
+from lokarpg._paths import (
+    DEFAULT_PATCH_ZIP_NAME,
+    build_patch_zip_filename,
+    resolve_game_work_dir,
+)
 from lokarpg.core.builder import (
     _build_unit_manual_xlsx_key,
     build_coverage_report,
@@ -37,7 +43,7 @@ from lokarpg.core.builder import (
     import_review_xlsx,
     resolve_cached_translations,
 )
-from lokarpg.core.cache import TranslationCache, hash_source_text
+from lokarpg.core.cache import TranslationCache, WorkspaceJobLock, hash_source_text
 from lokarpg.core.custom_rules import (
     CustomQARules,
     compute_free_rules_hash,
@@ -89,6 +95,7 @@ from lokarpg.core.models import (
     TranslationItem,
     TranslationMode,
     UnitProgressRecord,
+    UnitRepairRecord,
     WebJobPhase,
     WebJobStatus,
     WebJobSummary,
@@ -125,6 +132,7 @@ from lokarpg.l10n.en_id.postedit import (
     build_free_style_guide_hash,
     derive_free_register,
 )
+from lokarpg.translators._http import PinnedDNSTransport
 from lokarpg.translators.ai_client import (
     DEFAULT_MODEL_BY_PROVIDER,
     AIClient,
@@ -132,6 +140,7 @@ from lokarpg.translators.ai_client import (
     KeyPoolState,
     build_token_bucket_pacer,
     estimate_translation_cost,
+    provider_requires_api_key,
     recommended_batch_sizing,
     sanitize_error_text,
 )
@@ -160,6 +169,7 @@ from lokarpg.web.security import (
     MAX_RULES_YAML_BYTES,
     MAX_XLSX_BYTES,
     CredentialStore,
+    InputValidationError,
     UploadTooLargeError,
     assert_safe_workspace_path,
     read_bounded_workspace_text,
@@ -191,7 +201,7 @@ _PHASE_STEP_LABELS: tuple[tuple[PhaseStepId, str], ...] = (
 )
 
 _ARTIFACT_META: dict[ArtifactKind, tuple[str, str]] = {
-    "zip": ("patch-id.zip", "application/zip"),
+    "zip": (DEFAULT_PATCH_ZIP_NAME, "application/zip"),
     "delta": ("patch-delta.json", "application/json"),
     "xlsx": (
         "review.xlsx",
@@ -216,6 +226,10 @@ class JobConflictError(RuntimeError):
 
 class ReplacePreviewStaleError(JobConflictError):
     """Raised when Find & Replace apply receives a stale `expected_preview_hash`."""
+
+
+class MissingCredentialError(InputValidationError):
+    """Raised when an AI provider requires an API key that has not been configured."""
 
 
 class UnitNotFoundError(LookupError):
@@ -622,7 +636,7 @@ def _compile_replace_pattern(
     whole_word: bool,
 ) -> re.Pattern[str]:
     if not find:
-        raise ValueError("Teks pencarian tidak boleh kosong.")
+        raise InputValidationError("Teks pencarian tidak boleh kosong.")
     escaped = re.escape(find)
     if whole_word:
         # `\w` boundaries fail around CJK characters because they are all treated as word chars.
@@ -639,11 +653,16 @@ def _replace_text_tokens_safe(
     replacement: str,
     *,
     custom_tags: Iterable[str] = (),
+    enable_mz_slug_macros: bool = True,
 ) -> tuple[str, int]:
     """Replace matches strictly inside `TEXT` tokens while keeping escape codes intact."""
     parts: list[str] = []
     total_matches = 0
-    for tok in tokenize_mv_escapes(text, custom_tags=custom_tags):
+    for tok in tokenize_mv_escapes(
+        text,
+        custom_tags=custom_tags,
+        enable_mz_slug_macros=enable_mz_slug_macros,
+    ):
         if tok.kind != "TEXT":
             parts.append(tok.raw)
             continue
@@ -849,6 +868,9 @@ def _classify_pause_reason(exc: BaseException) -> PauseReason | None:
     if isinstance(exc, (DailyQuotaExhaustedError, CircuitBreakerOpenError)):
         return "quota_rpd"
     if isinstance(exc, PauseableBackendError):
+        explicit = getattr(exc, "pause_reason", None)
+        if explicit in ("user", "auth_error", "payment_required", "quota_rpd"):
+            return explicit
         return "payment_required" if getattr(exc, "status_code", None) == 402 else "quota_rpd"
     if isinstance(exc, TranslationBackendError) and exc.status_code == 401:
         return "auth_error"
@@ -858,7 +880,10 @@ def _classify_pause_reason(exc: BaseException) -> PauseReason | None:
 def _is_failover_eligible(exc: BaseException) -> bool:
     if getattr(exc, "fail_fast", False):
         return False
-    return _classify_pause_reason(exc) is not None or isinstance(exc, CircuitBreakerOpenError)
+    reason = _classify_pause_reason(exc)
+    return reason in ("auth_error", "payment_required", "quota_rpd") or isinstance(
+        exc, CircuitBreakerOpenError
+    )
 
 
 def _compute_progress_pct(completed: int, total: int) -> int:
@@ -1151,9 +1176,17 @@ class JobManager:
                         sub_q.put_nowait(("shutdown", ""))
 
         if loops:
+            scheduled = False
             for loop in loops:
-                with suppress(RuntimeError):
+                if loop.is_closed():
+                    continue
+                try:
                     loop.call_soon_threadsafe(_wake_async)
+                    scheduled = True
+                except RuntimeError:
+                    continue
+            if not scheduled:
+                _wake_async()
         else:
             _wake_async()
 
@@ -1347,6 +1380,14 @@ class JobManager:
             "recent_events": list(t.events),
         }
 
+    def _format_pause_error(self, exc: BaseException, reason: PauseReason) -> str | None:
+        if reason == "user":
+            return None
+        return sanitize_error_text(
+            str(exc),
+            extra_secrets=self.credential_store.iter_active_secrets(),
+        )
+
     def _mark_job_paused(
         self,
         job: _ManagedJob,
@@ -1467,7 +1508,7 @@ class JobManager:
 
     @staticmethod
     def _open_workspace_cache(ws: _WorkspaceEntry) -> TranslationCache:
-        """Open workspace SQLite cache after validating `.rpgmv_id/cache.db` trust boundary."""
+        """Open workspace SQLite cache after validating workspace cache.db trust boundary."""
         project_root = getattr(ws, "project_root", None)
         if project_root is not None:
             assert_safe_workspace_path(ws.db_path, project_root, label="cache.db")
@@ -1498,7 +1539,9 @@ class JobManager:
         """Inspect an unpacked MV directory or uploaded `data.zip` and register its scan."""
         self.ensure_no_running_job("memindai folder atau ZIP baru")
         if (project_path is None) == (zip_bytes is None):
-            raise ValueError("Provide exactly one of `project_path` or uploaded `zip_bytes`")
+            raise InputValidationError(
+                "Provide exactly one of `project_path` or uploaded `zip_bytes`"
+            )
 
         temp_dir: tempfile.TemporaryDirectory[str] | None = None
         if zip_bytes is not None:
@@ -1515,7 +1558,7 @@ class JobManager:
         else:
             assert project_path is not None
             if not str(project_path).strip():
-                raise ValueError("Project path must not be empty")
+                raise InputValidationError("Project path must not be empty")
             root = project_path.resolve()
 
         resolved_model = model_id or DEFAULT_MODEL_BY_PROVIDER[provider]
@@ -1554,8 +1597,7 @@ class JobManager:
                 temp_dir.cleanup()
             raise
 
-        work_dir = profile.project_root / ".rpgmv_id"
-        assert_safe_workspace_path(work_dir, profile.project_root, label=".rpgmv_id")
+        work_dir = resolve_game_work_dir(profile.project_root, validate=True)
         style_path = work_dir / "style_profile.yaml"
         custom_glossary_path = work_dir / "custom_glossary.yaml"
         custom_qa_rules_path = work_dir / "custom_qa_rules.yaml"
@@ -1681,20 +1723,23 @@ class JobManager:
             self._evict_old_scans(keep_scan_id=keep_scan_id)
 
     def _evict_old_scans(self, *, keep_scan_id: str | None = None) -> None:
-        if len(self._workspaces) <= self.max_cached_scans:
-            return
+        evicted_temp_dirs: list[Any] = []
         with self._lifecycle_lock:
-            referenced_scan_ids = {job.workspace.scan_id for job in self._jobs.values()}
-        for sid in list(self._workspaces):
             if len(self._workspaces) <= self.max_cached_scans:
-                break
-            if sid == keep_scan_id or sid in referenced_scan_ids:
-                continue
-            old_ws = self._workspaces.pop(sid, None)
-            if old_ws is not None and old_ws.temp_dir is not None:
-                with suppress(OSError):
-                    old_ws.temp_dir.cleanup()
-                old_ws.temp_dir = None
+                return
+            referenced_scan_ids = {job.workspace.scan_id for job in self._jobs.values()}
+            for sid in list(self._workspaces):
+                if len(self._workspaces) <= self.max_cached_scans:
+                    break
+                if sid == keep_scan_id or sid in referenced_scan_ids:
+                    continue
+                old_ws = self._workspaces.pop(sid, None)
+                if old_ws is not None and old_ws.temp_dir is not None:
+                    evicted_temp_dirs.append(old_ws.temp_dir)
+                    old_ws.temp_dir = None
+        for tmp_dir in evicted_temp_dirs:
+            with suppress(OSError):
+                tmp_dir.cleanup()
 
     async def get_scan_summary(self, scan_id: str) -> WebScanSummary:
         """Return a registered WebScanSummary, refreshing any saved style profile YAML."""
@@ -1726,6 +1771,7 @@ class JobManager:
         provider: AIProviderKind = "gemini",
         model_id: str | None = None,
         billing_tier: BillingTier = "free",
+        base_url: str | None = None,
         source_lang: Literal["auto", "en", "ja"] = "auto",
     ) -> CostEstimate:
         """Re-compute AI cost estimate cleanly for any selected mode/provider/model preset."""
@@ -1743,6 +1789,7 @@ class JobManager:
             model_id=resolved_model,
             mode=mode,
             billing_tier=billing_tier,
+            base_url=base_url,
             source_lang=resolved_lang,
         )
 
@@ -1762,8 +1809,8 @@ class JobManager:
             else None
         )
         keys = tuple(self.credential_store.get_keys(provider))
-        if provider not in ("ollama", "openai_compat") and not keys:
-            raise ValueError(f"Missing API key credentials for provider '{provider}'")
+        if provider_requires_api_key(provider, clean_base_url) and not keys:
+            raise MissingCredentialError(f"Missing API key credentials for provider '{provider}'")
         return AIProviderConfig(
             provider=provider,
             model_id=resolved_model,
@@ -1860,23 +1907,23 @@ class JobManager:
         from lokarpg.core.models import MAX_FALLBACK_CHAIN
 
         if len(normalized_chain) > MAX_FALLBACK_CHAIN:
-            raise ValueError(
+            raise InputValidationError(
                 f"Maksimal {MAX_FALLBACK_CHAIN} penyedia cadangan dalam rantai failover."
             )
         eff_temperature = 0.2 if temperature is None else float(temperature)
         eff_extra_params = dict(extra_params or {})
         if profile_yaml is not None and len(profile_yaml.encode("utf-8")) > MAX_RULES_YAML_BYTES:
-            raise ValueError("Style profile YAML exceeds 512 KB limit")
+            raise InputValidationError("Style profile YAML exceeds 512 KB limit")
         if (
             custom_glossary_yaml is not None
             and len(custom_glossary_yaml.encode("utf-8")) > MAX_RULES_YAML_BYTES
         ):
-            raise ValueError("Custom glossary YAML exceeds 512 KB limit")
+            raise InputValidationError("Custom glossary YAML exceeds 512 KB limit")
         if (
             custom_qa_rules_yaml is not None
             and len(custom_qa_rules_yaml.encode("utf-8")) > MAX_RULES_YAML_BYTES
         ):
-            raise ValueError("Custom QA rules YAML exceeds 512 KB limit")
+            raise InputValidationError("Custom QA rules YAML exceeds 512 KB limit")
 
         raw_detected_lang = ws.summary.detected_source_lang if ws.summary is not None else "en"
         source_lang_counts = dict(ws.summary.source_lang_counts) if ws.summary is not None else {}
@@ -1944,8 +1991,8 @@ class JobManager:
             if profile_yaml is not None and profile_yaml.strip():
                 try:
                     loc_profile = GameStyleProfile.from_yaml(profile_yaml)
-                except TypeError as exc:
-                    raise ValueError(f"Invalid GameStyleProfile YAML: {exc}") from exc
+                except (ValueError, TypeError) as exc:
+                    raise InputValidationError(f"Invalid GameStyleProfile YAML: {exc}") from exc
                 loc_persist_profile = True
 
             loc_glossary: dict[str, GlossaryTerm] | None = None
@@ -1953,7 +2000,10 @@ class JobManager:
             loc_clear_glossary = False
             if custom_glossary_yaml is not None:
                 if custom_glossary_yaml.strip():
-                    loc_glossary = parse_custom_glossary_text(custom_glossary_yaml)
+                    try:
+                        loc_glossary = parse_custom_glossary_text(custom_glossary_yaml)
+                    except (ValueError, TypeError) as exc:
+                        raise InputValidationError(f"Invalid custom glossary YAML: {exc}") from exc
                     loc_persist_glossary = custom_glossary_yaml
                 else:
                     loc_clear_glossary = True
@@ -1963,7 +2013,10 @@ class JobManager:
             loc_clear_qa_rules = False
             if custom_qa_rules_yaml is not None:
                 if custom_qa_rules_yaml.strip():
-                    loc_qa_rules = parse_custom_qa_rules_text(custom_qa_rules_yaml)
+                    try:
+                        loc_qa_rules = parse_custom_qa_rules_text(custom_qa_rules_yaml)
+                    except (ValueError, TypeError) as exc:
+                        raise InputValidationError(f"Invalid custom QA rules YAML: {exc}") from exc
                     loc_persist_qa_rules = custom_qa_rules_yaml
                 else:
                     loc_clear_qa_rules = True
@@ -2377,22 +2430,27 @@ class JobManager:
         sync: _HybridBatchSync,
         target_chunk: list[TranslationItem],
         chunk_results: Mapping[str, TranslatedItemResult],
-        key_for_item: Mapping[str, str],
+        key_for_item: dict[str, str],
         *,
         d_cache_hits: int,
         d_retries: int,
         is_free: bool,
         d_instant_hits: int | None = None,
         remaining_active: list[TranslationItem] | None = None,
+        key_updates: Mapping[str, str] | None = None,
     ) -> None:
         async with sync.progress_lock:
+            if key_updates:
+                key_for_item.update(key_updates)
             if is_free:
                 state.active_free_chunk = remaining_active
             else:
                 state.active_ai_chunk = remaining_active
                 state.in_flight_ai_completed = 0
-            state.cache_hits += d_cache_hits
-            state.retries += d_retries
+            updates: list[UnitProgressRecord] = []
+            d_tr = 0
+            d_qa = 0
+            d_sk = 0
             if target_chunk:
                 updates, d_tr, d_qa, d_sk = _build_progress_updates(
                     job.snapshot.job_id,
@@ -2402,11 +2460,16 @@ class JobManager:
                     custom_tags=job.workspace.profile.plugins.custom_text_macros,
                     source_lang=job.resolved_source_lang,
                 )
+        if target_chunk:
+            await self._run_job_sync(job, cache.mark_unit_progress, updates)
+        async with sync.progress_lock:
+            state.cache_hits += d_cache_hits
+            state.retries += d_retries
+            if target_chunk:
                 state.translated += d_tr
                 state.quarantined += d_qa
                 state.skipped += d_sk
                 state.completed += len(updates)
-                await self._run_job_sync(job, cache.mark_unit_progress, updates)
                 done_ids = {it.unit_id for it in target_chunk}
                 state.pending_units = [
                     it for it in state.pending_units if it.unit_id not in done_ids
@@ -2433,7 +2496,7 @@ class JobManager:
         chunks: list[list[TranslationItem]],
         state: _JobProgressState,
         sync: _HybridBatchSync,
-        key_for_item: Mapping[str, str],
+        key_for_item: dict[str, str],
     ) -> None:
         free_breaker = getattr(free_tr, "circuit_breaker", None)
         for chunk in chunks:
@@ -2613,7 +2676,9 @@ class JobManager:
         context_items: Sequence[TranslationItem],
         state: _JobProgressState,
         sync: _HybridBatchSync,
-        key_for_item: Mapping[str, str],
+        key_for_item: dict[str, str],
+        *,
+        free_tr: BaseFreeTranslator | None = None,
     ) -> None:
         for chunk in chunks:
             if self._hybrid_workers_stopping(job, sync):
@@ -2663,18 +2728,62 @@ class JobManager:
                 state.in_flight_ai_completed = 0
                 raise
 
+            chunk_results = {r.unit_id: r for r in chunk_res.results}
+            key_updates: dict[str, str] = {}
+            quarantined_fb = [
+                it
+                for it in chunk
+                if it.bucket in ("BATTLE_LOG", "DIALOGUE")
+                and (ai_r := chunk_results.get(it.unit_id)) is not None
+                and (ai_r.quarantined or not ai_r.translated_text.strip())
+            ]
+            if (
+                quarantined_fb
+                and free_tr is not None
+                and not self._hybrid_workers_stopping(job, sync)
+            ):
+                free_shield_mode = (
+                    "free_plain" if isinstance(free_tr, ChromeBridgeTranslator) else "free_html"
+                )
+                try:
+                    fb_batch = await self._await_cancellable(
+                        job,
+                        free_tr.translate_batch(quarantined_fb),
+                    )
+                except (asyncio.CancelledError, _JobCancelledError):
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug(
+                        "Hybrid AI->Free fallback failed for job %s: %s",
+                        job.snapshot.job_id,
+                        exc,
+                    )
+                    fb_batch = None
+                if fb_batch is not None:
+                    fb_map = {r.unit_id: r for r in fb_batch.results}
+                    for it in quarantined_fb:
+                        fb_res = fb_map.get(it.unit_id)
+                        if (
+                            fb_res is not None
+                            and not fb_res.quarantined
+                            and fb_res.translated_text.strip()
+                        ):
+                            chunk_results[it.unit_id] = fb_res
+                            key_updates[it.unit_id] = free_tr._build_key(it, free_shield_mode)
+
             await self._commit_hybrid_chunk(
                 job,
                 cache,
                 state,
                 sync,
                 chunk,
-                {r.unit_id: r for r in chunk_res.results},
+                chunk_results,
                 key_for_item,
                 d_cache_hits=chunk_res.stats.get("cache_hits", 0),
                 d_retries=_extract_retry_count(chunk_res.stats),
                 is_free=False,
                 d_instant_hits=_extract_instant_hits(chunk_res.stats),
+                key_updates=key_updates or None,
             )
         if not self._hybrid_workers_stopping(job, sync):
             async with sync.progress_lock:
@@ -2689,7 +2798,7 @@ class JobManager:
         cache: TranslationCache,
         items: Sequence[TranslationItem],
         state: _JobProgressState,
-        key_for_item: Mapping[str, str],
+        key_for_item: dict[str, str],
         free_tr: BaseFreeTranslator | None,
         ai_tr: AITranslator | None,
         pause_on_error: Callable[[BaseException, PauseReason], Awaitable[bool]],
@@ -2931,7 +3040,7 @@ class JobManager:
         cache: TranslationCache,
         items: Sequence[TranslationItem],
         state: _JobProgressState,
-        key_for_item: Mapping[str, str],
+        key_for_item: dict[str, str],
         free_tr: BaseFreeTranslator,
         ai_tr: AITranslator,
         pause_on_error: Callable[[BaseException, PauseReason], Awaitable[bool]],
@@ -2974,8 +3083,8 @@ class JobManager:
                     )
                     for it in skip_items
                 ]
+                await self._run_job_sync(job, cache.mark_unit_progress, skip_updates)
                 async with progress_lock:
-                    await self._run_job_sync(job, cache.mark_unit_progress, skip_updates)
                     state.skipped += len(skip_items)
                     state.completed += len(skip_items)
                     skip_ids = {it.unit_id for it in skip_items}
@@ -3009,7 +3118,15 @@ class JobManager:
             )
             ai_task = asyncio.create_task(
                 self._hybrid_ai_worker(
-                    job, cache, ai_tr, ai_chunks, items, state, sync, key_for_item
+                    job,
+                    cache,
+                    ai_tr,
+                    ai_chunks,
+                    items,
+                    state,
+                    sync,
+                    key_for_item,
+                    free_tr=free_tr,
                 )
             )
             pending_tasks: set[asyncio.Task[None]] = {free_task, ai_task}
@@ -3281,21 +3398,29 @@ class JobManager:
             active_rev = rev_state.current_rev
         collapsed_name = _artifact_revision_filename("xlsx_collapsed", active_rev)
         collapsed_path = job.artifact_dir / collapsed_name
-        export_review_xlsx(
-            job.workspace.parsed,
-            raw_translations,
-            collapsed_path,
-            qa_report=qa_report,
-            quarantined_unit_ids=quarantined_ids,
-            quarantined_items=quarantined_items,
-            collapsed=True,
-        )
-        with self._artifact_rev_lock:
-            rev_state = self._get_revision_state_locked(job_id)
-            rev_files = rev_state.revisions.setdefault(active_rev, {})
-            rev_files["xlsx_collapsed"] = collapsed_path
-            pointer_files = {k: p.name for k, p in rev_files.items()}
-        _write_artifacts_pointer(job.artifact_dir, rev=active_rev, files=pointer_files)
+        registered = False
+        try:
+            export_review_xlsx(
+                job.workspace.parsed,
+                raw_translations,
+                collapsed_path,
+                qa_report=qa_report,
+                quarantined_unit_ids=quarantined_ids,
+                quarantined_items=quarantined_items,
+                collapsed=True,
+            )
+            with self._artifact_rev_lock:
+                rev_state = self._get_revision_state_locked(job_id)
+                rev_files = rev_state.revisions.setdefault(active_rev, {})
+                rev_files["xlsx_collapsed"] = collapsed_path
+                pointer_files = {k: p.name for k, p in rev_files.items()}
+                registered = True
+            _write_artifacts_pointer(job.artifact_dir, rev=active_rev, files=pointer_files)
+        except BaseException:
+            if not registered:
+                with suppress(OSError):
+                    collapsed_path.unlink(missing_ok=True)
+            raise
         return collapsed_path
 
     def _build_artifacts_sync(
@@ -3340,98 +3465,118 @@ class JobManager:
         mtool_path = job.artifact_dir / _artifact_revision_filename("mtool", build_rev)
         report_path = job.artifact_dir / _artifact_revision_filename("report", build_rev)
         telemetry_path = job.artifact_dir / _artifact_revision_filename("telemetry", build_rev)
-
-        emit("packaging", "Menyuntikkan JSON, memvalidasi integritas & mengemas arsip ZIP...", 97)
-        _, manifest = build_patch_zip(
-            ws.parsed,
-            raw_translations,
+        rev_candidates = (
             zip_path,
-            layout_plan=plan,
-            source_lang=job.resolved_source_lang,
-        )
-        sys_data = manifest.get("system_report")
-        sys_report = (
-            SystemTranslationReport.model_validate(sys_data) if isinstance(sys_data, dict) else None
-        )
-        emit("exporting", "Menulis laporan cakupan, Delta Patch & review.xlsx...", 99)
-        export_delta_patch(ws.parsed, raw_translations, delta_path)
-        repair_summary = getattr(job, "repair_summary", None)
-        export_review_xlsx(
-            ws.parsed,
-            raw_translations,
+            delta_path,
             xlsx_path,
-            qa_report=qa_report,
-            quarantined_unit_ids=quarantined_ids,
-            quarantined_items=quarantined_items,
-            repair_summary=repair_summary,
+            mtool_path,
+            report_path,
+            telemetry_path,
         )
-        export_mtool_json(ws.parsed, raw_translations, mtool_path)
-        cov = build_coverage_report(
-            ws.parsed,
-            plan.translations,
-            qa_report=qa_report,
-            quarantined_items=quarantined_items,
-            system_report=sys_report,
-            layout_report=plan.report,
-        )
-        _write_json_atomic(report_path, cov.model_dump(mode="json"), prefix=".coverage.")
-        telemetry_fields = self._build_telemetry_fields(job)
-        has_started = job.telemetry.started_at is not None
-        elapsed_val = (
-            telemetry_fields["elapsed_seconds"] if has_started else job.snapshot.elapsed_seconds
-        )
-        paused_val = (
-            telemetry_fields["paused_seconds"] if has_started else job.snapshot.paused_seconds
-        )
-        upm_val = (
-            telemetry_fields["units_per_minute"]
-            if telemetry_fields["units_per_minute"] is not None
-            else job.snapshot.units_per_minute
-        )
-        telemetry_payload: dict[str, Any] = {
-            "lokarpg_version": _LOKARPG_VERSION,
-            "timestamp_utc": datetime.now(UTC).isoformat(),
-            "mode": job.snapshot.mode,
-            "free_engine": job.snapshot.free_engine,
-            "provider": job.snapshot.provider,
-            "model_id": job.snapshot.model_id,
-            "billing_tier": job.snapshot.billing_tier,
-            "cache_hits": job.snapshot.cache_hits,
-            "elapsed_seconds": elapsed_val,
-            "paused_seconds": paused_val,
-            "units_per_minute": upm_val,
-            "ai_units": job.snapshot.ai_units,
-            "free_units": job.snapshot.free_units,
-            "timing_breakdown": telemetry_fields["timing_breakdown"].model_dump(mode="json"),
-            "phase_steps": [
-                step.model_dump(mode="json") for step in telemetry_fields["phase_steps"]
-            ],
-            "auto_repair": (
-                repair_summary.model_dump(mode="json")
-                if hasattr(repair_summary, "model_dump")
-                else repair_summary
-            ),
-        }
-        _write_json_atomic(telemetry_path, telemetry_payload, prefix=".telemetry.")
+        registered = False
+        try:
+            emit(
+                "packaging", "Menyuntikkan JSON, memvalidasi integritas & mengemas arsip ZIP...", 97
+            )
+            _, manifest = build_patch_zip(
+                ws.parsed,
+                raw_translations,
+                zip_path,
+                layout_plan=plan,
+                source_lang=job.resolved_source_lang,
+            )
+            sys_data = manifest.get("system_report")
+            sys_report = (
+                SystemTranslationReport.model_validate(sys_data)
+                if isinstance(sys_data, dict)
+                else None
+            )
+            emit("exporting", "Menulis laporan cakupan, Delta Patch & review.xlsx...", 99)
+            export_delta_patch(ws.parsed, raw_translations, delta_path)
+            repair_summary = getattr(job, "repair_summary", None)
+            export_review_xlsx(
+                ws.parsed,
+                raw_translations,
+                xlsx_path,
+                qa_report=qa_report,
+                quarantined_unit_ids=quarantined_ids,
+                quarantined_items=quarantined_items,
+                repair_summary=repair_summary,
+            )
+            export_mtool_json(ws.parsed, raw_translations, mtool_path)
+            cov = build_coverage_report(
+                ws.parsed,
+                plan.translations,
+                qa_report=qa_report,
+                quarantined_items=quarantined_items,
+                system_report=sys_report,
+                layout_report=plan.report,
+            )
+            _write_json_atomic(report_path, cov.model_dump(mode="json"), prefix=".coverage.")
+            telemetry_fields = self._build_telemetry_fields(job)
+            has_started = job.telemetry.started_at is not None
+            elapsed_val = (
+                telemetry_fields["elapsed_seconds"] if has_started else job.snapshot.elapsed_seconds
+            )
+            paused_val = (
+                telemetry_fields["paused_seconds"] if has_started else job.snapshot.paused_seconds
+            )
+            upm_val = (
+                telemetry_fields["units_per_minute"]
+                if telemetry_fields["units_per_minute"] is not None
+                else job.snapshot.units_per_minute
+            )
+            telemetry_payload: dict[str, Any] = {
+                "lokarpg_version": _LOKARPG_VERSION,
+                "timestamp_utc": datetime.now(UTC).isoformat(),
+                "mode": job.snapshot.mode,
+                "free_engine": job.snapshot.free_engine,
+                "provider": job.snapshot.provider,
+                "model_id": job.snapshot.model_id,
+                "billing_tier": job.snapshot.billing_tier,
+                "cache_hits": job.snapshot.cache_hits,
+                "elapsed_seconds": elapsed_val,
+                "paused_seconds": paused_val,
+                "units_per_minute": upm_val,
+                "ai_units": job.snapshot.ai_units,
+                "free_units": job.snapshot.free_units,
+                "timing_breakdown": telemetry_fields["timing_breakdown"].model_dump(mode="json"),
+                "phase_steps": [
+                    step.model_dump(mode="json") for step in telemetry_fields["phase_steps"]
+                ],
+                "auto_repair": (
+                    repair_summary.model_dump(mode="json")
+                    if hasattr(repair_summary, "model_dump")
+                    else repair_summary
+                ),
+            }
+            _write_json_atomic(telemetry_path, telemetry_payload, prefix=".telemetry.")
 
-        rev_files: dict[str, Path] = {
-            "zip": zip_path,
-            "delta": delta_path,
-            "xlsx": xlsx_path,
-            "mtool": mtool_path,
-            "report": report_path,
-            "telemetry": telemetry_path,
-        }
-        _write_artifacts_pointer(
-            job.artifact_dir,
-            rev=build_rev,
-            files={k: p.name for k, p in rev_files.items()},
-        )
-        with self._artifact_rev_lock:
-            rev_state = self._get_revision_state_locked(job_id)
-            rev_state.revisions[build_rev] = dict(rev_files)
-            rev_state.current_rev = build_rev
-            self._gc_artifact_revisions_locked(job_id, keep_recent=2)
+            rev_files: dict[str, Path] = {
+                "zip": zip_path,
+                "delta": delta_path,
+                "xlsx": xlsx_path,
+                "mtool": mtool_path,
+                "report": report_path,
+                "telemetry": telemetry_path,
+            }
+            _write_artifacts_pointer(
+                job.artifact_dir,
+                rev=build_rev,
+                files={k: p.name for k, p in rev_files.items()},
+            )
+            with self._artifact_rev_lock:
+                rev_state = self._get_revision_state_locked(job_id)
+                rev_state.revisions[build_rev] = dict(rev_files)
+                rev_state.current_rev = build_rev
+                registered = True
+                self._gc_artifact_revisions_locked(job_id, keep_recent=2)
+        except BaseException:
+            if not registered:
+                for cand in rev_candidates:
+                    with suppress(OSError):
+                        cand.unlink(missing_ok=True)
+            raise
 
         job.artifact_paths = {
             "zip": zip_path,
@@ -3508,11 +3653,23 @@ class JobManager:
         ws = job.workspace
         job_id = job.snapshot.job_id
         cache: TranslationCache | None = None
+        cache_holder: list[TranslationCache] = []
+        job_lock: WorkspaceJobLock | None = None
         created_in_db = False
         state = _JobProgressState(pending_units=[])
         key_for_item: dict[str, str] = {}
+        job_transport_stack = AsyncExitStack()
+        job_transport = self.transport
 
         try:
+            self._raise_if_aborted(job)
+            if job_transport is None:
+                shared_tr = PinnedDNSTransport(
+                    shared=True,
+                    http2=importlib.util.find_spec("h2") is not None,
+                )
+                job_transport_stack.push_async_callback(shared_tr.close_shared)
+                job_transport = shared_tr
             job.telemetry.started_at = time.monotonic()
             job.telemetry.phases["prepare"].start(job.telemetry.started_at, _PREPARING_PHASE_DETAIL)
             self._update_snapshot(
@@ -3623,8 +3780,23 @@ class JobManager:
                 self._raise_if_aborted(job)
 
                 opened_cache = self._open_workspace_cache(ws)
+                cache_holder.append(opened_cache)
+                with suppress(Exception):
+                    opened_cache.recover_stale_running_jobs(
+                        work_dir=ws.work_dir,
+                        project_root=ws.project_root,
+                        ignore_current_pid=True,
+                    )
                 return resolved_items, opened_cache, loaded_profile
 
+            job_lock = await self._run_job_sync(
+                job,
+                lambda: WorkspaceJobLock(
+                    ws.project_root,
+                    source="web",
+                    work_dir=ws.work_dir,
+                ).acquire(),
+            )
             items, cache, prepared_profile = await self._run_job_sync(job, _prepare_sync)
             job.style_profile = prepared_profile
             self._raise_if_aborted(job)
@@ -3685,26 +3857,29 @@ class JobManager:
             job.telemetry.free_telemetry.on_rate_limit = _on_free_rate_limit
             job.telemetry.ai_telemetry.on_rate_limit = _on_ai_rate_limit
 
+            async def _cancel_paused_job() -> bool:
+                await self._run_job_sync(job, cache.update_job_status, job_id, "cancelled")
+                self._append_job_event(job, "Job dibatalkan saat jeda", level="warn")
+                self._update_snapshot(job, status="cancelled", phase="cancelled", phase_detail="")
+                return True
+
             async def _pause_on_error(exc: BaseException, reason: PauseReason) -> bool:
                 """Persist paused state and await resume/cancel; return True if cancelled."""
-                if self._should_abort_job(job):
-                    await self._run_job_sync(job, cache.update_job_status, job_id, "cancelled")
-                    self._append_job_event(job, "Job dibatalkan saat jeda", level="warn")
-                    self._update_snapshot(
-                        job, status="cancelled", phase="cancelled", phase_detail=""
-                    )
-                    return True
-                job._error_pause_pending = True
-                job.pause_event.clear()
+                with self._lifecycle_lock:
+                    should_abort = self._should_abort_job(job)
+                    if not should_abort:
+                        job._error_pause_pending = reason != "user"
+                        job.pause_event.clear()
+                if should_abort:
+                    return await _cancel_paused_job()
                 await self._run_job_sync(job, cache.update_job_status, job_id, "paused")
-                self._mark_job_paused(
-                    job,
-                    reason,
-                    error=sanitize_error_text(
-                        str(exc),
-                        extra_secrets=self.credential_store.iter_active_secrets(),
-                    ),
-                )
+                err_txt = self._format_pause_error(exc, reason)
+                with self._lifecycle_lock:
+                    aborted_mid = self._should_abort_job(job)
+                    if not aborted_mid:
+                        self._mark_job_paused(job, reason, error=err_txt)
+                if aborted_mid:
+                    return await _cancel_paused_job()
                 pause_task = asyncio.create_task(job.pause_event.wait())
                 cancel_task = asyncio.create_task(job.cancel_event.wait())
                 try:
@@ -3717,13 +3892,10 @@ class JobManager:
                         if not wait_task.done():
                             wait_task.cancel()
                     await asyncio.gather(pause_task, cancel_task, return_exceptions=True)
-                if self._should_abort_job(job):
-                    await self._run_job_sync(job, cache.update_job_status, job_id, "cancelled")
-                    self._append_job_event(job, "Job dibatalkan saat jeda", level="warn")
-                    self._update_snapshot(
-                        job, status="cancelled", phase="cancelled", phase_detail=""
-                    )
-                    return True
+                with self._lifecycle_lock:
+                    aborted_after = self._should_abort_job(job)
+                if aborted_after:
+                    return await _cancel_paused_job()
                 try:
                     await self._run_job_sync(job, cache.update_job_status, job_id, "running")
                 except BaseException:
@@ -3732,7 +3904,10 @@ class JobManager:
                             job.pause_event.clear()
                             self._update_snapshot(job, status="paused", pause_reason="user")
                     raise
-                self._mark_job_resumed(job)
+                with self._lifecycle_lock:
+                    if self._should_abort_job(job):
+                        return True
+                    self._mark_job_resumed(job)
                 return False
 
             while True:
@@ -3795,15 +3970,17 @@ class JobManager:
                     max_stage1_cooldown = 2
                     async with AIClient(
                         ai_cfg,
-                        transport=self.transport,
+                        transport=job_transport,
                         pacer=shared_pacer,
                         key_pool=shared_key_pool,
                         telemetry=job.telemetry.ai_telemetry,
+                        cancel_event=job.cancel_event,
                     ) as profiler_client:
                         profiler = GameStyleProfiler(
                             ai_cfg,
                             client=profiler_client,
                             source_lang=job.resolved_source_lang,
+                            cancel_event=job.cancel_event,
                         )
                         while True:
                             try:
@@ -4050,6 +4227,8 @@ class JobManager:
                                         getattr(ws.profile, "engine", "mv") != "mv"
                                     ),
                                     source_lang=job.resolved_source_lang,
+                                    unlocked_actor_terms=free_unlocked_actors,
+                                    jp_entity_mode=job.jp_entity_mode,  # type: ignore[arg-type]
                                 )
                             )
                             free_tr = bridge_tr
@@ -4060,7 +4239,7 @@ class JobManager:
                             free_tr = await stack.enter_async_context(
                                 FreeGoogleTranslator(
                                     cache=cache,
-                                    transport=self.transport,
+                                    transport=job_transport,
                                     post_editor=free_post_editor,
                                     glossary_hash=free_glossary_hash,
                                     glossary_keep_terms=free_keep_terms,
@@ -4075,6 +4254,7 @@ class JobManager:
                                     raise_on_breaker_exhausted=True,
                                     unlocked_actor_terms=free_unlocked_actors,
                                     jp_entity_mode=job.jp_entity_mode,  # type: ignore[arg-type]
+                                    cancel_event=job.cancel_event,
                                 )
                             )
                     if job.mode in ("ai", "hybrid"):
@@ -4088,7 +4268,7 @@ class JobManager:
                                 ai_cfg,
                                 style_profile=job.style_profile,
                                 cache=cache,
-                                transport=self.transport,
+                                transport=job_transport,
                                 pacer=shared_pacer,
                                 key_pool=shared_key_pool,
                                 max_batch_items=sizing.max_batch_items,
@@ -4225,18 +4405,7 @@ class JobManager:
                                 }
                                 new_ids = set(built_keys)
                                 if existing_ids != new_ids:
-                                    # Rebuild progress rows cleanly when EN<->JA changes unit IDs.
-                                    cache.delete_job(job_id)
-                                    cache.create_job(
-                                        job_id,
-                                        ws.project_root,
-                                        mode=_db_mode,
-                                        provider=job.snapshot.provider,
-                                        model_id=job.snapshot.model_id,
-                                        config=_cfg_meta,
-                                        total_units=len(_items),
-                                    )
-                                    cache.register_job_units(
+                                    cache.replace_job_units(
                                         job_id,
                                         [
                                             UnitProgressRecord(
@@ -4248,9 +4417,13 @@ class JobManager:
                                             )
                                             for it in _items
                                         ],
+                                        mode=_db_mode,
+                                        provider=job.snapshot.provider,
+                                        model_id=job.snapshot.model_id,
+                                        config=_cfg_meta,
                                     )
                                 else:
-                                    cache.reset_job_progress(job_id)
+                                    cache.reset_job_progress(job_id, unit_keys=built_keys)
                                 return built_keys
 
                             key_for_item = await self._run_job_sync(job, _reset_and_sync_units)
@@ -4454,25 +4627,38 @@ class JobManager:
                         phase="qa",
                         phase_detail="Menjalankan auto-repair QA (best-effort)...",
                     )
+                    repair_post_editor = PostEditor(
+                        default_register=derive_free_register(job.register, job.style_profile),
+                        extra_replacements=(
+                            job.custom_qa_rules.replacements if job.custom_qa_rules else ()
+                        ),
+                        source_lang=job.resolved_source_lang,
+                    )
                     async with AIClient(
                         ai_cfg,
-                        transport=self.transport,
+                        transport=job_transport,
                         pacer=shared_pacer,
                         key_pool=shared_key_pool,
+                        telemetry=job.telemetry.ai_telemetry,
+                        cancel_event=job.cancel_event,
                     ) as repair_client:
-                        job.repair_summary = await run_auto_repair_pass(
-                            ws.parsed,
-                            cache,
-                            ai_client=repair_client,
-                            job_id=job_id,
-                            source_lang=job.resolved_source_lang,
-                            style_profile=job.style_profile,
-                            extra_forbidden_words=(
-                                job.custom_qa_rules.qa_forbidden_words
-                                if job.custom_qa_rules
-                                else ()
+                        job.repair_summary = await self._await_cancellable(
+                            job,
+                            run_auto_repair_pass(
+                                ws.parsed,
+                                cache,
+                                ai_client=repair_client,
+                                job_id=job_id,
+                                source_lang=job.resolved_source_lang,
+                                style_profile=job.style_profile,
+                                extra_forbidden_words=(
+                                    job.custom_qa_rules.qa_forbidden_words
+                                    if job.custom_qa_rules
+                                    else ()
+                                ),
+                                cancel_event=job.cancel_event,
+                                post_editor=repair_post_editor,
                             ),
-                            cancel_event=job.cancel_event,
                         )
                     if job.repair_summary is not None and job.repair_summary.attempted > 0:
                         self._append_job_event(
@@ -4590,49 +4776,64 @@ class JobManager:
                 error=err_msg,
             )
         finally:
+            with suppress(Exception):
+                await job_transport_stack.aclose()
             worker = job.worker
-            if cache is not None:
+            active_cache = (
+                cache if cache is not None else (cache_holder[0] if cache_holder else None)
+            )
+            if active_cache is not None:
                 if worker is not None:
                     if not worker.is_busy and worker.is_queue_empty and not worker.is_stopped:
                         try:
-                            await worker.run(cache.close)
+                            await worker.run(active_cache.close)
                         except BaseException:  # noqa: BLE001
-                            if not worker.submit_best_effort(cache.close):
+                            if not worker.submit_best_effort(active_cache.close):
                                 with suppress(Exception):
-                                    cache.close()
+                                    active_cache.close()
                     elif not worker.is_stopped:
                         # Queue close behind in-flight work so SQLite closes on its owning thread.
-                        if not worker.submit_best_effort(cache.close):
+                        if not worker.submit_best_effort(active_cache.close):
                             with suppress(Exception):
-                                cache.close()
+                                active_cache.close()
                     else:
                         # Worker already stopped; close directly to avoid WinError 32 handle leaks.
                         with suppress(Exception):
-                            cache.close()
+                            active_cache.close()
                 elif not self.is_shutting_down:
                     try:
-                        await _run_in_daemon_thread(cache.close)
+                        await _run_in_daemon_thread(active_cache.close)
                     except BaseException:  # noqa: BLE001
                         with suppress(Exception):
-                            cache.close()
+                            active_cache.close()
                 else:
                     with suppress(Exception):
-                        cache.close()
+                        active_cache.close()
+            if job_lock is not None:
+                with suppress(Exception):
+                    job_lock.release()
             if worker is not None:
                 worker.stop()
 
     def pause_job(self, job_id: str) -> JobSnapshot:
         """Request cooperative pause after the active batch chunk finishes."""
-        job = self._get_job(job_id)
-        if job.snapshot.status in _TERMINAL_STATUSES:
-            raise JobConflictError(f"Cannot pause job in status {job.snapshot.status!r}")
-        job.pause_event.clear()
-        if job.snapshot.status == "running":
-            self._update_snapshot(
-                job,
-                phase_detail=_PAUSE_PENDING_DETAIL,
-            )
-        return job.snapshot
+        with self._lifecycle_lock:
+            job = self._get_job(job_id)
+            if job.snapshot.status in _TERMINAL_STATUSES:
+                raise JobConflictError(f"Cannot pause job in status {job.snapshot.status!r}")
+            job.pause_event.clear()
+            if getattr(job, "chrome_bridge", None) is not None:
+                job.chrome_bridge.cancel_pending(
+                    "Proses terjemahan dijeda oleh pengguna.",
+                    close=False,
+                    pause_reason="user",
+                )
+            if job.snapshot.status == "running":
+                self._update_snapshot(
+                    job,
+                    phase_detail=_PAUSE_PENDING_DETAIL,
+                )
+            return job.snapshot
 
     def resume_job(
         self,
@@ -4670,6 +4871,12 @@ class JobManager:
             if self.is_shutting_down:
                 raise JobConflictError("Server sedang dimatikan.")
             job = self._get_job(job_id)
+            cancel_flag = getattr(job, "cancel_flag", None)
+            cancel_ev = getattr(job, "cancel_event", None)
+            if (cancel_flag is not None and cancel_flag.is_set()) or (
+                cancel_ev is not None and cancel_ev.is_set()
+            ):
+                raise JobConflictError("Cannot resume job that is being cancelled")
             if job.snapshot.status in _TERMINAL_STATUSES:
                 raise JobConflictError(f"Cannot resume job in status {job.snapshot.status!r}")
             running = self.has_running_job()
@@ -4743,6 +4950,12 @@ class JobManager:
             if self.is_shutting_down:
                 raise JobConflictError("Server sedang dimatikan.")
             job = self._get_job(job_id)
+            cancel_flag = getattr(job, "cancel_flag", None)
+            cancel_ev = getattr(job, "cancel_event", None)
+            if (cancel_flag is not None and cancel_flag.is_set()) or (
+                cancel_ev is not None and cancel_ev.is_set()
+            ):
+                raise JobConflictError("Cannot resume job that is being cancelled")
             if job.snapshot.status in _TERMINAL_STATUSES:
                 raise JobConflictError(f"Cannot resume job in status {job.snapshot.status!r}")
             running = self.has_running_job()
@@ -4933,20 +5146,21 @@ class JobManager:
 
     def cancel_job(self, job_id: str) -> JobSnapshot:
         """Cooperatively cancel an active or paused job without deadlocking."""
-        job = self._get_job(job_id)
-        if job.snapshot.status in _TERMINAL_STATUSES:
+        with self._lifecycle_lock:
+            job = self._get_job(job_id)
+            if job.snapshot.status in _TERMINAL_STATUSES:
+                return job.snapshot
+            job.cancel_flag.set()
+            job.cancel_event.set()
+            job._error_pause_pending = False
+            job.pause_event.set()
+            if job.chrome_bridge is not None:
+                job.chrome_bridge.cancel_pending("Proses terjemahan dibatalkan oleh pengguna.")
+            self._update_snapshot(
+                job,
+                phase_detail="Membatalkan proses & menyimpan progres cache…",
+            )
             return job.snapshot
-        job.cancel_flag.set()
-        job.cancel_event.set()
-        job._error_pause_pending = False
-        job.pause_event.set()
-        if job.chrome_bridge is not None:
-            job.chrome_bridge.cancel_pending("Proses terjemahan dibatalkan oleh pengguna.")
-        self._update_snapshot(
-            job,
-            phase_detail="Membatalkan proses & menyimpan progres cache…",
-        )
-        return job.snapshot
 
     async def claim_client_batch(
         self,
@@ -5110,9 +5324,11 @@ class JobManager:
                             allow_overwrite_human=True,
                             source_lang=job.resolved_source_lang,
                         )
+                    except ValueError as exc:
+                        raise InputValidationError(str(exc)) from exc
                     except KeyError as exc:
                         if "[Content_Types].xml" in str(exc) or "in the archive" in str(exc):
-                            raise ValueError("Invalid or corrupt XLSX archive") from exc
+                            raise InputValidationError("Invalid or corrupt XLSX archive") from exc
                         raise
             finally:
                 if tmp_path is not None:
@@ -5190,6 +5406,10 @@ class JobManager:
                 self.pin_artifact_revision(job_id, active_rev) if active_rev > 0 else (lambda: None)
             )
             filename, media_type = _ARTIFACT_META[artifact]
+            if artifact == "zip":
+                game_title = getattr(getattr(job.workspace, "profile", None), "game_title", None)
+                project_root = getattr(job.workspace, "project_root", None)
+                filename = build_patch_zip_filename(game_title, project_root)
             return resolved_artifact, filename, media_type, release_pin
 
         if not _needs_rebuild_unlocked():
@@ -5543,6 +5763,11 @@ class JobManager:
             source_tier=row.get("source_tier", "untranslated"),
             base_text=str(row.get("base_text", "")),
             base_tier=row.get("base_tier", "untranslated"),
+            quarantine_reason=(
+                str(row["prog"].error_detail or "")
+                if row.get("is_quarantined") and row.get("prog") is not None
+                else ""
+            ),
         )
 
     async def list_editor_units(
@@ -6010,6 +6235,7 @@ class JobManager:
                             max_width=max_width,
                         )
                         qa_ctx, protected_db = self._get_editor_qa_context(job)
+                        enable_mz_slug = ws.profile.engine != "mv"
                         qa_issues = check_unit_qa(
                             unit,
                             eff.text,
@@ -6018,6 +6244,219 @@ class JobManager:
                             _qa_context=qa_ctx,
                             extra_forbidden_words=extra_forbidden,
                             source_lang=source_lang,
+                            custom_tags=custom_tags,
+                            enable_mz_slug_macros=enable_mz_slug,
+                        )
+                        editor_notes = _detect_editor_soft_notes(
+                            eff.text,
+                            custom_tags=custom_tags,
+                            line_overflow=line_overflow,
+                        )
+                        new_flags: tuple[str, ...] = tuple(
+                            dict.fromkeys([*(iss.code for iss in qa_issues), *editor_notes])
+                        )
+                    else:
+                        line_count, line_overflow = 0, False
+                        new_flags = ()
+                    row["line_count"] = line_count
+                    row["line_overflow"] = line_overflow
+                    row["qa_flags"] = new_flags
+                    row["status"] = _resolve_editor_row_status(
+                        unit,
+                        translated_text=eff.text,
+                        origin=eff.origin,
+                        is_edited=eff.is_edited,
+                        is_quarantined=eff.is_quarantined,
+                        qa_flags=new_flags,
+                    )
+                    _update_qa_flag_counts(qa_flag_counts, old_flags, new_flags)
+                    job.editor_summary_cache = None
+                else:
+                    rows, _, measurer, max_width = self._resolve_unit_states_sync(
+                        job, cache, run_full_qa=False
+                    )
+                    row = next(r for r in rows if r["unit"].unit_id == unit_id)
+                    if row["translated_text"] and not row["is_quarantined"]:
+                        layout_cfg = resolve_layout_config(ws.profile)
+                        measurer = TextWidthMeasurer(ws.profile, config=layout_cfg)
+                        max_width = layout_cfg.effective_width(has_face=True)
+                        line_count, line_overflow = _compute_unit_line_info(
+                            row["translated_text"],
+                            measurer=measurer,
+                            max_width=max_width,
+                        )
+                        row["line_count"] = line_count
+                        row["line_overflow"] = line_overflow
+                        qa_ctx, protected_db = self._get_editor_qa_context(job)
+                        enable_mz_slug = ws.profile.engine != "mv"
+                        qa_issues = check_unit_qa(
+                            unit,
+                            row["translated_text"],
+                            style_profile=job.style_profile,
+                            protected_terms=protected_db,
+                            _qa_context=qa_ctx,
+                            extra_forbidden_words=extra_forbidden,
+                            source_lang=job.resolved_source_lang,
+                            custom_tags=custom_tags,
+                            enable_mz_slug_macros=enable_mz_slug,
+                        )
+                        editor_notes = _detect_editor_soft_notes(
+                            row["translated_text"],
+                            custom_tags=custom_tags,
+                            line_overflow=line_overflow,
+                        )
+                        row["qa_flags"] = tuple(
+                            dict.fromkeys([*(iss.code for iss in qa_issues), *editor_notes])
+                        )
+                        if row["qa_flags"] and row["status"] == "translated":
+                            row["status"] = "flagged"
+            item = self._to_editor_unit_item(
+                row, custom_tags=custom_tags, measurer=measurer, max_width=max_width
+            )
+            dirty = bool(deleted or job.snapshot.artifacts_dirty)
+            return (
+                EditorUnitMutationResponse(
+                    unit=item,
+                    artifacts_dirty=dirty,
+                    can_undo_batch=bool(job.editor_undo_stack),
+                ),
+                deleted,
+            )
+
+        async with self._acquire_db_artifact_locks(ws.db_path):
+            if job.snapshot.status in _ACTIVE_STATUSES:
+                raise JobConflictError(
+                    "Tidak dapat mereset terjemahan saat proses terjemahan sedang aktif."
+                )
+            if self.has_active_job_for_db(ws.db_path, exclude_job_id=job_id):
+                raise JobConflictError(
+                    "Tidak dapat mereset terjemahan karena ada proses terjemahan aktif "
+                    "untuk game ini."
+                )
+            result, deleted = await _run_in_daemon_thread(_reset_sync)
+            if deleted:
+                self._invalidate_editor_cache_for_db(ws.db_path, exclude_job=job)
+                self._mark_artifacts_dirty(job)
+            return result
+
+    async def reject_editor_repair(self, job_id: str, unit_id: str) -> EditorUnitMutationResponse:
+        """Mark a unit's repair `user_rejected`, revert to MT, and block re-repair."""
+        job = self._require_editable_job(job_id, check_db_conflict=True)
+        ws = job.workspace
+        eligible = self._eligible_units(job)
+        unit = next((u for u in eligible if u.unit_id == unit_id), None)
+        if unit is None:
+            raise UnitNotFoundError(f"Unknown unit_id: {unit_id}")
+
+        custom_tags = ws.profile.plugins.custom_text_macros
+        enable_mz_slug = getattr(ws.profile, "engine", "mv") != "mv"
+        extra_forbidden = job.custom_qa_rules.qa_forbidden_words if job.custom_qa_rules else ()
+
+        def _reject_sync() -> tuple[EditorUnitMutationResponse, bool]:
+            source_lang = job.resolved_source_lang
+            shash = hash_source_text(unit.source_text)
+            with self._open_workspace_cache(ws) as cache:
+                existing_repairs = cache.get_unit_repairs_batch(
+                    job.snapshot.job_id, source_lang, [(unit.unit_id, shash)]
+                )
+                prev = existing_repairs.get((unit.unit_id, shash))
+                already_user_rejected = (
+                    prev is not None
+                    and prev.status == "rejected"
+                    and prev.last_error == "user_rejected"
+                )
+                if not already_user_rejected:
+                    prog_map = cache.get_unit_progress_map(job.snapshot.job_id)
+                    prog_now = prog_map.get(unit.unit_id)
+                    job_entry_now = (
+                        cache.get_translations_batch([prog_now.cache_key]).get(prog_now.cache_key)
+                        if prog_now and prog_now.cache_key
+                        else None
+                    )
+                    original_mt = (
+                        prev.original_text
+                        if prev is not None and prev.original_text
+                        else (job_entry_now.translated_text if job_entry_now is not None else "")
+                    )
+                    reject_rec = UnitRepairRecord(
+                        job_id=job.snapshot.job_id,
+                        unit_id=unit.unit_id,
+                        source_lang=source_lang,
+                        source_hash=shash,
+                        status="rejected",
+                        origin_tier=prev.origin_tier if prev is not None else "mt",
+                        original_text=original_mt,
+                        repaired_text=None,
+                        qa_flags_before=prev.qa_flags_before if prev is not None else (),
+                        qa_flags_after=prev.qa_flags_before if prev is not None else (),
+                        provider=prev.provider if prev is not None else (job.provider or ""),
+                        model=prev.model if prev is not None else (job.model_id or ""),
+                        prompt_version=prev.prompt_version if prev is not None else "v1",
+                        attempts=max(1, prev.attempts) if prev is not None else 1,
+                        last_error="user_rejected",
+                    )
+                    cache.upsert_unit_repairs([reject_rec])
+
+                cached = job.editor_state_cache
+                if cached is not None:
+                    rows, qa_flag_counts, measurer, max_width = cached
+                    row = next(r for r in rows if r["unit"].unit_id == unit_id)
+                    old_flags = tuple(row.get("qa_flags", ()))
+                    k_unit, k_xlsx, k_mtool = build_unit_manual_keys(unit, source_lang=source_lang)
+                    unit_snap = cache.load_resolution_snapshot(
+                        job.snapshot.job_id,
+                        [k_unit, k_xlsx, k_mtool],
+                        tm_keys=[(shash, unit.bucket)],
+                        repair_keys=[(unit.unit_id, shash)],
+                        source_lang=source_lang,
+                        unit_ids=[unit.unit_id],
+                    )
+                    prog = unit_snap.progress_map.get(unit.unit_id) or row["prog"]
+                    job_entry = (
+                        unit_snap.entries.get(prog.cache_key) if prog and prog.cache_key else None
+                    )
+                    eff = resolve_effective_translation(
+                        unit,
+                        unit_manual_entry=unit_snap.entries.get(k_unit),
+                        xlsx_entry=unit_snap.entries.get(k_xlsx),
+                        mtool_entry=unit_snap.entries.get(k_mtool),
+                        tm_entry=unit_snap.human_tm.get((shash, unit.bucket)),
+                        repair_entry=unit_snap.repairs.get((unit.unit_id, shash)),
+                        prog=prog,
+                        job_entry=job_entry,
+                        source_lang=source_lang,
+                    )
+                    row["prog"] = prog
+                    row["manual_entry"] = unit_snap.entries.get(k_unit)
+                    row["translated_text"] = eff.text
+                    row["origin"] = eff.origin
+                    row["is_edited"] = eff.is_edited
+                    row["is_quarantined"] = eff.is_quarantined
+                    row["has_unit_override"] = eff.has_unit_override
+                    row["source_tier"] = eff.tier
+                    row["base_text"] = eff.base_text
+                    row["base_tier"] = eff.base_tier
+                    if eff.text and not eff.is_quarantined:
+                        if measurer is None:
+                            layout_cfg = resolve_layout_config(ws.profile)
+                            measurer = TextWidthMeasurer(ws.profile, config=layout_cfg)
+                            max_width = layout_cfg.effective_width(has_face=True)
+                        line_count, line_overflow = _compute_unit_line_info(
+                            eff.text,
+                            measurer=measurer,
+                            max_width=max_width,
+                        )
+                        qa_ctx, protected_db = self._get_editor_qa_context(job)
+                        qa_issues = check_unit_qa(
+                            unit,
+                            eff.text,
+                            style_profile=job.style_profile,
+                            protected_terms=protected_db,
+                            _qa_context=qa_ctx,
+                            extra_forbidden_words=extra_forbidden,
+                            source_lang=source_lang,
+                            custom_tags=custom_tags,
+                            enable_mz_slug_macros=enable_mz_slug,
                         )
                         editor_notes = _detect_editor_soft_notes(
                             eff.text,
@@ -6067,7 +6506,9 @@ class JobManager:
                             protected_terms=protected_db,
                             _qa_context=qa_ctx,
                             extra_forbidden_words=extra_forbidden,
-                            source_lang=job.resolved_source_lang,
+                            source_lang=source_lang,
+                            custom_tags=custom_tags,
+                            enable_mz_slug_macros=enable_mz_slug,
                         )
                         editor_notes = _detect_editor_soft_notes(
                             row["translated_text"],
@@ -6082,28 +6523,29 @@ class JobManager:
             item = self._to_editor_unit_item(
                 row, custom_tags=custom_tags, measurer=measurer, max_width=max_width
             )
-            dirty = bool(deleted or job.snapshot.artifacts_dirty)
+            changed = not already_user_rejected
+            dirty = bool(changed or job.snapshot.artifacts_dirty)
             return (
                 EditorUnitMutationResponse(
                     unit=item,
                     artifacts_dirty=dirty,
                     can_undo_batch=bool(job.editor_undo_stack),
                 ),
-                deleted,
+                changed,
             )
 
         async with self._acquire_db_artifact_locks(ws.db_path):
             if job.snapshot.status in _ACTIVE_STATUSES:
                 raise JobConflictError(
-                    "Tidak dapat mereset terjemahan saat proses terjemahan sedang aktif."
+                    "Tidak dapat menolak auto-repair saat proses terjemahan sedang aktif."
                 )
             if self.has_active_job_for_db(ws.db_path, exclude_job_id=job_id):
                 raise JobConflictError(
-                    "Tidak dapat mereset terjemahan karena ada proses terjemahan aktif "
+                    "Tidak dapat menolak auto-repair karena ada proses terjemahan aktif "
                     "untuk game ini."
                 )
-            result, deleted = await _run_in_daemon_thread(_reset_sync)
-            if deleted:
+            result, changed = await _run_in_daemon_thread(_reject_sync)
+            if changed:
                 self._invalidate_editor_cache_for_db(ws.db_path, exclude_job=job)
                 self._mark_artifacts_dirty(job)
             return result
@@ -6125,9 +6567,10 @@ class JobManager:
             find, case_sensitive=case_sensitive, whole_word=whole_word
         )
         if scope == "file" and not file_name:
-            raise ValueError("file_name wajib diisi saat scope='file'.")
+            raise InputValidationError("file_name wajib diisi saat scope='file'.")
         ws = job.workspace
         custom_tags = ws.profile.plugins.custom_text_macros
+        enable_mz_slug = ws.profile.engine != "mv"
 
         def _preview_sync() -> EditorReplacePreviewResponse:
             with self._open_workspace_cache(ws) as cache:
@@ -6144,7 +6587,11 @@ class JobManager:
                 if not cur or row["is_quarantined"] or row["origin"] == "skipped":
                     continue
                 new_text, count = _replace_text_tokens_safe(
-                    cur, pattern, replace, custom_tags=custom_tags
+                    cur,
+                    pattern,
+                    replace,
+                    custom_tags=custom_tags,
+                    enable_mz_slug_macros=enable_mz_slug,
                 )
                 if count > 0 and new_text != cur:
                     if not validate_translation(
@@ -6152,6 +6599,8 @@ class JobManager:
                         new_text,
                         bucket=u.bucket,
                         source_lang=job.resolved_source_lang,
+                        custom_tags=custom_tags,
+                        enable_mz_slug_macros=enable_mz_slug,
                     ).valid:
                         continue
                     match_count += count
@@ -6203,9 +6652,10 @@ class JobManager:
             find, case_sensitive=case_sensitive, whole_word=whole_word
         )
         if scope == "file" and not file_name:
-            raise ValueError("file_name wajib diisi saat scope='file'.")
+            raise InputValidationError("file_name wajib diisi saat scope='file'.")
         ws = job.workspace
         custom_tags = ws.profile.plugins.custom_text_macros
+        enable_mz_slug = ws.profile.engine != "mv"
 
         def _apply_sync() -> EditorReplaceApplyResponse:
             with self._open_workspace_cache(ws) as cache:
@@ -6222,7 +6672,11 @@ class JobManager:
                     if not cur or row["is_quarantined"] or row["origin"] == "skipped":
                         continue
                     new_text, count = _replace_text_tokens_safe(
-                        cur, pattern, replace, custom_tags=custom_tags
+                        cur,
+                        pattern,
+                        replace,
+                        custom_tags=custom_tags,
+                        enable_mz_slug_macros=enable_mz_slug,
                     )
                     if count == 0 or new_text == cur:
                         continue
@@ -6231,6 +6685,8 @@ class JobManager:
                         new_text,
                         bucket=u.bucket,
                         source_lang=job.resolved_source_lang,
+                        custom_tags=custom_tags,
+                        enable_mz_slug_macros=enable_mz_slug,
                     ).valid:
                         skipped_invalid += 1
                         continue
@@ -6342,7 +6798,7 @@ class JobManager:
         """Delete all `unit_manual_key` edits in scope and record undo snapshot."""
         job = self._require_editable_job(job_id, check_db_conflict=True)
         if scope == "file" and not file_name:
-            raise ValueError("file_name wajib diisi saat scope='file'.")
+            raise InputValidationError("file_name wajib diisi saat scope='file'.")
         ws = job.workspace
 
         def _reset_all_sync() -> EditorBatchMutationResponse:
@@ -6384,7 +6840,7 @@ class JobManager:
             return result
 
     async def rebuild_job_artifacts(self, job_id: str) -> EditorRebuildResponse:
-        """Rebuild patch-id.zip and export artifacts if dirty, returning fresh summary."""
+        """Rebuild patch ZIP and export artifacts if dirty, returning fresh summary."""
         job = self._require_editable_job(job_id, check_db_conflict=True)
         async with self._get_db_lock(job.workspace.db_path), job.artifact_lock:
             if job.snapshot.status in _ACTIVE_STATUSES:
@@ -6452,6 +6908,24 @@ class JobManager:
             if worker.thread.is_alive():
                 with suppress(Exception):
                     await asyncio.to_thread(worker.thread.join, 0.3)
+
+        # Persist 'paused' for jobs that were still running when shutdown interrupted them.
+        running_to_pause: list[tuple[Path, str]] = []
+        with self._lifecycle_lock:
+            for job in self._jobs.values():
+                if job.snapshot.status == "running" and job.workspace.db_path.is_file():
+                    running_to_pause.append((job.workspace.db_path, job.snapshot.job_id))
+
+        def _persist_paused_jobs() -> None:
+            for db_path, jid in running_to_pause:
+                with suppress(Exception), TranslationCache(db_path) as tmp_cache:
+                    rec = tmp_cache.get_job(jid)
+                    if rec is not None and rec.status == "running":
+                        tmp_cache.update_job_status(jid, "paused")
+
+        if running_to_pause:
+            with suppress(Exception):
+                await asyncio.wait_for(asyncio.to_thread(_persist_paused_jobs), timeout=1.0)
 
         for ws in self._workspaces.values():
             if ws.temp_dir is not None:

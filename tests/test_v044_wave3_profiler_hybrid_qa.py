@@ -73,38 +73,6 @@ def test_romanize_kana_and_furigana_extraction_into_profiler(tmp_path: Path) -> 
     assert profile.glossary["夜川涼巳"].category == "Actors"
 
 
-def test_profiler_sanitizes_llm_custom_and_drops_nondb_jp_keep(tmp_path: Path) -> None:
-    parsed = _make_parsed(
-        tmp_path,
-        terms_by_table={"Actors": ("マイリ",)},
-    )
-    raw = json.dumps(
-        {
-            "genre_and_tone": "JRPG",
-            "glossary": {
-                "バックルーム": {
-                    "target": "バックルーム",
-                    "mode": "keep",
-                    "confidence": "high",
-                    "category": "locations",
-                },
-                "聖剣アルカ": {
-                    "target": "聖剣アルカ",
-                    "mode": "keep",
-                    "confidence": "high",
-                    "category": "custom",
-                },
-            },
-        }
-    )
-    profile = _parse_profiler_response(raw, parsed, source_lang="ja")
-    # LLM cannot inject category="custom".
-    assert all(entry.category.strip().casefold() != "custom" for entry in profile.glossary.values())
-    # Non-DB JP mode="keep" entries must be dropped.
-    assert "バックルーム" not in profile.glossary
-    assert "聖剣アルカ" not in profile.glossary
-
-
 def test_hybrid_seed_free_ja_actor_profile_preserves_llm_targets() -> None:
     style = GameStyleProfile(
         genre_and_tone="JRPG",

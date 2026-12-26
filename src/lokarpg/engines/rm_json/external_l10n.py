@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+import logging
 import os
 import re
 import tempfile
@@ -26,6 +27,7 @@ if TYPE_CHECKING:
     from lokarpg.core.layout import LayoutConfig
 
 MAX_CSV_FILE_BYTES = 50 * 1024 * 1024
+logger = logging.getLogger(__name__)
 MAX_STAGED_CSV_FILE_BYTES = 100 * 1024 * 1024  # 2x source cap for EN/JP->ID expansion
 _NON_LANG_HEADERS_CF: frozenset[str] = frozenset({"change", "excluded", "original"})
 _LANG_ALIASES_CF: dict[str, tuple[str, ...]] = {
@@ -546,16 +548,31 @@ def inject_hendrix_csv(
         dir=output_path.parent,
     )
     tmp_path = Path(tmp_name)
+    write_encoding = encoding
     try:
-        with os.fdopen(fd, "w", encoding=encoding, newline="") as handle:
-            writer = csv.writer(handle, delimiter=info.delimiter, lineterminator=lineterminator)
-            writer.writerows(out_rows)
-            handle.flush()
-            os.fsync(handle.fileno())
+        try:
+            with os.fdopen(fd, "w", encoding=write_encoding, newline="") as handle:
+                writer = csv.writer(handle, delimiter=info.delimiter, lineterminator=lineterminator)
+                writer.writerows(out_rows)
+                handle.flush()
+                os.fsync(handle.fileno())
+        except UnicodeEncodeError:
+            if write_encoding != "cp932":
+                raise
+            write_encoding = "utf-8-sig"
+            logger.warning(
+                "Hendrix CSV %s contains characters outside CP932; falling back to utf-8-sig",
+                output_path.name,
+            )
+            with tmp_path.open("w", encoding=write_encoding, newline="") as handle:
+                writer = csv.writer(handle, delimiter=info.delimiter, lineterminator=lineterminator)
+                writer.writerows(out_rows)
+                handle.flush()
+                os.fsync(handle.fileno())
 
         with (
             _csv_field_size_limit(),
-            tmp_path.open("r", encoding=encoding, newline="") as handle,
+            tmp_path.open("r", encoding=write_encoding, newline="") as handle,
         ):
             verify_rows = list(csv.reader(handle, delimiter=info.delimiter))
 

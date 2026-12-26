@@ -364,6 +364,28 @@ code {
   background-color: var(--ok-fg);
 }
 
+.status-dot-badge.is-disconnected {
+  border-color: var(--danger-border);
+  color: var(--danger-fg);
+}
+
+.status-dot-badge.is-disconnected::before {
+  background-color: var(--danger-fg);
+}
+
+.status-dot-badge.is-reconnecting {
+  border-color: var(--warn-border, var(--border-input));
+  color: var(--warn-fg);
+}
+
+.status-dot-badge.is-reconnecting::before {
+  background-color: var(--warn-fg);
+}
+
+.alert-banner {
+  overflow-wrap: anywhere;
+}
+
 .version-label {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
@@ -1588,6 +1610,26 @@ input[type="text"][readonly] {
   border-color: var(--accent-primary);
 }
 
+.btn-danger {
+  background-color: var(--danger-fg);
+  color: var(--accent-fg);
+  border-color: var(--danger-fg);
+}
+
+.btn-danger:hover:not(:disabled):not([aria-disabled="true"]) {
+  filter: brightness(0.92);
+}
+
+.btn-danger:focus-visible {
+  outline: 2px solid var(--danger-fg);
+  outline-offset: 2px;
+}
+
+.btn-danger:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 .btn-text-danger {
   background: transparent;
   color: var(--danger-fg);
@@ -2754,13 +2796,20 @@ progress.editor-file-progress::-moz-progress-bar {
 
 .editor-toolbar {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
+  flex-direction: column;
+  align-items: stretch;
   gap: var(--space-2);
   padding: var(--space-2) var(--space-3);
   border: 1px solid var(--border-hairline);
   border-radius: var(--radius-md);
   background-color: var(--surface-subtle);
+}
+
+.editor-toolbar-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
 }
 
 .editor-toolbar select,
@@ -3130,6 +3179,13 @@ progress.editor-file-progress::-moz-progress-bar {
 .editor-target-preview:hover {
   border-color: var(--accent-primary);
   background-color: var(--accent-tint);
+}
+
+.editor-quarantine-reason {
+  margin-top: 0.35rem;
+  font-size: 0.8rem;
+  color: var(--danger-fg);
+  overflow-wrap: anywhere;
 }
 
 .editor-target-preview.is-empty {
@@ -3625,6 +3681,20 @@ textarea.editor-textarea {
     display: block;
     overflow-x: auto;
   }
+
+  .glossary-drawer-table th,
+  .glossary-drawer-table td {
+    min-width: 120px;
+  }
+
+  .glossary-drawer-table input,
+  .glossary-drawer-table select {
+    min-width: 110px;
+  }
+}
+
+body.modal-open {
+  overflow: hidden;
 }
 
 .confirm-modal-backdrop {
@@ -3672,6 +3742,7 @@ textarea.editor-textarea {
   line-height: 1.5;
   color: var(--fg-muted);
   white-space: pre-line;
+  overflow-wrap: anywhere;
 }
 
 .confirm-modal-actions {

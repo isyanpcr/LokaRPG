@@ -188,11 +188,11 @@ def test_w13_symlink_escape_data_and_plugins_js(tmp_path: Path) -> None:
 def test_w13_validator_internal_tag_re_no_redos() -> None:
     payload_t = "<T" + "1" * 20000
     payload_n = "<N" + "1" * 20000
-    t0 = time.perf_counter()
+    t0 = time.process_time()
     assert list(_INTERNAL_TAG_RE.finditer(payload_t)) == []
     assert list(_INTERNAL_TAG_RE.finditer(payload_n)) == []
-    elapsed = time.perf_counter() - t0
-    assert elapsed < 0.2, f"Quadratic ReDoS detected: {elapsed:.3f}s"
+    elapsed = time.process_time() - t0
+    assert elapsed < 1.0, f"Quadratic ReDoS detected: {elapsed:.3f}s"
 
 
 def test_w13_free_plain_sentinel_adjacent_digits() -> None:

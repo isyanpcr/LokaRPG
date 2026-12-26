@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 import re
 import sys
@@ -31,7 +32,14 @@ _DEFAULT_WEB_HOST = "127.0.0.1"
 _DEFAULT_WEB_PORT = 18470
 _CLI_FREE_CHUNK_SIZE = 160
 _FALLBACK_SECRET_RE = re.compile(
-    r"(AIza[0-9A-Za-z_\-]{12,}|sk-[A-Za-z0-9_\-]{10,}|gsk_[A-Za-z0-9_\-]{10,})"
+    r"(?:AIza[0-9A-Za-z_\-]{12,}"
+    r"|sk-(?:ant-|or-v1-|proj-)?[A-Za-z0-9._\-]{8,}"
+    r"|csk-[A-Za-z0-9._\-]{8,}"
+    r"|(?:gsk|fw|hf)_[A-Za-z0-9._\-]{8,}"
+    r"|tgp_v1_[A-Za-z0-9._\-]{8,}"
+    r"|xai-[A-Za-z0-9._\-]{8,}"
+    r"|(?:Bearer|ApiKey)\s+[^\s,;\"']{6,})",
+    re.IGNORECASE,
 )
 
 _ASCII_BANNER_ART = (
@@ -109,6 +117,23 @@ def _resolve_cached_translations(*args: Any, **kwargs: Any) -> Any:
 _ACTIVE_CLI_SECRETS: set[str] = set()
 
 
+def _install_cli_secret_redaction_filter() -> None:
+    """Attach SecretRedactingFilter idempotently to root logger and handlers for CLI runs."""
+    import logging
+
+    from lokarpg.web.security import SecretRedactingFilter
+
+    redactor = SecretRedactingFilter(secret_getter=lambda: list(_ACTIVE_CLI_SECRETS))
+    root_logger = logging.getLogger()
+    root_logger.filters = [
+        f for f in root_logger.filters if not isinstance(f, SecretRedactingFilter)
+    ]
+    root_logger.addFilter(redactor)
+    for handler in root_logger.handlers:
+        handler.filters = [f for f in handler.filters if not isinstance(f, SecretRedactingFilter)]
+        handler.addFilter(redactor)
+
+
 def _collect_cli_secrets(*configs: Any) -> tuple[str, ...]:
     out: list[str] = []
     seen: set[str] = set()
@@ -166,12 +191,9 @@ def _resolve_api_key(provider: AIProviderKind) -> SecretStr | None:
 
 
 def _default_work_dir(game_dir: Path) -> Path:
-    from lokarpg.web.security import assert_safe_workspace_path
+    from lokarpg._paths import resolve_game_work_dir
 
-    root = game_dir.resolve()
-    work_dir = root / ".rpgmv_id"
-    assert_safe_workspace_path(work_dir, root, label=".rpgmv_id")
-    return work_dir
+    return resolve_game_work_dir(game_dir, validate=True)
 
 
 def _assert_safe_cli_workspace_path(
@@ -198,17 +220,9 @@ def _load_style_profile(
 
         inferred_root = project_root
         if inferred_root is None:
-            for idx, part in enumerate(profile_path.parts):
-                if part.casefold() == ".rpgmv_id":
-                    if idx > 0:
-                        inferred_root = Path(*profile_path.parts[:idx])
-                    else:
-                        resolved_parts = profile_path.resolve().parts
-                        for r_idx, r_part in enumerate(resolved_parts):
-                            if r_part.casefold() == ".rpgmv_id" and r_idx > 0:
-                                inferred_root = Path(*resolved_parts[:r_idx])
-                                break
-                    break
+            from lokarpg._paths import infer_workspace_project_root
+
+            inferred_root = infer_workspace_project_root(profile_path)
         if inferred_root is not None:
             from lokarpg.web.security import MAX_RULES_YAML_BYTES, read_bounded_workspace_text
 
@@ -452,6 +466,61 @@ async def _run_translate_async(
 ) -> int:
     import asyncio
     import contextlib
+    import signal
+    import threading
+
+    cancel_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    saved_sigint: Any = None
+    sigint_installed = False
+    sigint_count = 0
+
+    if threading.current_thread() is threading.main_thread():
+        with contextlib.suppress(ValueError, OSError):
+            saved_sigint = signal.getsignal(signal.SIGINT)
+
+            def _on_sigint(_signum: int, _frame: Any) -> None:
+                nonlocal sigint_count
+                sigint_count += 1
+                if sigint_count >= 2:
+                    raise KeyboardInterrupt
+                if not loop.is_closed():
+                    with contextlib.suppress(RuntimeError):
+                        loop.call_soon_threadsafe(cancel_event.set)
+                else:
+                    cancel_event.set()
+
+            signal.signal(signal.SIGINT, _on_sigint)
+            sigint_installed = True
+    try:
+        return await _run_translate_async_impl(
+            args,
+            transport=transport,
+            cancel_event=cancel_event,
+        )
+    except Exception as exc:
+        if _ACTIVE_CLI_SECRETS:
+            # Preserve active secrets for main()'s error redactor before clearing global state.
+            try:
+                exc._lokarpg_active_secrets = tuple(_ACTIVE_CLI_SECRETS)  # type: ignore[attr-defined]
+            except (AttributeError, TypeError):
+                pass
+        raise
+    finally:
+        if sigint_installed:
+            with contextlib.suppress(ValueError, OSError):
+                signal.signal(signal.SIGINT, saved_sigint)
+        _ACTIVE_CLI_SECRETS.clear()
+
+
+async def _run_translate_async_impl(
+    args: argparse.Namespace,
+    *,
+    transport: httpx.AsyncBaseTransport | None = None,
+    cancel_event: Any = None,
+) -> int:
+    import asyncio
+    import contextlib
     import inspect
     import json
     import sqlite3
@@ -459,7 +528,7 @@ async def _run_translate_async(
     import uuid
     from typing import get_args
 
-    from lokarpg.core.cache import TranslationCache
+    from lokarpg.core.cache import TranslationCache, WorkspaceJobLock
     from lokarpg.core.custom_rules import (
         compute_free_rules_hash,
         load_custom_glossary,
@@ -492,6 +561,7 @@ async def _run_translate_async(
         AIProviderConfig,
         KeyPoolState,
         build_token_bucket_pacer,
+        provider_requires_api_key,
         recommended_batch_sizing,
         sanitize_error_text,
     )
@@ -575,7 +645,19 @@ async def _run_translate_async(
             parsed_extra_params = loaded_extra
 
         created_job = False
-        with TranslationCache(db_path) as cache:
+        eff_jp_entity_mode: str = str(getattr(args, "jp_entity_mode", "default") or "default")
+        eff_auto_repair: bool = not bool(getattr(args, "no_auto_repair", False))
+        jp_entity_explicit = bool(getattr(args, "_jp_entity_mode_explicit", False))
+        no_auto_repair_flag = bool(getattr(args, "no_auto_repair", False))
+        with (
+            WorkspaceJobLock(
+                project_profile.project_root,
+                source="cli",
+                work_dir=work_dir,
+            ),
+            TranslationCache(db_path) as cache,
+        ):
+            cache.recover_stale_running_jobs()
             eff_base_url: str | None = args.base_url
             eff_temperature: float | None = (
                 float(req_temperature) if req_temperature is not None else None
@@ -605,7 +687,7 @@ async def _run_translate_async(
                         prev_cfg = with_cfg
                 if args.mode is not None:
                     mode: TranslationMode = args.mode
-                elif existing_job.mode == "free_html":
+                elif existing_job.mode in ("free_html", "free_plain"):
                     mode = "free"
                 elif existing_job.mode == "hybrid":
                     mode = "hybrid"
@@ -623,9 +705,9 @@ async def _run_translate_async(
                     req_model: str | None = args.model
                 elif (
                     (args.provider is not None and args.provider != existing_job.provider)
-                    or existing_job.mode in ("free", "free_html")
+                    or existing_job.mode in ("free", "free_html", "free_plain")
                     or not existing_job.model_id
-                    or existing_job.model_id == "clients5+gtx"
+                    or existing_job.model_id in ("clients5+gtx", "chrome-translator-api")
                 ):
                     req_model = DEFAULT_MODEL_BY_PROVIDER[provider]
                 else:
@@ -655,6 +737,15 @@ async def _run_translate_async(
 
                 if parsed_extra_params is None and isinstance(prev_cfg.get("extra_params"), dict):
                     eff_extra_params = dict(prev_cfg["extra_params"])
+
+                if not jp_entity_explicit and prev_cfg.get("jp_entity_mode") in (
+                    "default",
+                    "prereplace",
+                ):
+                    eff_jp_entity_mode = str(prev_cfg["jp_entity_mode"])
+
+                if not no_auto_repair_flag and isinstance(prev_cfg.get("auto_repair"), bool):
+                    eff_auto_repair = bool(prev_cfg["auto_repair"])
 
                 register: RegisterKind | None = args.register
                 if register is None:
@@ -735,7 +826,49 @@ async def _run_translate_async(
             )
             if resume_job_id:
                 if source_lang_flipped:
-                    cache.reset_job_progress(job_id)
+                    existing_ids = {r.unit_id for r in cache.list_job_progress(job_id)}
+                    new_ids = {it.unit_id for it in items}
+                    pending_keys = {it.unit_id: f"pending:{it.unit_id}" for it in items}
+                    if existing_ids != new_ids:
+                        rebuilt_mode = (
+                            (
+                                existing_job.mode
+                                if existing_job.mode in ("free_html", "free_plain")
+                                else "free_html"
+                            )
+                            if mode == "free"
+                            else ("hybrid" if mode == "hybrid" else "ai_cerdas")
+                        )
+                        rebuilt_cfg = {
+                            **prev_cfg,
+                            "source_lang": resolved_source_lang,
+                            "jp_entity_mode": eff_jp_entity_mode,
+                            "auto_repair": eff_auto_repair,
+                        }
+                        cache.replace_job_units(
+                            job_id,
+                            [
+                                UnitProgressRecord(
+                                    job_id=job_id,
+                                    unit_id=it.unit_id,
+                                    file_name=it.file_name,
+                                    cache_key=pending_keys[it.unit_id],
+                                    status="pending",
+                                )
+                                for it in items
+                            ],
+                            mode=rebuilt_mode,
+                            provider=provider if mode in ("ai", "hybrid") else "",
+                            model_id=(
+                                req_model or DEFAULT_MODEL_BY_PROVIDER[provider]
+                                if mode in ("ai", "hybrid")
+                                else ""
+                            ),
+                            config=rebuilt_cfg,
+                        )
+                        resume_missing_units = False
+                    else:
+                        cache.reset_job_progress(job_id, unit_keys=pending_keys)
                 if source_lang_flipped or resume_missing_units:
                     if resume_missing_units:
                         # Recover jobs interrupted before initial unit registration completed.
@@ -767,7 +900,7 @@ async def _run_translate_async(
                 model_id = req_model or DEFAULT_MODEL_BY_PROVIDER[provider]
                 api_keys = _resolve_api_keys(provider, store=cred_store)
                 api_key = api_keys[0] if api_keys else None
-                if provider != "ollama" and eff_base_url is None and api_key is None:
+                if provider_requires_api_key(provider, eff_base_url) and api_key is None:
                     expected = ", ".join(ENV_KEY_BY_PROVIDER.get(provider, ()))
                     raise _MissingApiKeyError(provider, expected)
                 eff_temp_value = 0.2 if eff_temperature is None else eff_temperature
@@ -794,7 +927,7 @@ async def _run_translate_async(
                     fb_keys = _resolve_api_keys(fb_prov, store=cred_store)
                     fb_key = fb_keys[0] if fb_keys else None
                     fb_base_url = eff_base_url if fb_prov == provider else None
-                    if fb_prov != "ollama" and fb_base_url is None and fb_key is None:
+                    if provider_requires_api_key(fb_prov, fb_base_url) and fb_key is None:
                         expected = ", ".join(ENV_KEY_BY_PROVIDER.get(fb_prov, ()))
                         raise _MissingApiKeyError(fb_prov, expected)
                     fallback_cfgs.append(
@@ -989,12 +1122,15 @@ async def _run_translate_async(
                         enable_mz_slug_macros=(project_profile.engine != "mv"),
                         source_lang=resolved_source_lang,
                         unlocked_actor_terms=free_unlocked_actors,
-                        jp_entity_mode=str(getattr(args, "jp_entity_mode", "default") or "default"),  # type: ignore[arg-type]
+                        jp_entity_mode=eff_jp_entity_mode,  # type: ignore[arg-type]
+                        cancel_event=cancel_event,
                     ) as free_tr:
                         cfg_meta: dict[str, Any] = {
                             "mode": "free",
                             "register": free_register,
                             "source_lang": resolved_source_lang,
+                            "jp_entity_mode": eff_jp_entity_mode,
+                            "auto_repair": eff_auto_repair,
                         }
                         key_for_item = {
                             item.unit_id: free_tr._build_key(item, "free_html")
@@ -1024,6 +1160,8 @@ async def _run_translate_async(
                         results_by_unit = {}
                         merged_free_stats: dict[str, int] = {}
                         for chunk_start in range(0, len(active_items), _CLI_FREE_CHUNK_SIZE):
+                            if cancel_event is not None and cancel_event.is_set():
+                                raise asyncio.CancelledError("CLI translate cancelled")
                             free_chunk = active_items[
                                 chunk_start : chunk_start + _CLI_FREE_CHUNK_SIZE
                             ]
@@ -1084,6 +1222,7 @@ async def _run_translate_async(
                                         transport=transport,
                                         pacer=shared_pacer,
                                         source_lang=resolved_source_lang,
+                                        cancel_event=cancel_event,
                                     )
                                     style_profile = await profiler.profile_project(parsed)
                                     profile_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1118,12 +1257,11 @@ async def _run_translate_async(
                                     register=register,
                                     custom_qa_rules=custom_qa_rules,
                                     raise_on_breaker_exhausted=has_more,
+                                    cancel_event=cancel_event,
                                     custom_tags=project_profile.plugins.custom_text_macros,
                                     enable_mz_slug_macros=(project_profile.engine != "mv"),
                                     source_lang=resolved_source_lang,
-                                    jp_entity_mode=str(
-                                        getattr(args, "jp_entity_mode", "default") or "default"
-                                    ),  # type: ignore[arg-type]
+                                    jp_entity_mode=eff_jp_entity_mode,  # type: ignore[arg-type]
                                     script_leak_exempt_terms=build_script_leak_exempt_terms(
                                         project_profile.database.terms_by_table,
                                         style_profile,
@@ -1134,6 +1272,8 @@ async def _run_translate_async(
                                     safe_cfg["mode"] = "ai"
                                     safe_cfg["register"] = register or "profile"
                                     safe_cfg["source_lang"] = resolved_source_lang
+                                    safe_cfg["jp_entity_mode"] = eff_jp_entity_mode
+                                    safe_cfg["auto_repair"] = eff_auto_repair
                                     for it in active_items:
                                         key_for_item[it.unit_id] = ai_tr._build_key(it)
                                     if not created_job:
@@ -1182,6 +1322,7 @@ async def _run_translate_async(
                                         transport=transport,
                                         pacer=shared_pacer,
                                         source_lang=resolved_source_lang,
+                                        cancel_event=cancel_event,
                                     )
                                     style_profile = await profiler.profile_project(parsed)
                                     profile_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1261,9 +1402,8 @@ async def _run_translate_async(
                                         enable_mz_slug_macros=(project_profile.engine != "mv"),
                                         source_lang=resolved_source_lang,
                                         unlocked_actor_terms=hybrid_unlocked_actors,
-                                        jp_entity_mode=str(
-                                            getattr(args, "jp_entity_mode", "default") or "default"
-                                        ),  # type: ignore[arg-type]
+                                        jp_entity_mode=eff_jp_entity_mode,  # type: ignore[arg-type]
+                                        cancel_event=cancel_event,
                                     ) as free_tr,
                                     AITranslator(
                                         active_cfg,
@@ -1281,14 +1421,13 @@ async def _run_translate_async(
                                         custom_tags=project_profile.plugins.custom_text_macros,
                                         enable_mz_slug_macros=(project_profile.engine != "mv"),
                                         source_lang=resolved_source_lang,
-                                        jp_entity_mode=str(
-                                            getattr(args, "jp_entity_mode", "default") or "default"
-                                        ),  # type: ignore[arg-type]
+                                        jp_entity_mode=eff_jp_entity_mode,  # type: ignore[arg-type]
                                         script_leak_exempt_terms=build_script_leak_exempt_terms(
                                             project_profile.database.terms_by_table,
                                             style_profile,
                                             resolved_source_lang,
                                         ),
+                                        cancel_event=cancel_event,
                                     ) as ai_tr,
                                 ):
                                     safe_cfg = active_cfg.to_safe_config()
@@ -1296,6 +1435,8 @@ async def _run_translate_async(
                                     safe_cfg["register"] = register or "profile"
                                     safe_cfg["free_register"] = free_register
                                     safe_cfg["source_lang"] = resolved_source_lang
+                                    safe_cfg["jp_entity_mode"] = eff_jp_entity_mode
+                                    safe_cfg["auto_repair"] = eff_auto_repair
 
                                     free_sub: list[Any] = []
                                     ai_sub: list[Any] = []
@@ -1363,6 +1504,8 @@ async def _run_translate_async(
                                         for chunk_start in range(
                                             0, len(cur_free), _CLI_FREE_CHUNK_SIZE
                                         ):
+                                            if cancel_event is not None and cancel_event.is_set():
+                                                break
                                             free_chunk = cur_free[
                                                 chunk_start : chunk_start + _CLI_FREE_CHUNK_SIZE
                                             ]
@@ -1379,6 +1522,45 @@ async def _run_translate_async(
                                         ai_res = await _invoke_ai(ai_tr, cur_ai)
                                         for r in ai_res.results:
                                             results_by_unit[r.unit_id] = r
+                                        quarantined_fb = [
+                                            it
+                                            for it in cur_ai
+                                            if it.bucket in ("BATTLE_LOG", "DIALOGUE")
+                                            and (ai_r := results_by_unit.get(it.unit_id))
+                                            is not None
+                                            and (
+                                                ai_r.quarantined or not ai_r.translated_text.strip()
+                                            )
+                                        ]
+                                        if quarantined_fb and not (
+                                            cancel_event is not None and cancel_event.is_set()
+                                        ):
+                                            fb_batch = None
+                                            try:
+                                                fb_batch = await _invoke_free(
+                                                    free_tr, quarantined_fb
+                                                )
+                                            except asyncio.CancelledError:
+                                                raise
+                                            except Exception as fb_exc:  # noqa: BLE001
+                                                logging.getLogger(__name__).debug(
+                                                    "Hybrid AI->Free fallback failed: %s",
+                                                    fb_exc,
+                                                )
+                                                fb_batch = None
+                                            if fb_batch is not None:
+                                                fb_map = {r.unit_id: r for r in fb_batch.results}
+                                                for it in quarantined_fb:
+                                                    fb_r = fb_map.get(it.unit_id)
+                                                    if (
+                                                        fb_r is not None
+                                                        and not fb_r.quarantined
+                                                        and fb_r.translated_text.strip()
+                                                    ):
+                                                        results_by_unit[it.unit_id] = fb_r
+                                                        key_for_item[it.unit_id] = (
+                                                            free_tr._build_key(it, "free_html")
+                                                        )
 
                                     lane_tasks = [
                                         asyncio.create_task(_run_free_lane()),
@@ -1491,22 +1673,26 @@ async def _run_translate_async(
                         "Coba ulangi dengan penyedia AI lain atau periksa log hasil terjemahan.",
                     )
                     return 1
-                if (
-                    mode in ("ai", "hybrid")
-                    and not bool(getattr(args, "no_auto_repair", False))
-                    and repair_ai_cfg is not None
-                ):
+                if mode in ("ai", "hybrid") and eff_auto_repair and repair_ai_cfg is not None:
                     try:
                         from lokarpg.translators.ai_client import AIClient
                         from lokarpg.translators.auto_repair import run_auto_repair_pass
 
+                        repair_post_editor = PostEditor(
+                            default_register=derive_free_register(register, repair_style_profile),
+                            extra_replacements=(
+                                custom_qa_rules.replacements if custom_qa_rules else ()
+                            ),
+                            source_lang=resolved_source_lang,
+                        )
                         async with AIClient(
                             repair_ai_cfg,
                             transport=transport,
                             pacer=repair_pacer,
                             key_pool=repair_key_pool,
+                            cancel_event=cancel_event,
                         ) as repair_client:
-                            await run_auto_repair_pass(
+                            repair_summary = await run_auto_repair_pass(
                                 parsed,
                                 cache,
                                 ai_client=repair_client,
@@ -1516,6 +1702,14 @@ async def _run_translate_async(
                                 extra_forbidden_words=(
                                     custom_qa_rules.qa_forbidden_words if custom_qa_rules else ()
                                 ),
+                                cancel_event=cancel_event,
+                                post_editor=repair_post_editor,
+                            )
+                        if repair_summary.attempted > 0:
+                            progress.notify(
+                                f"Auto-repair QA: {repair_summary.accepted} diterima / "
+                                f"{repair_summary.attempted} dicoba",
+                                kind="info",
                             )
                     except Exception as exc:  # noqa: BLE001
                         safe_exc = sanitize_error_text(
@@ -1537,6 +1731,8 @@ async def _run_translate_async(
                     pause_cfg["mode"] = mode
                     pause_cfg["register"] = register or "profile"
                     pause_cfg["source_lang"] = resolved_source_lang
+                    pause_cfg["jp_entity_mode"] = eff_jp_entity_mode
+                    pause_cfg["auto_repair"] = eff_auto_repair
                     if mode == "hybrid":
                         pause_cfg["free_register"] = register or "santai"
                     _create_job_with_units(
@@ -1714,7 +1910,7 @@ def _cmd_export(
                 fh.write(template_yaml)
                 fh.flush()
                 os.fsync(fh.fileno())
-            os.replace(tmp_tpl, template_path)
+            _replace_with_retry(tmp_tpl, template_path)
         except BaseException:
             tmp_tpl.unlink(missing_ok=True)
             raise
@@ -1785,11 +1981,17 @@ def _cmd_export(
         )
         quarantined_ids = {q.unit_id for q in quarantined_items}
 
+        from lokarpg._paths import build_patch_zip_filename
+
         any_explicit = any((args.zip, args.delta, args.xlsx, args.report, args.mtool))
+        default_zip_name = build_patch_zip_filename(
+            project_profile.game_title,
+            project_profile.project_root,
+        )
         zip_out = (
             Path(args.zip)
             if args.zip
-            else (work_dir / "patch-id.zip" if not any_explicit else None)
+            else (work_dir / default_zip_name if not any_explicit else None)
         )
         report_out = (
             Path(args.report)
@@ -1931,14 +2133,15 @@ def _cmd_export(
             console.print(f"  ... dan {len(grouped_qa) - 5} kelompok lainnya (lihat review.xlsx).")
 
     console.rule("Langkah Berikutnya (Cara Pasang Patch)")
+    install_zip_name = zip_out.name if zip_out is not None else default_zip_name
     if project_profile.engine == "mz":
         console.print(
-            "  Cadangkan folder data/ asli game, lalu ekstrak patch-id.zip ke folder "
+            f"  Cadangkan folder data/ asli game, lalu ekstrak {install_zip_name} ke folder "
             "utama game (sejajar file .exe) untuk menimpa data/."
         )
     else:
         console.print(
-            "  Cadangkan folder www/data/ asli game, lalu ekstrak patch-id.zip ke folder "
+            f"  Cadangkan folder www/data/ asli game, lalu ekstrak {install_zip_name} ke folder "
             "utama game untuk menimpa www/data/ (atau data/ pada proyek datar)."
         )
     return 0
@@ -2104,6 +2307,12 @@ def _cmd_web(
         raise ValueError(f"Nomor port harus antara 0 sampai 65535 (diterima: {req_port}).")
 
     chosen_port = find_available_port(host, preferred=req_port)
+    if req_port != 0 and chosen_port != req_port:
+        console.status(
+            "warn",
+            f"Port {req_port} sedang digunakan; beralih ke port {chosen_port}.",
+            to_stderr=True,
+        )
     session_token = secrets.token_urlsafe(32)
     store = CredentialStore()
     redactor = SecretRedactingFilter(
@@ -2407,7 +2616,7 @@ def build_parser() -> argparse.ArgumentParser:
     tr_adv.add_argument(
         "--db",
         default=None,
-        help="Lokasi simpan berkas progres lokal (bawaan: .rpgmv_id/cache.db)",
+        help="Lokasi simpan berkas progres lokal (bawaan: .lokarpg/cache.db)",
     )
     tr_adv.add_argument(
         "--yes",
@@ -2437,7 +2646,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     exp_fmt = p_exp.add_argument_group("Format Hasil & Font")
     exp_fmt.add_argument(
-        "--zip", default=None, help="Simpan berkas patch-id.zip ke lokasi tertentu"
+        "--zip",
+        default=None,
+        help="Simpan berkas <NamaGame>_patch_id.zip ke lokasi tertentu",
     )
     exp_fmt.add_argument(
         "--delta", default=None, help="Simpan berkas patch ringkas komunitas (.json)"
@@ -2481,7 +2692,7 @@ def build_parser() -> argparse.ArgumentParser:
     exp_adv.add_argument(
         "--db",
         default=None,
-        help="Lokasi berkas progres terjemahan (bawaan: .rpgmv_id/cache.db)",
+        help="Lokasi berkas progres terjemahan (bawaan: .lokarpg/cache.db)",
     )
     _add_global_flags(exp_adv, suppress_defaults=True)
 
@@ -2513,7 +2724,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_delta.add_argument("game_dir", help="Lokasi folder utama game (yang berisi Game.exe)")
     p_delta.add_argument("delta_path", help="Lokasi berkas patch-delta.json")
-    p_delta.add_argument("--out", required=True, help="Lokasi tujuan file patch-id.zip baru")
+    p_delta.add_argument(
+        "--out", required=True, help="Lokasi tujuan file <NamaGame>_patch_id.zip baru"
+    )
     p_delta.add_argument("--font", default=None, help="Berkas font (.ttf/.otf) opsional")
     p_delta.add_argument(
         "--force-fallback-font",
@@ -2652,6 +2865,9 @@ def main(
     args._source_explicit = any(
         tok == "--source" or tok.startswith("--source=") for tok in raw_args
     )
+    args._jp_entity_mode_explicit = any(
+        tok == "--jp-entity-mode" or tok.startswith("--jp-entity-mode=") for tok in raw_args
+    )
     console = CliConsole(
         no_color=bool(getattr(args, "no_color", False)),
         quiet=bool(getattr(args, "quiet", False)),
@@ -2669,6 +2885,7 @@ def main(
         if args.command == "translate":
             import asyncio
 
+            _install_cli_secret_redaction_filter()
             return asyncio.run(_run_translate_async(args, transport=transport))
         if args.command == "export":
             return _cmd_export(args)
@@ -2687,7 +2904,8 @@ def main(
         console.status("warn", "Proses dihentikan oleh pengguna.", to_stderr=True)
         return 130
     except Exception as exc:  # noqa: BLE001
-        active = tuple(_ACTIVE_CLI_SECRETS)
+        captured = getattr(exc, "_lokarpg_active_secrets", ())
+        active = tuple(dict.fromkeys((*_ACTIVE_CLI_SECRETS, *captured)))
         title, cause, solution = _format_cli_error(exc, extra_secrets=active)
         detail = None
         if console.verbose:

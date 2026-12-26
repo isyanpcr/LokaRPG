@@ -56,6 +56,7 @@ from lokarpg.core.shield import (
     is_common_english_term,
     is_expressive_vocalization,
     make_dedup_key,
+    needs_ja_mv_battle_leading_space,
     normalize_for_translation,
     protect_inline_entities,
     restore_normalization,
@@ -78,6 +79,7 @@ from lokarpg.translators.base import (
     CircuitBreakerOpenError,
     TranslationBackendError,
     gather_or_cancel,
+    sleep_cancelable,
 )
 
 DEFAULT_SHORT_PHRASES_PATH = EN_ID_DATA_DIR / "short_phrases_id.json"
@@ -684,7 +686,7 @@ def fold_unlocked_actors_into_rules_hash(
     if not cleaned:
         return base_hash
     payload = f"{base_hash}:unlocked:{'|'.join(cleaned)}"
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def _split_trailing_wrapper(text: str, *, source_lang: str = "en") -> tuple[str, str]:
@@ -1174,10 +1176,12 @@ class BaseFreeTranslator:
         unlocked_actor_terms: Sequence[str] = (),
         jp_entity_mode: JpEntityMode = "default",
         enable_mz_slug_macros: bool = True,
+        cancel_event: asyncio.Event | None = None,
     ) -> None:
         self.source_lang = source_lang
         self.jp_entity_mode: JpEntityMode = jp_entity_mode
         self.enable_mz_slug_macros: bool = enable_mz_slug_macros
+        self._cancel_event: asyncio.Event | None = cancel_event
         self.raise_on_breaker_exhausted = raise_on_breaker_exhausted
         self.cache = cache
         self.telemetry = telemetry or BackendTelemetry()
@@ -1195,7 +1199,7 @@ class BaseFreeTranslator:
         if prompt_ver is None:
             rules_fp = hashlib.sha256(
                 f"{self.post_editor.rules_hash}:{self.short_phrases.phrases_hash}".encode()
-            ).hexdigest()[:16]
+            ).hexdigest()
             self.prompt_ver = f"v1:{rules_fp}"
         else:
             self.prompt_ver = prompt_ver
@@ -1378,7 +1382,7 @@ class BaseFreeTranslator:
         if norm_tags:
             glossary_h = hashlib.sha256(
                 f"{glossary_h}|tags:{','.join(norm_tags)}".encode()
-            ).hexdigest()[:16]
+            ).hexdigest()
         eff_prompt_ver = self.prompt_ver
         if self.source_lang == "ja":
             if eff_prompt_ver.endswith(":jp2"):
@@ -1399,6 +1403,7 @@ class BaseFreeTranslator:
             context_bucket=item.bucket,
             normalized_source=item.source_text,
             source_lang=self.source_lang,
+            enable_mz_slug_macros=self.enable_mz_slug_macros,
         )
 
     async def _translate_texts(
@@ -1468,6 +1473,11 @@ class BaseFreeTranslator:
             body,
             state,
             postedit_fn=lambda b, cur=item, st=state: self._finalize_candidate(cur, b, state=st),
+            preserve_leading_space=needs_ja_mv_battle_leading_space(
+                item.source_text,
+                bucket=item.bucket,
+                source_lang=self.source_lang,
+            ),
         )
         if self.source_lang == "ja":
             return normalize_jp_ellipsis_runs_preserving_urls(restored)
@@ -2698,6 +2708,7 @@ class FreeGoogleTranslator(BaseFreeTranslator):
         unlocked_actor_terms: Sequence[str] = (),
         jp_entity_mode: JpEntityMode = "default",
         enable_mz_slug_macros: bool = True,
+        cancel_event: asyncio.Event | None = None,
     ) -> None:
         super().__init__(
             cache=cache,
@@ -2722,6 +2733,7 @@ class FreeGoogleTranslator(BaseFreeTranslator):
             unlocked_actor_terms=unlocked_actor_terms,
             jp_entity_mode=jp_entity_mode,
             enable_mz_slug_macros=enable_mz_slug_macros,
+            cancel_event=cancel_event,
         )
         self._owns_client = client is None
         if client is not None:
@@ -2748,6 +2760,7 @@ class FreeGoogleTranslator(BaseFreeTranslator):
             clock=clock,
             rng=rng,
             on_wait=self._record_pacer_wait,
+            cancel_event=cancel_event,
         )
         self.max_rate_limit_retries = max(0, max_rate_limit_retries)
         self._clients5_open_via_5xx = False
@@ -2774,6 +2787,8 @@ class FreeGoogleTranslator(BaseFreeTranslator):
         form_headers = {"Content-Type": "application/x-www-form-urlencoded"}
 
         for attempt in range(self.max_rate_limit_retries + 1):
+            if self._cancel_event is not None and self._cancel_event.is_set():
+                raise asyncio.CancelledError("clients5 cancelled")
             probe_owned = self.circuit_breaker.try_enter()
             outcome_recorded = False
             try:
@@ -2833,7 +2848,12 @@ class FreeGoogleTranslator(BaseFreeTranslator):
                     self.telemetry.retry_backoff_seconds += backoff
                     if self.telemetry.on_rate_limit is not None:
                         self.telemetry.on_rate_limit(resp.status_code, backoff, retry_after)
-                    await self._sleep_fn(backoff)
+                    await sleep_cancelable(
+                        self._sleep_fn,
+                        backoff,
+                        self._cancel_event,
+                        message="clients5 retry cancelled",
+                    )
                     continue
 
                 if resp.status_code in _BISECT_STATUSES:
@@ -2910,6 +2930,8 @@ class FreeGoogleTranslator(BaseFreeTranslator):
             "q": text,
         }
         for attempt in range(self.max_rate_limit_retries + 1):
+            if self._cancel_event is not None and self._cancel_event.is_set():
+                raise asyncio.CancelledError("gtx cancelled")
             if self.circuit_breaker.state == "closed":
                 self._clients5_open_via_5xx = False
             main_probe_owned = False
@@ -2967,7 +2989,12 @@ class FreeGoogleTranslator(BaseFreeTranslator):
                     self.telemetry.retry_backoff_seconds += backoff
                     if self.telemetry.on_rate_limit is not None:
                         self.telemetry.on_rate_limit(resp.status_code, backoff, retry_after)
-                    await self._sleep_fn(backoff)
+                    await sleep_cancelable(
+                        self._sleep_fn,
+                        backoff,
+                        self._cancel_event,
+                        message="gtx retry cancelled",
+                    )
                     continue
 
                 if resp.status_code != 200:
@@ -3086,7 +3113,11 @@ class FreeGoogleTranslator(BaseFreeTranslator):
         fmt: Literal["html", "text"],
         stats: dict[str, int],
         out_failed_5xx: list[bool] | None = None,
+        _split_depth: int = 0,
+        _split_budget: list[int] | None = None,
     ) -> list[str | None]:
+        max_split_depth = 8
+        split_budget = _split_budget if _split_budget is not None else [max(16, len(chunk) * 4)]
         try:
             return list(await self._post_clients5(chunk, fmt=fmt, stats=stats))
         except CircuitBreakerOpenError:
@@ -3096,13 +3127,24 @@ class FreeGoogleTranslator(BaseFreeTranslator):
                 return await self._fallback_chunk_to_gtx(chunk, fmt=fmt, stats=stats)
             raise
         except _NeedsBisectionError:
-            if len(chunk) > 1:
+            if len(chunk) > 1 and _split_depth < max_split_depth and split_budget[0] > 0:
+                split_budget[0] -= 1
                 mid = len(chunk) // 2
                 left = await self._translate_chunk(
-                    chunk[:mid], fmt=fmt, stats=stats, out_failed_5xx=out_failed_5xx
+                    chunk[:mid],
+                    fmt=fmt,
+                    stats=stats,
+                    out_failed_5xx=out_failed_5xx,
+                    _split_depth=_split_depth + 1,
+                    _split_budget=split_budget,
                 )
                 right = await self._translate_chunk(
-                    chunk[mid:], fmt=fmt, stats=stats, out_failed_5xx=out_failed_5xx
+                    chunk[mid:],
+                    fmt=fmt,
+                    stats=stats,
+                    out_failed_5xx=out_failed_5xx,
+                    _split_depth=_split_depth + 1,
+                    _split_budget=split_budget,
                 )
                 return left + right
             return await self._fallback_chunk_to_gtx(chunk, fmt=fmt, stats=stats)
@@ -3154,6 +3196,8 @@ class FreeGoogleTranslator(BaseFreeTranslator):
         async def _run_chunk(start_offset: int, chunk: list[str]) -> None:
             nonlocal first_fail_fast
             async with semaphore:
+                if self._cancel_event is not None and self._cancel_event.is_set():
+                    raise asyncio.CancelledError("FreeGoogleTranslator cancelled")
                 if stats.get("fail_fast") or (
                     self.circuit_breaker.state == "open" and not self._clients5_open_via_5xx
                 ):

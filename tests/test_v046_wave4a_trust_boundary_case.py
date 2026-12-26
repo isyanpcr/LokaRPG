@@ -115,17 +115,20 @@ def _make_minimal_mv_project(root: Path, *, upper_case: bool = False) -> Path:
 
 
 @pytest.mark.parametrize(
-    "member_name",
+    ("member_name", "expected_match"),
     [
-        ".rpgmv_id/cache.db",
-        ".RPGMV_ID/style_profile.yaml",
-        "MyGame/.Rpgmv_Id/custom_glossary.yaml",
-        "MyGame/www/.rpgmv_id/custom_qa_rules.yaml",
+        (".lokarpg/cache.db", r"\.lokarpg"),
+        (".LOKARPG/style_profile.yaml", r"\.lokarpg"),
+        (".rpgmv_id/cache.db", r"\.rpgmv_id"),
+        (".RPGMV_ID/style_profile.yaml", r"\.rpgmv_id"),
+        ("MyGame/.Rpgmv_Id/custom_glossary.yaml", r"\.rpgmv_id"),
+        ("MyGame/www/.rpgmv_id/custom_qa_rules.yaml", r"\.rpgmv_id"),
     ],
 )
 def test_w4a_safe_extract_zip_rejects_rpgmv_id_case_insensitive(
     tmp_path: Path,
     member_name: str,
+    expected_match: str,
 ) -> None:
     payload = _make_zip_bytes(
         {
@@ -133,7 +136,7 @@ def test_w4a_safe_extract_zip_rejects_rpgmv_id_case_insensitive(
             member_name: b"malicious: true\n",
         }
     )
-    with pytest.raises(UnsafeArchiveError, match=r"\.rpgmv_id"):
+    with pytest.raises(UnsafeArchiveError, match=expected_match):
         safe_extract_zip(payload, tmp_path / "out")
 
 
@@ -257,15 +260,19 @@ def test_w4a_map_infos_and_workspace_yaml_enforce_512kb_cap_and_symlink_escape(
 
 
 @pytest.mark.anyio
-async def test_w4a_job_manager_rejects_escaped_rpgmv_id_dir(tmp_path: Path) -> None:
-    project_root = _make_minimal_mv_project(tmp_path / "game")
-    outside_dir = tmp_path / "outside_work"
+@pytest.mark.parametrize("dir_name", [".lokarpg", ".rpgmv_id"])
+async def test_w4a_job_manager_rejects_escaped_rpgmv_id_dir(
+    tmp_path: Path,
+    dir_name: str,
+) -> None:
+    project_root = _make_minimal_mv_project(tmp_path / f"game_{dir_name.strip('.')}")
+    outside_dir = tmp_path / f"outside_work_{dir_name.strip('.')}"
     outside_dir.mkdir()
     (outside_dir / "style_profile.yaml").write_text(
         "genre_and_tone: Escape attempt\n",
         encoding="utf-8",
     )
-    _create_dir_link(project_root / ".rpgmv_id", outside_dir)
+    _create_dir_link(project_root / dir_name, outside_dir)
 
     manager = JobManager()
     try:

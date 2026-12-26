@@ -589,6 +589,27 @@ def _can_start_js_regex(text: str, slash_pos: int) -> bool:
     ch = text[prev]
     if ch in "=(,[!?:;{}&|^~+-%*/<>":
         return True
+    if ch == ")":
+        depth = 1
+        scan = prev - 1
+        while scan >= 0 and depth > 0:
+            sc = text[scan]
+            if sc == ")":
+                depth += 1
+            elif sc == "(":
+                depth -= 1
+            scan -= 1
+        if depth == 0:
+            while scan >= 0 and text[scan].isspace():
+                scan -= 1
+            if scan >= 0 and _is_js_ident_char(text[scan]):
+                kw_end = scan + 1
+                kw_start = scan
+                while kw_start >= 0 and _is_js_ident_char(text[kw_start]):
+                    kw_start -= 1
+                if text[kw_start + 1 : kw_end] in ("if", "while", "for", "with"):
+                    return True
+        return False
     if _is_js_ident_char(ch):
         end = prev + 1
         start = prev

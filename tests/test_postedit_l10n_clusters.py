@@ -1782,3 +1782,24 @@ def test_postedit_splits_glued_stat_acronyms_and_recovers_hybrid_fantasy_names()
         )
         == "Itu hanyalah temanship dan perasaanment belaka."
     )
+    assert (
+        recover_hybrid_fantasy_words(
+            "Lihat istana itu.",
+            "Look at that Katana.",
+        )
+        == "Lihat istana itu."
+    )
+    assert (
+        recover_hybrid_fantasy_words(
+            "Dia membeli lemari.",
+            "He bought a Gemari.",
+        )
+        == "Dia membeli lemari."
+    )
+    assert (
+        recover_hybrid_fantasy_words(
+            "Lihat poster itu!",
+            "Look at that Foster!",
+        )
+        == "Lihat poster itu!"
+    )

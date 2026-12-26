@@ -151,6 +151,20 @@ def build_jp_term_replacements(
                 if spaced not in seen_terms:
                     pairs.append((spaced, target))
                     seen_terms.add(spaced)
+        elif (
+            cat_cf in ("actors", "npcs")
+            and re.search(r"[ \t\u3000]", term) is not None
+            and re.fullmatch(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\u30fc \t\u3000]+", term)
+            is not None
+        ):
+            for variant in (
+                re.sub(r"[ \t\u3000]+", "", term),
+                re.sub(r"[ \t\u3000]+", " ", term),
+                re.sub(r"[ \t\u3000]+", "\u3000", term),
+            ):
+                if variant and variant not in seen_terms:
+                    pairs.append((variant, target))
+                    seen_terms.add(variant)
     if not pairs:
         return {}
     pairs.sort(key=lambda kv: (-len(kv[0]), kv[0]))
@@ -178,7 +192,16 @@ def apply_jp_entity_prereplace(
     from lokarpg.core.script_detect import _JP_SCRIPT_RE
     from lokarpg.core.shield import tokenize_mv_escapes
 
-    pat = re.compile("|".join(re.escape(k) for k, _ in ordered))
+    def _is_kata_ch(ch: str) -> bool:
+        return ("\u30a1" <= ch <= "\u30fa") or ch == "\u30fc"
+
+    def _term_pattern(term: str) -> str:
+        esc = re.escape(term)
+        left = r"(?<![\u30a1-\u30fa\u30fc])" if _is_kata_ch(term[0]) else ""
+        right = r"(?![\u30a1-\u30fa\u30fc])" if _is_kata_ch(term[-1]) else ""
+        return f"{left}{esc}{right}"
+
+    pat = re.compile("|".join(_term_pattern(k) for k, _ in ordered))
     rep_map = dict(ordered)
     out: list[str] = []
     for tok in tokenize_mv_escapes(text, custom_tags=custom_tags):
@@ -1037,6 +1060,18 @@ def _normalize_speaker_lookup_keys(raw: str) -> tuple[str, ...]:
     return tuple(candidates)
 
 
+def _speaker_nakaguro_first_part(raw: str) -> str | None:
+    """Return casefolded first segment before `・` after optional `face:` stripping."""
+    exact = raw.strip()
+    if not exact:
+        return None
+    base = exact[5:].strip() if exact.casefold().startswith("face:") else exact
+    if "\u30fb" not in base:
+        return None
+    first = base.split("\u30fb", 1)[0].strip()
+    return first.casefold() if first else None
+
+
 def _lookup_normalized_mapping(
     mapping: Mapping[str, _MappingValT],
     raw_key: str,
@@ -1053,6 +1088,28 @@ def _lookup_normalized_mapping(
     for mat_key, mat_val in mapping.items():
         if any(c in cand_set for c in _normalize_speaker_lookup_keys(mat_key)):
             return (mat_key, mat_val)
+
+    # Pass 2: nakaguro first-name fallback only when exactly one side has `・` and unambiguous.
+    query_first = _speaker_nakaguro_first_part(raw_key)
+    if query_first is not None:
+        matches = [
+            (mat_key, mat_val)
+            for mat_key, mat_val in mapping.items()
+            if _speaker_nakaguro_first_part(mat_key) is None
+            and query_first in _normalize_speaker_lookup_keys(mat_key)
+        ]
+    else:
+        matches = [
+            (mat_key, mat_val)
+            for mat_key, mat_val in mapping.items()
+            if (mat_first := _speaker_nakaguro_first_part(mat_key)) is not None
+            and mat_first in cand_set
+        ]
+    if not matches:
+        return None
+    distinct_targets = {_normalize_speaker_lookup_keys(mk)[-1] for mk, _ in matches}
+    if len(distinct_targets) == 1:
+        return matches[0]
     return None
 
 
@@ -1380,6 +1437,7 @@ QAFlagCode = Literal[
     "qa_adjacent_duplicate_word",
     "qa_tag_leak",
     "qa_script_leak",
+    "qa_polarity_inversion",
     "qa_pronoun_mix",
     "qa_midword_truncation",
     "qa_adj_sekali_warning",
@@ -1752,6 +1810,7 @@ class EditorUnitItem(BaseModel):
     source_tier: SourceTier = "untranslated"
     base_text: str = ""
     base_tier: SourceTier = "untranslated"
+    quarantine_reason: str = ""
 
 
 class EditorFileSummary(BaseModel):

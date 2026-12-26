@@ -13,7 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -75,7 +75,7 @@ from lokarpg.translators.ai_translator import (
     classify_hybrid_route,
     translation_items_from_parsed,
 )
-from lokarpg.translators.base import BackendTelemetry
+from lokarpg.translators.base import AsyncRateLimiter, BackendTelemetry
 from lokarpg.translators.free_google import FreeGoogleTranslator
 from lokarpg.translators.profiler import GameStyleProfiler
 from lokarpg.web.security import CredentialStore
@@ -515,6 +515,23 @@ def evaluate_game_folder(
     )
 
 
+def _make_offline_virtual_clock_and_sleep() -> tuple[
+    Callable[[], float], Callable[[float], Awaitable[None]]
+]:
+    """Return a deterministic virtual clock and non-blocking sleep for offline pacing."""
+    now = [0.0]
+
+    def _clock() -> float:
+        return now[0]
+
+    async def _sleep(dt: float) -> None:
+        target = now[0] + max(0.0, dt)
+        await asyncio.sleep(0)
+        now[0] = max(now[0], target)
+
+    return _clock, _sleep
+
+
 async def _run_lokarpg_on_game(
     game_dir: Path,
     *,
@@ -536,9 +553,23 @@ async def _run_lokarpg_on_game(
         if not u.protected_logic and not u.unsupported
     ]
     transport = _create_offline_transport() if offline else None
+    if offline:
+        v_clock, v_sleep = _make_offline_virtual_clock_and_sleep()
+        rate_limiter: AsyncRateLimiter | None = AsyncRateLimiter(
+            min_delay=0.0,
+            max_delay=0.0,
+            sleep_fn=v_sleep,
+            clock=v_clock,
+        )
+    else:
+        v_clock, v_sleep = time.monotonic, asyncio.sleep
+        rate_limiter = None
     async with FreeGoogleTranslator(
         cache=None,
         transport=transport,
+        rate_limiter=rate_limiter,
+        sleep_fn=v_sleep,
+        clock=v_clock,
         post_editor=PostEditor(default_register="santai"),
         max_rate_limit_retries=3,
         request_timeout=20.0,
@@ -1484,9 +1515,23 @@ async def _run_lokarpg_v030_mode(
         results_by_unit: dict[str, TranslatedItemResult] = {}
         if mode == "free":
             stats["free_units"] = len(items)
+            if offline:
+                free_clock, free_sleep = _make_offline_virtual_clock_and_sleep()
+                free_limiter: AsyncRateLimiter | None = AsyncRateLimiter(
+                    min_delay=0.0,
+                    max_delay=0.0,
+                    sleep_fn=free_sleep,
+                    clock=free_clock,
+                )
+            else:
+                free_clock, free_sleep = time.monotonic, asyncio.sleep
+                free_limiter = None
             async with FreeGoogleTranslator(
                 cache=cache,
                 transport=transport,
+                rate_limiter=free_limiter,
+                sleep_fn=free_sleep,
+                clock=free_clock,
                 post_editor=PostEditor(default_register=free_register),
                 style_guide_hash=hash_source_text(f"register={free_register}"),
                 max_rate_limit_retries=3,
@@ -1501,7 +1546,15 @@ async def _run_lokarpg_v030_mode(
                 model_id=model_id,
                 api_key=api_key,
             )
-            shared_pacer = build_token_bucket_pacer(ai_cfg)
+            if offline:
+                pacer_clock, pacer_sleep = _make_offline_virtual_clock_and_sleep()
+                shared_pacer = build_token_bucket_pacer(
+                    ai_cfg,
+                    sleep_fn=pacer_sleep,
+                    clock=pacer_clock,
+                )
+            else:
+                shared_pacer = build_token_bucket_pacer(ai_cfg)
             if mode == "hybrid":
                 free_sub: list[TranslationItem] = []
                 ai_sub: list[TranslationItem] = []
@@ -1539,9 +1592,23 @@ async def _run_lokarpg_v030_mode(
                 style_profile.save_yaml(profile_path)
 
             if free_sub:
+                if offline:
+                    sub_clock, sub_sleep = _make_offline_virtual_clock_and_sleep()
+                    sub_limiter: AsyncRateLimiter | None = AsyncRateLimiter(
+                        min_delay=0.0,
+                        max_delay=0.0,
+                        sleep_fn=sub_sleep,
+                        clock=sub_clock,
+                    )
+                else:
+                    sub_clock, sub_sleep = time.monotonic, asyncio.sleep
+                    sub_limiter = None
                 async with FreeGoogleTranslator(
                     cache=cache,
                     transport=transport,
+                    rate_limiter=sub_limiter,
+                    sleep_fn=sub_sleep,
+                    clock=sub_clock,
                     post_editor=PostEditor(default_register=free_register),
                     style_guide_hash=hash_source_text(f"register={free_register}"),
                     max_rate_limit_retries=3,
@@ -1634,7 +1701,17 @@ async def _run_raw_ai_v030_mode(
     schema = _RAW_AI_BATCH_SCHEMA if use_schema else None
     outputs_map: dict[str, str] = {}
 
-    async with AIClient(ai_cfg, transport=transport, telemetry=ai_telemetry) as client:
+    raw_pacer = None
+    if offline:
+        raw_clock, raw_sleep = _make_offline_virtual_clock_and_sleep()
+        raw_pacer = build_token_bucket_pacer(ai_cfg, sleep_fn=raw_sleep, clock=raw_clock)
+
+    async with AIClient(
+        ai_cfg,
+        transport=transport,
+        pacer=raw_pacer,
+        telemetry=ai_telemetry,
+    ) as client:
         for start in range(0, len(dataset), max(1, batch_size)):
             chunk = dataset[start : start + max(1, batch_size)]
             user_prompt = "\n".join(

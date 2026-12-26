@@ -1242,6 +1242,9 @@ _CUSTOM_BRACKET_TAG_RE = re.compile(r"\[(/?)([A-Za-z0-9_-]{1,32})\]")
 _CUSTOM_TAG_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 _PRINTF_RE = re.compile(r"%\d+")
 _MPP_RUBY_RE = re.compile(r"\{([^\{\}\|\r\n]+)\|([^\{\}\|\r\n]+)\}")
+_MPP_RUBY_FW_RE = re.compile(
+    r"[\{\uff5b]([^\{\}\uff5b\uff5d\|\uff5c\r\n]+)[\|\uff5c]([^\{\}\uff5b\uff5d\|\uff5c\r\n]+)[\}\uff5d]"
+)
 _BROKEN_BRACKET_PREFIXES: frozenset[str] = frozenset(
     {
         "c",
@@ -1339,7 +1342,7 @@ _STANDALONE_NAMEBOX_RE = re.compile(
     re.IGNORECASE,
 )
 # Omit word-boundary lookbehind so glued_left JS-condition checks still run.
-_TOKEN_TRIGGER_RE = re.compile(r"[\\\uFF3C\uFFE5<%\[\{\$]|if\(|en\(")
+_TOKEN_TRIGGER_RE = re.compile(r"[\\\uFF3C\uFFE5\u00A5<%\[\{\uFF5B\$]|if\(|en\(")
 _JS_TEMPLATE_NUMERIC_RE = re.compile(r"^[+-]?\d+(?:[.,]\d+)?$")
 _JS_TEMPLATE_IDENT_RE = re.compile(r"[A-Za-z_$]")
 _LEADING_ORNAMENTS_RE = re.compile(
@@ -2770,11 +2773,11 @@ def _split_ruby_top_level(inner: str) -> tuple[str, str] | None:
     """Split ruby payload `base,yomi` at the first comma on bracket depth 0."""
     depth = 0
     for idx, ch in enumerate(inner):
-        if ch == "[":
+        if ch in ("[", "\uff3b"):
             depth += 1
-        elif ch == "]" and depth > 0:
+        elif ch in ("]", "\uff3d") and depth > 0:
             depth -= 1
-        elif ch == "," and depth == 0:
+        elif ch in (",", "\uff0c") and depth == 0:
             return inner[:idx], inner[idx + 1 :]
     return None
 
@@ -2782,7 +2785,12 @@ def _split_ruby_top_level(inner: str) -> tuple[str, str] | None:
 def strip_ruby_tags(text: str, *, _depth: int = 0) -> str:
     """Replace `\\ruby`/`\\RB`/`\\rb`/`\\r[base,yomi]` and `{base|yomi}` with base text."""
     if _depth > 8 or (
-        "\\" not in text and "\uff3c" not in text and "\uffe5" not in text and "{" not in text
+        "\\" not in text
+        and "\uff3c" not in text
+        and "\uffe5" not in text
+        and "\u00a5" not in text
+        and "{" not in text
+        and "\uff5b" not in text
     ):
         return text
     out: list[str] = []
@@ -2790,12 +2798,20 @@ def strip_ruby_tags(text: str, *, _depth: int = 0) -> str:
     length = len(text)
     while pos < length:
         ch = text[pos]
-        if ch in ("\\", "\uff3c", "\uffe5"):
+        if ch in ("\\", "\uff3c", "\uffe5", "\u00a5"):
             if text.startswith(ch + ch, pos):
                 out.append(ch + ch)
                 pos += 2
                 continue
-            cand_text = text if ch == "\\" else f"\\{text[pos + 1 :]}"
+            if pos + 1 < length and text[pos + 1] in ("{", "\uff5b"):
+                fw_ruby_hit = _MPP_RUBY_FW_RE.match(text, pos + 1)
+                if fw_ruby_hit is not None:
+                    out.append(strip_ruby_tags(fw_ruby_hit.group(1), _depth=_depth + 1))
+                    pos = fw_ruby_hit.end()
+                    continue
+            cand_text = (
+                text if ch == "\\" else f"\\{text[pos + 1 :].translate(_FULLWIDTH_ESCAPE_TRANS)}"
+            )
             cand_pos = pos if ch == "\\" else 0
             hit = _match_bracket_code(cand_text, cand_pos)
             if hit is not None:
@@ -2804,17 +2820,20 @@ def strip_ruby_tags(text: str, *, _depth: int = 0) -> str:
                 actual_end = pos + len(raw) if ch != "\\" else end_pos
                 if prefix in ("ruby", "rb", "r"):
                     bracket_idx = actual_raw.find("[")
-                    inner = actual_raw[bracket_idx + 1 : -1]
-                    parts = _split_ruby_top_level(inner)
-                    if parts is not None:
-                        out.append(strip_ruby_tags(parts[0], _depth=_depth + 1))
-                        pos = actual_end
-                        continue
+                    if bracket_idx < 0:
+                        bracket_idx = actual_raw.find("\uff3b")
+                    if bracket_idx >= 0 and actual_raw.endswith(("]", "\uff3d")):
+                        inner = actual_raw[bracket_idx + 1 : -1]
+                        parts = _split_ruby_top_level(inner)
+                        if parts is not None:
+                            out.append(strip_ruby_tags(parts[0], _depth=_depth + 1))
+                            pos = actual_end
+                            continue
                 out.append(actual_raw)
                 pos = actual_end
                 continue
-        elif ch == "{":
-            mpp_hit = _MPP_RUBY_RE.match(text, pos)
+        elif ch in ("{", "\uff5b"):
+            mpp_hit = _MPP_RUBY_FW_RE.match(text, pos)
             if mpp_hit is not None:
                 out.append(strip_ruby_tags(mpp_hit.group(1), _depth=_depth + 1))
                 pos = mpp_hit.end()
@@ -2854,8 +2873,8 @@ def _normalize_custom_tags(custom_tags: Iterable[str]) -> frozenset[str]:
 _FULLWIDTH_ESCAPE_TRANS = str.maketrans(
     "ＡＢＣＤＥＦＧＨＩＪＫＬＭＮＯＰＱＲＳＴＵＶＷＸＹＺ"
     "ａｂｃｄｅｆｇｈｉｊｋｌｍｎｏｐｑｒｓｔｕｖｗｘｙｚ"
-    "０１２３４５６７８９［］",
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789[]",
+    "０１２３４５６７８９［］＜＞｛｝！．｜＾＄",
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789[]<>{}!.|^$",
 )
 
 
@@ -2886,29 +2905,38 @@ def _find_fullwidth_escape_slice_end(text: str, pos: int) -> int:
                 cur += 1
             return cur if b_depth == 0 else -1
         if opener == "<":
-            if scan + 1 < n and text[scan + 1] == "<":
-                close = text.find(">>", scan + 2)
-                if close == -1:
-                    return -1
-                seg = text[scan + 2 : close]
-                if "\r" in seg or "\n" in seg:
-                    return -1
-                return close + 2
-            close = text.find(">", scan + 1)
-            if close == -1:
+            if scan + 1 < n and text[scan + 1].translate(_FULLWIDTH_ESCAPE_TRANS) == "<":
+                cur = scan + 2
+                while cur + 1 < n:
+                    c = text[cur]
+                    if c in ("\r", "\n"):
+                        return -1
+                    if (
+                        c.translate(_FULLWIDTH_ESCAPE_TRANS) == ">"
+                        and text[cur + 1].translate(_FULLWIDTH_ESCAPE_TRANS) == ">"
+                    ):
+                        return cur + 2
+                    cur += 1
                 return -1
-            seg = text[scan + 1 : close]
-            if "\r" in seg or "\n" in seg:
-                return -1
-            return close + 1
+            cur = scan + 1
+            while cur < n:
+                c = text[cur]
+                if c in ("\r", "\n"):
+                    return -1
+                if c.translate(_FULLWIDTH_ESCAPE_TRANS) == ">":
+                    return cur + 1
+                cur += 1
+            return -1
         if opener == "{":
-            close = text.find("}", scan + 1)
-            if close == -1:
-                return -1
-            seg = text[scan + 1 : close]
-            if "\r" in seg or "\n" in seg:
-                return -1
-            return close + 1
+            cur = scan + 1
+            while cur < n:
+                c = text[cur]
+                if c in ("\r", "\n"):
+                    return -1
+                if c.translate(_FULLWIDTH_ESCAPE_TRANS) == "}":
+                    return cur + 1
+                cur += 1
+            return -1
     return min(n, pos + 128)
 
 
@@ -2922,9 +2950,19 @@ def _match_escape_at(
     ch = text[pos]
     if ch == "$":
         return _match_js_template_expr(text, pos)
-    if ch in ("\uff3c", "\uffe5"):
+    if ch in ("\uff3c", "\uffe5", "\u00a5"):
+        if ch == "\u00a5" and (
+            pos + 1 >= len(text) or text[pos + 1].isdigit() or text[pos + 1].isspace()
+        ):
+            return None
         if text.startswith(ch + ch, pos):
             return EscapeToken(kind="ESCAPE_LITERAL", raw=ch + ch, code_key="\\\\")
+        if pos + 1 < len(text) and text[pos + 1] in ("{", "\uff5b"):
+            fw_ruby_hit = _MPP_RUBY_FW_RE.match(text, pos + 1)
+            if fw_ruby_hit is not None:
+                raw = text[pos : fw_ruby_hit.end()]
+                norm_key = fw_ruby_hit.group(0).translate(_FULLWIDTH_ESCAPE_TRANS).lower()
+                return EscapeToken(kind="ESCAPE_YANFLY", raw=raw, code_key=norm_key)
         slice_end = _find_fullwidth_escape_slice_end(text, pos)
         if slice_end == -1:
             return None
@@ -3073,11 +3111,12 @@ def _match_escape_at(
                 return EscapeToken(kind="ESCAPE_CORE", raw=raw, code_key=raw)
         return None
 
-    if ch == "{":
-        mpp_ruby_match = _MPP_RUBY_RE.match(text, pos)
+    if ch in ("{", "\uff5b"):
+        mpp_ruby_match = _MPP_RUBY_FW_RE.match(text, pos)
         if mpp_ruby_match is not None:
             raw = mpp_ruby_match.group(0)
-            return EscapeToken(kind="ESCAPE_YANFLY", raw=raw, code_key=raw.lower())
+            norm_key = raw.translate(_FULLWIDTH_ESCAPE_TRANS).lower()
+            return EscapeToken(kind="ESCAPE_YANFLY", raw=raw, code_key=norm_key)
         return None
 
     return None
@@ -3160,7 +3199,7 @@ def tokenize_mv_escapes(
         if m_start > pos:
             text_buf.append(text[pos:m_start])
         ch = text[m_start]
-        if ch in ("\\", "\uff3c", "\uffe5", "<", "%", "[", "{", "$"):
+        if ch in ("\\", "\uff3c", "\uffe5", "\u00a5", "<", "%", "[", "{", "\uff5b", "$"):
             matched = _match_escape_at(
                 text,
                 m_start,
@@ -3929,11 +3968,32 @@ def _split_trailing_closers_for_ornament(text: str) -> tuple[str, str]:
     return "".join(t.raw for t in tokens), "".join(reversed(closers))
 
 
+_JA_MV_BATTLE_PARTICLE_START_RE = re.compile(r"^[はをのに]")
+
+
+def needs_ja_mv_battle_leading_space(
+    source_text: str,
+    *,
+    bucket: UnitBucket,
+    source_lang: str,
+) -> bool:
+    """Return True for MV JA BATTLE_LOG templates without leading %1 starting with a particle."""
+    if source_lang != "ja" or bucket != "BATTLE_LOG":
+        return False
+    stripped = source_text.lstrip(" \t")
+    return (
+        bool(stripped)
+        and not stripped.startswith("%1")
+        and _JA_MV_BATTLE_PARTICLE_START_RE.match(stripped) is not None
+    )
+
+
 def restore_normalization(
     translated_body: str,
     state: NormalizationState,
     *,
     postedit_fn: Callable[[str], str] | None = None,
+    preserve_leading_space: bool = False,
 ) -> str:
     """Re-apply postedit, stutters, ALL CAPS, ornaments, speaker, namebox, caret, and spaces."""
     if state.skip_translation:
@@ -3963,11 +4023,28 @@ def restore_normalization(
             body_core = _TRAILING_SINGLE_DOT_RE.sub("", body_core)
         body = f"{body_core}{body_closers}"
 
-    # Strip spurious MT-added leading spaces when source has no leading slot keeping them.
+    # Strip spurious MT-added leading spaces when source has no leading slot keeping them,
+    # or when a leading slot already owns the boundary whitespace.
     if (
-        not state.leading_namebox_space
+        preserve_leading_space
+        and not state.leading_spaces
+        and not state.leading_namebox_space
         and not state.leading_speaker_prefix
         and not state.leading_ornaments
+    ):
+        trimmed = body.lstrip(" \t")
+        if trimmed and not trimmed.startswith(("\n", "\r")):
+            body = f" {trimmed}"
+    elif (
+        (
+            not state.leading_namebox_space
+            and not state.leading_speaker_prefix
+            and not state.leading_ornaments
+        )
+        or state.leading_namebox_space.endswith((" ", "\t"))
+        or state.leading_speaker_prefix.endswith((" ", "\t"))
+        or state.leading_ornaments.endswith((" ", "\t"))
+        or (bool(state.leading_ornaments) and state.leading_spaces.endswith((" ", "\t")))
     ):
         body = body.lstrip(" \t")
     rest = (
@@ -3983,6 +4060,11 @@ def restore_normalization(
         if state.leading_namebox_space and rest.startswith((" ", "\t"))
         else state.leading_namebox_space
     )
+    if not state.leading_namebox and state.leading_spaces.endswith((" ", "\t")):
+        if namebox_gap.startswith((" ", "\t")):
+            namebox_gap = namebox_gap.lstrip(" \t")
+        if not namebox_gap and rest.startswith((" ", "\t")):
+            rest = rest.lstrip(" \t")
     return f"{state.leading_spaces}{state.leading_namebox}{namebox_gap}{rest}"
 
 
@@ -4250,6 +4332,8 @@ JA_GENERIC_SPEAKER_ROLES: frozenset[str] = frozenset(
         "コマンダー",
         "ジェネラル",
         "ディーラー",
+        "エンジニア",
+        "ギャング",
         "客",
         "男",
         "女",
@@ -4841,7 +4925,8 @@ class _DummyNameAllocator:
 
 
 _JP_DUMMY_PAD_EXCLUDED_CHARS: frozenset[str] = frozenset("「」『』。、！？")
-_JP_ELLIPSIS_ONLY_RE = re.compile(r"^[\u30fb\u2026\s]+$")
+_JP_ELLIPSIS_ONLY_RE = re.compile(r"^[\u30fb\u2026\s]+([！!？?。]*)\s*$")
+_JP_SKIPPED_END_PUNCT_TRANS = str.maketrans({"！": "!", "？": "?", "。": "."})
 
 
 def is_jp_ellipsis_only_unit(text: str, *, source_lang: str) -> bool:
@@ -4863,7 +4948,11 @@ def resolve_skipped_unit_text(
     """Resolve display/export text for skipped units, checking JP ellipsis-only first."""
     if source_lang == "ja":
         if is_jp_ellipsis_only_unit(source_text, source_lang=source_lang):
-            return "..."
+            match = _JP_ELLIPSIS_ONLY_RE.fullmatch(source_text)
+            trailing = (
+                match.group(1).translate(_JP_SKIPPED_END_PUNCT_TRANS) if match is not None else ""
+            )
+            return f"...{trailing}"
         if job_entry_text and job_entry_text != source_text:
             return job_entry_text
     return source_text
@@ -5417,6 +5506,44 @@ def _protect_jp_stat_acronyms(
     return out
 
 
+_JP_SCROLL_DEFAULT_REPLACEMENTS: tuple[tuple[str, str], ...] = (
+    ("RPGツクール", "RPG Maker"),
+    ("ツクール", "RPG Maker"),
+)
+_JP_SCROLL_NOTION_RE = re.compile(r"(?<![A-Za-z0-9_])Notion(?![A-Za-z0-9_])")
+
+
+def _protect_jp_scroll_notion(
+    items: Sequence[tuple[bool, EscapeToken | str]],
+) -> list[tuple[bool, EscapeToken | str]]:
+    """Mask case-sensitive Notion in JA SCROLL credits so MT does not translate it to Gagasan."""
+    out: list[tuple[bool, EscapeToken | str]] = []
+    for is_term, payload in items:
+        if is_term:
+            out.append((is_term, payload))
+            continue
+        assert isinstance(payload, EscapeToken)
+        if payload.kind != "TEXT" or "Notion" not in payload.raw:
+            out.append((is_term, payload))
+            continue
+        raw = payload.raw
+        last = 0
+        matched = False
+        for match in _JP_SCROLL_NOTION_RE.finditer(raw):
+            matched = True
+            start, end = match.span()
+            if start > last:
+                out.append((False, EscapeToken(kind="TEXT", raw=raw[last:start])))
+            tok_txt = raw[start:end]
+            out.append((False, EscapeToken(kind="ESCAPE_YANFLY", raw=tok_txt, code_key=tok_txt)))
+            last = end
+        if not matched:
+            out.append((False, payload))
+        elif last < len(raw):
+            out.append((False, EscapeToken(kind="TEXT", raw=raw[last:])))
+    return out
+
+
 def shield_text(
     text: str,
     *,
@@ -5460,6 +5587,15 @@ def shield_text(
         if cleaned_replacements:
             resolved_replacements = cleaned_replacements
             terms_tuple = (*terms_tuple, *cleaned_replacements.keys())
+    if source_lang == "ja" and bucket == "SCROLL":
+        scroll_defaults = {
+            src_k: dst_v
+            for src_k, dst_v in _JP_SCROLL_DEFAULT_REPLACEMENTS
+            if resolved_replacements is None or src_k not in resolved_replacements
+        }
+        if scroll_defaults:
+            resolved_replacements = {**(resolved_replacements or {}), **scroll_defaults}
+            terms_tuple = (*terms_tuple, *scroll_defaults.keys())
     sorted_terms = _prepare_sorted_terms(terms_tuple) if terms_tuple else ()
     leading_tags = ""
     trailing_tags = ""
@@ -5480,6 +5616,8 @@ def shield_text(
     case_insensitive = state.was_all_caps if ignore_case is None else ignore_case
     items = split_text_with_terms(tokens, sorted_terms, ignore_case=case_insensitive)
     items = _protect_urls_and_domains(items)
+    if source_lang == "ja" and bucket == "SCROLL":
+        items = _protect_jp_scroll_notion(items)
     if source_lang == "ja" and mode in ("free_html", "free_plain"):
         items = _protect_jp_stat_acronyms(items)
     if mode in ("free_html", "free_plain"):

@@ -1,26 +1,29 @@
-import os
-import subprocess
+from __future__ import annotations
+
+import importlib.util
 import sys
 from pathlib import Path
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
-def test_fixture_roundtrip_passes() -> None:
+def test_fixture_roundtrip_passes(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     fixture_data = REPO_ROOT / "tests" / "fixtures" / "sample_mv_game" / "www" / "data"
     script_path = REPO_ROOT / "scripts" / "spike_roundtrip.py"
-    env = os.environ.copy()
-    src_dir = str(REPO_ROOT / "src")
-    existing_pp = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{existing_pp}" if existing_pp else src_dir
+    spec = importlib.util.spec_from_file_location("lokarpg_spike_roundtrip", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, mod)
+    spec.loader.exec_module(mod)
 
-    result = subprocess.run(
-        [sys.executable, str(script_path), str(fixture_data)],
-        cwd=REPO_ROOT,
-        env=env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=False,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
+    rc = mod.run_roundtrip(fixture_data)
+    captured = capsys.readouterr()
+    assert rc == 0, captured.out + captured.err
+    expected_count = len(list(fixture_data.glob("*.json")))
+    assert expected_count > 0
+    assert f"SUKSES: {expected_count} file JSON lolos round-trip identik." in captured.out

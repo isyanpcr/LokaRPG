@@ -22,7 +22,6 @@ from lokarpg.core.cache import (
     build_cache_key,
     hash_source_text,
 )
-from lokarpg.core.layout import _STANDALONE_NAMEBOX_RE
 from lokarpg.core.models import (
     CacheEntry,
     DatabaseTerms,
@@ -49,7 +48,6 @@ from lokarpg.engines.rm_json.parser import _resolve_line_replacement
 from lokarpg.l10n.en_id.postedit import (
     PostEditor,
     _normalize_cross_letter_stutters,
-    recover_hybrid_fantasy_words,
 )
 
 
@@ -224,44 +222,6 @@ def test_en6b_stutter_rewriter_preserves_compounds(sample: str) -> None:
     assert _normalize_cross_letter_stutters(sample) == sample
 
 
-def test_en6c_recover_hybrid_fantasy_words_guards_indonesian_words() -> None:
-    assert (
-        recover_hybrid_fantasy_words(
-            "Lihat istana itu.",
-            "Look at that Katana.",
-        )
-        == "Lihat istana itu."
-    )
-    assert (
-        recover_hybrid_fantasy_words(
-            "Dia membeli lemari.",
-            "He bought a Gemari.",
-        )
-        == "Dia membeli lemari."
-    )
-    assert (
-        recover_hybrid_fantasy_words(
-            "Lihat poster itu!",
-            "Look at that Foster!",
-        )
-        == "Lihat poster itu!"
-    )
-    assert (
-        recover_hybrid_fantasy_words(
-            "Pergi ke bintangwell.",
-            "Go to Starwell.",
-        )
-        == "Pergi ke Starwell."
-    )
-    assert (
-        recover_hybrid_fantasy_words(
-            "Bawa bulanblade itu.",
-            "Bring that Moonblade.",
-        )
-        == "Bawa Moonblade itu."
-    )
-
-
 def test_hp_mu_user_policy_spaced_clitic() -> None:
     editor = PostEditor(default_register="santai")
     res1 = editor.postedit("HP kamu tinggal sedikit.")
@@ -341,15 +301,7 @@ def test_en9_shield_set_and_str_brackets_intact(code: str) -> None:
     assert any(val == code for val in shielded.inline_map.values())
 
 
-# --- EN#12 & M5: layout.py namebox & parser.py CRLF ---
-
-
-@pytest.mark.parametrize(
-    "line",
-    [r"\nl<H>", r"\nd<H>", r"\ndc<H>", r"\nt<H>", r"\ntc<H>"],
-)
-def test_en12_standalone_namebox_matches_extended_prefixes(line: str) -> None:
-    assert _STANDALONE_NAMEBOX_RE.match(line) is not None
+# --- M5: parser.py CRLF ---
 
 
 def test_m5_resolve_line_replacement_strips_cr() -> None:

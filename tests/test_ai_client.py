@@ -362,7 +362,10 @@ def test_resolve_thinking_suppression_capability_matrix() -> None:
         {"thinkingLevel": "minimal"},
     )
     assert resolve_thinking_suppression("gemini", "gemini-2.5-pro") is None
-    assert resolve_thinking_suppression("gemini", "gemma-4-31b-it") is None
+    assert resolve_thinking_suppression("gemini", "gemma-4-31b-it") == (
+        "generationConfig.thinkingConfig",
+        {"thinkingLevel": "minimal"},
+    )
 
     assert resolve_thinking_suppression("openrouter", "deepseek/deepseek-v4-flash-0731") == (
         "reasoning",
@@ -380,7 +383,10 @@ def test_resolve_thinking_suppression_capability_matrix() -> None:
         "reasoning",
         {"enabled": False},
     )
-    assert resolve_thinking_suppression("openrouter", "openrouter/free") is None
+    assert resolve_thinking_suppression("openrouter", "openrouter/free") == (
+        "reasoning",
+        {"enabled": False},
+    )
     assert resolve_thinking_suppression("openrouter", "google/gemini-2.5-pro") is None
 
     assert resolve_thinking_suppression("groq", "qwen/qwen3.8-27b") == (
@@ -396,8 +402,8 @@ def test_resolve_thinking_suppression_capability_matrix() -> None:
         {"type": "disabled"},
     )
     assert resolve_thinking_suppression("openai_compat", "gpt-6-luna") == (
-        "reasoning",
-        {"effort": "none"},
+        "reasoning_effort",
+        "none",
     )
     assert resolve_thinking_suppression("ollama", "qwen3:8b") == ("think", False)
 
@@ -1155,8 +1161,8 @@ def test_wave2a_openai_compat_qwen3_non_thinking_and_400_strip_retry() -> None:
         {"enable_thinking": False},
     )
     assert resolve_thinking_suppression("openai_compat", "gpt-6-luna") == (
-        "reasoning",
-        {"effort": "none"},
+        "reasoning_effort",
+        "none",
     )
     assert resolve_thinking_suppression("openai_compat", "gpt-4o-mini") is None
 

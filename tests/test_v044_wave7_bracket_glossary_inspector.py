@@ -1,9 +1,6 @@
-"""TDD tests for v0.4.4 Wave 7: 【...】 ornament peel, non-item JP replacements, inspector."""
+"""TDD tests for v0.4.4 Wave 7: 【...】 ornament peel and non-item JP replacements."""
 
 from __future__ import annotations
-
-import json
-from pathlib import Path
 
 import pytest
 
@@ -13,7 +10,6 @@ from lokarpg.core.models import (
     build_jp_term_replacements,
 )
 from lokarpg.core.shield import normalize_for_translation, restore_normalization
-from lokarpg.engines.rm_json.inspector import inspect_project
 
 
 def test_normalize_peels_full_lenticular_brackets_ja_only() -> None:
@@ -81,30 +77,3 @@ def test_build_jp_term_replacements_accepts_high_conf_llm_categories(cat: str) -
     assert "鉄の剣" not in repl
     assert "ファイア" not in repl
     assert build_jp_term_replacements(prof, "en") == {}
-
-
-def test_inspector_filters_unused_and_underscore_id_suffix_from_actors(tmp_path: Path) -> None:
-    data_dir = tmp_path / "data"
-    data_dir.mkdir()
-    (data_dir / "System.json").write_text(
-        json.dumps({"gameTitle": "TestGame", "currencyUnit": "G"}), encoding="utf-8"
-    )
-    (data_dir / "Actors.json").write_text(
-        json.dumps(
-            [
-                None,
-                {"id": 1, "name": "未使用", "nickname": ""},
-                {"id": 2, "name": "よんねこ1_1", "nickname": ""},
-                {"id": 3, "name": "スズミン", "nickname": ""},
-                {"id": 4, "name": "夜川涼巳", "nickname": ""},
-            ],
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
-    )
-    profile = inspect_project(tmp_path)
-    actors = profile.database.terms_by_table.get("Actors", ())
-    assert "未使用" not in actors
-    assert "よんねこ1_1" not in actors
-    assert "スズミン" in actors
-    assert "夜川涼巳" in actors

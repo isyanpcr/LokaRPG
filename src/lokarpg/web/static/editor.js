@@ -370,6 +370,9 @@
       }
 
       btn.addEventListener("click", async () => {
+        if (editorState.isSaving) {
+          return;
+        }
         if (editorState.file === opts.fileName) {
           return;
         }
@@ -525,12 +528,18 @@
       infoEl.textContent = `Halaman ${currentPage} / ${totalPages} · ${total.toLocaleString("id-ID")} baris`;
     }
     if (prevBtn) {
-      prevBtn.disabled = editorState.offset <= 0 || editorState.isLoading;
+      prevBtn.disabled = editorState.offset <= 0 || editorState.isLoading || editorState.isSaving;
     }
     if (nextBtn) {
       nextBtn.disabled =
-        editorState.offset + editorState.units.length >= total || editorState.isLoading;
+        editorState.offset + editorState.units.length >= total ||
+        editorState.isLoading ||
+        editorState.isSaving;
     }
+  }
+
+  function isDynamicFilterActive() {
+    return editorState.status !== "all" || Boolean(editorState.flag);
   }
 
   function insertTextAtCursor(textarea, snippet) {
@@ -748,7 +757,11 @@
         renderUnitList();
       }
       updateToolbarControls();
-      await refreshSidebarSummaryOnly();
+      if (isDynamicFilterActive()) {
+        await loadUnits();
+      } else {
+        await refreshSidebarSummaryOnly();
+      }
       if (seq === saveSeq && editorState.jobId === savedJobId) {
         if (editorState.activeUnitId) {
           focusActiveTextarea();
@@ -772,9 +785,9 @@
       if (activeSaveController === controller) {
         activeSaveController = null;
       }
-      if (seq === saveSeq && editorState.jobId === savedJobId) {
+      setRowActionButtonsDisabled(rowButtons, false);
+      if (seq === saveSeq || editorState.jobId !== savedJobId) {
         editorState.isSaving = false;
-        setRowActionButtonsDisabled(rowButtons, false);
         updateToolbarControls();
       }
     }
@@ -784,6 +797,9 @@
     const bridge = getBridge();
     const jobId = editorState.jobId || (bridge && bridge.getJobId());
     if (!bridge || !jobId || editorState.isSaving || editorState.isBatchBusy) {
+      return;
+    }
+    if (!(await confirmDiscardDraftIfNeeded())) {
       return;
     }
     const seq = ++saveSeq;
@@ -822,7 +838,11 @@
         renderUnitList();
       }
       updateToolbarControls();
-      await refreshSidebarSummaryOnly();
+      if (isDynamicFilterActive()) {
+        await loadUnits();
+      } else {
+        await refreshSidebarSummaryOnly();
+      }
     } catch (err) {
       if ((err && err.name === "AbortError") || seq !== saveSeq || editorState.jobId !== savedJobId) {
         return;
@@ -835,9 +855,94 @@
       if (activeSaveController === controller) {
         activeSaveController = null;
       }
-      if (seq === saveSeq && editorState.jobId === savedJobId) {
+      setRowActionButtonsDisabled(rowButtons, false);
+      if (seq === saveSeq || editorState.jobId !== savedJobId) {
         editorState.isSaving = false;
-        setRowActionButtonsDisabled(rowButtons, false);
+        updateToolbarControls();
+      }
+    }
+  }
+
+  async function rejectUnitRepair(unit, errorEl, options = {}) {
+    const bridge = getBridge();
+    const jobId = editorState.jobId || (bridge && bridge.getJobId());
+    if (!bridge || !jobId || editorState.isSaving || editorState.isBatchBusy) {
+      return;
+    }
+    if (!(await confirmDiscardDraftIfNeeded())) {
+      return;
+    }
+    if (errorEl) {
+      errorEl.textContent = "";
+      errorEl.classList.add("hidden");
+    }
+    const seq = ++saveSeq;
+    const savedJobId = jobId;
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    activeSaveController = controller;
+    const rowButtons = options.rowButtons || [];
+    editorState.isSaving = true;
+    setRowActionButtonsDisabled(rowButtons, true);
+    updateToolbarControls();
+    try {
+      const resp = await bridge.apiFetch(
+        `/api/jobs/${encodeURIComponent(savedJobId)}/units/${encodeURIComponent(unit.unit_id)}/repair`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "reject" }),
+          signal: controller ? controller.signal : undefined,
+        }
+      );
+      const data = await resp.json();
+      if (seq !== saveSeq || editorState.jobId !== savedJobId) {
+        return;
+      }
+      const unitStillPresent = editorState.units.some((u) => u.unit_id === unit.unit_id);
+      editorState.artifactsDirty = Boolean(data.artifacts_dirty);
+      editorState.canUndoBatch = Boolean(data.can_undo_batch);
+      editorState.lastRebuiltSummary = null;
+      if (unitStillPresent && data.unit) {
+        replaceUnitInState(data.unit);
+      }
+      editorState.activeUnitId = null;
+      if (Array.isArray(data.warnings) && data.warnings.length > 0) {
+        const formattedWarnings = Array.from(
+          new Set(data.warnings.map(formatWarningItem).filter(Boolean))
+        );
+        showFeedback(
+          `Perbaikan AI ditolak dengan catatan kualitas: ${formattedWarnings.join(" · ")}`,
+          "warn"
+        );
+      } else {
+        showFeedback("Perbaikan AI ditolak; dikembalikan ke terjemahan mesin.", "info");
+      }
+      if (unitStillPresent) {
+        patchUnitRowInDom(unit.unit_id);
+      } else {
+        renderUnitList();
+      }
+      updateToolbarControls();
+      if (isDynamicFilterActive()) {
+        await loadUnits();
+      } else {
+        await refreshSidebarSummaryOnly();
+      }
+    } catch (err) {
+      if ((err && err.name === "AbortError") || seq !== saveSeq || editorState.jobId !== savedJobId) {
+        return;
+      }
+      if (errorEl) {
+        errorEl.textContent = (err && err.message) || "Gagal menolak perbaikan AI.";
+        errorEl.classList.remove("hidden");
+      }
+    } finally {
+      if (activeSaveController === controller) {
+        activeSaveController = null;
+      }
+      setRowActionButtonsDisabled(rowButtons, false);
+      if (seq === saveSeq || editorState.jobId !== savedJobId) {
+        editorState.isSaving = false;
         updateToolbarControls();
       }
     }
@@ -1013,8 +1118,11 @@
         if (!(await confirmDiscardDraftIfNeeded())) {
           return;
         }
+        const prevActiveId = editorState.activeUnitId;
         editorState.activeUnitId = null;
-        renderUnitList();
+        if (prevActiveId) {
+          patchUnitRowInDom(prevActiveId);
+        }
         focusUnitPreview(unit.unit_id);
       });
 
@@ -1030,6 +1138,18 @@
         rowButtons.push(btnReset);
         btnReset.addEventListener("click", () => resetSingleUnit(unit, errEl, { rowButtons }));
         actions.appendChild(btnReset);
+      }
+
+      if (unit.source_tier === "ai_repair") {
+        const btnRejectRepair = document.createElement("button");
+        btnRejectRepair.type = "button";
+        btnRejectRepair.className = "btn btn-text-danger btn-compact";
+        btnRejectRepair.textContent = "Tolak Perbaikan AI";
+        rowButtons.push(btnRejectRepair);
+        btnRejectRepair.addEventListener("click", () =>
+          rejectUnitRepair(unit, errEl, { rowButtons })
+        );
+        actions.appendChild(btnRejectRepair);
       }
 
       btnSave.addEventListener("click", () => saveUnitEdit(unit, textarea, errEl, { rowButtons }));
@@ -1051,23 +1171,38 @@
         if (e.key === "Escape") {
           e.preventDefault();
           e.stopPropagation();
+          if (editorState.isSaving) {
+            return;
+          }
           if (!(await confirmDiscardDraftIfNeeded())) {
             return;
           }
+          const prevActiveId = editorState.activeUnitId;
           editorState.activeUnitId = null;
-          renderUnitList();
+          if (prevActiveId) {
+            patchUnitRowInDom(prevActiveId);
+          }
           focusUnitPreview(unit.unit_id);
           return;
         }
         if (e.altKey && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
           e.preventDefault();
+          if (editorState.isSaving) {
+            return;
+          }
           const nextId = findAdjacentUnitId(unit.unit_id, e.key === "ArrowDown" ? 1 : -1);
           if (nextId) {
             if (!(await confirmDiscardDraftIfNeeded())) {
               return;
             }
+            const prevActiveId = editorState.activeUnitId;
             editorState.activeUnitId = nextId;
-            renderUnitList();
+            if (prevActiveId) {
+              patchUnitRowInDom(prevActiveId);
+            }
+            if (nextId !== prevActiveId) {
+              patchUnitRowInDom(nextId);
+            }
             focusActiveTextarea();
           }
         }
@@ -1088,14 +1223,27 @@
         displayBtn.textContent = unit.translated_text;
       }
       displayBtn.addEventListener("click", async () => {
+        if (editorState.isSaving) {
+          return;
+        }
         if (unit.unit_id !== editorState.activeUnitId && !(await confirmDiscardDraftIfNeeded())) {
           return;
         }
+        const prevActiveId = editorState.activeUnitId;
         editorState.activeUnitId = unit.unit_id;
-        renderUnitList();
+        if (prevActiveId && prevActiveId !== unit.unit_id) {
+          patchUnitRowInDom(prevActiveId);
+        }
+        patchUnitRowInDom(unit.unit_id);
         focusActiveTextarea();
       });
       dstCol.appendChild(displayBtn);
+      if (unit.status === "quarantined" && unit.quarantine_reason) {
+        const qReasonEl = document.createElement("div");
+        qReasonEl.className = "editor-quarantine-reason";
+        qReasonEl.textContent = `Alasan karantina: ${unit.quarantine_reason}`;
+        dstCol.appendChild(qReasonEl);
+      }
     }
 
     cols.append(srcCol, dstCol);
@@ -1242,6 +1390,12 @@
       }
       editorState.units = nextUnits;
       editorState.totalFiltered = nextTotal;
+      if (
+        editorState.activeUnitId &&
+        !nextUnits.some((u) => u.unit_id === editorState.activeUnitId)
+      ) {
+        editorState.activeUnitId = null;
+      }
       editorState.files = Array.isArray(data.files) ? data.files : [];
       editorState.summary = data.summary || null;
       editorState.qaFlagCounts = data.qa_flag_counts || {};
@@ -1526,9 +1680,9 @@
       }
       showFeedback((err && err.message) || "Gagal membangun ulang patch.", "error");
     } finally {
-      if (opSeq === batchOpSeq && editorState.jobId === savedJobId) {
+      if (btn) btn.disabled = false;
+      if (opSeq === batchOpSeq || editorState.jobId !== savedJobId) {
         editorState.isBatchBusy = false;
-        if (btn) btn.disabled = false;
         updateToolbarControls();
       }
     }
@@ -1714,6 +1868,19 @@
     if (!(await confirmDiscardDraftIfNeeded())) {
       return;
     }
+    if (typeof bridge.openConfirmModal === "function") {
+      const confirmedUndo = await bridge.openConfirmModal({
+        title: "Konfirmasi Undo Batch",
+        message:
+          "Undo batch terakhir akan mengembalikan baris terkait dan dapat menimpa edit manual setelahnya. Lanjutkan?",
+        confirmLabel: "Ya, Undo",
+        cancelLabel: "Batal",
+        danger: true,
+      });
+      if (!confirmedUndo) {
+        return;
+      }
+    }
     const seq = ++batchOpSeq;
     const savedJobId = jobId;
     editorState.isBatchBusy = true;
@@ -1749,6 +1916,9 @@
     const bridge = getBridge();
     const jobId = editorState.jobId || (bridge && bridge.getJobId());
     if (!bridge || !jobId || editorState.isBatchBusy || editorState.isSaving) {
+      return;
+    }
+    if (!(await confirmDiscardDraftIfNeeded())) {
       return;
     }
     const seq = ++batchOpSeq;
@@ -1797,6 +1967,9 @@
     const backBtn = byId("btn-editor-back");
     if (backBtn) {
       backBtn.addEventListener("click", async () => {
+        if (editorState.isSaving) {
+          return;
+        }
         if (!(await confirmDiscardDraftIfNeeded())) {
           return;
         }
@@ -1858,6 +2031,9 @@
 
     document.querySelectorAll(".editor-status-pill").forEach((btn) => {
       btn.addEventListener("click", async () => {
+        if (editorState.isSaving) {
+          return;
+        }
         const nextStatus = (btn.dataset && btn.dataset.status) || "all";
         if (editorState.status === nextStatus) {
           return;
@@ -1878,6 +2054,11 @@
     const flagSel = byId("editor-flag-filter");
     if (flagSel) {
       flagSel.addEventListener("change", async () => {
+        if (editorState.isSaving) {
+          flagSel.value = editorState.flag || "";
+          syncCustomSelectEl(flagSel);
+          return;
+        }
         if (!(await confirmDiscardDraftIfNeeded())) {
           flagSel.value = editorState.flag || "";
           syncCustomSelectEl(flagSel);
@@ -1902,6 +2083,9 @@
         return;
       }
       pill.addEventListener("click", async () => {
+        if (editorState.isSaving) {
+          return;
+        }
         const targetFlag = (pill.dataset && pill.dataset.flag) || "";
         if (!targetFlag) {
           return;
@@ -1934,6 +2118,10 @@
             if (editorState.isComposing) {
               return;
             }
+            if (editorState.isSaving) {
+              textSearch.value = editorState.q || "";
+              return;
+            }
             if (!(await confirmDiscardDraftIfNeeded())) {
               textSearch.value = editorState.q || "";
               return;
@@ -1945,6 +2133,10 @@
           }, 250);
         } else {
           if (editorState.isComposing) {
+            return;
+          }
+          if (editorState.isSaving) {
+            textSearch.value = editorState.q || "";
             return;
           }
           Promise.resolve(confirmDiscardDraftIfNeeded()).then((confirmed) => {
@@ -2091,7 +2283,7 @@
     const prevBtn = byId("btn-editor-prev");
     if (prevBtn) {
       prevBtn.addEventListener("click", async () => {
-        if (editorState.offset <= 0 || editorState.isLoading) {
+        if (editorState.offset <= 0 || editorState.isLoading || editorState.isSaving) {
           return;
         }
         if (!(await confirmDiscardDraftIfNeeded())) {
@@ -2109,7 +2301,8 @@
       nextBtn.addEventListener("click", async () => {
         if (
           editorState.offset + editorState.units.length >= editorState.totalFiltered ||
-          editorState.isLoading
+          editorState.isLoading ||
+          editorState.isSaving
         ) {
           return;
         }

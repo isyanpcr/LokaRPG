@@ -54,6 +54,14 @@ _JP_ELLIPSIS_COMMA_RE = re.compile(r"\.{3,}\s*,")
 _JP_CHOONPU_DASH_RE = re.compile(r"[\u30FC\u2015\uFF0D\u2014]{2,}")
 # Strip a stray choonpu only after Latin letters and before punctuation, spaces, or EOS.
 _JP_TRAILING_CHOONPU_RE = re.compile(r"(?<=[A-Za-zÀ-ÿ])\u30FC(?=[!?.,;:'\"”’)\]\s\u2014\u2026]|$)")
+_JP_LATIN_INTERPUNCT_RE = re.compile(r"(?<=[A-Za-z\u00C0-\u024F])\u30fb(?=[A-Za-z\u00C0-\u024F])")
+_MARKDOWN_BOLD_RE = re.compile(r"\*\*([^\s*](?:[^*\r\n]*?[^\s*])?)\*\*")
+_MARKDOWN_ITALIC_RE = re.compile(r"(?<![*\d])\*([^\s*](?:[^*\r\n]*?[^\s*])?)\*(?![*\d])")
+_CLITIC_TYPO_MAP: dict[str, str] = {
+    "bagiu": "bagiku",
+    "denganu": "denganku",
+}
+_CLITIC_TYPO_RE = re.compile(r"\b(bagiu|denganu)\b", re.IGNORECASE)
 _JP_PUNCT_BEFORE_LATIN_RE = re.compile(r"([。、，．！？])(?=[A-Za-z])")
 _URL_INLINE_RE = re.compile(r"https?://[^\s。、「」『』（）！？，．]+", re.IGNORECASE)
 _JP_FULLWIDTH_ALNUM_MAP: dict[str, str] = {
@@ -161,7 +169,7 @@ _PARTY_CONTEXT_RULES: tuple[tuple[re.Pattern[str], re.Pattern[str], str], ...] =
 )
 _LOWERCASE_PRONOUN_RE = re.compile(r"(?<!\w)(?:aku|kamu)(?!\w)")
 _MID_SENTENCE_TITLE_PRONOUN_RE = re.compile(r"(?<![\w-])(?:Aku|Kamu)(?!\w)")
-_STUTTER_PRONOUN_RE = re.compile(r"(?<!\w)([A-Za-z])-(saya|anda)(?!\w)", re.IGNORECASE)
+_STUTTER_PRONOUN_RE = re.compile(r"(?<!\w)((?:[A-Za-z]-)+)(saya|anda)(?!\w)", re.IGNORECASE)
 _CROSS_LETTER_STUTTER_RE = re.compile(r"(?<![\w-])([A-Za-z])-([A-Za-z]{2,})(?![\w-])")
 _NON_STUTTER_HYPHEN_COMPOUNDS: frozenset[str] = frozenset(
     {
@@ -380,6 +388,35 @@ _NON_STUTTER_ENGLISH_STEMS: frozenset[str] = frozenset(
         "kun",
         "chan",
         "sama",
+        "button",
+        "buttons",
+        "type",
+        "types",
+        "key",
+        "keys",
+        "stick",
+        "sticks",
+        "neck",
+        "necks",
+        "series",
+        "model",
+        "models",
+        "form",
+        "forms",
+        "zone",
+        "zones",
+        "grid",
+        "grids",
+        "port",
+        "ports",
+        "pin",
+        "pins",
+        "bar",
+        "bars",
+        "box",
+        "boxes",
+        "frame",
+        "frames",
     }
 )
 _STUTTER_PRONOUN_BUCKETS: frozenset[str] = frozenset({"DIALOGUE", "CHOICE", "SCROLL"})
@@ -735,6 +772,7 @@ _COMMON_ID_WORD_GUARDS: frozenset[str] = frozenset(
         "asrama",
         "dokter",
         "dramatik",
+        "durian",
         "elektronik",
         "energi",
         "fantastik",
@@ -750,6 +788,7 @@ _COMMON_ID_WORD_GUARDS: frozenset[str] = frozenset(
         "mekanik",
         "minimal",
         "minimarket",
+        "museum",
         "oktagon",
         "optimal",
         "organik",
@@ -1047,8 +1086,12 @@ def _apply_stutter_pronouns(
 ) -> str:
     def repl(match: re.Match[str]) -> str:
         matched = match.group(0)
+        prefix_runs = match.group(1)
+        repeat_count = max(1, prefix_runs.count("-"))
         pronoun = match.group(2).lower()
-        target = "a-aku" if pronoun == "saya" else "k-kamu"
+        base_word = "aku" if pronoun == "saya" else "kamu"
+        lead_char = base_word[0]
+        target = f"{(lead_char + '-') * repeat_count}{base_word}"
         if _keep_upper_sentence_pronoun(
             text,
             match.start(),
@@ -1058,6 +1101,9 @@ def _apply_stutter_pronouns(
         ):
             return target.upper()
         if _is_match_at_sentence_start(text, match.start(), span_starts_sentence):
+            if repeat_count > 1:
+                parts = [f"{lead_char.upper()}-"] * repeat_count
+                return f"{''.join(parts)}{lead_char.upper()}{base_word[1:]}"
             return target[0].upper() + target[1:]
         return target
 
@@ -1157,6 +1203,37 @@ def _fix_duplicate_negations(text: str) -> str:
         return first
 
     return _DUP_NEGATION_RE.sub(repl, text)
+
+
+def _fix_clitic_typos(text: str) -> str:
+    """Fix missing-'k' LLM clitic typos while preserving casing."""
+    if not text:
+        return text
+    low = text.lower()
+    if "bagiu" not in low and "denganu" not in low:
+        return text
+
+    def repl(match: re.Match[str]) -> str:
+        word = match.group(0)
+        return _preserve_replacement_case(word, _CLITIC_TYPO_MAP[word.lower()])
+
+    return _CLITIC_TYPO_RE.sub(repl, text)
+
+
+def strip_unrequested_markdown_emphasis(dst: str, src: str | None) -> str:
+    """Strip Markdown *...* / **...** pairs when the source text contains no '*'."""
+    if not dst or "*" not in dst or (src is not None and ("*" in src or "＊" in src)):
+        return dst
+
+    def _clean(span: str) -> str:
+        out = _MARKDOWN_BOLD_RE.sub(r"\1", span)
+        return _MARKDOWN_ITALIC_RE.sub(r"\1", out)
+
+    if "\\" not in dst and "\uff3c" not in dst:
+        return _clean(dst)
+    return "".join(
+        _clean(tok.raw) if tok.kind == "TEXT" else tok.raw for tok in tokenize_mv_escapes(dst)
+    )
 
 
 def _fix_duplicate_clitics(text: str) -> str:
@@ -1352,6 +1429,7 @@ def _normalize_jp_segment(seg: str) -> str:
     if "''" in work:
         work = _JP_LATEX_QUOTE_CLOSE_RE.sub("'", work)
     work = _JP_TRAILING_CHOONPU_RE.sub("", work)
+    work = _JP_LATIN_INTERPUNCT_RE.sub(" ", work)
     return _JP_ELLIPSIS_COMMA_RE.sub("...", work)
 
 
@@ -1900,6 +1978,224 @@ def _cleanup_punctuation(
     return out[:lead_len] + _MULTI_SPACE_RE.sub(" ", out[lead_len:])
 
 
+_SPACE_BEFORE_OPEN_PAREN_RE = re.compile(
+    r"(?<![A-Za-z0-9_/.:])([A-Za-z\u00C0-\u024F]{2,})(?=\((?!(?:s|es)\))[A-Za-z\u00C0-\u024F]{2,})"
+)
+_OPEN_QUOTE_LOWER_RE = re.compile(r'(["\'“‘])([a-z\u00e0-\u00ff])')
+_DISALLOWED_BEFORE_QUOTE_RE = re.compile(r"(?:,|\.{2,}|\u2026|\u2014|\u2013|--)$")
+
+
+def _add_space_before_open_paren_preserving_urls(span: str) -> str:
+    """Insert a space between Latin word>=2 and `(word>=2)` outside URLs."""
+    if "(" not in span:
+        return span
+    if "http" not in span.lower():
+        return _SPACE_BEFORE_OPEN_PAREN_RE.sub(r"\1 ", span)
+    parts: list[str] = []
+    cursor = 0
+    for match in _URL_INLINE_RE.finditer(span):
+        if match.start() > cursor:
+            parts.append(_SPACE_BEFORE_OPEN_PAREN_RE.sub(r"\1 ", span[cursor : match.start()]))
+        parts.append(match.group(0))
+        cursor = match.end()
+    if cursor < len(span):
+        parts.append(_SPACE_BEFORE_OPEN_PAREN_RE.sub(r"\1 ", span[cursor:]))
+    return "".join(parts)
+
+
+def _prev_visible_context(out_parts: Sequence[str]) -> str:
+    """Return accumulated visible text before current span, skipping trailing zero-width codes."""
+    idx = len(out_parts) - 1
+    while idx >= 0 and (
+        _is_zero_width_prefix_code(out_parts[idx]) or out_parts[idx] in ("\\.", "\\|", "\\!", "\\^")
+    ):
+        idx -= 1
+    if idx < 0:
+        return ""
+    return "".join(out_parts[: idx + 1])
+
+
+_LINE_START_SPEAKER_PAT = (
+    r"(?:[A-Za-z\u00C0-\u024F]"
+    r"(?:[A-Za-z0-9\u00C0-\u024F'._-]{0,19}[A-Za-z0-9\u00C0-\u024F])?"
+    r"|[\*＊])"
+)
+_LINE_START_SPEAKER_TOKEN_RE = re.compile(rf"^{_LINE_START_SPEAKER_PAT}$")
+_LINE_START_GLUED_QUOTE_RE = re.compile(
+    rf'^([ \t]*{_LINE_START_SPEAKER_PAT})(["\u201c])(?=[^\s"\u201d])'
+)
+_OPEN_QUOTE_NONSPACE_RE = re.compile(r'^(["\u201c])(?=[^\s"\u201d])')
+
+
+def _add_space_before_dialogue_quote_segment(seg: str, *, prev_visible: str) -> str:
+    """Insert a space between a line-start speaker token and its opening dialogue quote."""
+    if not seg or ('"' not in seg and "\u201c" not in seg):
+        return seg
+    lines = seg.split("\n")
+    out_lines: list[str] = []
+    for idx, line in enumerate(lines):
+        line_prev = prev_visible.rsplit("\n", 1)[-1] if idx == 0 else ""
+        if not line_prev.strip(" \t"):
+            line = _LINE_START_GLUED_QUOTE_RE.sub(r"\1 \2", line, count=1)
+        elif (
+            not line_prev.endswith((" ", "\t"))
+            and _LINE_START_SPEAKER_TOKEN_RE.fullmatch(line_prev.lstrip(" \t")) is not None
+            and _OPEN_QUOTE_NONSPACE_RE.match(line) is not None
+        ):
+            line = f" {line}"
+        out_lines.append(line)
+    return "\n".join(out_lines)
+
+
+def add_space_before_dialogue_quote(
+    text: str,
+    *,
+    custom_tags: Sequence[str] = (),
+    enable_mz_slug_macros: bool = True,
+) -> str:
+    """Space `Speaker"quote"` at line starts on TEXT tokens only without touching escapes."""
+    if not text or ('"' not in text and "\u201c" not in text):
+        return text
+    tokens = tokenize_mv_escapes(
+        text,
+        custom_tags=custom_tags,
+        enable_mz_slug_macros=enable_mz_slug_macros,
+    )
+    out: list[str] = []
+    for tok in tokens:
+        if tok.kind != "TEXT":
+            out.append(tok.raw)
+            continue
+        out.append(
+            _add_space_before_dialogue_quote_segment(
+                tok.raw, prev_visible=_prev_visible_context(out)
+            )
+        )
+    return "".join(out)
+
+
+_NON_SPEAKER_QUOTE_INTROS: frozenset[str] = frozenset(
+    {
+        "kata",
+        "istilah",
+        "frasa",
+        "tulisan",
+        "teks",
+        "label",
+        "judul",
+        "kalimat",
+        "disebut",
+        "berarti",
+        "artinya",
+    }
+)
+
+
+def _quote_context_allows_cap(before: str, *, allow_line_start_quote: bool) -> bool:
+    """Return True if text immediately preceding an opening quote permits capitalization."""
+    if before and before[-1].isalnum():
+        return False
+    stripped = before.rstrip(" \t")
+    if not stripped or stripped.endswith("\n"):
+        return allow_line_start_quote
+    if _DISALLOWED_BEFORE_QUOTE_RE.search(stripped) is not None:
+        return False
+    if stripped.endswith((":", "!", "?")):
+        return True
+    if allow_line_start_quote:
+        line_before = stripped.rsplit("\n", 1)[-1].lstrip(" \t")
+        if line_before.casefold() in _NON_SPEAKER_QUOTE_INTROS:
+            return False
+        if _LINE_START_SPEAKER_TOKEN_RE.fullmatch(line_before) is not None:
+            return True
+    return stripped.endswith(".") and not stripped.endswith("..")
+
+
+def _capitalize_dialogue_opening_quotes_segment(
+    seg: str,
+    *,
+    prev_visible: str,
+    allow_line_start_quote: bool,
+) -> str:
+    if not seg:
+        return seg
+    work = seg
+    # 1. Handle opening quote right before an escape code (e.g. `Pa: "\C[1]tidak..."`).
+    if prev_visible and prev_visible[-1] in ('"', "'", "\u201c", "\u2018"):
+        lead_ws = len(work) - len(work.lstrip(" \t"))
+        rem = work[lead_ws:]
+        if (
+            rem
+            and rem[0].islower()
+            and not _is_non_capitalizable_prose_start(rem)
+            and _quote_context_allows_cap(
+                prev_visible[:-1], allow_line_start_quote=allow_line_start_quote
+            )
+        ):
+            work = f"{work[:lead_ws]}{rem[0].upper()}{rem[1:]}"
+
+    # 2. Handle inline opening quotes inside `work` (e.g. `Pa: "aku..."`, `Halo.\nPa: "aku..."`).
+    if not any(q in work for q in ('"', "'", "\u201c", "\u2018")):
+        return work
+
+    def _repl(match: re.Match[str]) -> str:
+        quote_ch = match.group(1)
+        first_ch = match.group(2)
+        inner_rest = work[match.start(2) :]
+        if _is_non_capitalizable_prose_start(inner_rest):
+            return match.group(0)
+        before = prev_visible + work[: match.start()]
+        if not _quote_context_allows_cap(before, allow_line_start_quote=allow_line_start_quote):
+            return match.group(0)
+        return f"{quote_ch}{first_ch.upper()}"
+
+    return _OPEN_QUOTE_LOWER_RE.sub(_repl, work)
+
+
+def _capitalize_dialogue_opening_quotes(
+    span: str,
+    *,
+    prev_visible: str,
+    allow_line_start_quote: bool,
+) -> str:
+    """Capitalize first letter after dialogue opening quotes outside URLs safely."""
+    if not span:
+        return span
+    if "http" not in span.lower():
+        return _capitalize_dialogue_opening_quotes_segment(
+            span,
+            prev_visible=prev_visible,
+            allow_line_start_quote=allow_line_start_quote,
+        )
+    parts: list[str] = []
+    cursor = 0
+    running_prev = prev_visible
+    for match in _URL_INLINE_RE.finditer(span):
+        if match.start() > cursor:
+            seg = span[cursor : match.start()]
+            updated = _capitalize_dialogue_opening_quotes_segment(
+                seg,
+                prev_visible=running_prev,
+                allow_line_start_quote=allow_line_start_quote,
+            )
+            parts.append(updated)
+            running_prev += updated
+        url_txt = match.group(0)
+        parts.append(url_txt)
+        running_prev += url_txt
+        cursor = match.end()
+    if cursor < len(span):
+        seg = span[cursor:]
+        parts.append(
+            _capitalize_dialogue_opening_quotes_segment(
+                seg,
+                prev_visible=running_prev,
+                allow_line_start_quote=allow_line_start_quote,
+            )
+        )
+    return "".join(parts)
+
+
 def _is_zero_width_prefix_code(token_raw: str) -> bool:
     lower = token_raw.lower()
     if lower in ("\\c[0]", "\\c"):
@@ -1988,6 +2284,51 @@ def _source_body_starts_upper(
 
 
 _JP_NON_CAP_PREFIXES: tuple[str, ...] = ("...", "\u2026", "\u2014", "\u2015", "\u30fb", "\u2025")
+_JP_INLINE_SPEAKER_PREFIX_RE = re.compile(r"^[^\r\n:：]{1,24}[：:][ \t]*")
+_JP_BRACKET_SPEAKER_PREFIX_RE = re.compile(
+    r"^[^\r\n「『」』：:\s。！？!?.,、，\u2026\u2014\u2015\u30fb\u2025\-~〜]{1,12}(?=[「『])"
+)
+_JP_NARRATIVE_CLAUSE_END_RE = re.compile(
+    r"(?:[はがをにでともへ]|って|った|いた|した|言う|叫ぶ|呟く)$"
+)
+
+
+def capitalize_dialogue_opening_quotes_in_text(
+    text: str,
+    *,
+    source_text: str | None = None,
+    bucket: str = "DIALOGUE",
+    source_lang: str = "ja",
+    custom_tags: Sequence[str] = (),
+    enable_mz_slug_macros: bool = True,
+) -> str:
+    """Apply dialogue opening-quote capitalization across TEXT tokens outside escapes."""
+    if not text or not any(q in text for q in ('"', "'", "\u201c", "\u2018")):
+        return text
+    bucket_key = bucket.strip().upper()
+    allow_line_quote_cap = (
+        _jp_source_allows_cap_start(source_text, bucket_key=bucket_key, source_tokens=None)
+        if source_lang == "ja" and source_text is not None
+        else True
+    )
+    tokens = tokenize_mv_escapes(
+        text,
+        custom_tags=custom_tags,
+        enable_mz_slug_macros=enable_mz_slug_macros,
+    )
+    out: list[str] = []
+    for tok in tokens:
+        if tok.kind != "TEXT":
+            out.append(tok.raw)
+            continue
+        out.append(
+            _capitalize_dialogue_opening_quotes(
+                tok.raw,
+                prev_visible=_prev_visible_context(out),
+                allow_line_start_quote=allow_line_quote_cap,
+            )
+        )
+    return "".join(out)
 
 
 def _jp_source_allows_cap_start(
@@ -1998,12 +2339,43 @@ def _jp_source_allows_cap_start(
 ) -> bool:
     if bucket_key == "BATTLE_LOG" or not source_text:
         return False
-    resolved = source_tokens if source_tokens is not None else tokenize_mv_escapes(source_text)
+    lead_ws = len(source_text) - len(source_text.lstrip(" \t"))
+    work = source_text[lead_ws:]
+    start = lead_ws
+    namebox_match = _LEADING_NAMEBOX_RE.match(work)
+    if namebox_match is not None:
+        nb_len = len(namebox_match.group(0))
+        work = work[nb_len:]
+        start += nb_len
+    if bucket_key == "DIALOGUE":
+        sp_prefix, _ = extract_inline_speaker_prefix(work)
+        if not sp_prefix:
+            jp_sp = _JP_INLINE_SPEAKER_PREFIX_RE.match(work)
+            if jp_sp is not None and work[jp_sp.end() :].strip():
+                sp_prefix = jp_sp.group(0)
+        if not sp_prefix:
+            jp_br = _JP_BRACKET_SPEAKER_PREFIX_RE.match(work)
+            if jp_br is not None and work[jp_br.end() + 1 :].strip():
+                cand = jp_br.group(0)
+                if len(cand) < 3 or _JP_NARRATIVE_CLAUSE_END_RE.search(cand) is None:
+                    sp_prefix = cand
+        if sp_prefix:
+            start += len(sp_prefix)
+            work = work[len(sp_prefix) :]
+    resolved = (
+        _slice_tokens_range(source_tokens, start, len(source_text))
+        if source_tokens is not None
+        else tokenize_mv_escapes(work)
+    )
     for tok in resolved:
         if tok.kind != "TEXT":
-            if tok.kind in _PRINTING_ESCAPE_KINDS and not _ICON_ESCAPE_PREFIX_RE.match(tok.raw):
-                return False
-            continue
+            if (
+                (tok.kind == "ESCAPE_YANFLY" and _LEADING_NAMEBOX_RE.fullmatch(tok.raw))
+                or _ICON_ESCAPE_PREFIX_RE.match(tok.raw)
+                or tok.kind not in _PRINTING_ESCAPE_KINDS
+            ):
+                continue
+            return False
         rem = tok.raw.lstrip(" \t\r\n「『\"'“‘(")
         if not rem:
             continue
@@ -2254,6 +2626,7 @@ def _recover_hybrid_fantasy_span(
             target_prefix = tok[: -len(suf)]
             if (
                 len(target_prefix) >= 2
+                and len(src_prefix) >= 3
                 and target_prefix != src_prefix
                 and any(v in target_prefix for v in "aiueo")
             ):
@@ -2660,6 +3033,8 @@ class PostEditor:
         sorted_terms = _sorted_non_stat_terms(protected_terms)
         out: list[str] = []
         work_text = strip_unexpected_zero_width_chars(text, source_text)
+        if source_text is not None:
+            work_text = strip_unrequested_markdown_emphasis(work_text, source_text)
         if eff_source_lang == "ja":
             work_text = _normalize_jp_text_preserving_margins(work_text, sorted_terms)
             work_text = collapse_duplicate_furigana_parens(work_text, source_text)
@@ -2866,6 +3241,7 @@ class PostEditor:
             if hybrid_fantasy_candidates:
                 span = _recover_hybrid_fantasy_span(span, hybrid_fantasy_candidates)
             span = _fix_duplicate_clitics(span)
+            span = _fix_clitic_typos(span)
             span = _fix_misused_deity_nya(
                 span,
                 self.deity_nya_whitelist,
@@ -2895,6 +3271,27 @@ class PostEditor:
                 preserve_leading_indent=(not out),
                 collapse_trailing_ellipsis=collapse_trailing_ellipsis,
             )
+            span = _add_space_before_open_paren_preserving_urls(span)
+            if bucket_key in ("DIALOGUE", "CHOICE", "SCROLL"):
+                if eff_source_lang == "ja":
+                    span = _add_space_before_dialogue_quote_segment(
+                        span,
+                        prev_visible=_prev_visible_context(out),
+                    )
+                allow_line_quote_cap = (
+                    _jp_source_allows_cap_start(
+                        source_text,
+                        bucket_key=bucket_key,
+                        source_tokens=src_tokens,
+                    )
+                    if eff_source_lang == "ja" and source_text is not None
+                    else (True if eff_source_lang == "ja" else cap_unit_start)
+                )
+                span = _capitalize_dialogue_opening_quotes(
+                    span,
+                    prev_visible=_prev_visible_context(out),
+                    allow_line_start_quote=allow_line_quote_cap,
+                )
             if fix_tag_kanan:
                 span = _fix_source_tag_kanan(
                     span,

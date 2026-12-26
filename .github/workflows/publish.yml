@@ -26,9 +26,7 @@ jobs:
         with:
           node-version: "26"
       - name: Install package and dev dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+        run: pip install -e ".[dev]"
       - name: Run pytest, Ruff, and Web UI syntax checks
         run: |
           pytest -q
@@ -48,6 +46,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
+          cache: pip
       - name: Verify release tag matches pyproject.toml version
         if: github.event_name == 'release' || startsWith(github.ref, 'refs/tags/')
         env:
@@ -66,49 +65,25 @@ jobs:
           PY
       - name: Build package
         run: |
-          python -m pip install --upgrade pip "build>=1.2.2,<2"
+          python -m pip install "build>=1.2.2,<2"
           python -m build
       - name: Check distribution metadata, smoke-test wheel, and audit dependencies
         run: |
-          python -m pip install --upgrade "twine>=6.1.0,<7" "pip-audit>=2.7,<3"
+          python -m pip install "twine>=6.1.0,<7" "pip-audit>=2.7,<3"
           twine check --strict dist/*
           python scripts/verify_dist_assets.py dist
           python -m venv /tmp/wheel-smoke
           /tmp/wheel-smoke/bin/python -m pip install dist/*.whl
           /tmp/wheel-smoke/bin/lokarpg --version
+          /tmp/wheel-smoke/bin/python scripts/verify_dist_assets.py --installed
           /tmp/wheel-smoke/bin/python - <<'PY'
           import importlib.metadata as m, pathlib
-          from lokarpg import _paths
-          for rel in (
-              _paths.JA_ID_DATA_DIR / "short_phrases_id.json",
-              _paths.JA_ID_DATA_DIR / "system_messages_id.json",
-              _paths.EN_ID_DATA_DIR / "forbidden_words_id.yaml",
-              _paths.EN_ID_DATA_DIR / "postedit_rules_id.yaml",
-              _paths.EN_ID_DATA_DIR / "short_phrases_id.json",
-              _paths.EN_ID_DATA_DIR / "system_messages_id.json",
-              _paths.WEB_STATIC_DIR / "app.js",
-              _paths.WEB_STATIC_DIR / "editor.js",
-              _paths.WEB_STATIC_DIR / "styles.css",
-              _paths.WEB_STATIC_DIR / "fonts" / "OFL.txt",
-              _paths.WEB_STATIC_DIR / "fonts" / "fraunces-latin-opsz-normal.woff2",
-              _paths.WEB_STATIC_DIR / "fonts" / "ibm-plex-mono-latin-400-normal.woff2",
-              _paths.WEB_STATIC_DIR / "fonts" / "ibm-plex-mono-latin-500-normal.woff2",
-              _paths.WEB_STATIC_DIR / "fonts" / "plus-jakarta-sans-latin-wght-normal.woff2",
-              _paths.WEB_STATIC_DIR / "img" / "apple-touch-icon.png",
-              _paths.WEB_STATIC_DIR / "img" / "favicon-32x32.png",
-              _paths.WEB_STATIC_DIR / "img" / "favicon.ico",
-              _paths.WEB_STATIC_DIR / "img" / "lokarpg_horizontal_dark.png",
-              _paths.WEB_STATIC_DIR / "img" / "lokarpg_horizontal_light.png",
-              _paths.WEB_TEMPLATES_DIR / "index.html",
-          ):
-              assert rel.is_file(), f"Missing installed asset: {rel}"
           lines = sorted(
               f"{dist.metadata['Name']}=={dist.version}"
               for dist in m.distributions()
               if (dist.metadata["Name"] or "").lower() not in {"lokarpg", "pip"}
           )
           pathlib.Path("/tmp/wheel-reqs.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
-          print("Verified installed wheel assets via lokarpg._paths")
           PY
           # Ignore CVE-2026-137940 until Pillow (>13.1.0) ships a fix; LokaRPG does not use PIL.ImageMath on TIFF.
           pip-audit --progress-spinner off --ignore-vuln CVE-2026-137940 -r /tmp/wheel-reqs.txt
@@ -123,9 +98,14 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          ref: ${{ github.ref }}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
+          cache: pip
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: dist
@@ -139,7 +119,7 @@ jobs:
           $whl = (Get-ChildItem dist\*.whl | Select-Object -First 1).FullName
           & "$env:TEMP\wheel-smoke\Scripts\python.exe" -m pip install $whl
           & "$env:TEMP\wheel-smoke\Scripts\lokarpg.exe" --version
-          & "$env:TEMP\wheel-smoke\Scripts\python.exe" -c "from lokarpg import _paths; assert (_paths.WEB_STATIC_DIR / 'app.js').is_file() and (_paths.WEB_STATIC_DIR / 'editor.js').is_file()"
+          & "$env:TEMP\wheel-smoke\Scripts\python.exe" scripts/verify_dist_assets.py --installed
 
   pypi-publish:
     name: Upload release to PyPI

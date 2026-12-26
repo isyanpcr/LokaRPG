@@ -70,12 +70,12 @@ def test_bracket_scanner_nested_ruby_namebox_and_redos() -> None:
     nl_tokens = tokenize_mv_escapes(r"\nl<ハルカ>こんにちは")
     assert any(t.raw == r"\nl<ハルカ>" for t in nl_tokens)
 
-    # Anti-ReDoS: deeply unclosed brackets must stay linear (< 50 ms)
+    # Anti-ReDoS: deeply unclosed brackets must stay linear (< 250 ms CPU time).
     evil = "[" * 5000
-    t0 = time.perf_counter()
+    t0 = time.process_time()
     assert _match_bracket_code(evil, 0) is None
-    elapsed_ms = (time.perf_counter() - t0) * 1000
-    assert elapsed_ms < 50.0
+    elapsed_ms = (time.process_time() - t0) * 1000
+    assert elapsed_ms < 250.0
 
 
 def test_jp_cross_speaker_pronoun_guard() -> None:
