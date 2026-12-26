@@ -162,6 +162,14 @@ def _is_reparse_or_symlink(path: Path) -> bool:
     return bool(attrs & reparse_flag)
 
 
+def _normalize_win_extended_path(path: Path) -> Path:
+    """Strip Windows extended-length drive prefix (`\\\\?\\X:\\`) for stable comparisons."""
+    raw = str(path)
+    if len(raw) >= 7 and raw.startswith("\\\\?\\") and raw[4].isalpha() and raw[5:7] == ":\\":
+        return Path(raw[4:])
+    return path
+
+
 def assert_safe_workspace_path(
     path: Path,
     project_root: Path,
@@ -170,14 +178,30 @@ def assert_safe_workspace_path(
     label: str = "workspace path",
 ) -> Path:
     """Verify `path` stays inside `project_root` without traversing symlinks or junctions."""
-    root_resolved = project_root.resolve()
+    root_resolved = _normalize_win_extended_path(project_root.resolve())
+    path_norm = _normalize_win_extended_path(path)
+    project_root_norm = _normalize_win_extended_path(project_root)
+
     rel: Path | None = None
-    for base in (project_root, root_resolved):
+    for base in (project_root_norm, root_resolved):
         try:
-            rel = path.relative_to(base)
+            rel = path_norm.relative_to(base)
             break
         except ValueError:
             continue
+    if (
+        rel is None
+        and path_norm.is_absolute()
+        and ".." not in path_norm.parts
+        and path_norm != path_norm.parent
+    ):
+        try:
+            parent_resolved = _normalize_win_extended_path(path_norm.parent.resolve())
+        except OSError:
+            parent_resolved = None
+        if parent_resolved is not None and parent_resolved.is_relative_to(root_resolved):
+            rel = parent_resolved.relative_to(root_resolved) / path_norm.name
+
     cur = root_resolved
     if rel is None:
         raise InputValidationError(f"{label} escapes project directory: {path}")
@@ -194,13 +218,29 @@ def assert_safe_workspace_path(
             raise InputValidationError(f"{label} traverses symlink or junction: {cur}")
 
     try:
-        resolved = cur.resolve()
+        resolved = _normalize_win_extended_path(cur.resolve())
     except OSError:
         if _is_reparse_or_symlink(cur):
             raise InputValidationError(f"{label} traverses symlink or junction: {cur}") from None
         resolved = cur
+
     if not resolved.is_relative_to(root_resolved):
-        raise InputValidationError(f"{label} escapes project directory: {path}")
+        if _is_reparse_or_symlink(cur):
+            raise InputValidationError(f"{label} traverses symlink or junction: {cur}")
+        if cur != root_resolved:
+            try:
+                parent_resolved = _normalize_win_extended_path(cur.parent.resolve())
+            except OSError:
+                parent_resolved = None
+            if (
+                parent_resolved is not None
+                and parent_resolved.is_relative_to(root_resolved)
+                and not _is_reparse_or_symlink(cur.parent)
+                and not _is_reparse_or_symlink(cur)
+            ):
+                resolved = parent_resolved / cur.name
+        if not resolved.is_relative_to(root_resolved):
+            raise InputValidationError(f"{label} escapes project directory: {path}")
 
     if max_bytes is not None and resolved.exists():
         if _is_reparse_or_symlink(resolved):
