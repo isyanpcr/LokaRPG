@@ -542,6 +542,8 @@ def test_assert_safe_workspace_path_resolves_canonical_cur_and_rejects_escapes(
     def _alias_fallback_resolve(self: Path, strict: bool = False) -> Path:
         if self == alias_root:
             return real_root_resolved
+        if self == alias_root / ".lokarpg":
+            return real_root_resolved / ".lokarpg"
         if self == alias_shm:
             return alias_shm
         return orig_resolve(self, strict=strict)
@@ -549,6 +551,41 @@ def test_assert_safe_workspace_path_resolves_canonical_cur_and_rejects_escapes(
     with monkeypatch.context() as mp:
         mp.setattr(Path, "resolve", _alias_fallback_resolve)
         resolved = assert_safe_workspace_path(alias_shm, alias_root, label="cache.db-shm")
+        assert resolved == expected_shm
+        # Also handle alias path when project_root is already canonicalized.
+        resolved_from_canon_root = assert_safe_workspace_path(
+            alias_shm, real_root_resolved, label="cache.db-shm"
+        )
+        assert resolved_from_canon_root == expected_shm
+
+    # Simulate Windows ntpath.realpath(strict=False) failing to strip `\\?\` when a
+    # delete-pending SQLite `-shm` file disappears between `_getfinalpathname` calls
+    # (returns `\\?\...` without raising OSError).
+    if sys.platform == "win32":
+        ext_prefixed_shm = Path(f"\\\\?\\{expected_shm}")
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                Path,
+                "resolve",
+                lambda self, strict=False: (
+                    ext_prefixed_shm if self == expected_shm else orig_resolve(self, strict=strict)
+                ),
+            )
+            resolved = assert_safe_workspace_path(real_shm, real_root, label="cache.db-shm")
+            assert resolved == expected_shm
+
+    # Simulate cur.resolve() returning a non-relative fallback path without raising OSError
+    # on a non-symlink leaf (`cache.db-shm`) while cur.parent.resolve() is safely inside root.
+    non_relative_fallback = tmp_path / "weird_fallback_volume" / "cache.db-shm"
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            Path,
+            "resolve",
+            lambda self, strict=False: (
+                non_relative_fallback if self == expected_shm else orig_resolve(self, strict=strict)
+            ),
+        )
+        resolved = assert_safe_workspace_path(real_shm, real_root, label="cache.db-shm")
         assert resolved == expected_shm
 
     # Simulate cur.resolve() raising PermissionError on a transiently locked/delete-pending -shm.
