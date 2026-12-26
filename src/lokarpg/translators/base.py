@@ -49,15 +49,36 @@ class TranslationBackendError(RuntimeError):
         status_code: int | None = None,
         retryable: bool = False,
         fail_fast: bool = False,
+        context_overflow: bool = False,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.retryable = retryable
         self.fail_fast = fail_fast
+        self.context_overflow = context_overflow
 
 
 class PauseableBackendError(TranslationBackendError):
     """Raised when an upstream backend error should pause the job safely."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        retryable: bool = False,
+        fail_fast: bool = False,
+        context_overflow: bool = False,
+        pause_reason: str | None = None,
+    ) -> None:
+        super().__init__(
+            message,
+            status_code=status_code,
+            retryable=retryable,
+            fail_fast=fail_fast,
+            context_overflow=context_overflow,
+        )
+        self.pause_reason = pause_reason
 
 
 class DailyQuotaExhaustedError(PauseableBackendError):
@@ -176,6 +197,46 @@ class CircuitBreaker:
                 self._state = "open"
 
 
+async def sleep_cancelable(
+    sleep_fn: Callable[[float], Awaitable[None]],
+    wait: float,
+    cancel_event: asyncio.Event | None,
+    *,
+    message: str = "Operation cancelled",
+) -> None:
+    """Sleep via `sleep_fn`, aborting immediately with CancelledError when `cancel_event` sets."""
+    if cancel_event is None:
+        await sleep_fn(wait)
+        return
+    if cancel_event.is_set():
+        raise asyncio.CancelledError(message)
+
+    async def _run_sleep() -> None:
+        await sleep_fn(wait)
+
+    sleep_task = asyncio.create_task(_run_sleep())
+    cancel_task = asyncio.create_task(cancel_event.wait())
+    try:
+        done, pending = await asyncio.wait(
+            {sleep_task, cancel_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        if cancel_event.is_set() or cancel_task in done:
+            raise asyncio.CancelledError(message)
+        if sleep_task in done:
+            sleep_task.result()
+    except BaseException:
+        for task in (sleep_task, cancel_task):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(sleep_task, cancel_task, return_exceptions=True)
+        raise
+
+
 class AsyncRateLimiter:
     """Concurrency cap and inter-request delay throttle with injectable sleep/clock."""
 
@@ -189,6 +250,7 @@ class AsyncRateLimiter:
         clock: Callable[[], float] = time.monotonic,
         rng: Callable[[], float] = random.random,
         on_wait: Callable[[float], None] | None = None,
+        cancel_event: asyncio.Event | None = None,
     ) -> None:
         self.max_concurrency = max(1, max_concurrency)
         self._semaphore = asyncio.Semaphore(self.max_concurrency)
@@ -198,21 +260,31 @@ class AsyncRateLimiter:
         self._clock = clock
         self._rng = rng
         self._on_wait = on_wait
+        self._cancel_event = cancel_event
         self.total_wait_seconds = 0.0
         self._gate_lock = asyncio.Lock()
         self._next_allowed_at = 0.0
 
     async def __aenter__(self) -> Self:
+        if self._cancel_event is not None and self._cancel_event.is_set():
+            raise asyncio.CancelledError("Rate limiter cancelled")
         await self._semaphore.acquire()
         try:
             async with self._gate_lock:
+                if self._cancel_event is not None and self._cancel_event.is_set():
+                    raise asyncio.CancelledError("Rate limiter cancelled")
                 now = self._clock()
                 slot_at = max(now, self._next_allowed_at)
                 jitter = self.min_delay + (self.max_delay - self.min_delay) * self._rng()
                 self._next_allowed_at = slot_at + jitter
                 wait = slot_at - now
             if wait > 0:
-                await self._sleep_fn(wait)
+                await sleep_cancelable(
+                    self._sleep_fn,
+                    wait,
+                    self._cancel_event,
+                    message="Rate limiter cancelled",
+                )
                 self.total_wait_seconds += wait
                 if self._on_wait is not None:
                     self._on_wait(wait)
@@ -289,13 +361,14 @@ class TokenBucketPacer:
         return self.rpm
 
     def reconcile_tokens(self, delta_tokens: int) -> None:
-        """Adjust TPM bucket by (actual - estimated) tokens, clamped to [0, capacity]."""
+        """Adjust TPM bucket by (actual - estimated) tokens, preserving negative reservations."""
         if self.tpm is None or delta_tokens == 0:
             return
-        self._tpm_tokens = max(
-            0.0,
-            min(self._tpm_capacity, self._tpm_tokens - float(delta_tokens)),
-        )
+        adjusted = self._tpm_tokens - float(delta_tokens)
+        if self._tpm_tokens >= 0.0:
+            self._tpm_tokens = max(0.0, min(self._tpm_capacity, adjusted))
+        else:
+            self._tpm_tokens = min(self._tpm_capacity, adjusted)
 
     def record_rate_limit(self, *, factor: float = 0.5, min_rpm: float = 6.0) -> None:
         """Alias for throttle_on_rate_limit()."""
@@ -317,34 +390,63 @@ class TokenBucketPacer:
             )
         self._last_refill = now
 
-    async def acquire(self, estimated_tokens: int = 0) -> float:
-        """Wait until both RPM and TPM buckets can satisfy one request."""
+    def _refund_reservation(self, tok_need: float) -> None:
+        if self.rpm is not None:
+            self._rpm_tokens = min(self._rpm_capacity, self._rpm_tokens + 1.0)
+        if self.tpm is not None and tok_need > 0.0:
+            self._tpm_tokens = min(self._tpm_capacity, self._tpm_tokens + tok_need)
+
+    async def _sleep_cancelable(
+        self,
+        wait: float,
+        cancel_event: asyncio.Event | None,
+    ) -> None:
+        await sleep_cancelable(
+            self._sleep_fn,
+            wait,
+            cancel_event,
+            message="Pacer acquire cancelled",
+        )
+
+    async def acquire(
+        self,
+        estimated_tokens: int = 0,
+        *,
+        cancel_event: asyncio.Event | None = None,
+    ) -> float:
+        """Reserve an RPM/TPM slot under lock and sleep outside the lock if needed."""
         if self.rpm is None and self.tpm is None:
             return 0.0
-        slept = 0.0
         tok_need = min(float(max(0, estimated_tokens)), self._tpm_capacity) if self.tpm else 0.0
         async with self._lock:
-            while True:
-                now = self._clock()
-                self._refill(now)
-                wait_rpm = 0.0
-                if self.rpm is not None and self._rpm_tokens < 1.0:
-                    wait_rpm = (1.0 - self._rpm_tokens) / (self.rpm / 60.0)
-                wait_tpm = 0.0
-                if self.tpm is not None and tok_need > 0.0 and self._tpm_tokens < tok_need:
-                    wait_tpm = (tok_need - self._tpm_tokens) / (self.tpm / 60.0)
-                wait = max(wait_rpm, wait_tpm)
-                if wait <= 1e-9:
-                    if self.rpm is not None:
-                        self._rpm_tokens = max(0.0, self._rpm_tokens - 1.0)
-                    if self.tpm is not None and tok_need > 0.0:
-                        self._tpm_tokens = max(0.0, self._tpm_tokens - tok_need)
-                    return slept
-                await self._sleep_fn(wait)
-                slept += wait
-                self.total_wait_seconds += wait
-                if self._on_wait is not None:
-                    self._on_wait(wait)
+            if cancel_event is not None and cancel_event.is_set():
+                raise asyncio.CancelledError("Pacer acquire cancelled")
+            now = self._clock()
+            self._refill(now)
+            wait_rpm = 0.0
+            if self.rpm is not None and self._rpm_tokens < 1.0:
+                wait_rpm = (1.0 - self._rpm_tokens) / (self.rpm / 60.0)
+            wait_tpm = 0.0
+            if self.tpm is not None and tok_need > 0.0 and self._tpm_tokens < tok_need:
+                wait_tpm = (tok_need - self._tpm_tokens) / (self.tpm / 60.0)
+            wait = max(wait_rpm, wait_tpm)
+            if self.rpm is not None:
+                self._rpm_tokens -= 1.0
+            if self.tpm is not None and tok_need > 0.0:
+                self._tpm_tokens -= tok_need
+        if wait <= 1e-9:
+            return 0.0
+        try:
+            await self._sleep_cancelable(wait, cancel_event)
+        except BaseException:
+            # _lock is never held across an await, so synchronous refund is atomic
+            # and immune to nested cancellation.
+            self._refund_reservation(tok_need)
+            raise
+        self.total_wait_seconds += wait
+        if self._on_wait is not None:
+            self._on_wait(wait)
+        return wait
 
 
 _T = TypeVar("_T")

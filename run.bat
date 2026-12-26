@@ -67,7 +67,12 @@ echo ^(Biarkan jendela ini tetap terbuka saat menerjemahkan game^)
 set "LOKARPG_NO_BANNER=1"
 ".venv\Scripts\python.exe" -m lokarpg.cli web %*
 set "EXIT_CODE=%ERRORLEVEL%"
-if not "%EXIT_CODE%"=="0" goto :server_failed
+if "%EXIT_CODE%"=="0" goto :web_ok
+if "%EXIT_CODE%"=="130" goto :web_ok
+if "%EXIT_CODE%"=="-1073741510" goto :web_ok
+if "%EXIT_CODE%"=="3221225786" goto :web_ok
+goto :server_failed
+:web_ok
 popd
 exit /b 0
 

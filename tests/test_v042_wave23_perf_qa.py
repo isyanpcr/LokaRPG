@@ -51,6 +51,7 @@ _EXPECTED_HIGH_FLAGS = frozenset(
         "qa_midword_truncation",
         "qa_glued_escape_clitic",
         "qa_script_leak",
+        "qa_polarity_inversion",
         "qa_untranslated_exact",
         "qa_still_english",
     }
@@ -110,7 +111,7 @@ def _minimal_parsed(tmp_path: Path, unit_ids: tuple[str, ...]) -> ParsedProject:
 
 def test_qa_flag_severity_covers_all_25_codes_and_helpers() -> None:
     all_codes = set(get_args(QAFlagCode))
-    assert len(all_codes) == 29
+    assert len(all_codes) == 30
     assert set(QA_FLAG_SEVERITY.keys()) == all_codes
 
     high_codes = {code for code, sev in QA_FLAG_SEVERITY.items() if sev == "high"}
@@ -119,7 +120,7 @@ def test_qa_flag_severity_covers_all_25_codes_and_helpers() -> None:
     assert high_codes == _EXPECTED_HIGH_FLAGS
     assert medium_codes == _EXPECTED_MEDIUM_FLAGS
     assert low_codes == _EXPECTED_LOW_FLAGS
-    assert len(high_codes) == 9
+    assert len(high_codes) == 10
     assert len(medium_codes) == 13
     assert len(low_codes) == 7
 
@@ -151,7 +152,7 @@ def test_qa_flag_severity_covers_all_25_codes_and_helpers() -> None:
 
 
 def test_cli_ui_qa_flag_labels_and_quarantine_codes() -> None:
-    assert len(QA_FLAG_LABELS) == 29
+    assert len(QA_FLAG_LABELS) == 30
     assert set(QA_FLAG_LABELS.keys()) == set(get_args(QAFlagCode))
     assert QA_FLAG_LABELS["qa_tag_leak"] == "Kode game bocor ke teks"
     assert QA_FLAG_LABELS["qa_choice_condition_leak"] == "Kode syarat pilihan ikut tampil"
@@ -327,9 +328,14 @@ class _SpyPacer(TokenBucketPacer):
         self.acquire_calls = 0
         self.reconcile_deltas: list[int] = []
 
-    async def acquire(self, est_tokens: int = 0) -> float:
+    async def acquire(
+        self,
+        est_tokens: int = 0,
+        *,
+        cancel_event: asyncio.Event | None = None,
+    ) -> float:
         self.acquire_calls += 1
-        return await super().acquire(est_tokens)
+        return await super().acquire(est_tokens, cancel_event=cancel_event)
 
     def reconcile_tokens(self, delta: int) -> None:
         self.reconcile_deltas.append(delta)

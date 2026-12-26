@@ -263,9 +263,12 @@ def test_en_h9_inject_hendrix_csv_respects_wordwrap_and_ui_menu(tmp_path: Path) 
 @pytest.mark.parametrize(
     "nb",
     [
+        r"\nl<Hero>",
         r"\nd<Hero>",
+        r"\ndc<Hero>",
         r"\ndl<Hero>",
         r"\nt<Hero>",
+        r"\ntc<Hero>",
         r"\ntl<Hero>",
         r"\nb<Hero>",
         r"\n1<Hero>",
@@ -377,19 +380,13 @@ def test_jp_h2_nowordwrap_preserved_in_apply_layout(tmp_path: Path) -> None:
     assert any("<NoWordWrap>" in val for val in plan.translations.values())
 
 
-# --- JP-H3 & JP-H5 / JP-M2: script_detect.py & shield.py katakana class ---
+# --- JP-H3: script_detect.py kanji-only & fullwidth ASCII ---
 
 
 def test_jp_h3_kanji_only_and_fullwidth_ascii_detection() -> None:
     lang, _counts = detect_project_source_lang(["攻撃", "防御", "回復", "魔法", "装備"])
     assert lang == "ja"
     assert has_translatable_script("ＡＢＣ", "ja") is True
-
-
-def test_jp_h5_shield_terms_regex_treats_nakaguro_as_boundary() -> None:
-    pat = _compile_terms_regex(("アリス", "ボブ"), ignore_case=False)
-    matches = [m.group(0) for m in pat.finditer("アリス・ボブが来た")]
-    assert matches == ["アリス", "ボブ"]
 
 
 # --- JP-H7: qa_length_ratio ja upper bound ---

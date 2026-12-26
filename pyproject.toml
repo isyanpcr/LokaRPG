@@ -21,6 +21,7 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Games/Entertainment",
     "Topic :: Games/Entertainment :: Role-Playing",
     "Topic :: Software Development :: Localization",
@@ -62,12 +63,20 @@ mv-id = "lokarpg.cli:main"
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",
+    "pytest-xdist>=3.6",
+    "pytest-timeout>=2.3",
     "ruff>=0.17.1,<0.18",
 ]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+addopts = ["--strict-markers", "--strict-config"]
+markers = [
+    "slow: slow integration or heavy tests",
+    "node: tests requiring a Node.js subprocess",
+    "real_pacing: opt-out of conftest virtual-clock/fast-pacing for pacer unit tests",
+]
 
 [tool.ruff]
 line-length = 100

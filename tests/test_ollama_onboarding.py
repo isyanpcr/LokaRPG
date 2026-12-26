@@ -166,20 +166,38 @@ async def test_ollama_client_complete_errors_indonesian_and_fail_fast() -> None:
     )
     assert "https://ollama.com/download" in str(exc_conn.value)
 
-    def timeout_handler(request: httpx.Request) -> httpx.Response:
+    def connect_timeout_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectTimeout("Timed out connecting to Ollama", request=request)
+
+    async with AIClient(
+        cfg,
+        transport=httpx.MockTransport(connect_timeout_handler),
+        sleep_fn=sleep_fn,
+        clock=clock,
+    ) as client:
+        with pytest.raises(TranslationBackendError) as exc_ct:
+            await client.complete(system_prompt="sys", user_prompt="usr", stage="translator")
+    assert exc_ct.value.fail_fast is True
+    assert exc_ct.value.status_code is None
+    assert exc_ct.value.retryable is False
+    assert "Ollama tidak merespons (timeout) di http://localhost:11434" in str(exc_ct.value)
+    assert "https://ollama.com/download" in str(exc_ct.value)
+
+    def read_timeout_handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ReadTimeout("Timed out reading Ollama stream", request=request)
 
     async with AIClient(
         cfg,
-        transport=httpx.MockTransport(timeout_handler),
+        transport=httpx.MockTransport(read_timeout_handler),
         sleep_fn=sleep_fn,
         clock=clock,
+        max_retries=1,
     ) as client:
         with pytest.raises(TranslationBackendError) as exc_to:
             await client.complete(system_prompt="sys", user_prompt="usr", stage="translator")
-    assert exc_to.value.fail_fast is True
+    assert exc_to.value.fail_fast is False
     assert exc_to.value.status_code is None
-    assert exc_to.value.retryable is False
+    assert exc_to.value.retryable is True
     assert "Ollama tidak merespons (timeout) di http://localhost:11434" in str(exc_to.value)
     assert "https://ollama.com/download" in str(exc_to.value)
 
@@ -256,7 +274,7 @@ async def test_ollama_stage2_translator_fails_fast_without_jsonl_or_quarantine()
     profile = GameStyleProfile(genre_and_tone="Classic adventure RPG")
     _, clock, sleep_fn = _instant_clock_and_sleep()
 
-    for scenario in ("connect", "timeout", "404"):
+    for scenario in ("connect", "connect_timeout", "404"):
         calls = 0
 
         def handler(request: httpx.Request, _mode: str = scenario) -> httpx.Response:
@@ -264,8 +282,8 @@ async def test_ollama_stage2_translator_fails_fast_without_jsonl_or_quarantine()
             calls += 1
             if _mode == "connect":
                 raise httpx.ConnectError("Connection refused", request=request)
-            if _mode == "timeout":
-                raise httpx.ReadTimeout("Read timed out", request=request)
+            if _mode == "connect_timeout":
+                raise httpx.ConnectTimeout("Connect timed out", request=request)
             return httpx.Response(404, json={"error": "model 'gemma4:12b' not found"})
 
         async with AITranslator(
@@ -380,7 +398,7 @@ async def test_ollama_job_manager_stage1_and_stage2_ai_and_hybrid_fail_fast(
             if request.url.host == "clients5.google.com":
                 queries = parse_qs(request.content.decode("utf-8"))["q"]
                 return httpx.Response(200, json=[f"Gratis: {q}" for q in queries])
-            raise httpx.ReadTimeout("Ollama timed out", request=request)
+            raise httpx.ConnectTimeout("Ollama timed out", request=request)
 
         jm3 = JobManager(
             credential_store=store,

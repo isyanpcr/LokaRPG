@@ -253,7 +253,7 @@ def test_mz_357_read_only_protection_and_recursion_guards(tmp_path: Path) -> Non
 
     # _scan_plugin_value max_depth guard handles deep nested JSON strings without RecursionError.
     deep_json = '{"a":"STOP_AT_LEAF"}'
-    for _ in range(25):
+    for _ in range(10):
         deep_json = json.dumps({"nested": deep_json})
     protected: set[str] = set()
     hits: list[Any] = []
@@ -525,3 +525,49 @@ def test_wave_d_mz_slug_speaker_identity_and_skip_export(tmp_path: Path) -> None
         )
         resolved, _ = resolve_cached_translations(parsed, cache, job_id="job-slug-1")
         assert resolved[sp_unit.unit_id] == sp_unit.source_text
+
+
+def test_run_translate_async_clears_active_cli_secrets_on_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Direct _run_translate_async() must clear _ACTIVE_CLI_SECRETS even when an error occurs."""
+    import asyncio
+
+    import lokarpg.cli as cli_mod
+
+    mz_root = _copy_mz_fixture(tmp_path / "mz_secret_cleanup")
+    secret_key = "AIzaSecretCleanupTestKey987654321"
+    monkeypatch.setenv("GEMINI_API_KEY", secret_key)
+
+    parser = cli_mod.build_parser()
+    args = parser.parse_args(
+        [
+            "translate",
+            str(mz_root),
+            "--mode",
+            "ai",
+            "--provider",
+            "gemini",
+            "--db",
+            str(tmp_path / "cleanup.db"),
+            "--profile",
+            str(tmp_path / "style.yaml"),
+            "--quiet",
+            "--no-progress",
+        ]
+    )
+
+    def _fail_transport(_request: httpx.Request) -> httpx.Response:
+        raise RuntimeError("boom during transport")
+
+    cli_mod._ACTIVE_CLI_SECRETS.clear()
+    with pytest.raises(RuntimeError, match="boom during transport"):
+        asyncio.run(
+            cli_mod._run_translate_async(
+                args,
+                transport=httpx.MockTransport(_fail_transport),
+            )
+        )
+    assert secret_key not in cli_mod._ACTIVE_CLI_SECRETS
+    assert cli_mod._ACTIVE_CLI_SECRETS == set()

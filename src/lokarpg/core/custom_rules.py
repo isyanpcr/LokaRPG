@@ -620,17 +620,9 @@ def parse_custom_glossary_text(
 
 
 def _infer_rpgmv_id_project_root(path: Path) -> Path | None:
-    parts = path.parts
-    for idx, part in enumerate(parts):
-        if part.casefold() == ".rpgmv_id":
-            if idx > 0:
-                return Path(*parts[:idx])
-            resolved_parts = path.resolve().parts
-            for r_idx, r_part in enumerate(resolved_parts):
-                if r_part.casefold() == ".rpgmv_id" and r_idx > 0:
-                    return Path(*resolved_parts[:r_idx])
-            return None
-    return None
+    from lokarpg._paths import infer_workspace_project_root
+
+    return infer_workspace_project_root(path)
 
 
 def _read_rules_text(

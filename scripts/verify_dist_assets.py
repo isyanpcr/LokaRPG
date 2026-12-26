@@ -1,13 +1,15 @@
-"""Verify wheel and sdist archives contain all required LokaRPG package assets."""
+"""Verify wheel, sdist, and installed package contain all required LokaRPG assets."""
 
 from __future__ import annotations
 
 import argparse
 import glob
+import importlib.resources
 import pathlib
 import sys
 import tarfile
 import zipfile
+from importlib.resources.abc import Traversable
 
 REQUIRED_ASSETS: tuple[str, ...] = (
     "lokarpg/data/en_id/forbidden_words_id.yaml",
@@ -76,6 +78,39 @@ def verify_dist_dir(dist_dir: str | pathlib.Path) -> None:
     print(f"Verified {len(REQUIRED_ASSETS)} required assets inside {sdists[0]}")
 
 
+def find_missing_installed_assets(
+    package_root: str | pathlib.Path | Traversable | None = None,
+) -> list[str]:
+    """Return sorted missing asset paths from an installed lokarpg package."""
+    root: pathlib.Path | Traversable
+    if package_root is None:
+        root = importlib.resources.files("lokarpg")
+    elif isinstance(package_root, (str, pathlib.Path)):
+        root = pathlib.Path(package_root)
+    else:
+        root = package_root
+
+    missing: list[str] = []
+    for asset in REQUIRED_ASSETS:
+        rel = asset.removeprefix("lokarpg/")
+        node = root
+        for part in rel.split("/"):
+            node = node.joinpath(part)
+        if not node.is_file():
+            missing.append(asset)
+    return sorted(missing)
+
+
+def verify_installed_assets(
+    package_root: str | pathlib.Path | Traversable | None = None,
+) -> None:
+    """Validate that an installed lokarpg package contains all required assets."""
+    missing = find_missing_installed_assets(package_root)
+    if missing:
+        raise SystemExit(f"Installed package is missing required package data: {missing}")
+    print(f"Verified {len(REQUIRED_ASSETS)} required installed assets")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -84,8 +119,16 @@ def main(argv: list[str] | None = None) -> int:
         default="dist",
         help="Directory containing built .whl and .tar.gz artifacts (default: dist)",
     )
+    parser.add_argument(
+        "--installed",
+        action="store_true",
+        help="Verify required assets inside the installed lokarpg package",
+    )
     args = parser.parse_args(argv)
-    verify_dist_dir(args.dist_dir)
+    if args.installed:
+        verify_installed_assets()
+    else:
+        verify_dist_dir(args.dist_dir)
     return 0
 
 

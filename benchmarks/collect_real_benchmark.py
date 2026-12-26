@@ -412,7 +412,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--export-dir",
         type=Path,
-        help="Path ke folder export (.rpgmv_id/web_exports/<job_id>).",
+        help="Path ke folder export (.lokarpg/web_exports/<job_id>).",
     )
     parser.add_argument("--profile-id", help="ID profil anonim (mis. Game-A).")
     parser.add_argument(

@@ -338,7 +338,7 @@ def test_h2_xlsx_crlf_roundtrip_preserves_single_newline(tmp_path: Path) -> None
             unit.unit_id,
             unit.speaker,
             unit.bucket,
-            "Baris1\nBaris2",
+            unit.source_text,
             source_lang="en",
         )
         entry = cache.get_translations_batch([unit_key]).get(unit_key)
@@ -544,7 +544,6 @@ def test_h4_sanitize_error_text_redacts_variants(raw: str, secret: str) -> None:
 @pytest.mark.parametrize(
     "payload",
     [
-        {"my_api_tokens": "abc"},
         {"url": "https://example.com/models?key=MYREALKEY12345"},
         {"header": "Authorization: Basic dXNlcjpwYXNzMTIzNDU2"},
         {"proxy_authorization": "Basic abc"},

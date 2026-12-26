@@ -1896,115 +1896,6 @@ async def test_web_job_pauses_on_402_401_rpd_syncs_partial_progress_and_cross_mo
 
 
 @pytest.mark.anyio
-async def test_hotfix_d3_web_job_manager_passes_glossary_keep_terms_to_free_translator(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Hotfix D3: JobManager passes glossary_keep_terms & glossary_hash to FreeGoogle."""
-    import lokarpg.web.job_manager as jm_mod
-    from lokarpg.translators.ai_client import DEFAULT_RATE_LIMITS_BY_PROVIDER
-    from lokarpg.translators.free_google import FreeGoogleTranslator as RealFreeTranslator
-
-    monkeypatch.setitem(DEFAULT_RATE_LIMITS_BY_PROVIDER, "gemini", (60000, None))
-    game_root = _copy_fixture_game(tmp_path / "d3_glossary_parity_game")
-    store = CredentialStore(keyring_backend=_FakeKeyring(), environ={})
-    store.set_key("gemini", "AIzaD3ParityKey12345", persist="session")
-
-    captured_kwargs: list[dict[str, Any]] = []
-
-    def _spy_free_translator(*args: Any, **kwargs: Any) -> RealFreeTranslator:
-        captured_kwargs.append(dict(kwargs))
-        return RealFreeTranslator(*args, **kwargs)
-
-    monkeypatch.setattr(jm_mod, "FreeGoogleTranslator", _spy_free_translator)
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.host in {"clients5.google.com", "translate.googleapis.com"}:
-            queries = parse_qs(request.content.decode("utf-8"))["q"]
-            return httpx.Response(200, json=[f"Gratis: {q}" for q in queries])
-        body = json.loads(request.content.decode("utf-8"))
-        sys_text = body.get("systemInstruction", {}).get("parts", [{}])[0].get("text", "")
-        if "localization director" in sys_text:
-            payload = {
-                "genre_and_tone": "Fantasi",
-                "pronoun_entries": [],
-                "glossary_entries": [
-                    {"term": "Zephyria", "mode": "keep", "target": "", "category": "Locations"},
-                    {"term": "star", "mode": "keep", "target": "", "category": "Items"},
-                ],
-            }
-            return httpx.Response(
-                200,
-                json={"candidates": [{"content": {"parts": [{"text": json.dumps(payload)}]}}]},
-            )
-        user_text = body["contents"][0]["parts"][0]["text"]
-        items_block = user_text.split("TARGET ITEMS TO TRANSLATE:\n", 1)[-1]
-        rows = [
-            json.loads(line) for line in items_block.splitlines() if line.strip().startswith("{")
-        ]
-        trans = [{"id": r["id"], "text": f"AI: {r['text']}"} for r in rows]
-        return httpx.Response(
-            200,
-            json={
-                "candidates": [
-                    {"content": {"parts": [{"text": json.dumps({"translations": trans})}]}}
-                ]
-            },
-        )
-
-    jm = JobManager(
-        credential_store=store,
-        transport=httpx.MockTransport(handler),
-        keepalive_interval=0.05,
-    )
-    app = create_app(
-        port=18470,
-        session_token="d3-tok",
-        credential_store=store,
-        job_manager=jm,
-    )
-    headers = _auth_headers("d3-tok")
-
-    async with (
-        app.router.lifespan_context(app),
-        httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app),
-            base_url="http://127.0.0.1:18470",
-        ) as client,
-    ):
-        scan_id = (
-            await client.post(
-                "/api/scan",
-                headers=headers,
-                json={"project_path": str(game_root), "provider": "gemini"},
-            )
-        ).json()["scan_id"]
-        job_id = (
-            await client.post(
-                "/api/jobs",
-                headers=headers,
-                json={
-                    "scan_id": scan_id,
-                    "mode": "hybrid",
-                    "provider": "gemini",
-                    "register": "santai",
-                },
-            )
-        ).json()["job_id"]
-        job = jm._get_job(job_id)
-        assert job.task is not None
-        await asyncio.wait_for(job.task, timeout=10.0)
-
-    assert captured_kwargs
-    kw = captured_kwargs[0]
-    keep_terms = kw.get("glossary_keep_terms")
-    assert keep_terms is not None
-    assert "Zephyria" in keep_terms
-    assert "star" not in keep_terms
-    assert kw.get("glossary_hash") not in (None, "", "none")
-
-
-@pytest.mark.anyio
 async def test_web_cancel_and_pause_responsiveness_mid_flight(tmp_path: Path) -> None:
     import time
 
@@ -2141,7 +2032,7 @@ async def test_job_manager_hybrid_free_syncs_stage1_tier1_register_and_profile(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Hybrid Free receives derived register & style_profile produced by Stage 1 Auto-Profiler."""
+    """Hybrid Free syncs Stage 1 register, style_profile, glossary_keep_terms, and glossary_hash."""
     import lokarpg.web.job_manager as jm_mod
     from lokarpg.translators.ai_client import DEFAULT_RATE_LIMITS_BY_PROVIDER
     from lokarpg.translators.free_google import FreeGoogleTranslator as RealFreeTranslator
@@ -2178,7 +2069,10 @@ async def test_job_manager_hybrid_free_syncs_stage1_tier1_register_and_profile(
                         "casualness_tier": "tier_1_sopan_santai",
                     }
                 ],
-                "glossary_entries": [],
+                "glossary_entries": [
+                    {"term": "Zephyria", "mode": "keep", "target": "", "category": "Locations"},
+                    {"term": "star", "mode": "keep", "target": "", "category": "Items"},
+                ],
             }
             return httpx.Response(
                 200,
@@ -2246,6 +2140,11 @@ async def test_job_manager_hybrid_free_syncs_stage1_tier1_register_and_profile(
     assert kw.get("style_profile") is not None
     assert kw["style_profile"].default_casualness_tier == "tier_1_sopan_santai"
     assert kw["post_editor"].default_register == "netral"
+    keep_terms = kw.get("glossary_keep_terms")
+    assert keep_terms is not None
+    assert "Zephyria" in keep_terms
+    assert "star" not in keep_terms
+    assert kw.get("glossary_hash") not in (None, "", "none")
 
 
 @pytest.mark.anyio
@@ -2464,8 +2363,8 @@ async def test_web_custom_rules_templates_validation_and_job_wiring(
         assert captured_qa_kwargs
         assert captured_qa_kwargs[0]["extra_forbidden_words"] == expected_rules.qa_forbidden_words
 
-        # Persisted on disk in .rpgmv_id/, and empty string clears persisted files.
-        work_dir = game_root / ".rpgmv_id"
+        # Persisted on disk in .lokarpg/, and empty string clears persisted files.
+        work_dir = game_root / ".lokarpg"
         assert (work_dir / "custom_glossary.yaml").is_file()
         assert (work_dir / "custom_qa_rules.yaml").is_file()
 

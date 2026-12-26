@@ -620,7 +620,7 @@ def _clamp_font_size(size: int) -> int:
 
 def _step_font_size(tok: EscapeToken, active_size: int, box_base_size: int) -> int:
     if tok.kind == "ESCAPE_SIZE":
-        return _clamp_font_size(active_size + (12 if tok.raw == "\\{" else -12))
+        return _clamp_font_size(active_size + (12 if tok.code_key == "\\{" else -12))
     if tok.kind == "ESCAPE_YANFLY":
         if tok.code_key in ("\\fr", "\\resetfont"):
             return _clamp_font_size(box_base_size)
@@ -800,8 +800,21 @@ class TextWidthMeasurer:
                 active_size = next_size
                 continue
 
-            if lower.startswith("\\i["):
+            if lower.startswith(("\\i[", "\\ii[", "\\iw[", "\\ia[", "\\is[", "\\it[")):
                 total += _ICON_WIDTH_PX
+            elif lower.startswith(
+                (
+                    "\\itemname[",
+                    "\\weaponname[",
+                    "\\armorname[",
+                    "\\skillname[",
+                    "\\statename[",
+                    "\\actorname[",
+                    "\\classname[",
+                    "\\enemyname[",
+                )
+            ):
+                total += self.measure_text("Equipment", font_size=active_size)
             elif lower.startswith(("\\n[", "\\p[")):
                 total += self.measure_text(
                     self._actor_placeholder_name(tok, active_size),
@@ -811,9 +824,17 @@ class TextWidthMeasurer:
                 total += self.measure_text("9999", font_size=active_size)
             elif lower == "\\g":
                 total += self.measure_text(self._currency_unit, font_size=active_size)
-            elif lower.startswith(("\\r[", "\\rb[", "\\ruby[")) and tok.raw.endswith("]"):
+            elif lower.startswith(("\\r[", "\\rb[", "\\ruby[")) and tok.raw.endswith(
+                ("]", "\uff3d")
+            ):
                 bracket_idx = tok.raw.find("[")
-                parts = _split_ruby_top_level(tok.raw[bracket_idx + 1 : -1])
+                if bracket_idx < 0:
+                    bracket_idx = tok.raw.find("\uff3b")
+                parts = (
+                    _split_ruby_top_level(tok.raw[bracket_idx + 1 : -1])
+                    if bracket_idx >= 0
+                    else None
+                )
                 if parts is not None and parts[0]:
                     base_w, active_size = self.measure_tokens(
                         tokenize_mv_escapes(
@@ -824,8 +845,8 @@ class TextWidthMeasurer:
                         base_font_size=active_size,
                     )
                     total += base_w
-            elif lower.startswith("{") and lower.endswith("}") and "|" in tok.raw:
-                base_text, _, _ = tok.raw[1:-1].partition("|")
+            elif lower.startswith("{") and lower.endswith("}") and "|" in lower:
+                base_text, _, _ = lower[1:-1].partition("|")
                 if base_text:
                     base_w, active_size = self.measure_tokens(
                         tokenize_mv_escapes(
@@ -1390,11 +1411,12 @@ def _build_wordwrap_raw_pages(
     max_width: float,
     measurer: TextWidthMeasurer,
     custom_tags: Sequence[str] | None = None,
+    track_standalone_namebox: bool = False,
 ) -> list[list[str]]:
     """Pack Path A lines into pages respecting visual row count after `\\n`, `<br>`, soft-wrap."""
     tags = measurer._custom_tags if custom_tags is None else custom_tags
     expanded_lines: list[str] = []
-    para_streams: list[tuple[bool, list[str]]] = []
+    para_streams: list[tuple[bool, list[str], bool]] = []
     cur_size = measurer.config.font_size
     for line in lines:
         sub_lines = line.split("\n")
@@ -1403,8 +1425,9 @@ def _build_wordwrap_raw_pages(
         for sub_line in sub_lines:
             expanded_lines.append(sub_line)
             if sub_line == "":
-                para_streams.append((False, [""]))
+                para_streams.append((False, [""], False))
                 continue
+            is_nb = _STANDALONE_NAMEBOX_RE.match(sub_line) is not None
             has_ww = line_has_ww and "<nowordwrap>" not in sub_line.lower()
             vis_rows, cur_size = _simulate_wordwrap_visual_lines(
                 sub_line,
@@ -1413,47 +1436,71 @@ def _build_wordwrap_raw_pages(
                 font_size=cur_size,
                 custom_tags=tags,
             )
-            para_streams.append((has_ww, vis_rows))
+            para_streams.append((has_ww, vis_rows, is_nb))
 
-    total_vis = sum(len(rows) for _, rows in para_streams)
+    total_vis = sum(len(rows) for _, rows, _ in para_streams)
     if total_vis <= max_rows:
         return [expanded_lines]
 
     pages: list[list[str]] = []
     cur_page: list[str] = []
     cur_vis = 0
+    has_active_namebox = False
+    cur_page_has_namebox = False
+
+    def current_limit() -> int:
+        if track_standalone_namebox and has_active_namebox and pages and not cur_page_has_namebox:
+            return max(1, max_rows - 1)
+        return max_rows
 
     def flush_page() -> None:
-        nonlocal cur_vis
+        nonlocal cur_vis, cur_page_has_namebox
         while cur_page and cur_page[-1] == "":
             cur_page.pop()
         if cur_page:
             pages.append(list(cur_page))
             cur_page.clear()
         cur_vis = 0
+        cur_page_has_namebox = False
 
-    for has_ww, rows in para_streams:
+    for has_ww, rows, is_nb in para_streams:
         if rows == [""]:
-            if (cur_page or not pages) and cur_vis < max_rows:
+            limit = current_limit()
+            if (cur_page or not pages) and cur_vis < limit:
                 cur_page.append("")
                 cur_vis += 1
-            elif cur_vis >= max_rows:
+            elif cur_vis >= limit:
+                flush_page()
+            continue
+
+        if track_standalone_namebox and is_nb:
+            limit = current_limit()
+            if cur_page and cur_vis >= limit - 1:
+                flush_page()
+            if not cur_page:
+                cur_page_has_namebox = True
+            cur_page.append(_join_wordwrap_page_rows(rows, prepend_wordwrap=False))
+            cur_vis += len(rows)
+            has_active_namebox = True
+            if cur_vis >= current_limit():
                 flush_page()
             continue
 
         offset = 0
         while offset < len(rows):
-            avail = max_rows - cur_vis
+            limit = current_limit()
+            avail = limit - cur_vis
             if avail <= 0:
                 flush_page()
-                avail = max_rows
+                limit = current_limit()
+                avail = limit
             take = min(avail, len(rows) - offset)
             chunk = rows[offset : offset + take]
             prepend_ww = has_ww and offset > 0
             cur_page.append(_join_wordwrap_page_rows(chunk, prepend_wordwrap=prepend_ww))
             cur_vis += len(chunk)
             offset += take
-            if cur_vis >= max_rows and offset < len(rows):
+            if cur_vis >= limit and offset < len(rows):
                 flush_page()
 
     flush_page()
@@ -1494,6 +1541,7 @@ def paginate_dialogue_lines(
                     max_rows=max(1, max_rows - 1),
                     max_width=max_width,
                     measurer=measurer,
+                    track_standalone_namebox=True,
                 )
                 if raw_pages:
                     raw_pages[0] = [standalone_namebox, *raw_pages[0]]
@@ -1503,6 +1551,7 @@ def paginate_dialogue_lines(
                 max_rows=max_rows,
                 max_width=max_width,
                 measurer=measurer,
+                track_standalone_namebox=True,
             )
     else:
         if any("\n" in line for line in lines):
@@ -1520,23 +1569,32 @@ def paginate_dialogue_lines(
         raw_pages = []
         cur_page: list[str] = []
         content_lines = stripped_lines[1:] if standalone_namebox else stripped_lines
+        has_active_namebox = bool(standalone_namebox)
+        cur_page_has_namebox = bool(standalone_namebox)
         if standalone_namebox:
             cur_page.append(standalone_namebox)
         for line in content_lines:
             if line == "" and not cur_page and raw_pages:
                 continue
-            page_limit = max(1, max_rows - 1) if (standalone_namebox and raw_pages) else max_rows
-            if (
-                _STANDALONE_NAMEBOX_RE.match(line) is not None
-                and cur_page
-                and len(cur_page) >= page_limit - 1
-            ):
+            page_limit = (
+                max(1, max_rows - 1)
+                if (has_active_namebox and raw_pages and not cur_page_has_namebox)
+                else max_rows
+            )
+            is_standalone = _STANDALONE_NAMEBOX_RE.match(line) is not None
+            if is_standalone and cur_page and len(cur_page) >= page_limit - 1:
                 while len(cur_page) > 1 and cur_page[-1] == "":
                     cur_page.pop()
                 if cur_page:
                     raw_pages.append(cur_page)
                 cur_page = [line]
+                has_active_namebox = True
+                cur_page_has_namebox = True
                 continue
+            if is_standalone:
+                if not cur_page:
+                    cur_page_has_namebox = True
+                has_active_namebox = True
             cur_page.append(line)
             if len(cur_page) >= page_limit:
                 while len(cur_page) > 1 and cur_page[-1] == "":
@@ -1546,6 +1604,7 @@ def paginate_dialogue_lines(
                 if cur_page:
                     raw_pages.append(cur_page)
                 cur_page = []
+                cur_page_has_namebox = False
         while len(cur_page) > 1 and cur_page[-1] == "":
             cur_page.pop()
         if cur_page == [""] and raw_pages:
@@ -1575,14 +1634,26 @@ def paginate_dialogue_lines(
     final_pages: list[tuple[str, ...]] = []
 
     active_standalone_namebox = standalone_namebox
-    for page_idx, page_lines in enumerate(raw_pages):
+    pending_pages: list[list[str]] = [list(p) for p in raw_pages]
+    page_idx = 0
+    while page_idx < len(pending_pages):
+        page_lines = pending_pages[page_idx]
         work_lines = list(page_lines)
         content_idx = 0
         if page_idx > 0:
             if active_standalone_namebox and _STANDALONE_NAMEBOX_RE.match(work_lines[0]) is None:
+                if len(work_lines) >= max_rows:
+                    keep = max(1, max_rows - 1)
+                    pending_pages.insert(page_idx + 1, page_lines[keep:])
+                    page_lines = page_lines[:keep]
+                    work_lines = list(page_lines)
                 work_lines.insert(0, active_standalone_namebox)
                 content_idx = 1 if len(work_lines) > 1 else 0
             style_carry = _format_style_carry(active_color, size_steps, explicit_fs)
+            ww_prefix = ""
+            if work_lines[content_idx].lower().startswith("<wordwrap>"):
+                ww_prefix = work_lines[content_idx][:10]
+                work_lines[content_idx] = work_lines[content_idx][10:]
             if leading_namebox or style_carry:
                 work_lines[content_idx] = _prepend_carry_to_line(
                     work_lines[content_idx],
@@ -1595,11 +1666,13 @@ def paginate_dialogue_lines(
                 and not _MV_ALIGN_CODE_RE.search(work_lines[content_idx])
             ):
                 work_lines[content_idx] = f"{active_align}{work_lines[content_idx]}"
+            if ww_prefix:
+                work_lines[content_idx] = f"{ww_prefix}{work_lines[content_idx]}"
         for raw_line in page_lines:
             if _STANDALONE_NAMEBOX_RE.match(raw_line) is not None:
                 active_standalone_namebox = raw_line
 
-        is_last_page = page_idx == len(raw_pages) - 1
+        is_last_page = page_idx == len(pending_pages) - 1
         if not is_last_page:
             work_lines[-1] = _strip_boundary_pause(work_lines[-1])
         elif had_caret:
@@ -1611,7 +1684,7 @@ def paginate_dialogue_lines(
                     active_color = None if tok.code_key in ("\\c[0]", "\\c") else tok.raw
                 elif tok.kind == "ESCAPE_SIZE":
                     active_font_size = _step_font_size(tok, active_font_size, eff_base_size)
-                    size_steps += 1 if tok.raw == "\\{" else -1
+                    size_steps += 1 if tok.code_key == "\\{" else -1
                 elif tok.kind == "ESCAPE_YANFLY":
                     if tok.code_key == "\\fr":
                         active_color = None
@@ -1651,6 +1724,7 @@ def paginate_dialogue_lines(
                     active_align = None if align_arg.strip().lower() == "left" else raw_tag
 
         final_pages.append(tuple(work_lines))
+        page_idx += 1
 
     return tuple(final_pages)
 

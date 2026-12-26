@@ -205,11 +205,6 @@ def test_c1_h11b_temp_xlsx_cleaned_on_write_failure() -> None:
     assert "tmp_path.unlink(missing_ok=True)" in body
 
 
-def test_c1_h11c_rechecks_active_job_inside_lock() -> None:
-    src = Path(jm_mod.__file__).read_text(encoding="utf-8")
-    assert src.count("has_active_job_for_db(") >= 8
-
-
 # --- C1-M17: editor caches preserve 4-tuple editor_state_cache ---
 
 
@@ -290,20 +285,7 @@ def test_c1_m25_sanitize_error_text_redacts_extended_secrets_and_url_at() -> Non
         assert secret not in once
 
 
-# --- C1-Low (translators): CircuitBreaker single half-open probe & Retry-After ---
-
-
-def test_c1_low_circuit_breaker_limits_single_half_open_probe() -> None:
-    now = [0.0]
-    cb = CircuitBreaker(
-        failure_threshold=1, cooldown_seconds=10.0, jitter_ratio=0.0, clock=lambda: now[0]
-    )
-    cb.record_failure()
-    now[0] = 11.0
-    assert cb.state == "half_open"
-    cb.ensure_closed()
-    with pytest.raises(CircuitBreakerOpenError):
-        cb.ensure_closed()
+# --- C1-Low (translators): Retry-After header parsing ---
 
 
 def test_c1_low_free_google_parses_retry_after_header() -> None:

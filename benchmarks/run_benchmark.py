@@ -44,6 +44,7 @@ from lokarpg.core.shield import tokenize_mv_escapes
 from lokarpg.core.validator import validate_translation
 from lokarpg.engines.rm_json.parser import parse_mpp_choice_prefix
 from lokarpg.l10n.en_id.postedit import PostEditor
+from lokarpg.translators.base import AsyncRateLimiter
 from lokarpg.translators.free_google import (
     CLIENTS5_URL,
     FreeGoogleTranslator,
@@ -404,7 +405,8 @@ async def _post_clients5_text_chunks(
         for attempt in range(4):
             resp = await client.post(CLIENTS5_URL, params=params, content=body, headers=headers)
             if resp.status_code in (429, 503):
-                await asyncio.sleep(0.5 if offline else min(6.0, 1.5 * (2**attempt)))
+                if not offline:
+                    await asyncio.sleep(min(6.0, 1.5 * (2**attempt)))
                 continue
             resp.raise_for_status()
             decoded = _decode_clients5_payload(resp.json(), len(batch_texts), unescape=True)
@@ -484,11 +486,16 @@ async def _run_regex_shield(
     return outputs, elapsed
 
 
+async def _offline_noop_sleep(_delay: float) -> None:
+    await asyncio.sleep(0)
+
+
 async def _run_lokarpg(
     dataset: Sequence[dict[str, Any]],
     parsed: ParsedProject,
     *,
     transport: httpx.AsyncBaseTransport | None,
+    offline: bool = False,
 ) -> tuple[dict[str, str], dict[str, tuple[tuple[str, ...], ...]], dict[str, str], float]:
     items = [
         TranslationItem(
@@ -502,9 +509,16 @@ async def _run_lokarpg(
     units_by_id = {u.unit_id: u for u in parsed.units}
 
     t0 = time.perf_counter()
+    rate_limiter = (
+        AsyncRateLimiter(min_delay=0.0, max_delay=0.0, sleep_fn=_offline_noop_sleep)
+        if offline
+        else None
+    )
     async with FreeGoogleTranslator(
         cache=None,
         transport=transport,
+        rate_limiter=rate_limiter,
+        sleep_fn=_offline_noop_sleep if offline else asyncio.sleep,
         post_editor=PostEditor(default_register="santai"),
         max_rate_limit_retries=3,
         request_timeout=20.0,
@@ -747,6 +761,7 @@ async def run_benchmark_async(
         dataset,
         parsed,
         transport=transport,
+        offline=offline,
     )
 
     def _strip_prefix_map(outputs: dict[str, str]) -> dict[str, str]:

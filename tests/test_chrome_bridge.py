@@ -559,6 +559,7 @@ async def test_job_manager_cancel_chrome_builtin_does_not_hang(tmp_path: Path) -
         await jm.shutdown()
 
 
+@pytest.mark.node
 def test_web_ui_chrome_bridge_html_css_and_js_probe() -> None:
     html = (REPO_ROOT / "src/lokarpg/web/templates/index.html").read_text(encoding="utf-8")
     css = (REPO_ROOT / "src/lokarpg/web/static/styles.css").read_text(encoding="utf-8")

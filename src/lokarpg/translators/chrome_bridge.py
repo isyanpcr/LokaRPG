@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from lokarpg.core.cache import TranslationCache
-from lokarpg.core.models import GameStyleProfile, ShieldMode
+from lokarpg.core.models import GameStyleProfile, JpEntityMode, ShieldMode
 from lokarpg.l10n.en_id.postedit import PostEditor
 from lokarpg.translators.base import (
     BackendTelemetry,
@@ -33,6 +33,7 @@ class _PendingClientBatch:
     batch_id: str
     texts: list[str]
     future: asyncio.Future[list[str | None]]
+    source_lang: str = "en"
 
 
 class ChromeBridgeTranslator(BaseFreeTranslator):
@@ -67,6 +68,8 @@ class ChromeBridgeTranslator(BaseFreeTranslator):
         style_profile: GameStyleProfile | None = None,
         telemetry: BackendTelemetry | None = None,
         custom_tags: Sequence[str] = (),
+        unlocked_actor_terms: Sequence[str] = (),
+        jp_entity_mode: JpEntityMode = "default",
         enable_mz_slug_macros: bool = True,
     ) -> None:
         if max_batch_chars is None:
@@ -92,6 +95,8 @@ class ChromeBridgeTranslator(BaseFreeTranslator):
             telemetry=telemetry,
             custom_tags=custom_tags,
             source_lang=source_lang,
+            unlocked_actor_terms=unlocked_actor_terms,
+            jp_entity_mode=jp_entity_mode,
             enable_mz_slug_macros=enable_mz_slug_macros,
         )
         self.batch_timeout_seconds = max(0.01, float(batch_timeout_seconds))
@@ -106,18 +111,22 @@ class ChromeBridgeTranslator(BaseFreeTranslator):
     def cancel_pending(
         self,
         reason: str = "Jembatan Chrome Translator ditutup atau dibatalkan.",
+        *,
+        close: bool = True,
+        pause_reason: str | None = None,
     ) -> None:
         """Unblock all waiting bridge producers and consumers immediately."""
-        self._closed = True
-        self._closed_event.set()
+        if close:
+            self._closed = True
+            self._closed_event.set()
         self._batch_available.set()
         while self._pending_queue:
             batch = self._pending_queue.popleft()
             if not batch.future.done():
-                batch.future.set_exception(PauseableBackendError(reason))
+                batch.future.set_exception(PauseableBackendError(reason, pause_reason=pause_reason))
         for batch in list(self._active_batches.values()):
             if not batch.future.done():
-                batch.future.set_exception(PauseableBackendError(reason))
+                batch.future.set_exception(PauseableBackendError(reason, pause_reason=pause_reason))
         self._active_batches.clear()
 
     async def aclose(self) -> None:
@@ -155,7 +164,7 @@ class ChromeBridgeTranslator(BaseFreeTranslator):
         return {
             "status": "batch",
             "batch_id": batch.batch_id,
-            "source_lang": self.source_lang,
+            "source_lang": batch.source_lang,
             "target_lang": self.target_lang,
             "texts": list(batch.texts),
         }
@@ -246,6 +255,7 @@ class ChromeBridgeTranslator(BaseFreeTranslator):
                 batch_id=batch_id,
                 texts=list(chunk),
                 future=fut,
+                source_lang=self.source_lang,
             )
             self._pending_queue.append(entry)
             self._batch_available.set()

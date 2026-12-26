@@ -81,6 +81,11 @@
   initTheme();
 
   const TOKEN = typeof window.__LOCAL_TOKEN__ === "string" ? window.__LOCAL_TOKEN__ : "";
+  try {
+    delete window.__LOCAL_TOKEN__;
+  } catch (_err) {
+    // Non-configurable property in synthetic harnesses.
+  }
   const FALLBACK_PROVIDER_CATALOG = {
     gemini: {
       label: "Google Gemini",
@@ -235,6 +240,8 @@
     pendingBroadcastJobId: null,
     hybridRegister: "",
     providerParams: {},
+    providerBaseUrls: {},
+    resumeProviderBaseUrls: {},
     maxFallbackChain: 5,
     customGlossaryYaml: null,
     customGlossaryError: false,
@@ -583,6 +590,49 @@
     }
   }
 
+  function setConnectionStatus(text, kind = "ok") {
+    const connEl = byId("status-connection");
+    if (!connEl) {
+      return;
+    }
+    connEl.textContent = text;
+    if (connEl.classList) {
+      connEl.classList.toggle("is-disconnected", kind === "disconnected");
+      connEl.classList.toggle("is-reconnecting", kind === "reconnecting");
+    }
+  }
+
+  function resetCustomRulesForNewScan() {
+    ["glossary", "qa_rules"].forEach((bucket) => {
+      if (customRulesAbort[bucket]) {
+        customRulesAbort[bucket].abort();
+        customRulesAbort[bucket] = null;
+      }
+      customRulesSeq[bucket] += 1;
+    });
+    state.customGlossaryYaml = null;
+    state.customGlossaryError = false;
+    state.customQaRulesYaml = null;
+    state.customQaRulesError = false;
+    [
+      ["input-custom-glossary", "custom-glossary-badge", "custom-glossary-error"],
+      ["input-custom-qa-rules", "custom-qa-rules-badge", "custom-qa-rules-error"],
+    ].forEach(([inputId, badgeId, errId]) => {
+      const inputEl = byId(inputId);
+      if (inputEl) inputEl.value = "";
+      const badgeEl = byId(badgeId);
+      if (badgeEl) {
+        badgeEl.textContent = "Opsional";
+        if (badgeEl.classList) badgeEl.classList.remove("status-tag-warn");
+      }
+      const errEl = byId(errId);
+      if (errEl) {
+        errEl.textContent = "";
+        if (errEl.classList) errEl.classList.add("hidden");
+      }
+    });
+  }
+
   function clearSessionState() {
     clearSseReconnectTimer();
     hideSseReconnectButton();
@@ -597,7 +647,14 @@
     if (provider !== "ollama" && provider !== "openai_compat") {
       return null;
     }
-    const raw = byId("ai-base-url").value.trim();
+    const provSel = byId("ai-provider");
+    const activeProv = provSel ? provSel.value : "";
+    if (activeProv && activeProv !== provider) {
+      const saved = state.providerBaseUrls && state.providerBaseUrls[provider];
+      return typeof saved === "string" && saved.trim() ? saved.trim() : null;
+    }
+    const input = byId("ai-base-url");
+    const raw = input ? input.value.trim() : "";
     return raw || null;
   }
 
@@ -642,7 +699,8 @@
     byId("live-retries").textContent = "0";
     byId("live-quarantined").textContent = "0";
     byId("live-skipped").textContent = "0";
-    byId("status-connection").textContent = "Berjalan Offline (Lokal)";
+    setConnectionStatus("Berjalan Offline (Lokal)", "ok");
+    setResumeBusy(false);
 
     const pauseBtn = byId("btn-job-pause");
     pauseBtn.classList.remove("hidden");
@@ -1244,10 +1302,7 @@
       if (err && err.name === "AbortError") {
         throw err;
       }
-      const connEl = byId("status-connection");
-      if (connEl) {
-        connEl.textContent = "Server terputus";
-      }
+      setConnectionStatus("Server terputus", "disconnected");
       const rawMsg = err && err.message ? err.message : "Failed to fetch";
       throw new Error(localizeErrorMessage(rawMsg));
     }
@@ -1265,6 +1320,8 @@
         }
         if (body && typeof body.code === "string") {
           code = body.code;
+        } else if (body && typeof body.error_code === "string") {
+          code = body.error_code;
         }
       } catch (_err) {
         // Keep status message if response is non-JSON.
@@ -1289,11 +1346,11 @@
     const connEl = byId("status-connection");
     if (connEl && connEl.textContent === "Server terputus") {
       if (state.sseController) {
-        connEl.textContent = "Memantau langsung";
+        setConnectionStatus("Memantau langsung", "ok");
       } else if (["completed", "cancelled", "failed"].includes(state.jobStatus)) {
-        connEl.textContent = "Selesai";
+        setConnectionStatus("Selesai", "ok");
       } else {
-        connEl.textContent = "Berjalan Offline (Lokal)";
+        setConnectionStatus("Berjalan Offline (Lokal)", "ok");
       }
     }
     return resp;
@@ -1379,6 +1436,9 @@
     const drawer = byId("glossary-drawer");
     if (drawer) {
       drawer.inert = Boolean(confirmModalOpen && glossaryDrawerIsOpen);
+    }
+    if (document.body && document.body.classList) {
+      document.body.classList.toggle("modal-open", pageInert);
     }
   }
 
@@ -1521,13 +1581,13 @@
     }
     if (externalFile) {
       const label = engine === "mz" ? "RPG Maker MZ" : "RPG Maker MV";
-      guide.textContent = `Panduan pasang (${label} - Hendrix Localization): cadangkan file ${externalFile} asli, lalu ekstrak patch-id.zip ke folder utama game (sejajar .exe) untuk menimpanya tanpa mengubah folder data/.`;
+      guide.textContent = `Panduan pasang (${label} - Hendrix Localization): cadangkan file ${externalFile} asli, lalu ekstrak file <NamaGame>_patch_id.zip ke folder utama game (sejajar .exe) untuk menimpanya tanpa mengubah folder data/.`;
     } else if (engine === "mz") {
       guide.textContent =
-        "Panduan pasang (RPG Maker MZ): cadangkan folder data/ asli, lalu ekstrak patch-id.zip ke folder utama game (sejajar .exe) dan timpa folder data/.";
+        "Panduan pasang (RPG Maker MZ): cadangkan folder data/ asli, lalu ekstrak file <NamaGame>_patch_id.zip ke folder utama game (sejajar .exe) dan timpa folder data/.";
     } else {
       guide.textContent =
-        "Panduan pasang (RPG Maker MV): cadangkan folder www/data/ asli, lalu ekstrak patch-id.zip ke folder utama game dan timpa folder www/data/ (atau data/ untuk proyek datar).";
+        "Panduan pasang (RPG Maker MV): cadangkan folder www/data/ asli, lalu ekstrak file <NamaGame>_patch_id.zip ke folder utama game dan timpa folder www/data/ (atau data/ untuk proyek datar).";
     }
   }
 
@@ -1569,6 +1629,9 @@
         syncLangSlotButtons(getEffectiveSourceLang());
       }
       initChromeTranslatorSupport();
+      if (isDifferentScan) {
+        resetCustomRulesForNewScan();
+      }
     }
     state.externalLocalizationFile = summary.external_localization_file || null;
     renderScanLanguageGuard();
@@ -1939,6 +2002,14 @@
         keyInputEl.value = "";
       }
       await Promise.all([refreshCredentials(), refreshResumeCredentials()]);
+      if (
+        saved &&
+        typeof saved === "object" &&
+        saved.configured &&
+        !(state.credentialsCache[provider] && state.credentialsCache[provider].configured)
+      ) {
+        state.credentialsCache[provider] = saved;
+      }
       if (saved && saved.downgraded) {
         showAlert(
           "OS Keyring tidak tersedia. Key cadangan hanya disimpan untuk sesi ini dan akan hilang saat server di-restart.",
@@ -2064,6 +2135,13 @@
       credGroup.classList.add("hidden");
       return;
     }
+    const isPausedAuthOrQuota = Boolean(
+      state.lastJobSnap &&
+        state.lastJobSnap.status === "paused" &&
+        ["auth_error", "payment_required", "quota_rpd"].includes(
+          state.lastJobSnap.pause_reason || ""
+        )
+    );
     const controller = typeof AbortController === "function" ? new AbortController() : null;
     resumeCredsAbort = controller;
     try {
@@ -2072,13 +2150,16 @@
         return;
       }
       const st = all[provider];
-      credGroup.classList.toggle("hidden", Boolean(st && st.configured));
+      credGroup.classList.toggle("hidden", !isPausedAuthOrQuota && Boolean(st && st.configured));
     } catch (err) {
       if ((err && err.name === "AbortError") || seq !== resumeCredsSeq) {
         return;
       }
       const cached = state.credentialsCache[provider];
-      credGroup.classList.toggle("hidden", Boolean(cached && cached.configured));
+      credGroup.classList.toggle(
+        "hidden",
+        !isPausedAuthOrQuota && Boolean(cached && cached.configured)
+      );
     } finally {
       if (seq === resumeCredsSeq) {
         resumeCredsAbort = null;
@@ -2105,6 +2186,14 @@
         keyInputEl.value = "";
       }
       await Promise.all([refreshCredentials(), refreshResumeCredentials()]);
+      if (
+        saved &&
+        typeof saved === "object" &&
+        saved.configured &&
+        !(state.credentialsCache[provider] && state.credentialsCache[provider].configured)
+      ) {
+        state.credentialsCache[provider] = saved;
+      }
       if (saved && saved.downgraded) {
         showAlert(
           "OS Keyring tidak tersedia. API key hanya disimpan untuk sesi ini dan akan hilang saat server di-restart.",
@@ -2766,7 +2855,10 @@
     syncCustomSelect(modeSel);
     const disclosure = byId("resume-switch-disclosure");
     if (disclosure) {
-      disclosure.open = Boolean(snap.error);
+      const isAuthQuotaPause = ["auth_error", "payment_required", "quota_rpd"].includes(
+        snap.pause_reason || ""
+      );
+      disclosure.open = Boolean(snap.error || isAuthQuotaPause);
     }
     refreshResumeCredentials();
   }
@@ -2944,7 +3036,10 @@
 
     const backSettingsBtn = byId("btn-job-back-settings");
     if (backSettingsBtn) {
-      backSettingsBtn.classList.toggle("hidden", snap.status !== "failed");
+      backSettingsBtn.classList.toggle(
+        "hidden",
+        snap.status !== "failed" && snap.status !== "cancelled"
+      );
     }
 
     const resumePanel = byId("resume-switch-panel");
@@ -3001,6 +3096,7 @@
     qa_adjacent_duplicate_word: "Kata berulang bersebelahan",
     qa_tag_leak: "Kode game bocor ke teks",
     qa_script_leak: "Aksara asing tersisa",
+    qa_polarity_inversion: "Makna menang/kalah terbalik",
     qa_pronoun_mix: "Kata sapaan/ganti orang tidak konsisten",
     qa_midword_truncation: "Ada kata yang terpotong di tengah",
     qa_cek_kata_warning: "Kata tidak baku terdeteksi",
@@ -3044,6 +3140,7 @@
     qa_midword_truncation: "high",
     qa_glued_escape_clitic: "high",
     qa_script_leak: "high",
+    qa_polarity_inversion: "high",
     qa_untranslated_exact: "high",
     qa_still_english: "high",
     qa_forbidden_format: "medium",
@@ -3560,7 +3657,7 @@
     hideSseReconnectButton();
     const ctrl = new AbortController();
     state.sseController = ctrl;
-    byId("status-connection").textContent = "Memantau langsung";
+    setConnectionStatus("Memantau langsung", "ok");
 
     const showReconnectButton = () => {
       const connEl = byId("status-connection");
@@ -3612,14 +3709,14 @@
         return;
       }
       if (state.sseRetries >= MAX_RETRIES) {
-        byId("status-connection").textContent = "Terputus";
+        setConnectionStatus("Terputus", "disconnected");
         showReconnectButton();
         return;
       }
       const attempt = state.sseRetries;
       state.sseRetries += 1;
       const delay = Math.min(15000, 1000 * Math.pow(2, attempt)) + Math.floor(Math.random() * 500);
-      byId("status-connection").textContent = "Menyambung ulang...";
+      setConnectionStatus("Menyambung ulang...", "reconnecting");
       state.sseReconnectTimer = setTimeout(() => {
         state.sseReconnectTimer = null;
         const isTerminal = ["completed", "cancelled", "failed"].includes(state.jobStatus);
@@ -3727,7 +3824,7 @@
               if (state.sseController === ctrl) {
                 state.sseController = null;
               }
-              byId("status-connection").textContent = "Selesai";
+              setConnectionStatus("Selesai", "ok");
               return true;
             }
           }
@@ -3777,7 +3874,7 @@
           state.sseController = null;
         }
         if (err.status === 409) {
-          byId("status-connection").textContent = "Mode hemat (polling)";
+          setConnectionStatus("Mode hemat (polling)", "reconnecting");
           showReconnectButton();
           showAlert("Batas pemantauan langsung tercapai; beralih ke pembaruan berkala.", "info");
           startSseFallbackPolling(jobId);
@@ -3790,7 +3887,7 @@
           clearSessionState();
           applyUiLockState();
         }
-        byId("status-connection").textContent = "Terputus";
+        setConnectionStatus("Terputus", "disconnected");
         showAlert(err.message);
         return;
       }
@@ -3893,6 +3990,10 @@
         const input = byId("ai-base-url");
         if (input) {
           input.value = preset.url;
+          if (!state.providerBaseUrls || typeof state.providerBaseUrls !== "object") {
+            state.providerBaseUrls = {};
+          }
+          state.providerBaseUrls[provider] = preset.url;
         }
         setCredTestBadge("", "muted");
       });
@@ -3943,7 +4044,7 @@
       }
       const resp = await apiFetch("/api/providers/models", fetchOpts);
       const data = await resp.json();
-      if (seq !== modelsSeq) {
+      if (seq !== modelsSeq || !provSel || provSel.value !== "openai_compat") {
         return;
       }
       if (!data || !data.ok) {
@@ -3953,8 +4054,12 @@
       const models = Array.isArray(data.models) ? data.models : [];
       if (presetSel) {
         const currentCustom = modelInput ? modelInput.value.trim() : "";
-        const prevModel =
-          presetSel.value && presetSel.value !== "__custom__" ? presetSel.value : currentCustom;
+        const wasCustomMode = presetSel.value === "__custom__";
+        const prevModel = !wasCustomMode && presetSel.value ? presetSel.value : currentCustom;
+        const catalog = state.providerCatalog || FALLBACK_PROVIDER_CATALOG;
+        const staticPresets = new Set(
+          ((catalog.openai_compat && catalog.openai_compat.models) || []).map((m) => m.id)
+        );
         presetSel.replaceChildren();
         models.forEach((id) => {
           const opt = document.createElement("option");
@@ -3972,6 +4077,18 @@
           presetSel.value = prevModel;
           if (modelInput) {
             modelInput.value = prevModel;
+            modelInput.classList.add("hidden");
+          }
+        } else if (wasCustomMode && prevModel) {
+          presetSel.value = "__custom__";
+          if (modelInput) {
+            modelInput.value = prevModel;
+            modelInput.classList.remove("hidden");
+          }
+        } else if (models.length > 0 && (!prevModel || staticPresets.has(prevModel))) {
+          presetSel.value = models[0];
+          if (modelInput) {
+            modelInput.value = models[0];
             modelInput.classList.add("hidden");
           }
         } else if (prevModel) {
@@ -4084,6 +4201,20 @@
         effTemp = parsedTemp;
       }
       body.provider = byId("ai-provider").value;
+      const unsavedKeyEl = byId("ai-api-key");
+      const cachedCred = state.credentialsCache && state.credentialsCache[body.provider];
+      if (
+        body.provider !== "ollama" &&
+        !(cachedCred && cachedCred.configured) &&
+        unsavedKeyEl &&
+        typeof unsavedKeyEl.value === "string" &&
+        unsavedKeyEl.value.trim()
+      ) {
+        showAlert(
+          "Kunci API sudah diketik tetapi belum disimpan. Klik tombol Simpan di sebelah kolom Kunci API terlebih dahulu."
+        );
+        return;
+      }
       body.model = byId("ai-model").value.trim() || null;
       body.base_url = getAiBaseUrl(body.provider);
       body.billing_tier = body.provider === "gemini" ? state.geminiBillingTier : "free";
@@ -4140,6 +4271,13 @@
       snap = await resp.json();
     } catch (err) {
       destroyChromeTranslator();
+      if (err && err.code === "missing_credential") {
+        showAlert(
+          err.message ||
+            "Kunci API untuk penyedia AI belum disimpan. Masukkan dan simpan kunci API terlebih dahulu."
+        );
+        return;
+      }
       throw err;
     }
     state.jobId = snap.job_id;
@@ -4155,6 +4293,44 @@
     if (snap.free_engine === "chrome_builtin" && state.chromeTranslator) {
       runChromeBridgeLoop(snap.job_id);
     }
+  }
+
+  function parseContentDispositionFilename(headerValue, fallback) {
+    if (!headerValue || typeof headerValue !== "string") {
+      return fallback;
+    }
+    const cleanName = (raw) => {
+      if (!raw || typeof raw !== "string") {
+        return "";
+      }
+      const noCtrl = raw.replace(/[\x00-\x1f\x7f]/g, "");
+      const parts = noCtrl.split(/[\\/]/);
+      const leaf = (parts[parts.length - 1] || "").trim();
+      if (leaf === "." || leaf === "..") {
+        return "";
+      }
+      return leaf;
+    };
+    const extMatch = headerValue.match(/filename\*\s*=\s*(?:UTF-8)''([^;\r\n]+)/i);
+    if (extMatch && extMatch[1]) {
+      const encoded = extMatch[1].trim().replace(/^"(.*)"$/, "$1");
+      try {
+        const decoded = cleanName(decodeURIComponent(encoded));
+        if (decoded) {
+          return decoded;
+        }
+      } catch (_err) {
+        // Fall through to standard filename parameter when filename* encoding is malformed.
+      }
+    }
+    const stdMatch = headerValue.match(/filename\s*=\s*(?:"([^"\r\n]*)"|([^;\r\n]+))/i);
+    if (stdMatch) {
+      const candidate = cleanName(stdMatch[1] || stdMatch[2] || "");
+      if (candidate) {
+        return candidate;
+      }
+    }
+    return fallback;
   }
 
   async function downloadArtifact(kind, triggerBtn = null) {
@@ -4212,16 +4388,23 @@
         }
       }
       const fallbackNames = {
-        zip: "patch-id.zip",
+        zip: "lokarpg_patch_id.zip",
         delta: "patch-delta.json",
         xlsx: "review.xlsx",
         report: "coverage_report.json",
         mtool: "ManualTransFile.json",
       };
+      const cdHeader =
+        resp.headers && typeof resp.headers.get === "function"
+          ? resp.headers.get("content-disposition")
+          : null;
       const link = document.createElement("a");
       const url = URL.createObjectURL(blob);
       link.href = url;
-      link.download = fallbackNames[kind] || "download.bin";
+      link.download = parseContentDispositionFilename(
+        cdHeader,
+        fallbackNames[kind] || "download.bin"
+      );
       document.body.appendChild(link);
       link.click();
       link.remove();
@@ -5188,13 +5371,31 @@
       const prov = byId("ai-provider").value;
       const tempEl = byId("ai-temperature");
       const extraEl = byId("ai-extra-params");
+      const baseUrlEl = byId("ai-base-url");
       if (!state.providerParams || typeof state.providerParams !== "object") {
         state.providerParams = {};
+      }
+      if (!state.providerBaseUrls || typeof state.providerBaseUrls !== "object") {
+        state.providerBaseUrls = {};
       }
       state.providerParams[prevAiProvider] = {
         temperature: tempEl ? tempEl.value : "0.2",
         extraParamsText: extraEl ? extraEl.value : "",
       };
+      if (prevAiProvider === "ollama" || prevAiProvider === "openai_compat") {
+        state.providerBaseUrls[prevAiProvider] = baseUrlEl ? baseUrlEl.value.trim() : "";
+      }
+      if (prov !== "openai_compat") {
+        if (modelsAbort) {
+          modelsAbort.abort();
+          modelsAbort = null;
+        }
+        modelsSeq += 1;
+      }
+      if (baseUrlEl) {
+        baseUrlEl.value =
+          prov === "ollama" || prov === "openai_compat" ? state.providerBaseUrls[prov] || "" : "";
+      }
       const nextSlot = state.providerParams[prov];
       if (tempEl) {
         tempEl.value = nextSlot && typeof nextSlot.temperature === "string" ? nextSlot.temperature : "0.2";
@@ -5218,7 +5419,18 @@
 
     const aiBaseUrlInput = byId("ai-base-url");
     if (aiBaseUrlInput) {
+      const syncActiveBaseUrl = () => {
+        const activeProv = byId("ai-provider").value;
+        if (activeProv === "ollama" || activeProv === "openai_compat") {
+          if (!state.providerBaseUrls || typeof state.providerBaseUrls !== "object") {
+            state.providerBaseUrls = {};
+          }
+          state.providerBaseUrls[activeProv] = aiBaseUrlInput.value.trim();
+        }
+      };
+      aiBaseUrlInput.addEventListener("input", syncActiveBaseUrl);
       aiBaseUrlInput.addEventListener("change", () => {
+        syncActiveBaseUrl();
         if (byId("ai-provider").value === "ollama") {
           checkOllamaStatus();
         }
@@ -5726,6 +5938,23 @@
       btnDlQaRules.addEventListener("click", () => downloadCustomRulesTemplate("qa_rules"));
     }
 
+    function getPendingResumeApiKey(targetMode, payload) {
+      const prov =
+        (payload && payload.provider) ||
+        (state.lastJobSnap && state.lastJobSnap.provider) ||
+        state.provider;
+      if (
+        targetMode === "free" ||
+        prov === "ollama" ||
+        prov === "google_free" ||
+        prov === "chrome_builtin"
+      ) {
+        return "";
+      }
+      const el = byId("resume-api-key");
+      return el && typeof el.value === "string" ? el.value.trim() : "";
+    }
+
     async function executeResume(payload) {
       if (!state.jobId || state.isResumingJob || isMutationLocked("resume")) {
         return;
@@ -5747,8 +5976,13 @@
         }
 
         const opts = { method: "POST" };
-        if (payload !== null && payload !== undefined) {
-          const reqPayload = Object.assign({}, payload);
+        const resumeKeyEl = byId("resume-api-key");
+        const pendingResumeKey = getPendingResumeApiKey(targetMode, payload);
+        if (payload !== null && payload !== undefined || pendingResumeKey) {
+          const reqPayload = Object.assign({}, payload || {});
+          if (pendingResumeKey) {
+            reqPayload.api_key = pendingResumeKey;
+          }
           if (
             reqPayload.source_lang === undefined &&
             (state.sourceLang === "en" || state.sourceLang === "ja")
@@ -5794,6 +6028,9 @@
         }
         const resp = await apiFetch(`/api/jobs/${encodeURIComponent(state.jobId)}/resume`, opts);
         const snap = await resp.json();
+        if (pendingResumeKey && resumeKeyEl) {
+          resumeKeyEl.value = "";
+        }
         state.resumePausedJobId = null;
         applyJobSnapshot(snap);
         if (!["completed", "cancelled", "failed"].includes(snap.status) && !state.sseController) {
@@ -5888,6 +6125,9 @@
     if (backSettingsBtn) {
       backSettingsBtn.addEventListener("click", () => {
         hideAlert();
+        if (["failed", "cancelled", "completed"].includes(state.jobStatus)) {
+          clearSessionState();
+        }
         goToStep(2);
       });
     }
@@ -5910,8 +6150,30 @@
 
     const resumeProviderSel = byId("resume-provider");
     if (resumeProviderSel) {
+      let prevResumeProvider = resumeProviderSel.value || "gemini";
       resumeProviderSel.addEventListener("change", () => {
-        applyResumeProviderPresets(resumeProviderSel.value);
+        const nextProv = resumeProviderSel.value;
+        const resumeBaseEl = byId("resume-base-url");
+        if (!state.resumeProviderBaseUrls || typeof state.resumeProviderBaseUrls !== "object") {
+          state.resumeProviderBaseUrls = {};
+        }
+        if (prevResumeProvider === "ollama" || prevResumeProvider === "openai_compat") {
+          state.resumeProviderBaseUrls[prevResumeProvider] = resumeBaseEl
+            ? resumeBaseEl.value.trim()
+            : "";
+        }
+        if (resumeBaseEl) {
+          resumeBaseEl.value =
+            nextProv === "ollama" || nextProv === "openai_compat"
+              ? state.resumeProviderBaseUrls[nextProv] || ""
+              : "";
+        }
+        const resumeKeyEl = byId("resume-api-key");
+        if (resumeKeyEl && nextProv === "ollama") {
+          resumeKeyEl.value = "";
+        }
+        prevResumeProvider = nextProv;
+        applyResumeProviderPresets(nextProv);
         refreshResumeCredentials();
       });
     }
@@ -6104,7 +6366,7 @@
       applyJobSnapshot(snap);
       goToStep(snap.status === "completed" ? 4 : 3);
       if (["completed", "cancelled", "failed"].includes(snap.status)) {
-        byId("status-connection").textContent = "Selesai";
+        setConnectionStatus("Selesai", "ok");
       } else {
         connectJobStream(snap.job_id);
       }
@@ -7109,6 +7371,7 @@
           }
         },
         triggerPatchDownload: () => downloadArtifact("zip"),
+        parseContentDispositionFilename,
         showAlert,
         syncCustomSelect,
       };

@@ -1081,6 +1081,7 @@ def validate_batch(
     *,
     source_lang: str | None = None,
     custom_tags: Sequence[str] = (),
+    enable_mz_slug_macros: bool = True,
 ) -> ValidationBatchReport:
     """Validate candidate translations unit-by-unit, quarantining only failed lines."""
     accepted: dict[str, str] = {}
@@ -1101,6 +1102,7 @@ def validate_batch(
             bucket=unit.bucket,
             source_lang=source_lang,
             custom_tags=custom_tags,
+            enable_mz_slug_macros=enable_mz_slug_macros,
         )
         if result.valid:
             accepted[unit.unit_id] = candidate

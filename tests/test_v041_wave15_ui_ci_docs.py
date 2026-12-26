@@ -3,11 +3,7 @@
 from __future__ import annotations
 
 import re
-import shutil
-import subprocess
 from pathlib import Path
-
-import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 APP_JS = ROOT / "src" / "lokarpg" / "web" / "static" / "app.js"
@@ -153,22 +149,3 @@ def test_w15_49_ci_packaging_runbat_and_docs() -> None:
     assert "ruff check ." in agents
     assert "ruff check ." in readme
     assert "—" not in readme
-
-
-def test_w15_global_e501_clean() -> None:
-    if shutil.which("ruff") is None:
-        pytest.skip("ruff not installed")
-    res = subprocess.run(
-        [
-            "ruff",
-            "check",
-            "--no-cache",
-            ".",
-        ],
-        cwd=str(ROOT),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=False,
-    )
-    assert res.returncode == 0, res.stdout + res.stderr

@@ -33,6 +33,7 @@ from lokarpg.core.shield import (
     is_common_english_term,
     is_common_function_word,
     normalize_for_translation,
+    tokenize_mv_escapes,
 )
 from lokarpg.l10n.ja_id.romanize import (
     expand_jp_actor_name_entries,
@@ -45,9 +46,10 @@ from lokarpg.translators.ai_client import (
     AIRefusalError,
     UnsupportedModelStageError,
     is_translategemma,
+    openrouter_prefers_prompt_json,
     strip_code_fences,
 )
-from lokarpg.translators.base import TokenBucketPacer
+from lokarpg.translators.base import TokenBucketPacer, TranslationBackendError
 
 _MAP_NUM_RE = re.compile(r"^Map(\d{3,})\.json$")
 _PROFILER_PRONOUN_RE = re.compile(r"\b(?:I|you|me|my|your|we)\b", re.IGNORECASE)
@@ -57,7 +59,58 @@ _PROFILER_JA_PRONOUN_RE = re.compile(
     r"|です|ます|ございます|だぜ|だぞ|わよ|かしら|ですわ|ござる|じゃ)"
 )
 _PROFILER_TERM_TABLES: tuple[str, ...] = ("Actors", *SHIELD_TERM_TABLES)
-_JA_RECURRING_TERM_RE = re.compile(r"[\u30A1-\u30FA\u30FC]{3,}|[\u4E00-\u9FFF]{2,6}")
+_JA_DEV_NOTE_NAME_RE = re.compile(r"_\d+$|(?:まで使用|使用可能|未使用|テスト用|予備|ダミー)")
+_JA_DEV_NOTE_LONG_RE = re.compile(r"(?:できる|可能|禁止)$")
+_JP_PURE_NAME_RE = re.compile(r"^[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\u30fc\u30fb \t\u3000]+$")
+_JP_SPACE_RUN_RE = re.compile(r"[ \t\u3000]+")
+_JA_RECURRING_TERM_RE = re.compile(
+    r"[\u30A1-\u30FA\u30FC]{2,}(?:・[\u30A1-\u30FA\u30FC]{2,})+"
+    r"|[\u30A1-\u30FA\u30FC]{3,}"
+    r"|[\u4E00-\u9FFF]{2,6}"
+)
+_JA_RECURRING_NO_PHRASE_RE = re.compile(
+    r"(?:(?<=[はがをにでとへも])[\u3041-\u3096]{2,6}"
+    r"|(?<![\u3041-\u3096\u30A1-\u30FA\u30FC\u4E00-\u9FFF])[\u3041-\u3096]{2,6}"
+    r"|[\u4E00-\u9FFF]{2,6}"
+    r"|[\u30A1-\u30FA\u30FC]{2,8})の"
+    r"[\u30A1-\u30FA\u30FC]{3,}(?:・[\u30A1-\u30FA\u30FC]{2,})*"
+)
+_JA_NO_PHRASE_PRONOUN_PREFIXES: frozenset[str] = frozenset(
+    {
+        "あなた",
+        "わたし",
+        "わたくし",
+        "あたし",
+        "みんな",
+        "おれ",
+        "ぼく",
+        "きみ",
+        "おまえ",
+        "あんた",
+        "あいつ",
+        "こいつ",
+        "そいつ",
+        "かれ",
+        "かのじょ",
+        "じぶん",
+        "これ",
+        "それ",
+        "あれ",
+        "どれ",
+        "ここ",
+        "そこ",
+        "あそこ",
+        "どこ",
+        "こちら",
+        "そちら",
+        "あちら",
+        "どちら",
+        "だれ",
+        "だれか",
+        "なに",
+        "なにか",
+    }
+)
 _JA_RECURRING_BUCKETS: frozenset[str] = frozenset({"DIALOGUE", "CHOICE", "SCROLL"})
 _JA_RECURRING_STOPWORDS: frozenset[str] = frozenset(
     {
@@ -104,8 +157,107 @@ _JA_RECURRING_STOPWORDS: frozenset[str] = frozenset(
         "言葉",
         "結構",
         "非常",
+        "ゲーム",
+        "レベル",
+        "アイテム",
+        "スキル",
+        "セーブ",
+        "ロード",
+        "メニュー",
+        "システム",
+        "イベント",
+        "ポイント",
+        "メッセージ",
+        "ステータス",
+        "パーティ",
+        "パーティー",
+        "バトル",
+        "ターン",
+        "ダメージ",
+        "キャラ",
+        "キャラクター",
+        "マップ",
+        "テスト",
+        "チェック",
+        "スタート",
+        "クリア",
+        "リセット",
+        "エラー",
+        "ゴゴゴ",
+        "ドンドン",
+        "バンバン",
+        "ドキドキ",
+        "ワクワク",
+        "ガタガタ",
+        "キラキラ",
+        "ニコニコ",
+        "ハハハ",
+        "フフフ",
+        "アハハ",
+        "ウフフ",
+        "エヘヘ",
+        "オホホ",
+        "キャー",
+        "ギャー",
+        "ウワー",
+        "ワーイ",
+        "オーイ",
+        "ヘーイ",
+        "オイオイ",
+        "ダメダメ",
+        "ホント",
+        "テレビ",
+        "ラジオ",
+        "カメラ",
+        "スマホ",
+        "メール",
+        "パソコン",
+        "ネット",
+        "トイレ",
+        "ベッド",
+        "テーブル",
+        "ソファ",
+        "カーテン",
+        "エレベーター",
     }
 )
+
+
+def _compact_jp_name(text: str) -> str:
+    stripped = text.strip()
+    if not stripped or _JP_SPACE_RUN_RE.search(stripped) is None:
+        return stripped
+    if _JP_PURE_NAME_RE.fullmatch(stripped) is None:
+        return stripped
+    return _JP_SPACE_RUN_RE.sub("", stripped)
+
+
+def _harvest_ja_actor_nicknames(parsed: ParsedProject) -> tuple[str, ...]:
+    """Harvest JA Actors.json nicknames for Stage-1 profiling without touching EN database terms."""
+    out: list[str] = []
+    seen_cf: set[str] = set()
+    for unit in parsed.units:
+        if unit.protected_logic or unit.unsupported:
+            continue
+        if not (
+            unit.file_name == "Actors.json"
+            and (unit.unit_id.endswith(":nickname") or unit.location.endswith(".nickname"))
+        ):
+            continue
+        nick = unit.source_text.strip()
+        if not nick:
+            continue
+        if (
+            nick == "未使用"
+            or _JA_DEV_NOTE_NAME_RE.search(nick) is not None
+            or (len(nick) >= 8 and _JA_DEV_NOTE_LONG_RE.search(nick) is not None)
+        ):
+            continue
+        cf = nick.casefold()
+        if cf not in seen_cf:
+            seen_cf.add(cf)
+            out.append(nick)
+    return tuple(out)
 
 
 def _extract_recurring_ja_dialogue_terms(
@@ -116,21 +268,34 @@ def _extract_recurring_ja_dialogue_terms(
 ) -> list[str]:
     counts: Counter[str] = Counter()
     unit_sets: dict[str, set[str]] = {}
+    file_sets: dict[str, set[str]] = {}
+    distinct_files: set[str] = set()
     for unit in parsed.units:
-        if unit.bucket not in _JA_RECURRING_BUCKETS:
+        if unit.bucket not in _JA_RECURRING_BUCKETS or unit.protected_logic or unit.unsupported:
             continue
-        for match in _JA_RECURRING_TERM_RE.finditer(unit.source_text):
-            term = match.group(0)
-            if term in existing_terms or term in _JA_RECURRING_STOPWORDS:
-                continue
-            counts[term] += 1
-            unit_sets.setdefault(term, set()).add(unit.unit_id)
+        distinct_files.add(unit.file_name)
+        src = unit.source_text
+        if "\\" in src or "<" in src:
+            src = "".join(tok.raw for tok in tokenize_mv_escapes(src) if tok.kind == "TEXT")
+        for regex in (_JA_RECURRING_TERM_RE, _JA_RECURRING_NO_PHRASE_RE):
+            for match in regex.finditer(src):
+                term = match.group(0)
+                if term in existing_terms or term in _JA_RECURRING_STOPWORDS:
+                    continue
+                if regex is _JA_RECURRING_NO_PHRASE_RE:
+                    prefix = term.partition("の")[0]
+                    if prefix in _JA_NO_PHRASE_PRONOUN_PREFIXES:
+                        continue
+                counts[term] += 1
+                unit_sets.setdefault(term, set()).add(unit.unit_id)
+                file_sets.setdefault(term, set()).add(unit.file_name)
+    min_files = 2 if len(distinct_files) >= 2 else 1
     ranked = [
-        (term, counts[term], len(unit_sets[term]))
+        (term, counts[term], len(unit_sets[term]), len(file_sets[term]))
         for term in counts
-        if counts[term] >= 3 and len(unit_sets[term]) >= 2
+        if counts[term] >= 3 and len(file_sets[term]) >= min_files and len(unit_sets[term]) >= 2
     ]
-    ranked.sort(key=lambda row: (-row[2], -row[1], row[0]))
+    ranked.sort(key=lambda row: (-row[3], -row[2], -row[1], row[0]))
     return [row[0] for row in ranked[:limit]]
 
 
@@ -586,16 +751,37 @@ def _parse_profiler_response(
     # Drop generic English words and descriptive phrases returned by auto-profiler unless
     # they match an actual Actors table entry in the game database.
     raw_db_actors = parsed.profile.database.terms_by_table.get("Actors", ())
+    ja_actor_nicknames = _harvest_ja_actor_nicknames(parsed) if source_lang == "ja" else ()
     raw_db_actors_cf = {a.strip().casefold() for a in raw_db_actors if a.strip()}
     ja_actor_defaults: dict[str, str | None] = {}
     ja_actor_defaults_cf: dict[str, str | None] = {}
+    db_actors_compact_cf: dict[str, str] = {}
     if source_lang == "ja":
         for raw_actor in raw_db_actors:
+            cleaned_actor = raw_actor.strip()
+            if cleaned_actor:
+                db_actors_compact_cf.setdefault(
+                    _compact_jp_name(cleaned_actor).casefold(), cleaned_actor
+                )
             for key, latin in expand_jp_actor_name_entries(raw_actor).items():
                 key_cf = key.casefold()
                 if key_cf not in ja_actor_defaults_cf:
                     ja_actor_defaults[key] = latin
                     ja_actor_defaults_cf[key_cf] = latin
+                    db_actors_compact_cf.setdefault(_compact_jp_name(key).casefold(), key)
+        for nick in ja_actor_nicknames:
+            nick_cf = nick.casefold()
+            raw_db_actors_cf.add(nick_cf)
+            db_actors_compact_cf.setdefault(_compact_jp_name(nick).casefold(), nick)
+            if romanize_katakana(nick) is not None:
+                for key, latin in expand_jp_actor_name_entries(nick).items():
+                    if latin is None:
+                        continue
+                    key_cf = key.casefold()
+                    if key_cf not in ja_actor_defaults_cf:
+                        ja_actor_defaults[key] = latin
+                        ja_actor_defaults_cf[key_cf] = latin
+                        db_actors_compact_cf.setdefault(_compact_jp_name(key).casefold(), key)
     db_actors_cf = raw_db_actors_cf | set(ja_actor_defaults_cf)
     db_terms_cf = {
         t.strip().casefold()
@@ -614,19 +800,39 @@ def _parse_profiler_response(
             glossary[term] = entry
         is_custom = False
         term_cf = term.casefold()
-        if source_lang == "ja" and not is_custom and term_cf in db_actors_cf:
+        term_compact_cf = _compact_jp_name(term).casefold() if source_lang == "ja" else term_cf
+        matched_ja_actor = source_lang == "ja" and (
+            term_cf in db_actors_cf or term_compact_cf in db_actors_compact_cf
+        )
+        if matched_ja_actor and not is_custom:
+            canonical_key = (
+                term if term_cf in db_actors_cf else db_actors_compact_cf.get(term_compact_cf, term)
+            )
+            canonical_cf = canonical_key.casefold()
+            if (
+                canonical_key != term
+                and canonical_key in glossary
+                and glossary[canonical_key].mode == "translate"
+                and _is_valid_latin_actor_target(canonical_key, glossary[canonical_key].target)
+            ):
+                glossary.pop(term, None)
+                continue
             if _is_valid_latin_actor_target(term, entry.target):
-                glossary[term] = GlossaryTerm(
+                if canonical_key != term:
+                    glossary.pop(term, None)
+                glossary[canonical_key] = GlossaryTerm(
                     target=entry.target.strip(),
                     mode="translate",
                     confidence="high",
                     category="Actors",
                 )
-            elif term_cf in ja_actor_defaults_cf:
-                latin = ja_actor_defaults_cf[term_cf]
+            elif canonical_cf in ja_actor_defaults_cf:
+                latin = ja_actor_defaults_cf[canonical_cf]
                 if latin is None:
-                    latin = romanize_katakana(term)
-                glossary[term] = _default_ja_actor_term(term, latin)
+                    latin = romanize_katakana(canonical_key)
+                if canonical_key != term:
+                    glossary.pop(term, None)
+                glossary[canonical_key] = _default_ja_actor_term(canonical_key, latin)
             else:
                 # Drop honorific-suffixed actor duplicates so expanded base keys win.
                 glossary.pop(term, None)
@@ -643,6 +849,19 @@ def _parse_profiler_response(
             and not is_custom
             and term_cf not in db_actors_cf
             and (term_cf in db_terms_cf or _JP_SCRIPT_RE.search(term) is not None)
+        ):
+            if _is_valid_latin_actor_target(term, entry.target):
+                glossary[term] = entry.model_copy(
+                    update={"target": entry.target.strip(), "mode": "translate"}
+                )
+            else:
+                glossary.pop(term, None)
+            continue
+        if (
+            source_lang == "ja"
+            and entry.mode == "translate"
+            and not is_custom
+            and _JP_SCRIPT_RE.search(entry.target) is not None
         ):
             glossary.pop(term, None)
             continue
@@ -674,9 +893,30 @@ def _parse_profiler_response(
     # Seed missing DB entities (ja romanizes katakana Actors; en defaults to keep).
     existing_lower = {k.lower() for k in glossary}
     if source_lang == "ja":
+        existing_compact_cf = {_compact_jp_name(k).casefold() for k in glossary}
+        furigana_allowed_cf = (
+            db_actors_cf
+            | {u.speaker.strip().casefold() for u in parsed.units if u.speaker.strip()}
+            | {npc.strip().casefold() for npc in collect_safe_ja_speaker_names(parsed, min_count=1)}
+        )
+        furigana_allowed_compact_cf = {_compact_jp_name(x).casefold() for x in furigana_allowed_cf}
         furigana_map = extract_furigana_readings(u.source_text for u in parsed.units)
         for kanji, latin in furigana_map.items():
-            existing_key = next((k for k in glossary if k.casefold() == kanji.casefold()), None)
+            kanji_compact_cf = _compact_jp_name(kanji).casefold()
+            if (
+                kanji.casefold() not in furigana_allowed_cf
+                and kanji_compact_cf not in furigana_allowed_compact_cf
+            ):
+                continue
+            existing_key = next(
+                (
+                    k
+                    for k in glossary
+                    if k.casefold() == kanji.casefold()
+                    or _compact_jp_name(k).casefold() == kanji_compact_cf
+                ),
+                None,
+            )
             if (
                 existing_key is not None
                 and glossary[existing_key].category.strip().casefold() == "custom"
@@ -691,12 +931,16 @@ def _parse_profiler_response(
                 category="Actors",
             )
             existing_lower.add(kanji.lower())
+            existing_compact_cf.add(kanji_compact_cf)
         for key, latin in ja_actor_defaults.items():
-            if key.lower() not in existing_lower:
+            key_compact_cf = _compact_jp_name(key).casefold()
+            if key.lower() not in existing_lower and key_compact_cf not in existing_compact_cf:
                 glossary[key] = _default_ja_actor_term(key, latin)
                 existing_lower.add(key.lower())
+                existing_compact_cf.add(key_compact_cf)
         for npc in collect_safe_ja_speaker_names(parsed, min_count=2):
-            if npc.lower() not in existing_lower:
+            npc_compact_cf = _compact_jp_name(npc).casefold()
+            if npc.lower() not in existing_lower and npc_compact_cf not in existing_compact_cf:
                 npc_latin = romanize_katakana(npc)
                 if npc_latin is not None:
                     glossary[npc] = GlossaryTerm(
@@ -713,6 +957,7 @@ def _parse_profiler_response(
                         category="NPCs",
                     )
                 existing_lower.add(npc.lower())
+                existing_compact_cf.add(npc_compact_cf)
     else:
         for table in _PROFILER_TERM_TABLES:
             for raw_term in parsed.profile.database.terms_by_table.get(table, ()):
@@ -772,16 +1017,21 @@ def _build_profiler_prompts(
             "street/buddy slang), genre_guard (register/slang style limits only; never turn "
             "explicit modern objects/tech into archaic euphemisms), per-speaker Indonesian "
             "pronoun rules grounded in Japanese yakuwarigo and keigo (私/僕/俺/あたし/わし/拙者, "
-            "です/ます, sentence-final particles), emotional_style_shifts, addressee_overrides, "
-            "and honorific conventions (-sama/-sensei/-senpai). For character names (Actors), "
-            "output consistent Latin romanization with mode='translate' and confidence='high' "
-            "(category='Actors'; other standard categories: 'NPCs', 'Locations', "
-            "'Terms', 'Items'), including kanji nanori in family-name-first order "
+            "です/ます, sentence-final particles) — lock each character's self_pronoun to a single "
+            "consistent value (never mix 'aku/gue' or 'aku/gua', and keep emotional_style_shifts "
+            "reverting to baseline without switching self_pronoun), addressee_overrides, "
+            "and honorific conventions (-sama/-sensei/-senpai). For character names (Actors) and "
+            "named non-Actor NPC speakers in 'speaker_counts' (both kanji and katakana personal "
+            "names), output consistent Latin romanization with mode='translate' and "
+            "confidence='high' (category='Actors' or 'NPCs'; never translate personal names "
+            "literally, while still translating generic roles/occupations into Indonesian), "
+            "including kanji nanori in family-name-first order "
             "(e.g. 蒼井海斗 -> Aoi Kaito). Preserve full katakana spelling of character names "
             "and nicknames (including trailing katakana such as ン); never truncate or merge "
             "them into a kanji reading. For map names in 'Maps' and recurring world/location "
-            "terms, output consistent translation entries with category='Locations', "
-            "mode='translate', and confidence='high'. For katakana loanwords or modern borrowed "
+            "terms in 'RecurringDialogueTerms', output consistent translation entries with "
+            "category='Locations' or category='Terms', mode='translate', and confidence='high'. "
+            "For katakana loanwords or modern borrowed "
             "terms (especially location/concept names in 'Maps'), keep the natural loanword or "
             "standard English spelling instead of translating them word-for-word literally. "
             "Focus mode='keep' ONLY on unique non-Actor "
@@ -835,6 +1085,10 @@ def _build_profiler_prompts(
         )
     }
     if source_lang == "ja":
+        ja_nicknames = _harvest_ja_actor_nicknames(parsed)
+        if ja_nicknames:
+            merged_actors = list(dict.fromkeys((*db_summary.get("Actors", ()), *ja_nicknames)))[:60]
+            db_summary["Actors"] = merged_actors
         map_names = list(
             dict.fromkeys(
                 u.source_text.strip()
@@ -879,6 +1133,7 @@ class GameStyleProfiler:
         clock: Callable[[], float] = time.monotonic,
         rng: Callable[[], float] = random.random,
         source_lang: str = "en",
+        cancel_event: asyncio.Event | None = None,
     ) -> None:
         self.config = config
         self.source_lang = source_lang
@@ -889,6 +1144,7 @@ class GameStyleProfiler:
         self._sleep_fn = sleep_fn
         self._clock = clock
         self._rng = rng
+        self._cancel_event = cancel_event
 
     async def __aenter__(self) -> Self:
         return self
@@ -909,42 +1165,48 @@ class GameStyleProfiler:
                 "use a general reasoning/chat model"
             )
 
+        openrouter_auto_schema = (
+            self.config.provider == "openrouter"
+            and not openrouter_prefers_prompt_json(self.config.model_id)
+        )
         use_schema = self.config.output_format == "json_schema" or (
             self.config.output_format == "auto"
-            and self.config.provider in ("gemini", "ollama", "openrouter")
+            and (self.config.provider in ("gemini", "ollama") or openrouter_auto_schema)
         )
         schema = _PROFILER_SCHEMA if use_schema else None
         sample = build_profiler_sample(
             parsed, max_samples=max_samples, source_lang=self.source_lang
         )
         roster = collect_speaker_roster(parsed)
-        system_prompt, user_prompt = _build_profiler_prompts(
-            parsed,
-            sample,
-            roster,
-            include_schema_shape=not use_schema,
-            source_lang=self.source_lang,
-        )
 
-        if self._client is not None:
-            complete_kwargs: dict[str, Any] = {
-                "system_prompt": system_prompt,
-                "user_prompt": user_prompt,
-                "stage": "profiler",
-                "json_schema": schema,
-                "schema_name": "game_style_profile",
-            }
-            try:
-                sig = inspect.signature(self._client.complete)
-                params = sig.parameters
-                if "temperature_override" in params or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-                ):
-                    complete_kwargs["temperature_override"] = 0.0
-            except (TypeError, ValueError):
-                pass
-            res = await self._client.complete(**complete_kwargs)
-        else:
+        async def _call_profiler(active_schema: dict[str, Any] | None) -> Any:
+            if self._cancel_event is not None and self._cancel_event.is_set():
+                raise asyncio.CancelledError("Stage 1 profiler cancelled")
+            sys_prompt, usr_prompt = _build_profiler_prompts(
+                parsed,
+                sample,
+                roster,
+                include_schema_shape=active_schema is None,
+                source_lang=self.source_lang,
+            )
+            if self._client is not None:
+                complete_kwargs: dict[str, Any] = {
+                    "system_prompt": sys_prompt,
+                    "user_prompt": usr_prompt,
+                    "stage": "profiler",
+                    "json_schema": active_schema,
+                    "schema_name": "game_style_profile",
+                }
+                try:
+                    sig = inspect.signature(self._client.complete)
+                    params = sig.parameters
+                    if "temperature_override" in params or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                    ):
+                        complete_kwargs["temperature_override"] = 0.0
+                except (TypeError, ValueError):
+                    pass
+                return await self._client.complete(**complete_kwargs)
             async with AIClient(
                 self.config,
                 transport=self._transport,
@@ -952,15 +1214,29 @@ class GameStyleProfiler:
                 sleep_fn=self._sleep_fn,
                 clock=self._clock,
                 rng=self._rng,
+                cancel_event=self._cancel_event,
             ) as client:
-                res = await client.complete(
-                    system_prompt=system_prompt,
-                    user_prompt=user_prompt,
+                return await client.complete(
+                    system_prompt=sys_prompt,
+                    user_prompt=usr_prompt,
                     stage="profiler",
-                    json_schema=schema,
+                    json_schema=active_schema,
                     schema_name="game_style_profile",
                     temperature_override=0.0,
                 )
+
+        try:
+            res = await _call_profiler(schema)
+        except TranslationBackendError as exc:
+            if (
+                schema is not None
+                and self.config.output_format == "auto"
+                and not exc.fail_fast
+                and exc.status_code in (400, 404, 422)
+            ):
+                res = await _call_profiler(None)
+            else:
+                raise
 
         if res.refused:
             raise AIRefusalError(

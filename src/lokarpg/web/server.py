@@ -18,17 +18,30 @@ import zipfile
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from typing import Annotated, Any, Literal
+from urllib.parse import quote, urlsplit
 
 import yaml
 from fastapi import Body, FastAPI, HTTPException, Query, Request, Response, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    TypeAdapter,
+    field_validator,
+)
+from pydantic import ValidationError as PydanticValidationError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from lokarpg import __version__
-from lokarpg._paths import WEB_STATIC_DIR, WEB_TEMPLATES_DIR
+from lokarpg._paths import (
+    DEFAULT_PATCH_ZIP_NAME,
+    WEB_STATIC_DIR,
+    WEB_TEMPLATES_DIR,
+    _sanitize_patch_stem,
+)
 from lokarpg.core.builder import OutputBuildError
 from lokarpg.core.custom_rules import (
     STARTER_GLOSSARY_YAML,
@@ -86,6 +99,7 @@ from lokarpg.web.job_manager import (
     JobConflictError,
     JobManager,
     JobNotFoundError,
+    MissingCredentialError,
     ReplacePreviewStaleError,
     ScanNotFoundError,
     UnitNotFoundError,
@@ -97,6 +111,7 @@ from lokarpg.web.security import (
     MAX_XLSX_BYTES,
     MAX_ZIP_BYTES,
     CredentialStore,
+    InputValidationError,
     LocalSecurityMiddleware,
     UnsafeArchiveError,
     UploadTooLargeError,
@@ -121,6 +136,26 @@ MAX_CUSTOM_RULES_BODY_BYTES = 2 * 1024 * 1024
 _MULTIPART_OVERHEAD_BYTES = 2 * 1024 * 1024
 
 
+def _build_content_disposition(filename: str, disposition_type: str = "attachment") -> str:
+    """Build RFC 6266 header with ASCII fallback filename and RFC 5987 UTF-8 value when needed."""
+    cleaned = filename.replace("\r", "").replace("\n", "").replace('"', "_").replace(";", "_")
+    try:
+        cleaned.encode("ascii")
+        return f'{disposition_type}; filename="{cleaned}"'
+    except UnicodeEncodeError:
+        pass
+    suffix = "_patch_id.zip" if cleaned.endswith("_patch_id.zip") else ""
+    raw_stem = cleaned[: -len(suffix)] if suffix else cleaned
+    ascii_only = raw_stem.encode("ascii", errors="ignore").decode("ascii")
+    ascii_stem = _sanitize_patch_stem(ascii_only)
+    if suffix:
+        ascii_fallback = f"{ascii_stem}{suffix}" if ascii_stem else DEFAULT_PATCH_ZIP_NAME
+    else:
+        ascii_fallback = ascii_stem or "download.bin"
+    encoded = quote(cleaned, safe=".-_~")
+    return f"{disposition_type}; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded}"
+
+
 class PinnedFileResponse(FileResponse):
     """FileResponse subclass releasing an artifact revision pin without BackgroundTask."""
 
@@ -129,11 +164,14 @@ class PinnedFileResponse(FileResponse):
         *,
         release_pin: Callable[[], None],
         headers: dict[str, str] | None = None,
+        filename: str | None = None,
         **kwargs: Any,
     ) -> None:
         merged_headers = {"Cache-Control": "no-store", **(headers or {})}
+        if filename is not None:
+            merged_headers.setdefault("Content-Disposition", _build_content_disposition(filename))
         kwargs.pop("background", None)
-        super().__init__(headers=merged_headers, **kwargs)
+        super().__init__(headers=merged_headers, filename=filename, **kwargs)
         released = False
 
         def _release_once() -> None:
@@ -169,12 +207,26 @@ _STATIC_MEDIA_TYPES: dict[str, str] = {
 
 
 class _EstimateBody(BaseModel):
-    scan_id: str
+    scan_id: str = Field(max_length=128)
     mode: TranslationMode = "ai"
     provider: AIProviderKind = "gemini"
-    model: str | None = None
+    model: str | None = Field(default=None, max_length=256)
     billing_tier: BillingTier = "free"
+    base_url: str | None = Field(default=None, max_length=2048)
     source_lang: Literal["auto", "en", "ja"] = "auto"
+
+
+def _is_default_openai_compat_base_url(base_url: str | None) -> bool:
+    """Return True when base_url is empty or targets the default api.openai.com origin."""
+    if base_url is None or not base_url.strip():
+        return True
+    try:
+        parsed = urlsplit(base_url.strip())
+        port = parsed.port
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").strip().rstrip(".").lower()
+    return parsed.scheme.lower() == "https" and host == "api.openai.com" and port in (None, 443)
 
 
 def _load_index_template() -> str:
@@ -289,6 +341,7 @@ _PYDANTIC_FIELD_LABELS: dict[str, str] = {
     "api_key": "Kunci API",
     "base_url": "URL server AI",
     "temperature": "Temperatur",
+    "fallback_chain": f"Rantai penyedia cadangan (maks {MAX_FALLBACK_CHAIN})",
     "profile_yaml": "Profil gaya YAML",
     "custom_glossary_yaml": "Kamus istilah YAML",
     "custom_qa_rules_yaml": "Aturan QA YAML",
@@ -515,6 +568,8 @@ class _ResumeJobBody(BaseModel):
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
     extra_params: dict[str, Any] = Field(default_factory=dict)
     source_lang: Literal["auto", "en", "ja"] | None = None
+    api_key: str | None = Field(default=None, max_length=4096)
+    persist: Literal["session", "keyring"] = "session"
 
 
 class _ClientBatchSubmitBody(BaseModel):
@@ -526,6 +581,10 @@ class _ClientBatchSubmitBody(BaseModel):
 
 class _EditorUnitPatchBody(BaseModel):
     translated_text: str = Field(max_length=65_536)
+
+
+class _EditorRepairActionBody(BaseModel):
+    action: Literal["reject"]
 
 
 class _EditorReplaceBody(BaseModel):
@@ -892,13 +951,36 @@ def create_app(
         )
         return JSONResponse({"detail": detail}, status_code=422)
 
+    @app.exception_handler(MissingCredentialError)
+    async def _handle_missing_credential(
+        _req: Request,
+        exc: MissingCredentialError,
+    ) -> JSONResponse:
+        logger.warning(
+            "Kredensial belum tersedia (%s): %s",
+            type(exc).__name__,
+            sanitize_error_text(str(exc), extra_secrets=store.iter_active_secrets()),
+        )
+        return JSONResponse(
+            {
+                "detail": (
+                    "Kunci API untuk penyedia AI yang dipilih belum diisi atau disimpan. "
+                    "Masukkan dan simpan kunci API terlebih dahulu."
+                ),
+                "error_code": "missing_credential",
+            },
+            status_code=400,
+        )
+
     @app.exception_handler(UnsafeArchiveError)
     @app.exception_handler(ProjectInspectionError)
     @app.exception_handler(UnsupportedModelStageError)
     @app.exception_handler(yaml.YAMLError)
     @app.exception_handler(zipfile.BadZipFile)
     @app.exception_handler(ET.ParseError)
-    @app.exception_handler(ValueError)
+    @app.exception_handler(json.JSONDecodeError)
+    @app.exception_handler(PydanticValidationError)
+    @app.exception_handler(InputValidationError)
     async def _handle_bad_request(_req: Request, exc: Exception) -> JSONResponse:
         logger.warning(
             "Permintaan tidak valid (%s): %s",
@@ -916,6 +998,7 @@ def create_app(
     @app.exception_handler(OSError)
     @app.exception_handler(KeyError)
     @app.exception_handler(TypeError)
+    @app.exception_handler(ValueError)
     async def _handle_internal_error(_req: Request, exc: Exception) -> JSONResponse:
         logger.error(
             "Kesalahan internal server (%s): %s",
@@ -1007,7 +1090,7 @@ def create_app(
                     status_code=400,
                     detail="API key tidak ditemukan di penyimpanan.",
                 )
-        else:
+        elif _is_default_openai_compat_base_url(body.base_url):
             target_key = store.get_key(body.provider)
         return await fetch_openai_compat_models(
             body.base_url,
@@ -1034,6 +1117,7 @@ def create_app(
             provider=body.provider,
             model_id=body.model,
             billing_tier=body.billing_tier,
+            base_url=body.base_url,
             source_lang=body.source_lang,
         )
 
@@ -1180,7 +1264,10 @@ def create_app(
                     detail="API key tidak ditemukan di penyimpanan.",
                 )
         elif body.provider != "ollama":
-            target_key = store.get_key(body.provider)
+            if body.provider != "openai_compat" or _is_default_openai_compat_base_url(
+                body.base_url
+            ):
+                target_key = store.get_key(body.provider)
             if target_key is None and not (
                 body.provider == "openai_compat" and body.base_url and body.base_url.strip()
             ):
@@ -1744,6 +1831,24 @@ def create_app(
             if hasattr(manager, "resume_job_async"):
                 return await manager.resume_job_async(job_id)
             return await asyncio.to_thread(manager.resume_job, job_id)
+        if body.api_key is not None and body.api_key.strip():
+            snap = manager.get_snapshot(job_id)
+            target_mode = body.mode or snap.mode
+            raw_prov = body.provider or snap.provider
+            if (
+                snap.status == "paused"
+                and target_mode != "free"
+                and raw_prov
+                in (
+                    "gemini",
+                    "deepseek",
+                    "groq",
+                    "openrouter",
+                    "openai_compat",
+                    "mistral",
+                )
+            ):
+                store.set_key(raw_prov, body.api_key.strip(), persist=body.persist)  # type: ignore[arg-type]
         extra_kwargs: dict[str, Any] = {}
         if body.free_engine is not None:
             extra_kwargs["free_engine"] = body.free_engine
@@ -2096,6 +2201,19 @@ def create_app(
         unit_id: str,
     ) -> EditorUnitMutationResponse:
         return await manager.reset_editor_unit(job_id, unit_id)
+
+    @app.post(
+        "/api/jobs/{job_id}/units/{unit_id}/repair",
+        response_model=EditorUnitMutationResponse,
+    )
+    async def repair_action_job_editor_unit(
+        job_id: str,
+        unit_id: str,
+        body: _EditorRepairActionBody,
+    ) -> EditorUnitMutationResponse:
+        if body.action == "reject":
+            return await manager.reject_editor_repair(job_id, unit_id)
+        raise HTTPException(status_code=400, detail="Unsupported repair action")
 
     @app.post("/api/jobs/{job_id}/rebuild", response_model=EditorRebuildResponse)
     async def rebuild_job_editor_artifacts(job_id: str) -> EditorRebuildResponse:

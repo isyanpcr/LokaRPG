@@ -59,6 +59,7 @@ def test_editor_label_dedup_and_no_forbidden_dom_apis() -> None:
     assert "getQaFlagLabels" in app_src
 
 
+@pytest.mark.node
 def test_editor_close_for_navigation_dirty_artifacts_and_triage_pills() -> None:
     script = r"""
 const assert = require("assert");
@@ -421,6 +422,7 @@ eval(fs.readFileSync(editorPath, "utf8"));
     assert proc.returncode == 0, f"Node probe failed:\n{proc.stdout}\n{proc.stderr}"
 
 
+@pytest.mark.node
 def test_app_js_aria_label_breakdown_stale_zip_beforeunload_and_sse_404() -> None:
     script = r"""
 const assert = require("assert");

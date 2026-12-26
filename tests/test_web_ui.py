@@ -29,6 +29,16 @@ from lokarpg.web.server import create_app
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 FIXTURE_ROOT = REPO_ROOT / "tests" / "fixtures" / "sample_mv_game"
+WEB_TEMPLATES_DIR = REPO_ROOT / "src" / "lokarpg" / "web" / "templates"
+WEB_STATIC_DIR = REPO_ROOT / "src" / "lokarpg" / "web" / "static"
+
+
+def _read_web_assets() -> tuple[str, str, str]:
+    return (
+        (WEB_TEMPLATES_DIR / "index.html").read_text(encoding="utf-8"),
+        (WEB_STATIC_DIR / "styles.css").read_text(encoding="utf-8"),
+        (WEB_STATIC_DIR / "app.js").read_text(encoding="utf-8"),
+    )
 
 
 _ALLOWED_OLLAMA_ANCHOR_RE = re.compile(
@@ -157,6 +167,9 @@ async def test_web_ui_html_csp_static_assets_and_zero_external_cdns() -> None:
         assert 'id="ai-cost-rpd"' in step2_html
 
         # Step 3 (Proses) displays phase detail, duration strip, and telemetry panel.
+        assert 'id="live-stage-title"' in html
+        assert 'id="live-stage-desc"' in html
+        assert 'id="cov-asset-note"' in html
         assert 'id="live-phase-detail"' in html
         assert 'id="live-duration-strip"' in html
         assert 'id="live-elapsed"' in html
@@ -171,7 +184,12 @@ async def test_web_ui_html_csp_static_assets_and_zero_external_cdns() -> None:
         assert not re.search(r'<details\b[^>]*\bid="live-telemetry-disclosure"[^>]*\bopen\b', html)
         assert not re.search(r'<details\b[^>]*\bid="live-events-disclosure"[^>]*\bopen\b', html)
 
-        # Step 4 (Hasil) displays collapsed final telemetry summary panel.
+        # Step 4 (Hasil) displays editor entry and collapsed final telemetry summary panel.
+        assert 'id="result-summary-view"' in html
+        assert 'id="result-editor-view"' in html
+        assert 'id="btn-open-editor"' in html
+        assert "Edit Terjemahan" in html
+        assert '<script defer src="/static/editor.js"></script>' in html
         assert '<details id="result-telemetry-disclosure"' in html
         assert 'id="result-telemetry-summary"' in html
         assert 'id="result-timeline-list"' in html
@@ -220,11 +238,26 @@ async def test_web_ui_html_csp_static_assets_and_zero_external_cdns() -> None:
         assert "Menyiapkan terjemahan…" in js.text
         assert "isStartingJob" in js.text
         assert "Game berukuran besar" in js.text
+        assert "live-stage-title" in js.text
+        assert "live-stage-desc" in js.text
+        assert "cov-asset-note" in js.text
+        assert "commands_skipped_asset_bound" in js.text
+        assert "Terjemahan Selesai" in js.text
+
+        editor_js = await client.get("/static/editor.js")
+        assert editor_js.status_code == 200
+        assert "javascript" in editor_js.headers.get("content-type", "")
+        assert "innerHTML" not in editor_js.text
+        assert "outerHTML" not in editor_js.text
+        assert "insertAdjacentHTML" not in editor_js.text
+        assert ".style." not in editor_js.text
+        assert not re.search(r"https?://", editor_js.text, re.IGNORECASE)
 
         for img_url in (
             "/static/img/favicon-32x32.png",
             "/static/img/apple-touch-icon.png",
             "/static/img/lokarpg_horizontal_light.png",
+            "/static/img/lokarpg_horizontal_dark.png",
         ):
             img_resp = await client.get(img_url)
             assert img_resp.status_code == 200, img_url
@@ -250,194 +283,176 @@ async def test_web_ui_html_csp_static_assets_and_zero_external_cdns() -> None:
         assert prov_data["providers"]["mistral"]["paid_only"] is True
 
 
-@pytest.mark.anyio
-async def test_web_ui_hybrid_mode_presets_cancel_and_cross_mode_resume() -> None:
-    app = create_app(port=18470, session_token="ui-tok-klaster5")
-    transport = httpx.ASGITransport(app=app)
+def test_web_ui_hybrid_mode_presets_cancel_and_cross_mode_resume() -> None:
+    html, css, js = _read_web_assets()
 
-    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:18470") as client:
-        html = (await client.get("/")).text
-        css = (await client.get("/static/styles.css")).text
-        js = (await client.get("/static/app.js")).text
+    # Step 2: 3-card mode switcher + shared panel with hybrid routing note.
+    step2_match = re.search(r'<section id="step-2"[^>]*>(.*?)</section>', html, re.DOTALL)
+    assert step2_match is not None
+    step2_html = step2_match.group(1)
+    assert 'id="tab-mode-free"' in step2_html
+    assert 'id="tab-mode-hybrid"' in step2_html
+    assert 'id="tab-mode-ai"' in step2_html
+    assert '<span class="mode-badge">Hemat Kuota</span>' in step2_html
+    assert 'id="hybrid-routing-note"' in step2_html
+    assert "Dialog cerita" in step2_html
+    assert "menu" in step2_html
 
-        # Step 2: 3-card mode switcher + shared panel with hybrid routing note.
-        step2_match = re.search(r'<section id="step-2"[^>]*>(.*?)</section>', html, re.DOTALL)
-        assert step2_match is not None
-        step2_html = step2_match.group(1)
-        assert 'id="tab-mode-free"' in step2_html
-        assert 'id="tab-mode-hybrid"' in step2_html
-        assert 'id="tab-mode-ai"' in step2_html
-        assert '<span class="mode-badge">Hemat Kuota</span>' in step2_html
-        assert 'id="hybrid-routing-note"' in step2_html
-        assert "Dialog cerita" in step2_html
-        assert "menu" in step2_html
+    # Step 3: PAUSED Cross-Mode Resume panel and preserved controls.
+    step3_match = re.search(r'<section id="step-3"[^>]*>(.*?)</section>', html, re.DOTALL)
+    assert step3_match is not None
+    step3_html = step3_match.group(1)
+    for required_id in (
+        "btn-job-pause",
+        "btn-job-resume",
+        "btn-job-cancel",
+        "resume-switch-panel",
+        "resume-summary-text",
+        "btn-resume-same",
+        "btn-resume-free",
+        "resume-switch-form",
+        "resume-mode",
+        "resume-provider",
+        "resume-model-preset",
+        "resume-model",
+        "resume-base-url-group",
+        "resume-base-url",
+        "resume-cred-group",
+        "resume-api-key",
+        "btn-resume-save-cred",
+        "btn-resume-switch",
+    ):
+        assert f'id="{required_id}"' in step3_html, required_id
 
-        # Step 3: PAUSED Cross-Mode Resume panel and preserved controls.
-        step3_match = re.search(r'<section id="step-3"[^>]*>(.*?)</section>', html, re.DOTALL)
-        assert step3_match is not None
-        step3_html = step3_match.group(1)
-        for required_id in (
-            "btn-job-pause",
-            "btn-job-resume",
-            "btn-job-cancel",
-            "resume-switch-panel",
-            "resume-summary-text",
-            "btn-resume-same",
-            "btn-resume-free",
-            "resume-switch-form",
-            "resume-mode",
-            "resume-provider",
-            "resume-model-preset",
-            "resume-model",
-            "resume-base-url-group",
-            "resume-base-url",
-            "resume-cred-group",
-            "resume-api-key",
-            "btn-resume-save-cred",
-            "btn-resume-switch",
-        ):
-            assert f'id="{required_id}"' in step3_html, required_id
+    # CSS: 3-column mode switcher on desktop, 1-column on <= 640px, and zero URLs.
+    assert not re.search(r"https?://", css, re.IGNORECASE)
+    assert re.search(
+        r"\.mode-switcher\s*\{[^}]*grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\)",
+        css,
+        re.DOTALL,
+    )
+    assert ".mode-badge" in css
+    assert ".hybrid-routing-note" in css
+    assert "@media (max-width: 640px)" in css
 
-        # CSS: 3-column mode switcher on desktop, 1-column on <= 640px, and zero URLs.
-        assert not re.search(r"https?://", css, re.IGNORECASE)
-        assert re.search(
-            r"\.mode-switcher\s*\{[^}]*grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\)",
-            css,
-            re.DOTALL,
-        )
-        assert ".mode-badge" in css
-        assert ".hybrid-routing-note" in css
-        assert "@media (max-width: 640px)" in css
-
-        # JS: zero innerHTML, zero URLs, Hybrid mode, updated presets, cancel/pause & resume UX.
-        assert "innerHTML" not in js
-        assert not re.search(r"https?://", js, re.IGNORECASE)
-        for required_js_token in (
-            "tab-mode-hybrid",
-            "hybrid-routing-note",
-            "Mulai Campuran Pintar",
-            "Mulai dengan AI Penuh",
-            "teks AI",
-            "teks gratis $0",
-            "qwen/qwen3-32b",
-            "qwen/qwen3-235b-a22b:free",
-            "mistralai/mistral-small-3.2-24b-instruct",
-            "deepseek-chat",
-            "deepseek-reasoner",
-            "deepseek-flash",
-            "deepseek-v4-pro",
-            "Membatalkan...",
-            "Menjeda...",
-            "resume-switch-panel",
-            "btn-resume-same",
-            "btn-resume-free",
-            "btn-resume-switch",
-            "btn-resume-save-cred",
-            "resume-provider",
-            "resume-model-preset",
-        ):
-            assert required_js_token in js, required_js_token
+    # JS: zero innerHTML, zero URLs, Hybrid mode, updated presets, cancel/pause & resume UX.
+    assert "innerHTML" not in js
+    assert not re.search(r"https?://", js, re.IGNORECASE)
+    for required_js_token in (
+        "tab-mode-hybrid",
+        "hybrid-routing-note",
+        "Mulai Campuran Pintar",
+        "Mulai dengan AI Penuh",
+        "teks AI",
+        "teks gratis $0",
+        "qwen/qwen3-32b",
+        "qwen/qwen3-235b-a22b:free",
+        "mistralai/mistral-small-3.2-24b-instruct",
+        "deepseek-chat",
+        "deepseek-reasoner",
+        "deepseek-flash",
+        "deepseek-v4-pro",
+        "Membatalkan...",
+        "Menjeda...",
+        "resume-switch-panel",
+        "btn-resume-same",
+        "btn-resume-free",
+        "btn-resume-switch",
+        "btn-resume-save-cred",
+        "resume-provider",
+        "resume-model-preset",
+    ):
+        assert required_js_token in js, required_js_token
 
 
-@pytest.mark.anyio
-async def test_web_ui_gemini_billing_tier_controls_and_wiring() -> None:
-    app = create_app(port=18470, session_token="ui-tok-billing")
-    transport = httpx.ASGITransport(app=app)
+def test_web_ui_gemini_billing_tier_controls_and_wiring() -> None:
+    html, css, js = _read_web_assets()
 
-    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:18470") as client:
-        html = (await client.get("/")).text
-        css = (await client.get("/static/styles.css")).text
-        js = (await client.get("/static/app.js")).text
+    step2_match = re.search(r'<section id="step-2"[^>]*>(.*?)</section>', html, re.DOTALL)
+    assert step2_match is not None
+    step2_html = step2_match.group(1)
+    assert 'id="gemini-billing-tier-group"' in step2_html
+    assert "billing-tier-pill" in step2_html
+    assert 'data-billing-tier="free"' in step2_html
+    assert 'data-billing-tier="paid"' in step2_html
+    assert "Gratis (Batas Normal)" in step2_html
+    assert "Berbayar (Lebih Cepat)" in step2_html
 
-        step2_match = re.search(r'<section id="step-2"[^>]*>(.*?)</section>', html, re.DOTALL)
-        assert step2_match is not None
-        step2_html = step2_match.group(1)
-        assert 'id="gemini-billing-tier-group"' in step2_html
-        assert "billing-tier-pill" in step2_html
-        assert 'data-billing-tier="free"' in step2_html
-        assert 'data-billing-tier="paid"' in step2_html
-        assert "Gratis (Batas Normal)" in step2_html
-        assert "Berbayar (Lebih Cepat)" in step2_html
+    step3_match = re.search(r'<section id="step-3"[^>]*>(.*?)</section>', html, re.DOTALL)
+    assert step3_match is not None
+    step3_html = step3_match.group(1)
+    assert 'id="resume-gemini-billing-tier-group"' in step3_html
+    assert "resume-billing-tier-pill" in step3_html
+    assert 'data-billing-tier="free"' in step3_html
+    assert 'data-billing-tier="paid"' in step3_html
 
-        step3_match = re.search(r'<section id="step-3"[^>]*>(.*?)</section>', html, re.DOTALL)
-        assert step3_match is not None
-        step3_html = step3_match.group(1)
-        assert 'id="resume-gemini-billing-tier-group"' in step3_html
-        assert "resume-billing-tier-pill" in step3_html
-        assert 'data-billing-tier="free"' in step3_html
-        assert 'data-billing-tier="paid"' in step3_html
+    # Strictly 4 steps and zero forbidden patterns.
+    assert re.findall(r'class="step-pill"[^>]*data-step="(\d+)"', html) == ["1", "2", "3", "4"]
+    assert not re.search(r"\son[a-z]+\s*=", html, re.IGNORECASE)
+    assert not re.search(r"<[a-z][^>]*\sstyle\s*=", html, re.IGNORECASE)
+    _assert_allowed_html_urls(html)
+    assert not re.search(r"https?://", css, re.IGNORECASE)
+    assert not re.search(r"https?://", js, re.IGNORECASE)
+    assert "innerHTML" not in js
 
-        # Strictly 4 steps and zero forbidden patterns.
-        assert re.findall(r'class="step-pill"[^>]*data-step="(\d+)"', html) == ["1", "2", "3", "4"]
-        assert not re.search(r"\son[a-z]+\s*=", html, re.IGNORECASE)
-        assert not re.search(r"<[a-z][^>]*\sstyle\s*=", html, re.IGNORECASE)
-        _assert_allowed_html_urls(html)
-        assert not re.search(r"https?://", css, re.IGNORECASE)
-        assert not re.search(r"https?://", js, re.IGNORECASE)
-        assert "innerHTML" not in js
+    assert ".billing-tier-pill" in css
+    assert ".resume-billing-tier-pill" in css
+    assert "min-height: 44px" in css
 
-        assert ".billing-tier-pill" in css
-        assert ".resume-billing-tier-pill" in css
-        assert "min-height: 44px" in css
-
-        for token in (
-            "geminiBillingTier",
-            "gemini-billing-tier-group",
-            "resume-gemini-billing-tier-group",
-            "billing-tier-pill",
-            "resume-billing-tier-pill",
-            "billing_tier",
-        ):
-            assert token in js, token
+    for token in (
+        "geminiBillingTier",
+        "gemini-billing-tier-group",
+        "resume-gemini-billing-tier-group",
+        "billing-tier-pill",
+        "resume-billing-tier-pill",
+        "billing_tier",
+    ):
+        assert token in js, token
 
 
-@pytest.mark.anyio
-async def test_web_ui_custom_rules_disclosure_and_start_job_payload() -> None:
-    app = create_app(port=18470, session_token="ui-tok-custom-rules")
-    transport = httpx.ASGITransport(app=app)
+def test_web_ui_custom_rules_disclosure_and_start_job_payload() -> None:
+    html, _, _ = _read_web_assets()
 
-    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:18470") as client:
-        html = (await client.get("/")).text
+    step2_match = re.search(r'<section id="step-2"[^>]*>(.*?)</section>', html, re.DOTALL)
+    assert step2_match is not None
+    step2_html = step2_match.group(1)
+    assert 'id="custom-rules-disclosure"' in step2_html
 
-        step2_match = re.search(r'<section id="step-2"[^>]*>(.*?)</section>', html, re.DOTALL)
-        assert step2_match is not None
-        step2_html = step2_match.group(1)
-        assert 'id="custom-rules-disclosure"' in step2_html
+    # Ensure #advanced-settings-disclosure & #custom-rules-disclosure sit OUTSIDE
+    # both #panel-mode-free and #panel-mode-ai.
+    free_panel_match = re.search(
+        r'<div id="panel-mode-free"[^>]*>(.*?)</div>\s*<div id="panel-mode-ai"',
+        step2_html,
+        re.DOTALL,
+    )
+    assert free_panel_match is not None
+    assert 'id="custom-rules-disclosure"' not in free_panel_match.group(1)
+    assert 'id="advanced-settings-disclosure"' not in free_panel_match.group(1)
 
-        # Ensure #advanced-settings-disclosure & #custom-rules-disclosure sit OUTSIDE
-        # both #panel-mode-free and #panel-mode-ai.
-        free_panel_match = re.search(
-            r'<div id="panel-mode-free"[^>]*>(.*?)</div>\s*<div id="panel-mode-ai"',
-            step2_html,
-            re.DOTALL,
-        )
-        assert free_panel_match is not None
-        assert 'id="custom-rules-disclosure"' not in free_panel_match.group(1)
-        assert 'id="advanced-settings-disclosure"' not in free_panel_match.group(1)
+    ai_panel_match = re.search(
+        r'<div id="panel-mode-ai"[^>]*>(.*?)<details id="advanced-settings-disclosure"',
+        step2_html,
+        re.DOTALL,
+    )
+    assert ai_panel_match is not None
+    assert 'id="custom-rules-disclosure"' not in ai_panel_match.group(1)
 
-        ai_panel_match = re.search(
-            r'<div id="panel-mode-ai"[^>]*>(.*?)<details id="advanced-settings-disclosure"',
-            step2_html,
-            re.DOTALL,
-        )
-        assert ai_panel_match is not None
-        assert 'id="custom-rules-disclosure"' not in ai_panel_match.group(1)
-
-        for req_id in (
-            "input-custom-glossary",
-            "custom-glossary-badge",
-            "btn-dl-glossary-template",
-            "btn-clear-custom-glossary",
-            "custom-glossary-error",
-            "input-custom-qa-rules",
-            "custom-qa-rules-badge",
-            "btn-dl-qa-rules-template",
-            "btn-clear-custom-qa-rules",
-            "custom-qa-rules-error",
-        ):
-            assert f'id="{req_id}"' in step2_html, req_id
+    for req_id in (
+        "input-custom-glossary",
+        "custom-glossary-badge",
+        "btn-dl-glossary-template",
+        "btn-clear-custom-glossary",
+        "custom-glossary-error",
+        "input-custom-qa-rules",
+        "custom-qa-rules-badge",
+        "btn-dl-qa-rules-template",
+        "btn-clear-custom-qa-rules",
+        "custom-qa-rules-error",
+    ):
+        assert f'id="{req_id}"' in step2_html, req_id
 
 
+@pytest.mark.node
 def test_web_ui_custom_rules_js_validation_and_payload() -> None:
     node_bin = shutil.which("node")
     assert node_bin is not None
@@ -698,128 +713,122 @@ eval(code);
     assert proc.returncode == 0, f"Node probe failed:\n{proc.stdout}\n{proc.stderr}"
 
 
-@pytest.mark.anyio
-async def test_web_ui_ollama_status_card_presets_and_error_recovery() -> None:
-    app = create_app(port=18470, session_token="ui-tok-ollama")
-    transport = httpx.ASGITransport(app=app)
+@pytest.mark.node
+def test_web_ui_ollama_status_card_presets_and_error_recovery() -> None:
+    html, css, js = _read_web_assets()
 
-    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:18470") as client:
-        html = (await client.get("/")).text
-        css = (await client.get("/static/styles.css")).text
-        js = (await client.get("/static/app.js")).text
+    _assert_allowed_html_urls(html)
+    assert not re.search(r"https?://", css, re.IGNORECASE)
+    assert not re.search(r"https?://", js, re.IGNORECASE)
+    assert "innerHTML" not in js
+    assert not re.search(r"\son[a-z]+\s*=", html, re.IGNORECASE)
+    assert not re.search(r"<[a-z][^>]*\sstyle\s*=", html, re.IGNORECASE)
 
-        _assert_allowed_html_urls(html)
-        assert not re.search(r"https?://", css, re.IGNORECASE)
-        assert not re.search(r"https?://", js, re.IGNORECASE)
-        assert "innerHTML" not in js
-        assert not re.search(r"\son[a-z]+\s*=", html, re.IGNORECASE)
-        assert not re.search(r"<[a-z][^>]*\sstyle\s*=", html, re.IGNORECASE)
+    step2_match = re.search(r'<section id="step-2"[^>]*>(.*?)</section>', html, re.DOTALL)
+    assert step2_match is not None
+    step2_html = step2_match.group(1)
 
-        step2_match = re.search(r'<section id="step-2"[^>]*>(.*?)</section>', html, re.DOTALL)
-        assert step2_match is not None
-        step2_html = step2_match.group(1)
+    card_match = re.search(
+        r'<div id="ollama-status-card"[^>]*class="section-band ollama-status-card hidden"'
+        r"[^>]*>(.*?)<div class=\"cost-strip\">",
+        step2_html,
+        re.DOTALL,
+    )
+    assert card_match is not None
+    card_html = card_match.group(1)
+    assert "Status Ollama Lokal" in card_html
+    assert 'id="ollama-status-badge"' in card_html
+    assert 'id="btn-ollama-recheck"' in card_html
+    assert "Cek Ulang" in card_html
+    assert 'id="ollama-status-message"' in card_html
+    assert 'role="status"' in card_html
+    assert 'aria-live="polite"' in card_html
+    assert 'id="ollama-setup-guide"' in card_html
+    assert "ollama-setup-guide hidden" in card_html
+    assert 'id="ollama-download-row"' in card_html
+    assert 'id="link-ollama-download"' in card_html
+    assert 'href="https://ollama.com/download"' in card_html
+    assert 'target="_blank"' in card_html
+    assert 'rel="noopener noreferrer"' in card_html
+    assert 'id="ollama-pull-row"' in card_html
+    assert 'id="ollama-pull-cmd"' in card_html
+    assert "ollama pull gemma4:12b" in card_html
+    assert 'id="btn-copy-ollama-pull"' in card_html
+    assert "Salin Perintah" in card_html
+    assert 'id="ollama-copy-feedback"' in card_html
 
-        card_match = re.search(
-            r'<div id="ollama-status-card"[^>]*class="section-band ollama-status-card hidden"'
-            r"[^>]*>(.*?)<div class=\"cost-strip\">",
-            step2_html,
-            re.DOTALL,
-        )
-        assert card_match is not None
-        card_html = card_match.group(1)
-        assert "Status Ollama Lokal" in card_html
-        assert 'id="ollama-status-badge"' in card_html
-        assert 'id="btn-ollama-recheck"' in card_html
-        assert "Cek Ulang" in card_html
-        assert 'id="ollama-status-message"' in card_html
-        assert 'role="status"' in card_html
-        assert 'aria-live="polite"' in card_html
-        assert 'id="ollama-setup-guide"' in card_html
-        assert "ollama-setup-guide hidden" in card_html
-        assert 'id="ollama-download-row"' in card_html
-        assert 'id="link-ollama-download"' in card_html
-        assert 'href="https://ollama.com/download"' in card_html
-        assert 'target="_blank"' in card_html
-        assert 'rel="noopener noreferrer"' in card_html
-        assert 'id="ollama-pull-row"' in card_html
-        assert 'id="ollama-pull-cmd"' in card_html
-        assert "ollama pull gemma4:12b" in card_html
-        assert 'id="btn-copy-ollama-pull"' in card_html
-        assert "Salin Perintah" in card_html
-        assert 'id="ollama-copy-feedback"' in card_html
+    step3_match = re.search(r'<section id="step-3"[^>]*>(.*?)</section>', html, re.DOTALL)
+    assert step3_match is not None
+    step3_html = step3_match.group(1)
+    sec_ctrl = re.search(
+        r'<div class="secondary-controls">(.*?)</div>',
+        step3_html,
+        re.DOTALL,
+    )
+    assert sec_ctrl is not None
+    assert 'id="btn-job-back-settings"' in sec_ctrl.group(1)
+    assert "Kembali ke Pengaturan" in sec_ctrl.group(1)
+    assert "hidden" in sec_ctrl.group(1)
 
-        step3_match = re.search(r'<section id="step-3"[^>]*>(.*?)</section>', html, re.DOTALL)
-        assert step3_match is not None
-        step3_html = step3_match.group(1)
-        sec_ctrl = re.search(
-            r'<div class="secondary-controls">(.*?)</div>',
-            step3_html,
-            re.DOTALL,
-        )
-        assert sec_ctrl is not None
-        assert 'id="btn-job-back-settings"' in sec_ctrl.group(1)
-        assert "Kembali ke Pengaturan" in sec_ctrl.group(1)
-        assert "hidden" in sec_ctrl.group(1)
+    for css_token in (
+        ".ollama-status-card",
+        ".ollama-setup-guide",
+        ".status-tag-warn",
+        ".btn-compact",
+        "overflow-wrap: anywhere",
+    ):
+        assert css_token in css, css_token
 
-        for css_token in (
-            ".ollama-status-card",
-            ".ollama-setup-guide",
-            ".status-tag-warn",
-            ".btn-compact",
-            "overflow-wrap: anywhere",
-        ):
-            assert css_token in css, css_token
+    for js_token in (
+        "/api/ollama/status",
+        "checkOllamaStatus",
+        "requestSeq",
+        "ollama-status-card",
+        "ollama-status-badge",
+        "ollama-status-message",
+        "ollama-setup-guide",
+        "ollama-download-row",
+        "ollama-pull-row",
+        "ollama-pull-cmd",
+        "btn-ollama-recheck",
+        "btn-copy-ollama-pull",
+        "ollama-copy-feedback",
+        "Belum Terdeteksi",
+        "URL Tidak Valid",
+        "[Terpasang]",
+        ":latest",
+        "btn-job-back-settings",
+        "ollama.com/download",
+        "ollama pull ",
+        "Lokal 12B (~8 GB, RAM >=12 GB)",
+        "Lokal ringan 4B (~5 GB, RAM >=8 GB)",
+        "Lokal MoE 26B (~17 GB, RAM >=24 GB)",
+        "Lokal 31B (~20 GB, RAM >=24 GB)",
+        "Lokal 8B (~5 GB, RAM >=8 GB)",
+        "Lokal 14B (~9 GB, RAM >=16 GB)",
+        "Model Asia Tenggara (~5 GB, RAM >=8 GB)",
+        "Khusus Stage 2 (~8 GB, bukan Stage 1)",
+    ):
+        assert js_token in js, js_token
 
-        for js_token in (
-            "/api/ollama/status",
-            "checkOllamaStatus",
-            "requestSeq",
-            "ollama-status-card",
-            "ollama-status-badge",
-            "ollama-status-message",
-            "ollama-setup-guide",
-            "ollama-download-row",
-            "ollama-pull-row",
-            "ollama-pull-cmd",
-            "btn-ollama-recheck",
-            "btn-copy-ollama-pull",
-            "ollama-copy-feedback",
-            "Belum Terdeteksi",
-            "URL Tidak Valid",
-            "[Terpasang]",
-            ":latest",
-            "btn-job-back-settings",
-            "ollama.com/download",
-            "ollama pull ",
-            "Lokal 12B (~8 GB, RAM >=12 GB)",
-            "Lokal ringan 4B (~5 GB, RAM >=8 GB)",
-            "Lokal MoE 26B (~17 GB, RAM >=24 GB)",
-            "Lokal 31B (~20 GB, RAM >=24 GB)",
-            "Lokal 8B (~5 GB, RAM >=8 GB)",
-            "Lokal 14B (~9 GB, RAM >=16 GB)",
-            "Model Asia Tenggara (~5 GB, RAM >=8 GB)",
-            "Khusus Stage 2 (~8 GB, bukan Stage 1)",
-        ):
-            assert js_token in js, js_token
+    for err_pattern in (
+        "ai transport error",
+        "connecterror",
+        "connection refused",
+        "all connection attempts failed",
+        "timed out",
+        "not found",
+    ):
+        assert err_pattern in js.lower(), err_pattern
 
-        for err_pattern in (
-            "ai transport error",
-            "connecterror",
-            "connection refused",
-            "all connection attempts failed",
-            "timed out",
-            "not found",
-        ):
-            assert err_pattern in js.lower(), err_pattern
+    # Failed job alert must localize snap.error before prefixing.
+    assert re.search(
+        r"localizeErrorMessage\(snap\.error\b",
+        js,
+    )
 
-        # Failed job alert must localize snap.error before prefixing.
-        assert re.search(
-            r"localizeErrorMessage\(snap\.error\b",
-            js,
-        )
-
-        node_bin = require_node()
-        _run_app_js_behavior_probe(node_bin, REPO_ROOT / "src/lokarpg/web/static/app.js")
+    node_bin = require_node()
+    _run_app_js_behavior_probe(node_bin, WEB_STATIC_DIR / "app.js")
 
 
 def _run_app_js_behavior_probe(node_bin: str, app_js_path: Path) -> None:
@@ -1898,7 +1907,7 @@ def test_run_bat_packaging_version_and_indonesian_readme() -> None:
         "mv-id",
         "lokarpg",
         "Ollama",
-        "patch-id.zip",
+        "<NamaGame>_patch_id.zip",
         "patch-delta.json",
     ):
         assert required_topic in readme
@@ -1919,71 +1928,54 @@ def test_readme_logo_assets_exist_with_valid_dimensions() -> None:
         assert rel_path in readme
 
 
-@pytest.mark.anyio
-async def test_web_ui_theme_brand_tokens_and_active_config_bar() -> None:
-    app = create_app(port=18470, session_token="ui-tok-wave-a")
-    transport = httpx.ASGITransport(app=app)
+@pytest.mark.node
+def test_web_ui_theme_brand_tokens_and_active_config_bar() -> None:
+    html, css, js = _read_web_assets()
 
-    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:18470") as client:
-        root = await client.get("/")
-        assert root.status_code == 200
-        html = root.text
+    # Light Mode warm parchment & Dark Mode espresso-walnut tokens + reduced motion.
+    assert "--bg-canvas: #F4EDE0" in css
+    assert '[data-theme="dark"]' in css
+    assert "@media (prefers-color-scheme: dark)" in css
+    assert ':root:not([data-theme="light"])' in css
+    assert "--bg-canvas: #18120E" in css
+    assert "@media (prefers-reduced-motion: reduce)" in css
 
-        css_resp = await client.get("/static/styles.css")
-        assert css_resp.status_code == 200
-        css = css_resp.text
+    # Zero AI-slop emerald palette & zero body linear-gradient.
+    for slop_hex in ("#16a34a", "#15803d", "#f2fbf5", "#e6f7ec"):
+        assert slop_hex not in css.lower(), slop_hex
+    body_match = re.search(r"body\s*\{([^}]*)\}", css, re.DOTALL)
+    assert body_match is not None
+    assert "linear-gradient" not in body_match.group(1).lower()
+    assert "#ffffff" not in css.lower()
 
-        js_resp = await client.get("/static/app.js")
-        assert js_resp.status_code == 200
-        js = js_resp.text
+    # Theme toggle, dual brand logos (CSS-toggled, zero inline style), active-config-bar.
+    assert 'id="btn-theme-toggle"' in html
+    assert 'src="/static/img/lokarpg_horizontal_light.png"' in html
+    assert 'src="/static/img/lokarpg_horizontal_dark.png"' in html
+    assert '<div class="sr-only"><h1>LokaRPG</h1></div>' in html
+    assert 'id="active-config-bar"' in html
+    assert 'id="active-config-game"' in html
+    assert 'id="active-config-target"' in html
+    assert 'id="active-config-mode"' in html
+    assert not re.search(r"\son[a-z]+\s*=", html, re.IGNORECASE)
+    assert not re.search(r"<[a-z][^>]*\sstyle\s*=", html, re.IGNORECASE)
+    _assert_allowed_html_urls(html)
 
-        # 1. Light Mode warm parchment & Dark Mode espresso-walnut tokens + reduced motion.
-        assert "--bg-canvas: #F4EDE0" in css
-        assert '[data-theme="dark"]' in css
-        assert "@media (prefers-color-scheme: dark)" in css
-        assert ':root:not([data-theme="light"])' in css
-        assert "--bg-canvas: #18120E" in css
-        assert "@media (prefers-reduced-motion: reduce)" in css
+    dark_logo_path = WEB_STATIC_DIR / "img" / "lokarpg_horizontal_dark.png"
+    assert dark_logo_path.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
 
-        # 2. Zero AI-slop emerald palette & zero body linear-gradient.
-        for slop_hex in ("#16a34a", "#15803d", "#f2fbf5", "#e6f7ec"):
-            assert slop_hex not in css.lower(), slop_hex
-        body_match = re.search(r"body\s*\{([^}]*)\}", css, re.DOTALL)
-        assert body_match is not None
-        assert "linear-gradient" not in body_match.group(1).lower()
-        assert "#ffffff" not in css.lower()
-
-        # 3. Theme toggle, dual brand logos (CSS-toggled, zero inline style), active-config-bar.
-        assert 'id="btn-theme-toggle"' in html
-        assert 'src="/static/img/lokarpg_horizontal_light.png"' in html
-        assert 'src="/static/img/lokarpg_horizontal_dark.png"' in html
-        assert '<div class="sr-only"><h1>LokaRPG</h1></div>' in html
-        assert 'id="active-config-bar"' in html
-        assert 'id="active-config-game"' in html
-        assert 'id="active-config-target"' in html
-        assert 'id="active-config-mode"' in html
-        assert not re.search(r"\son[a-z]+\s*=", html, re.IGNORECASE)
-        assert not re.search(r"<[a-z][^>]*\sstyle\s*=", html, re.IGNORECASE)
-        _assert_allowed_html_urls(html)
-
-        # 4. Dark logo static endpoint serves valid PNG.
-        dark_logo = await client.get("/static/img/lokarpg_horizontal_dark.png")
-        assert dark_logo.status_code == 200
-        assert dark_logo.headers.get("content-type", "").startswith("image/png")
-        assert dark_logo.content[:8] == b"\x89PNG\r\n\x1a\n"
-
-        # 5. JS CSP hygiene + theme toggle + active-config-bar visibility rules.
-        assert "innerHTML" not in js
-        assert ".style." not in js
-        assert not re.search(r"https?://", js, re.IGNORECASE)
-        assert "initTheme" in js
-        assert "lokarpg_theme" in js
+    # JS CSP hygiene + theme toggle + active-config-bar visibility rules.
+    assert "innerHTML" not in js
+    assert ".style." not in js
+    assert not re.search(r"https?://", js, re.IGNORECASE)
+    assert "initTheme" in js
+    assert "lokarpg_theme" in js
 
     node_bin = shutil.which("node")
     assert node_bin is not None
     _run_wave_a_theme_and_config_bar_probe(
         node_bin,
-        REPO_ROOT / "src" / "lokarpg" / "web" / "static" / "app.js",
+        WEB_STATIC_DIR / "app.js",
     )
 
 
@@ -2225,106 +2217,100 @@ assert.strictEqual(docEl.dataset.theme, "dark");
     assert proc.returncode == 0, f"Node probe failed:\n{proc.stdout}\n{proc.stderr}"
 
 
-@pytest.mark.anyio
-async def test_web_ui_v1_placeholders_plain_language_and_advanced_drawer() -> None:
-    app = create_app(port=18470, session_token="ui-tok-wave-b")
-    transport = httpx.ASGITransport(app=app)
+@pytest.mark.node
+def test_web_ui_v1_placeholders_plain_language_and_advanced_drawer() -> None:
+    html, css, js = _read_web_assets()
 
-    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:18470") as client:
-        html = (await client.get("/")).text
-        css = (await client.get("/static/styles.css")).text
-        js = (await client.get("/static/app.js")).text
+    # Native color-scheme tokens for Light and Dark modes.
+    assert "color-scheme: light;" in css
+    assert re.search(
+        r'\[data-theme="dark"\]\s*\{[^}]*color-scheme:\s*dark;',
+        css,
+        re.DOTALL,
+    )
+    assert re.search(
+        r"@media\s*\(prefers-color-scheme:\s*dark\)\s*\{[^}]*color-scheme:\s*dark;",
+        css,
+        re.DOTALL,
+    )
+    for css_cls in (".target-slots-grid", ".slot-option", ".badge-soon"):
+        assert css_cls in css, css_cls
 
-        # 1. Native color-scheme tokens for Light and Dark modes.
-        assert "color-scheme: light;" in css
-        assert re.search(
-            r'\[data-theme="dark"\]\s*\{[^}]*color-scheme:\s*dark;',
-            css,
-            re.DOTALL,
-        )
-        assert re.search(
-            r"@media\s*\(prefers-color-scheme:\s*dark\)\s*\{[^}]*color-scheme:\s*dark;",
-            css,
-            re.DOTALL,
-        )
-        for css_cls in (".target-slots-grid", ".slot-option", ".badge-soon"):
-            assert css_cls in css, css_cls
+    # Step 1 v1.0 target engine & language placeholders (aria-disabled, no native disabled).
+    step1_match = re.search(r'<section id="step-1"[^>]*>(.*?)</section>', html, re.DOTALL)
+    assert step1_match is not None
+    step1_html = step1_match.group(1)
+    assert 'id="target-engine-group"' in step1_html
+    assert 'id="target-lang-group"' in step1_html
+    for label in ("RPG Maker MV / MZ", "RPG Maker VX Ace", "Godot", "Unity"):
+        assert label in step1_html, label
+    for lang_label in ("Inggris (EN)", "Indonesia (ID)", "Jepang (JP)", "Mandarin (CN)"):
+        assert lang_label in step1_html, lang_label
+    slot_buttons = re.findall(r'<button\b[^>]*class="slot-option"[^>]*>', step1_html)
+    assert len(slot_buttons) >= 7
+    soon_buttons = [b for b in slot_buttons if 'aria-disabled="true"' in b]
+    assert len(soon_buttons) == 4
+    for btn_tag in soon_buttons:
+        assert not re.search(r"(?<!-)\bdisabled\b", btn_tag)
+    assert step1_html.count(">Segera<") == 4
+    assert "🔒" not in step1_html
 
-        # 2. Step 1 v1.0 target engine & language placeholders (aria-disabled, no native disabled).
-        step1_match = re.search(r'<section id="step-1"[^>]*>(.*?)</section>', html, re.DOTALL)
-        assert step1_match is not None
-        step1_html = step1_match.group(1)
-        assert 'id="target-engine-group"' in step1_html
-        assert 'id="target-lang-group"' in step1_html
-        for label in ("RPG Maker MV / MZ", "RPG Maker VX Ace", "Godot", "Unity"):
-            assert label in step1_html, label
-        for lang_label in ("Inggris (EN)", "Indonesia (ID)", "Jepang (JP)", "Mandarin (CN)"):
-            assert lang_label in step1_html, lang_label
-        slot_buttons = re.findall(r'<button\b[^>]*class="slot-option"[^>]*>', step1_html)
-        assert len(slot_buttons) >= 7
-        soon_buttons = [b for b in slot_buttons if 'aria-disabled="true"' in b]
-        assert len(soon_buttons) == 4
-        for btn_tag in soon_buttons:
-            assert not re.search(r"(?<!-)\bdisabled\b", btn_tag)
-        assert step1_html.count(">Segera<") == 4
-        assert "🔒" not in step1_html
+    # Advanced Settings Drawer sits outside #panel-mode-free and #panel-mode-ai.
+    step2_match = re.search(r'<section id="step-2"[^>]*>(.*?)</section>', html, re.DOTALL)
+    assert step2_match is not None
+    step2_html = step2_match.group(1)
+    assert '<details id="advanced-settings-disclosure"' in step2_html
+    assert not re.search(
+        r'<details\b[^>]*\bid="advanced-settings-disclosure"[^>]*\bopen\b',
+        step2_html,
+    )
+    adv_split = step2_html.split('<details id="advanced-settings-disclosure"', 1)
+    assert len(adv_split) == 2
+    before_adv, adv_html = adv_split
+    assert 'id="panel-mode-free"' in before_adv
+    assert 'id="panel-mode-ai"' in before_adv
+    for inner_id in (
+        "custom-rules-disclosure",
+        "fallback-chain-disclosure",
+        "profiler-disclosure",
+    ):
+        assert f'id="{inner_id}"' in adv_html, inner_id
+        assert f'id="{inner_id}"' not in before_adv, inner_id
 
-        # 3. Advanced Settings Drawer sits outside #panel-mode-free and #panel-mode-ai.
-        step2_match = re.search(r'<section id="step-2"[^>]*>(.*?)</section>', html, re.DOTALL)
-        assert step2_match is not None
-        step2_html = step2_match.group(1)
-        assert '<details id="advanced-settings-disclosure"' in step2_html
-        assert not re.search(
-            r'<details\b[^>]*\bid="advanced-settings-disclosure"[^>]*\bopen\b',
-            step2_html,
-        )
-        adv_split = step2_html.split('<details id="advanced-settings-disclosure"', 1)
-        assert len(adv_split) == 2
-        before_adv, adv_html = adv_split
-        assert 'id="panel-mode-free"' in before_adv
-        assert 'id="panel-mode-ai"' in before_adv
-        for inner_id in (
-            "custom-rules-disclosure",
-            "fallback-chain-disclosure",
-            "profiler-disclosure",
-        ):
-            assert f'id="{inner_id}"' in adv_html, inner_id
-            assert f'id="{inner_id}"' not in before_adv, inner_id
+    # 3-Layer API key UX controls.
+    assert 'id="btn-toggle-pool-keys"' in step2_html
+    assert 'id="cred-pool-drawer"' in step2_html
+    assert 'id="btn-add-pool-key"' in step2_html
 
-        # 4. 3-Layer API key UX controls.
-        assert 'id="btn-toggle-pool-keys"' in step2_html
-        assert 'id="cred-pool-drawer"' in step2_html
-        assert 'id="btn-add-pool-key"' in step2_html
+    # Gamer-friendly Indonesian labels and zero raw CLI flags.
+    assert "--glossary" not in html
+    assert "--qa-rules" not in html
+    for plain_label in (
+        ">Pilih Game<",
+        ">Atur Terjemahan<",
+        "Gratis Otomatis",
+        "Campuran Pintar",
+        "AI Penuh",
+        "Kamus Istilah Game",
+        "Dari Memori",
+        "Karantina",
+        "Catatan Kualitas",
+    ):
+        assert plain_label in html, plain_label
 
-        # 5. Gamer-friendly Indonesian labels and zero raw CLI flags.
-        assert "--glossary" not in html
-        assert "--qa-rules" not in html
-        for plain_label in (
-            ">Pilih Game<",
-            ">Atur Terjemahan<",
-            "Gratis Otomatis",
-            "Campuran Pintar",
-            "AI Penuh",
-            "Kamus Istilah Game",
-            "Dari Memori",
-            "Perlu Dicek",
-            "Catatan Kualitas",
-        ):
-            assert plain_label in html, plain_label
-
-        # 6. CSP hygiene preserved.
-        _assert_allowed_html_urls(html)
-        assert not re.search(r"\son[a-z]+\s*=", html, re.IGNORECASE)
-        assert not re.search(r"<[a-z][^>]*\sstyle\s*=", html, re.IGNORECASE)
-        assert "innerHTML" not in js
-        assert ".style." not in js
-        assert not re.search(r"https?://", js, re.IGNORECASE)
+    # CSP hygiene preserved.
+    _assert_allowed_html_urls(html)
+    assert not re.search(r"\son[a-z]+\s*=", html, re.IGNORECASE)
+    assert not re.search(r"<[a-z][^>]*\sstyle\s*=", html, re.IGNORECASE)
+    assert "innerHTML" not in js
+    assert ".style." not in js
+    assert not re.search(r"https?://", js, re.IGNORECASE)
 
     node_bin = shutil.which("node")
     assert node_bin is not None
     _run_wave_b_behavior_probe(
         node_bin,
-        REPO_ROOT / "src" / "lokarpg" / "web" / "static" / "app.js",
+        WEB_STATIC_DIR / "app.js",
     )
 
 
@@ -2579,48 +2565,42 @@ eval(code);
     assert proc.returncode == 0, f"Node probe failed:\n{proc.stdout}\n{proc.stderr}"
 
 
-@pytest.mark.anyio
-async def test_web_ui_state_locking_fsm_and_409_resync() -> None:
-    app = create_app(port=18470, session_token="ui-tok-wave-c")
-    transport = httpx.ASGITransport(app=app)
+@pytest.mark.node
+def test_web_ui_state_locking_fsm_and_409_resync() -> None:
+    html, css, js = _read_web_assets()
 
-    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:18470") as client:
-        html = (await client.get("/")).text
-        css = (await client.get("/static/styles.css")).text
-        js = (await client.get("/static/app.js")).text
+    # HTML structure: fieldsets & #lock-notice-banner, #btn-cancel-scan outside fieldset.
+    step1_match = re.search(r'<section id="step-1"[^>]*>(.*?)</section>', html, re.DOTALL)
+    assert step1_match is not None
+    step1_html = step1_match.group(1)
+    assert '<fieldset id="step-1-fieldset"' in step1_html
+    fs1_split = step1_html.split("</fieldset>", 1)
+    assert len(fs1_split) == 2
+    assert 'id="btn-cancel-scan"' in fs1_split[1]
 
-        # 1. HTML structure: fieldsets & #lock-notice-banner, #btn-cancel-scan outside fieldset.
-        step1_match = re.search(r'<section id="step-1"[^>]*>(.*?)</section>', html, re.DOTALL)
-        assert step1_match is not None
-        step1_html = step1_match.group(1)
-        assert '<fieldset id="step-1-fieldset"' in step1_html
-        fs1_split = step1_html.split("</fieldset>", 1)
-        assert len(fs1_split) == 2
-        assert 'id="btn-cancel-scan"' in fs1_split[1]
+    step2_match = re.search(r'<section id="step-2"[^>]*>(.*?)</section>', html, re.DOTALL)
+    assert step2_match is not None
+    step2_html = step2_match.group(1)
+    assert '<div id="lock-notice-banner"' in step2_html
+    assert '<fieldset id="step-2-fieldset"' in step2_html
 
-        step2_match = re.search(r'<section id="step-2"[^>]*>(.*?)</section>', html, re.DOTALL)
-        assert step2_match is not None
-        step2_html = step2_match.group(1)
-        assert '<div id="lock-notice-banner"' in step2_html
-        assert '<fieldset id="step-2-fieldset"' in step2_html
+    assert ".lock-notice-banner" in css
+    assert "applyUiLockState" in js
+    assert "isMutationLocked" in js
+    assert "beforeunload" in js
+    assert "resyncActiveJobFromServer" in js
 
-        assert ".lock-notice-banner" in css
-        assert "applyUiLockState" in js
-        assert "isMutationLocked" in js
-        assert "beforeunload" in js
-        assert "resyncActiveJobFromServer" in js
-
-        _assert_allowed_html_urls(html)
-        assert not re.search(r"\son[a-z]+\s*=", html, re.IGNORECASE)
-        assert not re.search(r"<[a-z][^>]*\sstyle\s*=", html, re.IGNORECASE)
-        assert "innerHTML" not in js
-        assert ".style." not in js
+    _assert_allowed_html_urls(html)
+    assert not re.search(r"\son[a-z]+\s*=", html, re.IGNORECASE)
+    assert not re.search(r"<[a-z][^>]*\sstyle\s*=", html, re.IGNORECASE)
+    assert "innerHTML" not in js
+    assert ".style." not in js
 
     node_bin = shutil.which("node")
     assert node_bin is not None
     _run_wave_c_locking_probe(
         node_bin,
-        REPO_ROOT / "src" / "lokarpg" / "web" / "static" / "app.js",
+        WEB_STATIC_DIR / "app.js",
     )
 
 
@@ -2942,6 +2922,7 @@ eval(code);
     assert proc.returncode == 0, f"Node probe failed:\n{proc.stdout}\n{proc.stderr}"
 
 
+@pytest.mark.node
 def test_web_ui_qa_flagged_table_dedup_and_friendly_labels() -> None:
     """Verify #tbody-qa-flagged deduplicates rows, compresses locations, and localizes flags."""
     node_bin = shutil.which("node")
@@ -3210,6 +3191,7 @@ eval(code);
     assert proc.returncode == 0, f"Node probe failed:\n{proc.stdout}\n{proc.stderr}"
 
 
+@pytest.mark.node
 def test_web_ui_custom_themed_dropdowns() -> None:
     """Verify themed custom select dropdowns replace sharp white native popups cleanly."""
     css = (REPO_ROOT / "src" / "lokarpg" / "web" / "static" / "styles.css").read_text(
@@ -3405,6 +3387,7 @@ eval(code);
     assert proc.returncode == 0, f"Node probe failed:\n{proc.stdout}\n{proc.stderr}"
 
 
+@pytest.mark.node
 def test_web_ui_file_input_custom_rules_layout_and_offline_error() -> None:
     """Verify aligned custom-rules rows, themed file selector CSS, and server-offline msg."""
     html = (REPO_ROOT / "src" / "lokarpg" / "web" / "templates" / "index.html").read_text(
@@ -3652,55 +3635,47 @@ async def test_web_ui_self_hosted_fonts_csp_preload_and_ofl_license() -> None:
         assert (fonts_dir / required_asset).resolve() in matched_files, required_asset
 
 
-@pytest.mark.anyio
-async def test_web_ui_zero_layout_shift_rules() -> None:
-    app = create_app(port=18470, session_token="ui-tok-cls")
-    transport = httpx.ASGITransport(app=app)
+def test_web_ui_zero_layout_shift_rules() -> None:
+    html, css, _ = _read_web_assets()
+    _assert_allowed_html_urls(html)
+    assert not re.search(r"\son[a-z]+\s*=", html, re.IGNORECASE)
+    assert not re.search(r"<[a-z][^>]*\sstyle\s*=", html, re.IGNORECASE)
 
-    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:18470") as client:
-        root = await client.get("/")
-        assert root.status_code == 200
-        html = root.text
-        _assert_allowed_html_urls(html)
-        assert not re.search(r"\son[a-z]+\s*=", html, re.IGNORECASE)
-        assert not re.search(r"<[a-z][^>]*\sstyle\s*=", html, re.IGNORECASE)
+    for tag_open in (
+        '<header class="shell topbar">',
+        '<nav class="shell stepper"',
+        '<aside id="active-config-bar" class="shell active-config-bar hidden"',
+        '<main class="shell">',
+    ):
+        assert tag_open in html
 
-        for tag_open in (
-            '<header class="shell topbar">',
-            '<nav class="shell stepper"',
-            '<aside id="active-config-bar" class="shell active-config-bar hidden"',
-            '<main class="shell">',
-        ):
-            assert tag_open in html
+    for label in ("Pilih Game", "Atur Terjemahan", "Proses", "Hasil"):
+        assert f'class="step-pill-label" data-label="{label}">{label}</span>' in html
 
-        for label in ("Pilih Game", "Atur Terjemahan", "Proses", "Hasil"):
-            assert f'class="step-pill-label" data-label="{label}">{label}</span>' in html
+    assert not re.search(r"https?://", css, re.IGNORECASE)
 
-        css = (await client.get("/static/styles.css")).text
-        assert not re.search(r"https?://", css, re.IGNORECASE)
+    html_block = re.search(r"(?m)^html\s*\{([^}]*)\}", css)
+    assert html_block is not None
+    assert "scrollbar-gutter: stable" in html_block.group(1)
 
-        html_block = re.search(r"(?m)^html\s*\{([^}]*)\}", css)
-        assert html_block is not None
-        assert "scrollbar-gutter: stable" in html_block.group(1)
+    shell_block = re.search(r"(?m)^\.shell\s*\{([^}]*)\}", css)
+    assert shell_block is not None
+    shell_css = shell_block.group(1)
+    assert "max-width: 1160px" in shell_css
+    assert "margin-inline: auto" in shell_css
+    assert "box-sizing: border-box" in shell_css
 
-        shell_block = re.search(r"(?m)^\.shell\s*\{([^}]*)\}", css)
-        assert shell_block is not None
-        shell_css = shell_block.group(1)
-        assert "max-width: 1160px" in shell_css
-        assert "margin-inline: auto" in shell_css
-        assert "box-sizing: border-box" in shell_css
+    logo_block = re.search(r"(?m)^\.brand-logo\s*\{([^}]*)\}", css)
+    assert logo_block is not None
+    logo_css = logo_block.group(1)
+    assert "width: 192px" in logo_css
+    assert "height: 64px" in logo_css
+    assert "flex-shrink: 0" in logo_css
 
-        logo_block = re.search(r"(?m)^\.brand-logo\s*\{([^}]*)\}", css)
-        assert logo_block is not None
-        logo_css = logo_block.group(1)
-        assert "width: 192px" in logo_css
-        assert "height: 64px" in logo_css
-        assert "flex-shrink: 0" in logo_css
-
-        assert ".step-pill-label::after" in css
-        assert "content: attr(data-label)" in css
-        assert "min-width: 0;" in css
-        assert "overflow-x: auto;" in css
+    assert ".step-pill-label::after" in css
+    assert "content: attr(data-label)" in css
+    assert "min-width: 0;" in css
+    assert "overflow-x: auto;" in css
 
 
 @pytest.mark.anyio
@@ -3845,37 +3820,7 @@ async def test_web_exception_handlers_hide_internal_exception_details(
         await jm.shutdown()
 
 
-@pytest.mark.anyio
-async def test_web_ui_step4_has_editor_entry_and_4_step_pills() -> None:
-    app = create_app(port=18470, session_token="ui-tok-ed1")
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:18470") as client:
-        html = (await client.get("/")).text
-    step_pills = re.findall(r'class="step-pill"[^>]*data-step="(\d+)"', html)
-    assert step_pills == ["1", "2", "3", "4"]
-    assert 'id="step-5"' not in html
-    assert 'id="result-summary-view"' in html
-    assert 'id="result-editor-view"' in html
-    assert 'id="btn-open-editor"' in html
-    assert "Edit Terjemahan" in html
-    assert '<script defer src="/static/editor.js"></script>' in html
-
-
-@pytest.mark.anyio
-async def test_web_ui_editor_js_static_security_and_csp() -> None:
-    app = create_app(port=18470, session_token="ui-tok-ed2")
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:18470") as client:
-        js = await client.get("/static/editor.js")
-    assert js.status_code == 200
-    assert "javascript" in js.headers.get("content-type", "")
-    assert "innerHTML" not in js.text
-    assert "outerHTML" not in js.text
-    assert "insertAdjacentHTML" not in js.text
-    assert ".style." not in js.text
-    assert not re.search(r"https?://", js.text, re.IGNORECASE)
-
-
+@pytest.mark.node
 def test_web_ui_editor_js_syntax_and_init_probe() -> None:
     node_bin = shutil.which("node")
     assert node_bin is not None
@@ -4005,6 +3950,7 @@ eval(code);
     assert proc.returncode == 0, f"Probe failed:\n{proc.stderr}"
 
 
+@pytest.mark.node
 def test_web_ui_source_lang_resets_on_new_scan_and_refreshes_estimate() -> None:
     node_bin = shutil.which("node")
     if not node_bin:
@@ -4201,6 +4147,7 @@ eval(code);
     assert proc.returncode == 0, f"Node probe failed:\n{proc.stdout}\n{proc.stderr}"
 
 
+@pytest.mark.node
 def test_w5b_glossary_drawer_markup_and_csp_hygiene() -> None:
     """Wave 5B: static markup, a11y attributes, 0 inline styles, and 0 dangerous DOM sinks."""
     html = (REPO_ROOT / "src" / "lokarpg" / "web" / "templates" / "index.html").read_text(

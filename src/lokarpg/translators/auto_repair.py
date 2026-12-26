@@ -33,12 +33,20 @@ from lokarpg.core.qa import (
     is_truncated_translation,
     run_qa,
 )
+from lokarpg.core.shield import needs_ja_mv_battle_leading_space
 from lokarpg.core.validator import validate_translation
 from lokarpg.l10n.en_id.postedit import PostEditor
-from lokarpg.translators.ai_client import AIClient, sanitize_error_text
+from lokarpg.translators.ai_client import (
+    AIClient,
+    is_local_openai_compat,
+    is_reasoning_model,
+    is_translategemma,
+    sanitize_error_text,
+)
 from lokarpg.translators.base import (
     CircuitBreaker,
     CircuitBreakerOpenError,
+    PauseableBackendError,
     TranslationBackendError,
 )
 
@@ -174,6 +182,7 @@ def select_repair_candidates(
     existing_repairs = cache.get_unit_repairs_batch(job_id, source_lang, repair_keys)
 
     candidates: list[RepairCandidate] = []
+    seen_dedup_keys: set[tuple[str, str, str, str, tuple[str, ...]]] = set()
     for unit in eligible_units:
         flags = qa_report.unit_flags.get(unit.unit_id, ())
         if not any(get_qa_flag_severity(f) == "high" for f in flags):
@@ -181,7 +190,9 @@ def select_repair_candidates(
         shash = hash_source_text(unit.source_text)
         prev = existing_repairs.get((unit.unit_id, shash))
         if prev is not None and (
-            prev.status == "accepted" or prev.attempts >= config.max_attempts_per_unit
+            prev.status == "accepted"
+            or prev.attempts >= config.max_attempts_per_unit
+            or prev.last_error == "user_rejected"
         ):
             continue
         prog = prog_map.get(unit.unit_id)
@@ -189,17 +200,27 @@ def select_repair_candidates(
         original_text = entry.translated_text if entry is not None else ""
         if not original_text:
             continue
+        flags_tuple = tuple(flags)
+        dedup_key = (
+            unit.source_text,
+            unit.bucket,
+            unit.speaker,
+            original_text,
+            flags_tuple,
+        )
+        if dedup_key not in seen_dedup_keys:
+            if len(seen_dedup_keys) >= budget:
+                continue
+            seen_dedup_keys.add(dedup_key)
         candidates.append(
             RepairCandidate(
                 unit=unit,
                 source_hash=shash,
                 original_text=original_text,
-                flags_before=tuple(flags),
+                flags_before=flags_tuple,
                 previous_attempts=prev.attempts if prev is not None else 0,
             )
         )
-        if len(candidates) >= budget:
-            break
     return candidates
 
 
@@ -244,10 +265,18 @@ def evaluate_monotonic_gate(
 
 def _build_repair_user_prompt(candidate: RepairCandidate, *, source_lang: str) -> str:
     flags_str = ", ".join(candidate.flags_before)
+    hints: list[str] = []
+    if "qa_polarity_inversion" in candidate.flags_before:
+        hints.append(
+            "Hint: The source describes victory (勝利/優勝), NOT defeat; translate it as winning "
+            "(menang/kemenangan/juara), never kalah/dikalahkan."
+        )
+    hint_block = ("\n".join(hints) + "\n") if hints else ""
     return (
         f"Source language: {source_lang}\n"
         f"Bucket: {candidate.unit.bucket}\n"
         f"Defects to fix: {flags_str}\n"
+        f"{hint_block}"
         f"Source text:\n{candidate.unit.source_text}\n\n"
         f"Current draft translation:\n{candidate.original_text}\n\n"
         "Return ONLY the repaired Indonesian line:"
@@ -300,11 +329,14 @@ async def run_auto_repair_pass(
     config: AutoRepairConfig | None = None,
     cancel_event: asyncio.Event | None = None,
     force_no_lingua: bool = False,
+    post_editor: PostEditor | None = None,
 ) -> AutoRepairSummary:
     """Run best-effort single-unit stateless auto-repair on MT units with RED QA flags."""
     cfg = config or AutoRepairConfig()
     if not cfg.enabled:
         return AutoRepairSummary(enabled=False, aborted_reason="disabled")
+    if is_translategemma(ai_client.config.model_id):
+        return AutoRepairSummary(enabled=True, aborted_reason="unsupported_model")
 
     started = time.monotonic()
     eligible = 0
@@ -392,13 +424,19 @@ async def run_auto_repair_pass(
 
         enable_mz_slug = getattr(parsed.profile, "engine", "mv") != "mv"
         custom_tags = parsed.profile.plugins.custom_text_macros
-        post_editor = PostEditor(source_lang=source_lang)
+        effective_post_editor = (
+            post_editor if post_editor is not None else PostEditor(source_lang=source_lang)
+        )
         provider_name = ai_client.config.provider
         model_id = ai_client.config.model_id
-        timeout_val = (
-            cfg.ollama_timeout_seconds if provider_name == "ollama" else cfg.timeout_seconds
+        is_local_provider = provider_name == "ollama" or is_local_openai_compat(
+            provider_name, getattr(ai_client.config, "base_url", None)
         )
-        eff_max_tokens = min(512, max(1, cfg.max_tokens))
+        timeout_val = cfg.ollama_timeout_seconds if is_local_provider else cfg.timeout_seconds
+        if is_reasoning_model(provider_name, model_id):
+            eff_max_tokens = min(4096, max(2048, cfg.max_tokens))
+        else:
+            eff_max_tokens = min(512, max(1, cfg.max_tokens))
         protected_terms = tuple(parsed.profile.database.protected_terms)
         script_leak_exempt = build_script_leak_exempt_terms(
             parsed.profile.database.terms_by_table,
@@ -414,7 +452,8 @@ async def run_auto_repair_pass(
         secret_values = ai_client._all_secret_values()
         pending_records: list[UnitRepairRecord] = []
         state_lock = asyncio.Lock()
-        sem = asyncio.Semaphore(max(1, cfg.concurrency))
+        eff_concurrency = 1 if is_local_provider else max(1, cfg.concurrency)
+        sem = asyncio.Semaphore(eff_concurrency)
         next_idx = 0
         cancelled_seen = False
 
@@ -428,13 +467,19 @@ async def run_auto_repair_pass(
             lead_len = len(source_text) - len(source_text.lstrip(" \t"))
             trail_len = len(source_text) - len(source_text.rstrip(" \t"))
             lead = source_text[:lead_len] if lead_len > 0 else ""
+            if not lead and needs_ja_mv_battle_leading_space(
+                source_text,
+                bucket="BATTLE_LOG",
+                source_lang=source_lang,
+            ):
+                lead = " "
             trail = source_text[len(source_text) - trail_len :] if trail_len > 0 else ""
             return f"{lead}{inner}{trail}"
 
         def _postprocess_candidate(
             cand: RepairCandidate, raw_reply: str
         ) -> tuple[bool, UnitRepairRecord]:
-            repaired_text = post_editor.postedit(
+            repaired_text = effective_post_editor.postedit(
                 raw_reply,
                 bucket=cand.unit.bucket,
                 speaker=cand.unit.speaker,
@@ -498,6 +543,23 @@ async def run_auto_repair_pass(
             )
             return is_ok, rec
 
+        grouped_map: dict[tuple[str, str, str, str, tuple[str, ...]], list[RepairCandidate]] = {}
+        for cand in candidates:
+            dedup_key = (
+                cand.unit.source_text,
+                cand.unit.bucket,
+                cand.unit.speaker,
+                cand.original_text,
+                cand.flags_before,
+            )
+            grouped_map.setdefault(dedup_key, []).append(cand)
+        candidate_groups = list(grouped_map.values())
+
+        def _postprocess_group(
+            group: list[RepairCandidate], raw_reply: str
+        ) -> list[tuple[bool, UnitRepairRecord]]:
+            return [_postprocess_candidate(c, raw_reply) for c in group]
+
         async def _flush_records(*, force: bool = False) -> None:
             async with state_lock:
                 if not pending_records or (not force and len(pending_records) < 25):
@@ -516,12 +578,12 @@ async def run_auto_repair_pass(
                 if aborted_reason:
                     return
                 async with state_lock:
-                    if aborted_reason or next_idx >= len(candidates):
+                    if aborted_reason or next_idx >= len(candidate_groups):
                         return
-                    cand = candidates[next_idx]
+                    group = candidate_groups[next_idx]
                     next_idx += 1
-                    attempted += 1
-                attempts_now = cand.previous_attempts + 1
+                    attempted += len(group)
+                rep = group[0]
                 async with sem:
                     if cancel_event is not None and cancel_event.is_set():
                         aborted_reason = aborted_reason or "cancelled"
@@ -531,7 +593,7 @@ async def run_auto_repair_pass(
                     try:
                         res = await ai_client.complete(
                             system_prompt=_REPAIR_SYSTEM_PROMPT,
-                            user_prompt=_build_repair_user_prompt(cand, source_lang=source_lang),
+                            user_prompt=_build_repair_user_prompt(rep, source_lang=source_lang),
                             stage="repair",
                             temperature_override=cfg.temperature,
                             max_retries_override=0,
@@ -543,48 +605,59 @@ async def run_auto_repair_pass(
                         aborted_reason = "cancelled"
                         raise
                     except CircuitBreakerOpenError as exc:
+                        err_text = _sanitize_exc(exc)
                         async with state_lock:
-                            failed += 1
+                            failed += len(group)
                             aborted_reason = "transient_breaker_open"
-                            pending_records.append(
-                                UnitRepairRecord(
-                                    job_id=job_id,
-                                    unit_id=cand.unit.unit_id,
-                                    source_lang=source_lang,
-                                    source_hash=cand.source_hash,
-                                    status="failed",
-                                    origin_tier="mt",
-                                    original_text=cand.original_text,
-                                    qa_flags_before=cand.flags_before,
-                                    provider=provider_name,
-                                    model=model_id,
-                                    prompt_version=cfg.prompt_version,
-                                    attempts=attempts_now,
-                                    last_error=_sanitize_exc(exc),
+                            for cand in group:
+                                pending_records.append(
+                                    UnitRepairRecord(
+                                        job_id=job_id,
+                                        unit_id=cand.unit.unit_id,
+                                        source_lang=source_lang,
+                                        source_hash=cand.source_hash,
+                                        status="failed",
+                                        origin_tier="mt",
+                                        original_text=cand.original_text,
+                                        qa_flags_before=cand.flags_before,
+                                        provider=provider_name,
+                                        model=model_id,
+                                        prompt_version=cfg.prompt_version,
+                                        attempts=cand.previous_attempts + 1,
+                                        last_error=err_text,
+                                    )
                                 )
-                            )
                         return
                     except TranslationBackendError as exc:
                         status_code = exc.status_code
+                        err_text = _sanitize_exc(exc)
                         async with state_lock:
-                            failed += 1
-                            pending_records.append(
-                                UnitRepairRecord(
-                                    job_id=job_id,
-                                    unit_id=cand.unit.unit_id,
-                                    source_lang=source_lang,
-                                    source_hash=cand.source_hash,
-                                    status="failed",
-                                    origin_tier="mt",
-                                    original_text=cand.original_text,
-                                    qa_flags_before=cand.flags_before,
-                                    provider=provider_name,
-                                    model=model_id,
-                                    prompt_version=cfg.prompt_version,
-                                    attempts=attempts_now,
-                                    last_error=_sanitize_exc(exc),
+                            failed += len(group)
+                            for cand in group:
+                                pending_records.append(
+                                    UnitRepairRecord(
+                                        job_id=job_id,
+                                        unit_id=cand.unit.unit_id,
+                                        source_lang=source_lang,
+                                        source_hash=cand.source_hash,
+                                        status="failed",
+                                        origin_tier="mt",
+                                        original_text=cand.original_text,
+                                        qa_flags_before=cand.flags_before,
+                                        provider=provider_name,
+                                        model=model_id,
+                                        prompt_version=cfg.prompt_version,
+                                        attempts=cand.previous_attempts + 1,
+                                        last_error=err_text,
+                                    )
                                 )
-                            )
+                            if isinstance(exc, PauseableBackendError) or exc.fail_fast:
+                                aborted_reason = (
+                                    f"http_{status_code}"
+                                    if status_code is not None
+                                    else "fail_fast"
+                                )
+                                return
                             if (
                                 status_code is not None
                                 and 400 <= status_code < 500
@@ -598,25 +671,27 @@ async def run_auto_repair_pass(
                                 return
                         continue
                     except Exception as exc:  # noqa: BLE001
+                        err_text = _sanitize_exc(exc)
                         async with state_lock:
-                            failed += 1
-                            pending_records.append(
-                                UnitRepairRecord(
-                                    job_id=job_id,
-                                    unit_id=cand.unit.unit_id,
-                                    source_lang=source_lang,
-                                    source_hash=cand.source_hash,
-                                    status="failed",
-                                    origin_tier="mt",
-                                    original_text=cand.original_text,
-                                    qa_flags_before=cand.flags_before,
-                                    provider=provider_name,
-                                    model=model_id,
-                                    prompt_version=cfg.prompt_version,
-                                    attempts=attempts_now,
-                                    last_error=_sanitize_exc(exc),
+                            failed += len(group)
+                            for cand in group:
+                                pending_records.append(
+                                    UnitRepairRecord(
+                                        job_id=job_id,
+                                        unit_id=cand.unit.unit_id,
+                                        source_lang=source_lang,
+                                        source_hash=cand.source_hash,
+                                        status="failed",
+                                        origin_tier="mt",
+                                        original_text=cand.original_text,
+                                        qa_flags_before=cand.flags_before,
+                                        provider=provider_name,
+                                        model=model_id,
+                                        prompt_version=cfg.prompt_version,
+                                        attempts=cand.previous_attempts + 1,
+                                        last_error=err_text,
+                                    )
                                 )
-                            )
                             consecutive_transient += 1
                             if consecutive_transient >= cfg.consecutive_transient_limit:
                                 aborted_reason = "transient_breaker_open"
@@ -626,46 +701,51 @@ async def run_auto_repair_pass(
                 consecutive_transient = 0
                 raw_text = res.text or ""
                 raw_reply = (
-                    _preserve_battle_log_edges(cand.unit.source_text, raw_text)
-                    if cand.unit.bucket == "BATTLE_LOG"
+                    _preserve_battle_log_edges(rep.unit.source_text, raw_text)
+                    if rep.unit.bucket == "BATTLE_LOG"
                     else raw_text.strip()
                 )
-                if res.refused or _looks_like_refusal_or_meta_talk(
-                    raw_reply, source_text=cand.unit.source_text
+                if (
+                    res.refused
+                    or res.truncated
+                    or _looks_like_refusal_or_meta_talk(raw_reply, source_text=rep.unit.source_text)
                 ):
+                    reject_reason = "truncated_output" if res.truncated else "refusal_or_meta_talk"
                     async with state_lock:
-                        rejected += 1
-                        pending_records.append(
-                            UnitRepairRecord(
-                                job_id=job_id,
-                                unit_id=cand.unit.unit_id,
-                                source_lang=source_lang,
-                                source_hash=cand.source_hash,
-                                status="rejected",
-                                origin_tier="mt",
-                                original_text=cand.original_text,
-                                qa_flags_before=cand.flags_before,
-                                qa_flags_after=cand.flags_before,
-                                provider=provider_name,
-                                model=model_id,
-                                prompt_version=cfg.prompt_version,
-                                attempts=attempts_now,
-                                last_error="refusal_or_meta_talk",
+                        rejected += len(group)
+                        for cand in group:
+                            pending_records.append(
+                                UnitRepairRecord(
+                                    job_id=job_id,
+                                    unit_id=cand.unit.unit_id,
+                                    source_lang=source_lang,
+                                    source_hash=cand.source_hash,
+                                    status="rejected",
+                                    origin_tier="mt",
+                                    original_text=cand.original_text,
+                                    qa_flags_before=cand.flags_before,
+                                    qa_flags_after=cand.flags_before,
+                                    provider=provider_name,
+                                    model=model_id,
+                                    prompt_version=cfg.prompt_version,
+                                    attempts=cand.previous_attempts + 1,
+                                    last_error=reject_reason,
+                                )
                             )
-                        )
                     await _flush_records()
                     continue
 
-                is_ok, rec = await asyncio.to_thread(_postprocess_candidate, cand, raw_reply)
+                processed = await asyncio.to_thread(_postprocess_group, group, raw_reply)
                 async with state_lock:
-                    if is_ok:
-                        accepted += 1
-                    else:
-                        rejected += 1
-                    pending_records.append(rec)
+                    for is_ok, rec in processed:
+                        if is_ok:
+                            accepted += 1
+                        else:
+                            rejected += 1
+                        pending_records.append(rec)
                 await _flush_records()
 
-        worker_count = min(max(1, cfg.concurrency), len(candidates))
+        worker_count = min(max(1, cfg.concurrency), len(candidate_groups))
         tasks = [asyncio.create_task(_worker()) for _ in range(worker_count)]
         try:
             await asyncio.gather(*tasks)
