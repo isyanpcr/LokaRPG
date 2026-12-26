@@ -342,12 +342,14 @@ class _DaemonJobWorker:
             try:
                 res = fn(*args, **kwargs)
             except BaseException as exc:  # noqa: BLE001
+                self._busy_event.clear()
                 if loop is not None and fut is not None:
                     with suppress(RuntimeError):
                         loop.call_soon_threadsafe(_resolve_future_error, fut, exc)
                 else:
                     logger.warning("Background worker task %r failed: %s", fn, exc)
             else:
+                self._busy_event.clear()
                 if loop is not None and fut is not None:
                     with suppress(RuntimeError):
                         loop.call_soon_threadsafe(_resolve_future_result, fut, res)

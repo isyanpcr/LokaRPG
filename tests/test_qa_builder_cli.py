@@ -2063,12 +2063,26 @@ def test_cli_hybrid_mode_routing_and_pause_resume_cross_mode(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    import asyncio
+
+    from lokarpg.translators.free_google import FreeGoogleTranslator
+
     game_root = _copy_fixture_game(tmp_path / "cli_hybrid_game")
     monkeypatch.setenv("GEMINI_API_KEY", "AIzaCliHybridSecret12345")
     db_path = tmp_path / "hybrid_cli.db"
     stats_seen = {"free_calls": 0, "ai_calls": 0, "profiler_calls": 0}
+    free_lane_done = asyncio.Event()
+    orig_free_translate_batch = FreeGoogleTranslator.translate_batch
 
-    def hybrid_pause_handler(request: httpx.Request) -> httpx.Response:
+    async def _tracked_free_translate_batch(
+        self: FreeGoogleTranslator, *args: object, **kwargs: object
+    ) -> object:
+        try:
+            return await orig_free_translate_batch(self, *args, **kwargs)
+        finally:
+            free_lane_done.set()
+
+    async def hybrid_pause_handler(request: httpx.Request) -> httpx.Response:
         if request.url.host in {"clients5.google.com", "translate.googleapis.com"}:
             stats_seen["free_calls"] += 1
             queries = parse_qs(request.content.decode("utf-8"))["q"]
@@ -2086,24 +2100,27 @@ def test_cli_hybrid_mode_routing_and_pause_resume_cross_mode(
                 200,
                 json={"candidates": [{"content": {"parts": [{"text": json.dumps(payload)}]}}]},
             )
+        await asyncio.wait_for(free_lane_done.wait(), timeout=10.0)
         stats_seen["ai_calls"] += 1
         return httpx.Response(402, json={"error": {"message": "Payment required"}})
 
-    rc_pause = cli_main(
-        [
-            "translate",
-            str(game_root),
-            "--mode",
-            "hybrid",
-            "--provider",
-            "gemini",
-            "--register",
-            "santai",
-            "--db",
-            str(db_path),
-        ],
-        transport=httpx.MockTransport(hybrid_pause_handler),
-    )
+    with monkeypatch.context() as mp:
+        mp.setattr(FreeGoogleTranslator, "translate_batch", _tracked_free_translate_batch)
+        rc_pause = cli_main(
+            [
+                "translate",
+                str(game_root),
+                "--mode",
+                "hybrid",
+                "--provider",
+                "gemini",
+                "--register",
+                "santai",
+                "--db",
+                str(db_path),
+            ],
+            transport=httpx.MockTransport(hybrid_pause_handler),
+        )
     assert rc_pause == 1
     captured = capsys.readouterr()
     combined_out = captured.out + captured.err
