@@ -513,3 +513,89 @@ async def test_windows_real_file_lock_on_r1_xlsx_allows_rebuild_to_r2(tmp_path: 
     finally:
         kernel32.CloseHandle(ctypes.c_void_p(handle))
         await jm.shutdown()
+
+
+def test_assert_safe_workspace_path_resolves_canonical_cur_and_rejects_escapes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Short-path fallback / transient PermissionError on -shm must not false-positive."""
+    import os
+    import subprocess
+
+    from lokarpg.web.security import InputValidationError, assert_safe_workspace_path
+
+    real_root = tmp_path / "runneradmin" / "game"
+    work_dir = real_root / ".lokarpg"
+    work_dir.mkdir(parents=True)
+    real_shm = work_dir / "cache.db-shm"
+    real_shm.write_bytes(b"")
+    real_root_resolved = real_root.resolve()
+    expected_shm = real_root_resolved / ".lokarpg" / "cache.db-shm"
+
+    # Simulate Windows 8.3 short-path alias where project_root resolves to long path,
+    # while raw path.resolve() falls back to unexpanded short path (Py 3.11 delete-pending -shm).
+    alias_root = tmp_path / "RUNNER~1" / "game"
+    alias_shm = alias_root / ".lokarpg" / "cache.db-shm"
+    orig_resolve = Path.resolve
+
+    def _alias_fallback_resolve(self: Path, strict: bool = False) -> Path:
+        if self == alias_root:
+            return real_root_resolved
+        if self == alias_shm:
+            return alias_shm
+        return orig_resolve(self, strict=strict)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "resolve", _alias_fallback_resolve)
+        resolved = assert_safe_workspace_path(alias_shm, alias_root, label="cache.db-shm")
+        assert resolved == expected_shm
+
+    # Simulate cur.resolve() raising PermissionError on a transiently locked/delete-pending -shm.
+    def _locked_shm_resolve(self: Path, strict: bool = False) -> Path:
+        if self == alias_root:
+            return real_root_resolved
+        if self == expected_shm:
+            raise PermissionError("WinError 5: delete pending")
+        return orig_resolve(self, strict=strict)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "resolve", _locked_shm_resolve)
+        resolved = assert_safe_workspace_path(alias_shm, alias_root, label="cache.db-shm")
+        assert resolved == expected_shm
+
+        # Genuine path escapes must still be rejected.
+        with pytest.raises(InputValidationError, match="escapes project directory"):
+            assert_safe_workspace_path(alias_root / ".." / "escape.txt", alias_root, label="escape")
+        with pytest.raises(InputValidationError, match="escapes project directory"):
+            assert_safe_workspace_path(tmp_path / "outside.txt", alias_root, label="escape")
+
+    # Real junction (Windows) or symlink (POSIX) inside project_root must still be rejected,
+    # even if resolve() raises PermissionError on its descendant.
+    outside_dir = tmp_path / "outside_target"
+    outside_dir.mkdir()
+    link_dir = real_root / ".escaped_link"
+    if sys.platform == "win32":
+        proc = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link_dir), str(outside_dir)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr or proc.stdout
+    else:
+        os.symlink(outside_dir, link_dir, target_is_directory=True)
+
+    linked_leaf = link_dir / "cache.db-shm"
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            Path,
+            "resolve",
+            lambda self, strict=False: (
+                (_ for _ in ()).throw(PermissionError("locked"))
+                if self.name == "cache.db-shm"
+                else orig_resolve(self, strict=strict)
+            ),
+        )
+        with pytest.raises(InputValidationError, match="symlink or junction|escapes"):
+            assert_safe_workspace_path(linked_leaf, real_root, label="cache.db-shm")

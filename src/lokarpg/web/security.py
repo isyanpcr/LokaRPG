@@ -193,7 +193,12 @@ def assert_safe_workspace_path(
         if _is_reparse_or_symlink(cur):
             raise InputValidationError(f"{label} traverses symlink or junction: {cur}")
 
-    resolved = path.resolve()
+    try:
+        resolved = cur.resolve()
+    except OSError:
+        if _is_reparse_or_symlink(cur):
+            raise InputValidationError(f"{label} traverses symlink or junction: {cur}") from None
+        resolved = cur
     if not resolved.is_relative_to(root_resolved):
         raise InputValidationError(f"{label} escapes project directory: {path}")
 
