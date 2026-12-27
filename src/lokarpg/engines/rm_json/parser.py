@@ -26,6 +26,7 @@ from lokarpg.core.models import (
     SystemTranslationReport,
     TextSegment,
     TextUnit,
+    UnitBucket,
 )
 from lokarpg.core.script_detect import _JP_SCRIPT_RE, has_translatable_script
 from lokarpg.core.shield import (
@@ -117,10 +118,11 @@ _HELP_DESC_RE = re.compile(
     r"(<Help\s+Description>\r?\n?)(.*?)(\r?\n?</Help\s+Description>)",
     re.IGNORECASE | re.DOTALL,
 )
-_HELP_DESC_LOC_RE = re.compile(r"^([A-Za-z]+)\[(\d+)\]\.note#help_description$")
+_HELP_DESC_LOC_RE = re.compile(r"^([A-Za-z]+)\[(\d+)\]\.note#help_description(?::(\d+))?$")
 _DB_FIELD_LOC_RE = re.compile(
     r"^(Actors|Classes|Skills|Items|Weapons|Armors|Enemies|States)\[(\d+)\]"
-    r"\.(name|nickname|profile|description)$"
+    r"\.(name|nickname|profile|description)$",
+    re.IGNORECASE,
 )
 _MZ_357_LOC_RE = re.compile(
     r"^(?:events\[(\d+)\]\.pages\[(\d+)\]"
@@ -1317,7 +1319,7 @@ def _extract_full_db_display_units(
         rows = read_fn(db_path)
         if not isinstance(rows, list):
             continue
-        stem = db_path.stem
+        stem = Path(file_name).stem
         seen_row_ids: set[Any] = set()
         for row_index, row in enumerate(rows):
             if not isinstance(row, dict):
@@ -1356,24 +1358,33 @@ def _extract_full_db_display_units(
 
             note_val = row.get("note")
             if isinstance(note_val, str) and "<" in note_val:
-                m_help = _HELP_DESC_RE.search(note_val)
-                if m_help is not None:
+                for b_idx, m_help in enumerate(_HELP_DESC_RE.finditer(note_val)):
                     inner = m_help.group(2)
-                    if inner.strip():
-                        unit_id = f"{stem}:{row_key}:note:help_description"
-                        if unit_id not in existing_ids:
-                            units_out.append(
-                                TextUnit(
-                                    unit_id=unit_id,
-                                    file_name=file_name,
-                                    bucket="UI_MENU",
-                                    source_text=inner,
-                                    speaker="NARRATOR",
-                                    location=f"{stem}[{row_index}].note#help_description",
-                                    protected_logic=_is_protected_text(inner, protected),
-                                )
+                    if not inner.strip():
+                        continue
+                    unit_id = (
+                        f"{stem}:{row_key}:note:help_description"
+                        if b_idx == 0
+                        else f"{stem}:{row_key}:note:help_description:{b_idx}"
+                    )
+                    loc = (
+                        f"{stem}[{row_index}].note#help_description"
+                        if b_idx == 0
+                        else f"{stem}[{row_index}].note#help_description:{b_idx}"
+                    )
+                    if unit_id not in existing_ids:
+                        units_out.append(
+                            TextUnit(
+                                unit_id=unit_id,
+                                file_name=file_name,
+                                bucket="UI_MENU",
+                                source_text=inner,
+                                speaker="NARRATOR",
+                                location=loc,
+                                protected_logic=_is_protected_text(inner, protected),
                             )
-                            existing_ids.add(unit_id)
+                        )
+                        existing_ids.add(unit_id)
 
 
 def _extract_database_messages(
@@ -1398,7 +1409,7 @@ def _extract_database_messages(
         rows = read_fn(db_path)
         if not isinstance(rows, list):
             continue
-        stem = db_path.stem
+        stem = Path(file_name).stem
         seen_row_ids: set[Any] = set()
         for row_index, row in enumerate(rows):
             if not isinstance(row, dict):
@@ -1442,6 +1453,8 @@ def _extract_jp_actor_units(
     units_out: list[TextUnit],
     *,
     source_lang: str,
+    cross_ref_row_locks: Mapping[str, str] | None = None,
+    cross_ref_name_locks: Mapping[str, str] | None = None,
     _read_json: Any = None,
 ) -> None:
     """Extract JP Actors.json name and nickname fields without altering array indices."""
@@ -1481,8 +1494,16 @@ def _extract_jp_actor_units(
             plain_stripped = plain.strip()
             if plain_stripped == "未使用" or re.search(r"_\d+$", plain_stripped) is not None:
                 continue
-            protected = _is_protected_text(val, protected_literals) or (
-                bool(plain) and _is_protected_text(plain, protected_literals)
+            lock_reason: str | None = None
+            if field == "name":
+                if cross_ref_row_locks:
+                    lock_reason = cross_ref_row_locks.get(f"Actors.json:{row_id}")
+                if not lock_reason and cross_ref_name_locks:
+                    lock_reason = cross_ref_name_locks.get(val.strip().casefold())
+            protected = (
+                bool(lock_reason)
+                or _is_protected_text(val, protected_literals)
+                or (bool(plain) and _is_protected_text(plain, protected_literals))
             )
             units_out.append(
                 TextUnit(
@@ -1493,6 +1514,7 @@ def _extract_jp_actor_units(
                     speaker="NARRATOR",
                     location=f"Actors[{row_index}].{field}",
                     protected_logic=protected,
+                    lock_reason=lock_reason,
                 )
             )
 
@@ -1627,6 +1649,7 @@ def extract_project(
                     choices_out=choice_groups,
                     scroll_out=scroll_blocks,
                     source_lang=source_lang,
+                    plugin_protected_literals=non_plugin_protected,
                 )
 
     common_path = find_child_ci(data_dir, "CommonEvents.json", want_dir=False)
@@ -1656,6 +1679,7 @@ def extract_project(
                     choices_out=choice_groups,
                     scroll_out=scroll_blocks,
                     source_lang=source_lang,
+                    plugin_protected_literals=non_plugin_protected,
                 )
 
     troops_path = find_child_ci(data_dir, "Troops.json", want_dir=False)
@@ -1705,6 +1729,8 @@ def extract_project(
         protected,
         units,
         source_lang=source_lang,
+        cross_ref_row_locks=scan.cross_ref_row_locks,
+        cross_ref_name_locks=scan.cross_ref_name_locks,
         _read_json=load_json,
     )
     _extract_full_db_display_units(
@@ -1725,6 +1751,7 @@ def extract_project(
             extract_plugins_js_units(
                 plugins_js_path,
                 protected_literals=non_plugin_protected,
+                allowed_base=profile.app_root.resolve(),
             )
         )
 
@@ -1957,7 +1984,8 @@ class InjectedEventFile:
 
 def snapshot_event_structure(orig: Any, file_name: str) -> EventStructureSnapshot | None:
     """Capture pre-mutation event array lengths, page counts, and command skeletons."""
-    if file_name == "CommonEvents.json":
+    fname_cf = file_name.casefold()
+    if fname_cf == "commonevents.json":
         if not isinstance(orig, list):
             return None
         command_skeletons: dict[
@@ -1974,7 +2002,7 @@ def snapshot_event_structure(orig: Any, file_name: str) -> EventStructureSnapsho
             command_skeletons=command_skeletons,
         )
 
-    if file_name == "Troops.json":
+    if fname_cf == "troops.json":
         if not isinstance(orig, list):
             return None
         kind: Literal["troops", "map"] = "troops"
@@ -2012,6 +2040,35 @@ def _fit_lines_to_slot_count(lines: Sequence[str], slot_count: int) -> list[str]
     if len(lines) < slot_count:
         return [*lines, *([""] * (slot_count - len(lines)))]
     return [*lines[: slot_count - 1], "\n".join(lines[slot_count - 1 :])]
+
+
+_BLOCK_INJECTION_FATAL_CODES: frozenset[str] = frozenset(
+    {
+        "injected_executable_syntax",
+        "internal_tag_leak",
+        "unexpected_angle_tag",
+    }
+)
+
+
+def _block_text_has_injection_issue(
+    source_text: str,
+    cand_text: str,
+    *,
+    bucket: UnitBucket,
+    source_lang: str,
+    custom_tags: Sequence[str],
+    enable_mz_slug_macros: bool,
+) -> bool:
+    result = validate_translation(
+        source_text,
+        cand_text,
+        bucket=bucket,
+        source_lang=source_lang,
+        custom_tags=custom_tags,
+        enable_mz_slug_macros=enable_mz_slug_macros,
+    )
+    return any(iss.code in _BLOCK_INJECTION_FATAL_CODES for iss in result.issues)
 
 
 def inject_project(
@@ -2063,6 +2120,15 @@ def inject_project(
         raw = translations[entry.unit_id]
         if not isinstance(raw, str):
             raise TypeError(f"displayName translation must be str: {entry.unit_id}")
+        if not validate_translation(
+            entry.source_text,
+            raw,
+            bucket="UI_MENU",
+            source_lang=source_lang,
+            custom_tags=custom_tags,
+            enable_mz_slug_macros=enable_mz_slug,
+        ).valid:
+            continue
         data = ensure_loaded(entry.file_name)
         data["displayName"] = raw
         dirty_files.add(entry.file_name)
@@ -2073,28 +2139,46 @@ def inject_project(
         raw = translations[db_entry.unit_id]
         if not isinstance(raw, str):
             raise TypeError(f"database_message translation must be str: {db_entry.unit_id}")
+        if not validate_translation(
+            db_entry.source_text,
+            raw,
+            bucket="BATTLE_LOG",
+            source_lang=source_lang,
+            custom_tags=custom_tags,
+            enable_mz_slug_macros=enable_mz_slug,
+        ).valid:
+            continue
         data = ensure_loaded(db_entry.file_name)
         data[db_entry.row_index][db_entry.field_name] = raw
         dirty_files.add(db_entry.file_name)
+
+    canonical_db_by_cf = {fname.casefold(): fname for fname, _fields in _FULL_DB_DISPLAY_FIELDS}
+    help_desc_edits: dict[tuple[str, int], dict[int, str]] = {}
 
     for unit in parsed.units:
         if unit.unit_id not in eligible_ids:
             continue
         db_m = _DB_FIELD_LOC_RE.fullmatch(unit.location)
         if db_m is not None:
-            stem = db_m.group(1)
-            if (
-                stem == "Actors"
-                and source_lang in ("ja", "auto")
-                and db_m.group(3) in ("name", "nickname")
-            ):
+            raw_fname = f"{db_m.group(1)}.json"
+            fname = canonical_db_by_cf.get(raw_fname.casefold(), raw_fname)
+            stem = Path(fname).stem
+            field_name = db_m.group(3).lower()
+            if stem == "Actors" and field_name in ("name", "nickname"):
                 continue
             row_idx = int(db_m.group(2))
-            field_name = db_m.group(3)
             cand = translations[unit.unit_id]
             if not isinstance(cand, str) or not cand.strip():
                 continue
-            fname = f"{stem}.json"
+            if not validate_translation(
+                unit.source_text,
+                cand,
+                bucket=unit.bucket,
+                source_lang=source_lang,
+                custom_tags=custom_tags,
+                enable_mz_slug_macros=enable_mz_slug,
+            ).valid:
+                continue
             data = ensure_loaded(fname)
             if (
                 isinstance(data, list)
@@ -2108,28 +2192,50 @@ def inject_project(
 
         help_m = _HELP_DESC_LOC_RE.fullmatch(unit.location)
         if help_m is not None:
-            stem = help_m.group(1)
+            raw_fname = f"{help_m.group(1)}.json"
+            fname = canonical_db_by_cf.get(raw_fname.casefold(), raw_fname)
             row_idx = int(help_m.group(2))
+            block_idx = int(help_m.group(3)) if help_m.group(3) is not None else 0
             cand = translations[unit.unit_id]
             if not isinstance(cand, str):
                 continue
-            fname = f"{stem}.json"
-            data = ensure_loaded(fname)
-            if (
-                isinstance(data, list)
-                and 0 <= row_idx < len(data)
-                and isinstance(data[row_idx], dict)
-                and isinstance(data[row_idx].get("note"), str)
-            ):
-                orig_note = data[row_idx]["note"]
-                new_note = _HELP_DESC_RE.sub(
-                    lambda m, replacement=cand: f"{m.group(1)}{replacement}{m.group(3)}",
-                    orig_note,
-                    count=1,
-                )
-                if new_note != orig_note:
-                    data[row_idx]["note"] = new_note
-                    dirty_files.add(fname)
+            if not validate_translation(
+                unit.source_text,
+                cand,
+                bucket=unit.bucket,
+                source_lang=source_lang,
+                custom_tags=custom_tags,
+                enable_mz_slug_macros=enable_mz_slug,
+            ).valid:
+                continue
+            help_desc_edits.setdefault((fname, row_idx), {})[block_idx] = cand
+
+    for (fname, row_idx), block_map in help_desc_edits.items():
+        data = ensure_loaded(fname)
+        if (
+            isinstance(data, list)
+            and 0 <= row_idx < len(data)
+            and isinstance(data[row_idx], dict)
+            and isinstance(data[row_idx].get("note"), str)
+        ):
+            orig_note = data[row_idx]["note"]
+            counter = [0]
+
+            def _replace_help_block(
+                m: re.Match[str],
+                _bm: dict[int, str] = block_map,
+                _cnt: list[int] = counter,
+            ) -> str:
+                idx_now = _cnt[0]
+                _cnt[0] += 1
+                if idx_now in _bm:
+                    return f"{m.group(1)}{_bm[idx_now]}{m.group(3)}"
+                return m.group(0)
+
+            new_note = _HELP_DESC_RE.sub(_replace_help_block, orig_note)
+            if new_note != orig_note:
+                data[row_idx]["note"] = new_note
+                dirty_files.add(fname)
 
     # Apply MZ 357 safe display argument edits without touching 657 or non-display args.
     mz_357_groups: dict[tuple[str, str, int, int | None, int], list[TextUnit]] = {}
@@ -2170,10 +2276,18 @@ def inject_project(
                     and isinstance(params[3], dict)
                 ):
                     u_prefix = g_units[0].unit_id.split(":357.", 1)[0]
+                    filtered_357 = {
+                        u.unit_id: translations[u.unit_id]
+                        for u in g_units
+                        if u.unit_id in translations
+                    }
                     new_args, changed = patch_mz_357_args(
                         params[3],
                         unit_prefix=u_prefix,
-                        translations=translations,
+                        translations=filtered_357,
+                        source_lang=source_lang,
+                        custom_tags=custom_tags,
+                        enable_mz_slug_macros=enable_mz_slug,
                     )
                     if changed:
                         params[3] = new_args
@@ -2219,16 +2333,28 @@ def inject_project(
         data = ensure_loaded(group.location.file_name)
         cmd_list = _get_command_list(data, group.location)
         cmd_102 = cmd_list[group.cmd_index]
+        applied_choice = False
         for item in updates:
             assert item.unit_id is not None
             raw = translations[item.unit_id]
             if not isinstance(raw, str):
                 raise TypeError(f"Choice translation must be str: {item.unit_id}")
+            if not validate_translation(
+                item.visible_text,
+                raw,
+                bucket="CHOICE",
+                source_lang=source_lang,
+                custom_tags=custom_tags,
+                enable_mz_slug_macros=enable_mz_slug,
+            ).valid:
+                continue
             final_text = f"{item.prefix}{raw}{item.suffix}"
             cmd_102["parameters"][0][item.index] = final_text
             for branch_idx in item.branch_indices:
                 cmd_list[branch_idx]["parameters"][1] = final_text
-        dirty_files.add(group.location.file_name)
+            applied_choice = True
+        if applied_choice:
+            dirty_files.add(group.location.file_name)
 
     for unit in parsed.units:
         if unit.unit_id not in eligible_ids or not unit.location.endswith(".parameters[1]"):
@@ -2316,6 +2442,47 @@ def inject_project(
         if pages is None and not has_eligible and not has_speaker_edit:
             continue
 
+        new_commands: list[dict[str, Any]] = []
+        line_bucket: UnitBucket = "DIALOGUE" if line_code == 401 else "SCROLL"
+        valid_seg_translations: dict[str, list[str]] = {}
+        has_invalid_seg = False
+        for seg in block.segments:
+            if seg.is_spacer or seg.unit_id is None or seg.unit_id not in eligible_ids:
+                continue
+            cand_text = translations[seg.unit_id]
+            if not isinstance(cand_text, str) or _block_text_has_injection_issue(
+                seg.text,
+                cand_text,
+                bucket=line_bucket,
+                source_lang=source_lang,
+                custom_tags=custom_tags,
+                enable_mz_slug_macros=enable_mz_slug,
+            ):
+                has_invalid_seg = True
+                continue
+            valid_seg_translations[seg.unit_id] = _resolve_line_replacement(cand_text)
+
+        if has_invalid_seg:
+            pages = None
+        elif pages is not None:
+            block_src_text = "\n".join(
+                seg.text if not seg.is_spacer else "\n".join(seg.original_lines or ("",))
+                for seg in block.segments
+            )
+            pages_text = "\n".join(text_line for page_lines in pages for text_line in page_lines)
+            if _block_text_has_injection_issue(
+                block_src_text,
+                pages_text,
+                bucket=line_bucket,
+                source_lang=source_lang,
+                custom_tags=custom_tags,
+                enable_mz_slug_macros=enable_mz_slug,
+            ):
+                pages = None
+
+        if pages is None and not valid_seg_translations and not has_speaker_edit:
+            continue
+
         data = ensure_loaded(block.location.file_name)
         cmd_list = _get_command_list(data, block.location)
         if has_speaker_edit and isinstance(block, DialogueBlock):
@@ -2328,11 +2495,10 @@ def inject_project(
             ):
                 orig_params[4] = speaker_translation
 
-        if pages is None and not has_eligible:
+        if pages is None and not valid_seg_translations:
             dirty_files.add(block.location.file_name)
             continue
 
-        new_commands: list[dict[str, Any]] = []
         if pages is not None and isinstance(block, DialogueBlock):
             header_params = copy.deepcopy(list(block.header_parameters))
             if has_speaker_edit and len(header_params) >= 5 and isinstance(header_params[4], str):
@@ -2355,8 +2521,8 @@ def inject_project(
             for seg in block.segments:
                 if seg.is_spacer:
                     candidate_lines.extend(seg.original_lines or ("",))
-                elif seg.unit_id is not None and seg.unit_id in eligible_ids:
-                    candidate_lines.extend(_resolve_line_replacement(translations[seg.unit_id]))
+                elif seg.unit_id is not None and seg.unit_id in valid_seg_translations:
+                    candidate_lines.extend(valid_seg_translations[seg.unit_id])
                 else:
                     candidate_lines.extend(seg.original_lines)
             if save_safe:

@@ -554,6 +554,7 @@ async def test_editor_reset_cache_hit_follows_6tier_and_replace_preview_hash_409
                 allow_overwrite_human=True,
             )
         job.editor_state_cache = None
+        job.editor_index_rev = -1
 
         # Warm cache via GET /units and verify base_tier + has_unit_override=False before edit.
         warmed = (await client.get(f"/api/jobs/{job_id}/units", headers=HEADERS)).json()["units"]

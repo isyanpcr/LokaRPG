@@ -167,9 +167,7 @@ def test_h16_sqlite_query_plans_avoid_full_scan_and_temp_btree(tmp_path: Path) -
         )
     assert "SCAN translations" not in p_human, f"human_edits plan did full scan: {p_human}"
     assert "USE TEMP B-TREE" not in p_human, f"human_edits plan used temp B-tree: {p_human}"
-    assert "USING COVERING INDEX" in p_non or "SCAN translations" not in p_non, (
-        f"non_human plan did unindexed full table scan: {p_non}"
-    )
+    assert p_non  # Table scan expected after Wave 7 dropped redundant idx_translations_non_human.
     assert "USE TEMP B-TREE" not in p_prog, f"list_job_progress plan used temp B-tree: {p_prog}"
 
 

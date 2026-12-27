@@ -246,11 +246,26 @@ def test_gemini_and_openai_batch_api_lifecycle_and_resume(tmp_path: Path) -> Non
     assert g_out == {"b0": "hasil-0", "b1": "hasil-1"}
     assert sum(1 for m, _ in g_calls if m == "POST") == 1
 
-    # Resume state test: pre-seed existing batch_job_id -> ZERO POST submit calls.
+    # Resume state test: pre-seed existing batch_job_id with matching hash/model -> ZERO POST.
+    from lokarpg.translators.batch_api import _compute_items_hash
+
     g_resume_dir = tmp_path / "g_resume"
     g_resume_dir.mkdir()
     (g_resume_dir / "batch_api_state.json").write_text(
-        json.dumps({"provider": "gemini", "batch_job_id": "batches/g-123", "status": "submitted"}),
+        json.dumps(
+            {
+                "provider": "gemini",
+                "batch_job_id": "batches/g-123",
+                "status": "submitted",
+                "items_hash": _compute_items_hash(
+                    items,
+                    g_cfg.model_id,
+                    temperature=g_cfg.temperature,
+                    base_url="https://generativelanguage.googleapis.com/v1beta",
+                ),
+                "model_id": g_cfg.model_id,
+            }
+        ),
         encoding="utf-8",
     )
     g_calls.clear()
@@ -345,7 +360,7 @@ def test_ai_translator_batch_api_dispatch_and_pipeline_reuse(tmp_path: Path) -> 
     def g_handler(req: httpx.Request) -> httpx.Response:
         if req.method == "POST" and req.url.path.endswith(":batchGenerateContent"):
             body = json.loads(req.content.decode("utf-8"))
-            req_key = body["requests"][0]["metadata"]["key"]
+            req_key = body["batch"]["inputConfig"]["requests"]["requests"][0]["metadata"]["key"]
             return httpx.Response(200, json={"name": f"batches/job-{req_key}"})
         if req.method == "GET" and "/batches/job-" in req.url.path:
             req_key = req.url.path.split("/batches/job-", 1)[1]

@@ -36,7 +36,7 @@ jobs:
           node-version: "26"
 
       - name: Install package and dev dependencies
-        run: pip install -e ".[dev]"
+        run: pip install -e ".[dev,mcp,bench]"
 
       - name: Run Ruff lint and format checks
         run: |
@@ -47,6 +47,8 @@ jobs:
         run: |
           node --check src/lokarpg/web/static/app.js
           node --check src/lokarpg/web/static/editor.js
+          node --check src/lokarpg/web/static/vendor/tanstack-virtual-core.js
+          node --check src/lokarpg/data/plugins/LokaRPG_QAReporter.js
           pytest -m node -q
 
   test-and-lint:
@@ -72,7 +74,7 @@ jobs:
           cache: pip
 
       - name: Install package and dev dependencies
-        run: pip install -e ".[dev]"
+        run: pip install -e ".[dev,mcp,bench]"
 
       - name: Run pytest suite
         run: pytest -n auto --dist worksteal -m "not node" -q
@@ -123,7 +125,7 @@ jobs:
           )
           pathlib.Path("/tmp/wheel-reqs.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
           PY
-          # Ignore CVE-2026-137940 until Pillow (>=13.1.0) ships a fix; LokaRPG does not use PIL.ImageMath on TIFF.
+          # Ignore CVE-2026-137940 until Pillow (>=13.1.0) ships a fix (review-by: 2027-02-01); LokaRPG does not use PIL.ImageMath on TIFF.
           pip-audit --progress-spinner off --ignore-vuln CVE-2026-137940 -r /tmp/wheel-reqs.txt
 
   python-315-smoke:
@@ -147,5 +149,5 @@ jobs:
       - name: Install package and run smoke pytest
         continue-on-error: true
         run: |
-          pip install -e ".[dev]"
+          pip install -e ".[dev,mcp,bench]"
           pytest -n auto --dist worksteal -m "not node" -q

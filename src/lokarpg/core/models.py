@@ -1131,12 +1131,59 @@ def _lookup_normalized_mapping(
     return None
 
 
+PROMPT_WRAPPER_TAG_NAMES: tuple[str, ...] = (
+    "style_profile",
+    "glossary",
+    "avoid_words",
+    "speaker_pronouns",
+    "dynamic_tm",
+    "prev_context",
+    "next_context",
+    "retry_feedback",
+)
+_PROMPT_WRAPPER_TAGS_PATTERN = "|".join(PROMPT_WRAPPER_TAG_NAMES)
+_LT_GT_RE = re.compile(r"[<>]")
+
+
+def _strip_tags_linear(text: str, tag_re: re.Pattern[str]) -> str:
+    """Strip arbitrarily nested matching tags in a single O(n) stack pass."""
+    if "<" not in text or ">" not in text:
+        return text
+    out: list[str] = []
+    lt_stack: list[int] = []
+    pos = 0
+    for m in _LT_GT_RE.finditer(text):
+        m_pos = m.start()
+        if m_pos > pos:
+            seg = text[pos:m_pos]
+            out.append(seg)
+            if "\n" in seg or "\r" in seg:
+                lt_stack.clear()
+        ch = m.group(0)
+        if ch == "<":
+            lt_stack.append(len(out))
+            out.append("<")
+        elif lt_stack:
+            lt_idx = lt_stack.pop()
+            cand = "".join(out[lt_idx:]) + ">"
+            if tag_re.fullmatch(cand) is not None:
+                del out[lt_idx:]
+            else:
+                out.append(">")
+                lt_stack.clear()
+        else:
+            out.append(">")
+        pos = m.end()
+    if pos < len(text):
+        out.append(text[pos:])
+    return "".join(out)
+
+
 _PROFILE_CTRL_BIDI_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]")
 _PROFILE_FENCE_RE = re.compile(r"```[A-Za-z0-9_-]*")
 _PROFILE_XML_DELIM_RE = re.compile(
-    r"</?\s*(?:style_profile|glossary|avoid_words|speaker_pronouns|prev_context"
-    r"|next_context|retry_feedback|untrusted_data_[0-9a-fA-F_]*|system|assistant|developer)"
-    r"(?:\s+[^>]*)?>",
+    rf"</?\s*(?:untrusted_data_[^<>\r\n]*"
+    rf"|(?:{_PROMPT_WRAPPER_TAGS_PATTERN}|system|assistant|developer)(?:[\s/][^<>\r\n]*)?)>",
     re.IGNORECASE,
 )
 _PROFILE_OVERRIDE_RE = re.compile(
@@ -1160,7 +1207,9 @@ def sanitize_profile_text(
         return ""
     cleaned = _PROFILE_CTRL_BIDI_RE.sub(" ", str(text))
     cleaned = _PROFILE_FENCE_RE.sub("", cleaned)
-    cleaned = _PROFILE_XML_DELIM_RE.sub("", cleaned)
+    cleaned = _strip_tags_linear(cleaned, _PROFILE_XML_DELIM_RE)
+    if "<" in cleaned and ">" in cleaned and _PROFILE_XML_DELIM_RE.search(cleaned) is not None:
+        cleaned = _strip_tags_linear(cleaned, _PROFILE_XML_DELIM_RE)
     if strip_overrides:
         cleaned = _PROFILE_OVERRIDE_RE.sub("", cleaned)
     cleaned = _PROFILE_WS_RE.sub(" ", cleaned).strip()

@@ -330,6 +330,18 @@ _PROFILER_SCHEMA: dict[str, Any] = {
                             "tier_3_sangat_gaul",
                         ],
                     },
+                    "voice_archetype": {
+                        "type": "string",
+                        "enum": [
+                            "neutral",
+                            "noble_formal",
+                            "casual_buddy",
+                            "rough_tsundere",
+                            "elder_archaic",
+                            "shy_polite",
+                            "cold_stoic",
+                        ],
+                    },
                     "emotional_style_shifts": {"type": "string"},
                     "addressee_overrides": {
                         "type": "array",
@@ -357,6 +369,7 @@ _PROFILER_SCHEMA: dict[str, Any] = {
                     "other_pronoun",
                     "tone",
                     "casualness_tier",
+                    "voice_archetype",
                     "emotional_style_shifts",
                     "addressee_overrides",
                 ],
@@ -378,6 +391,9 @@ _PROFILER_SCHEMA: dict[str, Any] = {
                 "additionalProperties": False,
             },
         },
+        "formal_speakers": {"type": "array", "items": {"type": "string"}},
+        "sfx_mode": {"type": "string", "enum": ["localize", "keep", "hybrid"]},
+        "slang_allowlist": {"type": "array", "items": {"type": "string"}},
     },
     "required": [
         "genre_and_tone",
@@ -385,6 +401,9 @@ _PROFILER_SCHEMA: dict[str, Any] = {
         "genre_guard",
         "pronoun_entries",
         "glossary_entries",
+        "formal_speakers",
+        "sfx_mode",
+        "slang_allowlist",
     ],
     "additionalProperties": False,
 }
@@ -550,7 +569,10 @@ def build_profiler_sample(
     if len(candidates) <= max_samples:
         return [u for _, u in candidates]
 
-    map_names = sorted({u.file_name for _, u in candidates if _MAP_NUM_RE.fullmatch(u.file_name)})
+    map_names = sorted(
+        {u.file_name for _, u in candidates if _MAP_NUM_RE.fullmatch(u.file_name)},
+        key=_natural_map_sort_key,
+    )
     map_arc: dict[str, str] = {}
     if len(map_names) == 1:
         map_arc[map_names[0]] = "early"
@@ -589,7 +611,11 @@ def build_profiler_sample(
         speaker_budget = max_samples // 2
         by_speaker: dict[str, list[tuple[int, TextUnit]]] = {}
         for pos, (_orig_idx, unit) in enumerate(candidates):
-            if unit.bucket == "DIALOGUE" and unit.speaker.strip().upper() != "NARRATOR":
+            if (
+                unit.bucket == "DIALOGUE"
+                and bool(unit.speaker.strip())
+                and unit.speaker.strip().upper() != "NARRATOR"
+            ):
                 by_speaker.setdefault(unit.speaker, []).append((pos, unit))
         recurring = sorted(
             ((sp, pairs) for sp, pairs in by_speaker.items() if len(pairs) >= 2),
@@ -634,12 +660,22 @@ def build_profiler_sample(
     return chosen
 
 
+def _natural_map_sort_key(file_name: str) -> tuple[int, str]:
+    match = re.fullmatch(r"Map(\d+)\.json", file_name, re.IGNORECASE)
+    if match is None:
+        return (10**9, file_name.lower())
+    return (int(match.group(1)), file_name.lower())
+
+
 def collect_speaker_roster(parsed: ParsedProject) -> dict[str, int]:
     """Collect dialogue speaker frequencies from extracted units."""
     counts = Counter(
         u.speaker
         for u in parsed.units
-        if u.bucket == "DIALOGUE" and not u.protected_logic and not u.unsupported
+        if u.bucket == "DIALOGUE"
+        and bool(u.speaker.strip())
+        and not u.protected_logic
+        and not u.unsupported
     )
     return dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
 
@@ -1063,6 +1099,12 @@ def _parse_profiler_response(
         else ()
     )
     sfx_mode = _normalize_sfx_mode(data.get("sfx_mode"))
+    raw_slang_allow = data.get("slang_allowlist")
+    slang_allowlist = (
+        tuple(str(w).strip() for w in raw_slang_allow if isinstance(w, str) and w.strip())
+        if isinstance(raw_slang_allow, list)
+        else ()
+    )
 
     return sanitize_style_profile(
         GameStyleProfile(
@@ -1075,6 +1117,7 @@ def _parse_profiler_response(
             glossary=glossary,
             formal_speakers=formal_speakers,
             sfx_mode=sfx_mode,
+            slang_allowlist=slang_allowlist,
         )
     )
 
@@ -1090,9 +1133,13 @@ def _build_profiler_prompts(
     shape_hint = (
         ' Output keys: "genre_and_tone" (str), "default_casualness_tier" '
         '("tier_1_sopan_santai"|"tier_2_santai_natural"|"tier_3_sangat_gaul"), '
-        '"genre_guard" (str), "pronoun_entries" '
+        '"genre_guard" (str), "formal_speakers" ([str]), '
+        '"sfx_mode" ("localize"|"keep"|"hybrid"), "slang_allowlist" ([str]), '
+        '"pronoun_entries" '
         '([{"speaker_id": str, "self_pronoun": str, "other_pronoun": str, "tone": str, '
         '"casualness_tier": "tier_1_sopan_santai"|"tier_2_santai_natural"|"tier_3_sangat_gaul", '
+        '"voice_archetype": "neutral"|"noble_formal"|"casual_buddy"|"rough_tsundere"|'
+        '"elder_archaic"|"shy_polite"|"cold_stoic", '
         '"emotional_style_shifts": str, '
         '"addressee_overrides": [{"addressee_id": str, "self_pronoun": str, '
         '"other_pronoun": str, "tone": str}]}]), and "glossary_entries" '
@@ -1197,14 +1244,22 @@ def _build_profiler_prompts(
         recurring_terms = _extract_recurring_ja_dialogue_terms(parsed, existing_terms)
         if recurring_terms:
             db_summary["RecurringDialogueTerms"] = recurring_terms
-    sample_lines = [
-        {
-            "file": u.file_name,
-            "speaker": u.speaker,
-            "text": u.source_text,
-        }
-        for u in sample
-    ]
+    sample_lines: list[dict[str, str]] = []
+    total_sample_chars = 0
+    max_per_sample_chars = 320
+    max_total_sample_chars = 24_000
+    for u in sample:
+        trimmed = u.source_text[:max_per_sample_chars]
+        if total_sample_chars + len(trimmed) > max_total_sample_chars:
+            break
+        sample_lines.append(
+            {
+                "file": u.file_name,
+                "speaker": u.speaker,
+                "text": trimmed,
+            }
+        )
+        total_sample_chars += len(trimmed)
     user_payload = {
         "game_title": parsed.profile.game_title,
         "speaker_counts": roster,

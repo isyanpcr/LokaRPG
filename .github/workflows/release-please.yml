@@ -14,14 +14,14 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+    env:
+      HAS_RP_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN != '' }}
     outputs:
       release_created: ${{ steps.release.outputs.release_created }}
       tag_name: ${{ steps.release.outputs.tag_name }}
     steps:
       - name: Warn if RELEASE_PLEASE_TOKEN is unset
         if: ${{ env.HAS_RP_TOKEN != 'true' }}
-        env:
-          HAS_RP_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN != '' }}
         run: |
           echo "::warning::RELEASE_PLEASE_TOKEN is unset; releases created with GITHUB_TOKEN will not trigger publish.yml."
       - id: release

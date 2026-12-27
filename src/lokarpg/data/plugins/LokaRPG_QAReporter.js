@@ -24,21 +24,45 @@
  *   Issue tab (never embeds base64 image payloads in the URL).
  */
 
-(() => {
+(function () {
     "use strict";
 
-    const PLUGIN_NAME = "LokaRPG_QAReporter";
-    const DEFAULT_REPO_URL = "https://github.com/isyanpcr/LokaRPG";
-    const DEFAULT_HOTKEY = "F7";
+    var PLUGIN_NAME = "LokaRPG_QAReporter";
+    var DEFAULT_REPO_URL = "https://github.com/isyanpcr/LokaRPG";
+    var DEFAULT_HOTKEY = "F7";
+
+    function isSafeGitHubRepoUrl(url) {
+        if (!/^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(url)) {
+            return false;
+        }
+        var pathPart = url.slice("https://github.com/".length);
+        var segs = pathPart.split("/");
+        if (segs.length !== 2) {
+            return false;
+        }
+        var owner = segs[0];
+        var repo = segs[1];
+        if (/^\.+$/.test(owner) || /^\.+$/.test(repo)) {
+            return false;
+        }
+        if (owner.charAt(owner.length - 1) === "." || repo.charAt(repo.length - 1) === ".") {
+            return false;
+        }
+        return true;
+    }
 
     function loadParams() {
         if (typeof PluginManager === "undefined" || typeof PluginManager.parameters !== "function") {
             return { repoUrl: DEFAULT_REPO_URL, hotkey: DEFAULT_HOTKEY };
         }
-        const raw = PluginManager.parameters(PLUGIN_NAME) || {};
-        const repoUrl = String(raw.repoUrl || DEFAULT_REPO_URL).replace(/\/+$/, "");
-        const hotkey = String(raw.hotkey || DEFAULT_HOTKEY).trim() || DEFAULT_HOTKEY;
-        return { repoUrl, hotkey };
+        var raw = PluginManager.parameters(PLUGIN_NAME) || {};
+        var candidateUrl = String(raw.repoUrl || DEFAULT_REPO_URL).trim().replace(/\/+$/, "");
+        var normalizedUrl = candidateUrl.replace(/\.git$/i, "");
+        var repoUrl = isSafeGitHubRepoUrl(candidateUrl) && isSafeGitHubRepoUrl(normalizedUrl)
+            ? normalizedUrl
+            : DEFAULT_REPO_URL;
+        var hotkey = String(raw.hotkey || DEFAULT_HOTKEY).trim() || DEFAULT_HOTKEY;
+        return { repoUrl: repoUrl, hotkey: hotkey };
     }
 
     function detectEngine() {
@@ -49,12 +73,12 @@
     }
 
     function collectActiveContext() {
-        const mapId = typeof $gameMap !== "undefined" && $gameMap ? $gameMap.mapId() : 0;
-        let mapName = "";
+        var mapId = typeof $gameMap !== "undefined" && $gameMap ? $gameMap.mapId() : 0;
+        var mapName = "";
         if (typeof $dataMapInfos !== "undefined" && $dataMapInfos && $dataMapInfos[mapId]) {
             mapName = String($dataMapInfos[mapId].name || "");
         }
-        let eventId = 0;
+        var eventId = 0;
         if (
             typeof $gameMap !== "undefined" &&
             $gameMap &&
@@ -63,24 +87,26 @@
         ) {
             eventId = $gameMap._interpreter.eventId() || 0;
         }
-        let speaker = "";
-        let texts = [];
+        var speaker = "";
+        var texts = [];
         if (typeof $gameMessage !== "undefined" && $gameMessage) {
             if (typeof $gameMessage.speakerName === "function") {
                 speaker = String($gameMessage.speakerName() || "");
             }
             if (Array.isArray($gameMessage._texts)) {
-                texts = $gameMessage._texts.map((line) => String(line));
+                texts = $gameMessage._texts.map(function (line) {
+                    return String(line);
+                });
             }
         }
         return {
             timestamp: new Date().toISOString(),
             engine: detectEngine(),
-            mapId,
-            mapName,
-            eventId,
-            speaker,
-            texts,
+            mapId: mapId,
+            mapName: mapName,
+            eventId: eventId,
+            speaker: speaker,
+            texts: texts
         };
     }
 
@@ -88,44 +114,109 @@
         if (typeof SceneManager === "undefined" || typeof SceneManager.snap !== "function") {
             return null;
         }
-        const snap = SceneManager.snap();
-        if (!snap || !snap.canvas || typeof snap.canvas.toDataURL !== "function") {
-            return null;
+        var snap = null;
+        try {
+            snap = SceneManager.snap();
+            if (!snap || !snap.canvas || typeof snap.canvas.toDataURL !== "function") {
+                return null;
+            }
+            return snap.canvas.toDataURL("image/png");
+        } finally {
+            if (snap && typeof snap.destroy === "function") {
+                snap.destroy();
+            }
         }
-        return snap.canvas.toDataURL("image/png");
     }
 
     function timestampSlug() {
         return new Date().toISOString().replace(/[:.]/g, "-");
     }
 
+    function ensureDirSync(fs, path, dirPath) {
+        var resolved = path.resolve(dirPath);
+        if (fs.existsSync(resolved)) {
+            return;
+        }
+        var parts = resolved.split(path.sep);
+        var current = path.isAbsolute(resolved) ? (parts[0] || path.sep) : "";
+        var startIdx = path.isAbsolute(resolved) ? 1 : 0;
+        for (var i = startIdx; i < parts.length; i++) {
+            if (!parts[i]) {
+                continue;
+            }
+            current = current ? path.join(current, parts[i]) : parts[i];
+            if (!fs.existsSync(current)) {
+                try {
+                    fs.mkdirSync(current);
+                } catch (err) {
+                    if (!err || err.code !== "EEXIST") {
+                        throw err;
+                    }
+                }
+            }
+        }
+    }
+
+    function resolveNwjsBaseDir(path) {
+        if (
+            typeof process !== "undefined" &&
+            process.mainModule &&
+            process.mainModule.filename
+        ) {
+            return path.dirname(process.mainModule.filename);
+        }
+        if (typeof process !== "undefined" && process.execPath) {
+            return path.dirname(process.execPath);
+        }
+        return process.cwd();
+    }
+
+    function cloneMetadataWithScreenshot(context, screenshotName) {
+        var out = {};
+        for (var k in context) {
+            if (Object.prototype.hasOwnProperty.call(context, k)) {
+                out[k] = context[k];
+            }
+        }
+        out.screenshot = screenshotName;
+        return out;
+    }
+
+    function decodeBase64Buffer(payload) {
+        if (typeof Buffer !== "undefined" && typeof Buffer.from === "function") {
+            return Buffer.from(payload, "base64");
+        }
+        return new Buffer(payload, "base64");
+    }
+
     function saveViaNwjs(dataUrl, context) {
-        const fs = require("fs");
-        const path = require("path");
-        const outDir = path.join(process.cwd(), "qa_reports");
-        fs.mkdirSync(outDir, { recursive: true });
+        var fs = require("fs");
+        var path = require("path");
+        var baseDir = resolveNwjsBaseDir(path);
+        var outDir = path.join(baseDir, "qa_reports");
+        ensureDirSync(fs, path, outDir);
 
-        const slug = timestampSlug();
-        const baseName = `qa_${slug}`;
-        const pngPath = path.join(outDir, `${baseName}.png`);
-        const jsonPath = path.join(outDir, `${baseName}.json`);
+        var slug = timestampSlug();
+        var baseName = "qa_" + slug;
+        var pngPath = path.join(outDir, baseName + ".png");
+        var jsonPath = path.join(outDir, baseName + ".json");
 
-        const base64Prefix = "data:image/png;base64,";
-        const base64Payload = dataUrl.startsWith(base64Prefix)
+        var base64Prefix = "data:image/png;base64,";
+        var base64Payload = dataUrl.indexOf(base64Prefix) === 0
             ? dataUrl.slice(base64Prefix.length)
             : dataUrl;
-        fs.writeFileSync(pngPath, Buffer.from(base64Payload, "base64"));
+        fs.writeFileSync(pngPath, decodeBase64Buffer(base64Payload));
 
-        const metadata = Object.assign({}, context, { screenshot: `${baseName}.png` });
+        var metadata = cloneMetadataWithScreenshot(context, baseName + ".png");
         fs.writeFileSync(jsonPath, JSON.stringify(metadata, null, 2), "utf8");
-        return { pngPath, jsonPath };
+        return { pngPath: pngPath, jsonPath: jsonPath };
     }
 
     function triggerBrowserDownload(dataUrl, filename) {
         if (typeof document === "undefined" || !document.createElement) {
             return;
         }
-        const link = document.createElement("a");
+        var link = document.createElement("a");
         link.href = dataUrl;
         link.download = filename;
         link.rel = "noopener";
@@ -135,57 +226,64 @@
     }
 
     function buildTextOnlyIssueUrl(repoUrl, context, filename) {
-        const title = `[QA] Map ${context.mapId} (${context.mapName || "Unnamed"}) Event ${context.eventId}`;
-        const lines = [
+        var mapLabel = context.mapName || "Unnamed";
+        var title = "[QA] Map " + context.mapId + " (" + mapLabel + ") Event " + context.eventId;
+        var dialogueLines = context.texts.length ? context.texts : ["(no active text)"];
+        var lines = [
             "### QA Report Context",
-            `- Engine: ${context.engine}`,
-            `- Timestamp: ${context.timestamp}`,
-            `- Map: ${context.mapId} (${context.mapName || "Unnamed"})`,
-            `- Event ID: ${context.eventId}`,
-            `- Speaker: ${context.speaker || "(none)"}`,
+            "- Engine: " + context.engine,
+            "- Timestamp: " + context.timestamp,
+            "- Map: " + context.mapId + " (" + mapLabel + ")",
+            "- Event ID: " + context.eventId,
+            "- Speaker: " + (context.speaker || "(none)"),
             "",
-            "### Active Dialogue",
-            ...(context.texts.length ? context.texts : ["(no active text)"]),
+            "### Active Dialogue"
+        ].concat(dialogueLines, [
             "",
             "### Screenshot",
-            `Attach downloaded local screenshot: ${filename}`,
-        ];
-        const query = `title=${encodeURIComponent(title)}&body=${encodeURIComponent(lines.join("\n"))}`;
-        return `${repoUrl}/issues/new?${query}`;
+            "Attach downloaded local screenshot: " + filename
+        ]);
+        var query =
+            "title=" + encodeURIComponent(title) +
+            "&body=" + encodeURIComponent(lines.join("\n"));
+        return repoUrl + "/issues/new?" + query;
     }
 
     function runCapture() {
-        const params = loadParams();
-        const context = collectActiveContext();
-        const dataUrl = capturePngDataUrl();
-        if (!dataUrl) {
-            return;
-        }
-
-        if (typeof Utils !== "undefined" && typeof Utils.isNwjs === "function" && Utils.isNwjs()) {
-            try {
-                saveViaNwjs(dataUrl, context);
-            } catch (err) {
-                if (typeof console !== "undefined" && console.error) {
-                    console.error(`[${PLUGIN_NAME}] Failed to save QA report:`, err);
-                }
+        try {
+            var params = loadParams();
+            var context = collectActiveContext();
+            var dataUrl = capturePngDataUrl();
+            if (!dataUrl) {
+                return;
             }
-            return;
-        }
 
-        const filename = `qa_${timestampSlug()}.png`;
-        triggerBrowserDownload(dataUrl, filename);
-        const issueUrl = buildTextOnlyIssueUrl(params.repoUrl, context, filename);
-        if (typeof window !== "undefined" && typeof window.open === "function") {
-            window.open(issueUrl, "_blank", "noopener,noreferrer");
+            if (typeof Utils !== "undefined" && typeof Utils.isNwjs === "function" && Utils.isNwjs()) {
+                saveViaNwjs(dataUrl, context);
+                return;
+            }
+
+            var filename = "qa_" + timestampSlug() + ".png";
+            triggerBrowserDownload(dataUrl, filename);
+            var issueUrl = buildTextOnlyIssueUrl(params.repoUrl, context, filename);
+            if (typeof window !== "undefined" && typeof window.open === "function") {
+                window.open(issueUrl, "_blank", "noopener,noreferrer");
+            }
+        } catch (err) {
+            if (typeof console !== "undefined" && console.error) {
+                console.error("[" + PLUGIN_NAME + "] Failed to capture QA report:", err);
+            }
         }
     }
 
     function onKeyDown(event) {
-        const params = loadParams();
-        const key = String(event && event.key ? event.key : "");
-        const target = params.hotkey;
-        const isDefaultF7 = target.toUpperCase() === "F7" && event && event.keyCode === 118;
+        if (!event || event.repeat) {
+            return;
+        }
+        var params = loadParams();
+        var key = String(event.key ? event.key : "");
+        var target = params.hotkey;
+        var isDefaultF7 = target.toUpperCase() === "F7" && event.keyCode === 118;
         if (key.toUpperCase() === target.toUpperCase() || isDefaultF7) {
             runCapture();
         }

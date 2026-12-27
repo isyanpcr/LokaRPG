@@ -19,9 +19,26 @@ from lokarpg.core.layout import (
     _step_font_size,
 )
 from lokarpg.core.models import LayoutConfig
-from lokarpg.core.shield import tokenize_mv_escapes
+from lokarpg.core.shield import _split_ruby_top_level, tokenize_mv_escapes
 from lokarpg.engines.rm_json.inspector import find_child_ci
-from lokarpg.web.security import assert_safe_workspace_path
+
+
+def _assert_safe_workspace_path(
+    target_path: Path,
+    workspace_root: Path,
+    *,
+    max_bytes: int,
+    label: str,
+) -> Path:
+    from lokarpg.web.security import assert_safe_workspace_path
+
+    return assert_safe_workspace_path(
+        target_path,
+        workspace_root,
+        max_bytes=max_bytes,
+        label=label,
+    )
+
 
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 _RM_HEADER_LEN = 16
@@ -111,7 +128,7 @@ def _find_image_file(
     for ext in _SAFE_IMG_EXTS:
         cand = find_child_ci(cat_dir, f"{stem}{ext}", want_dir=False)
         if cand is not None:
-            return assert_safe_workspace_path(
+            return _assert_safe_workspace_path(
                 cand,
                 project_root,
                 max_bytes=20 * 1024 * 1024,
@@ -148,7 +165,7 @@ def read_system_preview_meta(project_root: Path) -> dict[str, Any]:
             "ui_area_width": None,
             "font_size": None,
         }
-    safe_sys = assert_safe_workspace_path(
+    safe_sys = _assert_safe_workspace_path(
         sys_path,
         project_root,
         max_bytes=8 * 1024 * 1024,
@@ -209,7 +226,7 @@ def extract_window_palette(project_root: Path, encryption_key: str = "") -> list
                 else:
                     palette.append(f"#{r:02x}{g:02x}{b:02x}")
             return palette
-    except (OSError, ValueError):
+    except (OSError, ValueError, Image.DecompressionBombError):
         return list(DEFAULT_MV_PALETTE)
 
 
@@ -222,7 +239,13 @@ def validate_face_name(face_name: str) -> str:
     cleaned = face_name.strip()
     if not cleaned:
         raise ValueError("Face name must not be empty")
-    if "/" in cleaned or "\\" in cleaned or ".." in cleaned or cleaned.startswith("."):
+    if (
+        "/" in cleaned
+        or "\\" in cleaned
+        or ":" in cleaned
+        or ".." in cleaned
+        or cleaned.startswith(".")
+    ):
         raise ValueError("Face name contains forbidden path characters")
     return cleaned
 
@@ -240,29 +263,32 @@ def load_face_portrait_png(
     face_path = _find_image_file(project_root, "faces", safe_name)
     if face_path is None:
         return None
-    png_bytes = _read_image_bytes(face_path, encryption_key)
-    with Image.open(io.BytesIO(png_bytes)) as img:
-        rgba = img.convert("RGBA")
-        w, h = rgba.size
-        cell_w = w / 4.0
-        cell_h = h / 2.0
-        col = face_index % 4
-        row = face_index // 4
-        left = round(col * cell_w)
-        top = round(row * cell_h)
-        right = round((col + 1) * cell_w)
-        bottom = round((row + 1) * cell_h)
-        if right <= left or bottom <= top:
-            return None
-        cropped = rgba.crop((left, top, right, bottom))
-        if cropped.size != (FACE_WIDTH_PX, FACE_HEIGHT_PX):
-            cropped = cropped.resize(
-                (FACE_WIDTH_PX, FACE_HEIGHT_PX),
-                Image.Resampling.LANCZOS,
-            )
-        out = io.BytesIO()
-        cropped.save(out, format="PNG")
-        return out.getvalue()
+    try:
+        png_bytes = _read_image_bytes(face_path, encryption_key)
+        with Image.open(io.BytesIO(png_bytes)) as img:
+            rgba = img.convert("RGBA")
+            w, h = rgba.size
+            cell_w = w / 4.0
+            cell_h = h / 2.0
+            col = face_index % 4
+            row = face_index // 4
+            left = round(col * cell_w)
+            top = round(row * cell_h)
+            right = round((col + 1) * cell_w)
+            bottom = round((row + 1) * cell_h)
+            if right <= left or bottom <= top:
+                return None
+            cropped = rgba.crop((left, top, right, bottom))
+            if cropped.size != (FACE_WIDTH_PX, FACE_HEIGHT_PX):
+                cropped = cropped.resize(
+                    (FACE_WIDTH_PX, FACE_HEIGHT_PX),
+                    Image.Resampling.LANCZOS,
+                )
+            out = io.BytesIO()
+            cropped.save(out, format="PNG")
+            return out.getvalue()
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return None
 
 
 def build_preview_layout(
@@ -288,75 +314,132 @@ def build_preview_layout(
     max_measured_px = 0.0
     overflow_px = 0.0
 
+    _item_name_prefixes = (
+        "\\itemname[",
+        "\\weaponname[",
+        "\\armorname[",
+        "\\skillname[",
+        "\\statename[",
+        "\\actorname[",
+        "\\classname[",
+        "\\enemyname[",
+    )
+    enable_mz_slug = bool(getattr(measurer, "_enable_mz_slug_macros", False))
+
     for line in raw_lines:
-        tokens = tokenize_mv_escapes(line, custom_tags=measurer._custom_tags)
         line_tokens: list[dict[str, Any]] = []
         line_width = 0.0
 
-        for tok in tokens:
-            if tok.kind == "TEXT":
-                w = float(measurer.measure_text(tok.raw, font_size=active_size))
-                line_width += w
-                line_tokens.append(
-                    {
-                        "kind": "text",
-                        "text": tok.raw,
-                        "color_index": active_color_idx,
-                        "color_hex": eff_palette[active_color_idx],
-                        "font_size": active_size,
-                        "width_px": round(w, 2),
-                    }
-                )
-                continue
-            if tok.kind == "ESCAPE_LITERAL":
-                w = float(measurer.measure_text("\\", font_size=active_size))
-                line_width += w
-                line_tokens.append(
-                    {
-                        "kind": "text",
-                        "text": "\\",
-                        "color_index": active_color_idx,
-                        "color_hex": eff_palette[active_color_idx],
-                        "font_size": active_size,
-                        "width_px": round(w, 2),
-                    }
-                )
-                continue
+        def _append_text(piece: str, out_tokens: list[dict[str, Any]]) -> None:
+            nonlocal line_width
+            if not piece:
+                return
+            w = float(measurer.measure_text(piece, font_size=active_size))
+            line_width += w
+            out_tokens.append(
+                {
+                    "kind": "text",
+                    "text": piece,
+                    "color_index": active_color_idx,
+                    "color_hex": eff_palette[active_color_idx],
+                    "font_size": active_size,
+                    "width_px": round(w, 2),
+                }
+            )
 
-            lower = tok.code_key
-            color_match = _COLOR_CODE_RE.fullmatch(lower)
-            if color_match is not None:
-                idx = int(color_match.group(1))
-                active_color_idx = idx if 0 <= idx < len(eff_palette) else 0
-                continue
+        def _emit_tokens(toks: Sequence[Any], out_tokens: list[dict[str, Any]]) -> None:
+            nonlocal active_color_idx, active_size, line_width
+            for tok in toks:
+                if tok.kind == "TEXT":
+                    _append_text(tok.raw, out_tokens)
+                    continue
+                if tok.kind == "ESCAPE_LITERAL":
+                    _append_text("\\", out_tokens)
+                    continue
 
-            icon_match = _ICON_CODE_RE.fullmatch(lower)
-            if icon_match is not None:
-                line_width += _ICON_WIDTH_PX
-                line_tokens.append(
-                    {
-                        "kind": "icon",
-                        "text": f"#{icon_match.group(1)}",
-                        "icon_index": int(icon_match.group(1)),
-                        "color_index": active_color_idx,
-                        "color_hex": eff_palette[active_color_idx],
-                        "font_size": active_size,
-                        "width_px": round(_ICON_WIDTH_PX, 2),
-                    }
-                )
-                continue
+                lower = tok.code_key
+                color_match = _COLOR_CODE_RE.fullmatch(lower)
+                if color_match is not None:
+                    idx = int(color_match.group(1))
+                    active_color_idx = idx if 0 <= idx < len(eff_palette) else 0
+                    continue
 
-            next_size = _step_font_size(tok, active_size, box_base)
-            if (
-                next_size != active_size
-                or tok.kind == "ESCAPE_SIZE"
-                or lower in ("\\fr", "\\resetfont")
-            ):
-                active_size = next_size
-                continue
-            if lower.startswith("\\fs["):
-                active_size = next_size
-                continue
+                icon_match = _ICON_CODE_RE.fullmatch(lower)
+                if icon_match is not None:
+                    line_width += _ICON_WIDTH_PX
+                    out_tokens.append(
+                        {
+                            "kind": "icon",
+                            "text": f"#{icon_match.group(1)}",
+                            "icon_index": int(icon_match.group(1)),
+                            "color_index": active_color_idx,
+                            "color_hex": eff_palette[active_color_idx],
+                            "font_size": active_size,
+                            "width_px": round(_ICON_WIDTH_PX, 2),
+                        }
+                    )
+                    continue
+
+                next_size = _step_font_size(tok, active_size, box_base)
+                if (
+                    next_size != active_size
+                    or tok.kind == "ESCAPE_SIZE"
+                    or lower in ("\\fr", "\\resetfont")
+                ):
+                    active_size = next_size
+                    continue
+                if lower.startswith("\\fs["):
+                    active_size = next_size
+                    continue
+
+                if lower.startswith(_item_name_prefixes):
+                    _append_text("Equipment", out_tokens)
+                elif lower.startswith(("\\n[", "\\p[")):
+                    _append_text(measurer._actor_placeholder_name(tok, active_size), out_tokens)
+                elif lower.startswith("\\v["):
+                    _append_text("9999", out_tokens)
+                elif lower == "\\g":
+                    _append_text(measurer._currency_unit, out_tokens)
+                elif lower.startswith(("\\r[", "\\rb[", "\\ruby[")) and tok.raw.endswith(
+                    ("]", "\uff3d")
+                ):
+                    bracket_idx = tok.raw.find("[")
+                    if bracket_idx < 0:
+                        bracket_idx = tok.raw.find("\uff3b")
+                    parts = (
+                        _split_ruby_top_level(tok.raw[bracket_idx + 1 : -1])
+                        if bracket_idx >= 0
+                        else None
+                    )
+                    if parts is not None and parts[0]:
+                        _emit_tokens(
+                            tokenize_mv_escapes(
+                                parts[0],
+                                custom_tags=measurer._custom_tags,
+                                enable_mz_slug_macros=enable_mz_slug,
+                            ),
+                            out_tokens,
+                        )
+                elif lower.startswith("{") and lower.endswith("}") and "|" in lower:
+                    base_text, _, _ = tok.raw[1:-1].partition("|")
+                    if base_text:
+                        _emit_tokens(
+                            tokenize_mv_escapes(
+                                base_text,
+                                custom_tags=measurer._custom_tags,
+                                enable_mz_slug_macros=enable_mz_slug,
+                            ),
+                            out_tokens,
+                        )
+
+        _emit_tokens(
+            tokenize_mv_escapes(
+                line,
+                custom_tags=measurer._custom_tags,
+                enable_mz_slug_macros=enable_mz_slug,
+            ),
+            line_tokens,
+        )
 
         max_measured_px = max(max_measured_px, line_width)
         line_overflow_px = max(0.0, line_width - max_width_px)

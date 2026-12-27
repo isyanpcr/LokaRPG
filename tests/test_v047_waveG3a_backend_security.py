@@ -472,8 +472,12 @@ def test_f18_evict_old_scans_pops_under_lock_and_cleans_up_outside_lock() -> Non
             cleanup_lock_states.append(held[0])
 
     jm._workspaces = _TrackingDict()
-    jm._workspaces["scan-old"] = SimpleNamespace(scan_id="scan-old", temp_dir=_TrackingTempDir())  # type: ignore[assignment]
-    jm._workspaces["scan-new"] = SimpleNamespace(scan_id="scan-new", temp_dir=None)  # type: ignore[assignment]
+    jm._workspaces["scan-old"] = SimpleNamespace(  # type: ignore[assignment]
+        scan_id="scan-old", temp_dir=_TrackingTempDir(), db_path=Path("scan-old.db")
+    )
+    jm._workspaces["scan-new"] = SimpleNamespace(  # type: ignore[assignment]
+        scan_id="scan-new", temp_dir=None, db_path=Path("scan-new.db")
+    )
 
     jm._evict_old_scans(keep_scan_id="scan-new")
     assert "scan-old" not in jm._workspaces

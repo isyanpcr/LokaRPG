@@ -97,7 +97,7 @@ def _should_show_banner(
     *,
     stream: Any = None,
 ) -> bool:
-    if raw_args and raw_args[0] == "mcp":
+    if raw_args and "mcp" in raw_args:
         return False
     if os.environ.get("LOKARPG_NO_BANNER", "").strip().lower() in ("1", "true", "yes"):
         return False

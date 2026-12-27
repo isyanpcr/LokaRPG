@@ -499,25 +499,29 @@ async def test_editor_units_qa_severity_fields_and_filters(tmp_path: Path) -> No
         assert snap["status"] == "completed"
 
         managed = jm._jobs[job_id]
-        # Prime cache and inject deterministic low, medium, high, mixed, and clean rows.
-        initial = await client.get(f"/api/jobs/{job_id}/units", headers=HEADERS)
-        assert initial.status_code == 200
-        assert managed.editor_state_cache is not None
-        rows, counts, measurer, max_width = managed.editor_state_cache
-        assert len(rows) >= 6
-
-        rows[0]["qa_flags"] = ("qa_adj_sekali_warning",)
-        rows[1]["qa_flags"] = ("qa_glossary_mismatch",)
-        rows[2]["qa_flags"] = ("qa_empty_translation",)
-        rows[3]["qa_flags"] = (
-            "qa_adj_sekali_warning",
-            "qa_glossary_mismatch",
-            "qa_empty_translation",
-        )
-        rows[4]["qa_flags"] = ("qa_adj_sekali_warning", "qa_length_ratio")
-        for r in rows[5:]:
-            r["qa_flags"] = ()
-        managed.editor_state_cache = (rows, counts, measurer, max_width)
+        # Resolve base rows, inject deterministic low/medium/high/mixed/clean flags, and index.
+        with jm._open_workspace_cache(managed.workspace) as cache:
+            rows, _counts, measurer, max_width = jm._resolve_unit_states_sync(
+                managed, cache, run_full_qa=True
+            )
+            assert len(rows) >= 6
+            rows[0]["qa_flags"] = ("qa_adj_sekali_warning",)
+            rows[1]["qa_flags"] = ("qa_glossary_mismatch",)
+            rows[2]["qa_flags"] = ("qa_empty_translation",)
+            rows[3]["qa_flags"] = (
+                "qa_adj_sekali_warning",
+                "qa_glossary_mismatch",
+                "qa_empty_translation",
+            )
+            rows[4]["qa_flags"] = ("qa_adj_sekali_warning", "qa_length_ratio")
+            for r in rows[5:]:
+                r["qa_flags"] = ()
+            index_rows = [
+                jm._serialize_editor_index_row(r, measurer=measurer, max_width=max_width)
+                for r in rows
+            ]
+            cache.replace_editor_unit_index(job_id, index_rows)
+        managed.editor_index_rev = jm._current_artifact_rev(managed)
         managed.editor_summary_cache = None
 
         all_resp = await client.get(f"/api/jobs/{job_id}/units", headers=HEADERS)

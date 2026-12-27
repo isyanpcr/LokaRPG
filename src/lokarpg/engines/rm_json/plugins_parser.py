@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from lokarpg.core.models import TextUnit
+from lokarpg.core.validator import validate_translation
 from lokarpg.engines.rm_json.inspector import (
     MAX_JSON_FILE_BYTES,
     _check_json_nesting_depth,
@@ -47,6 +48,7 @@ _DISPLAY_KEY_DENY_TOKENS: frozenset[str] = frozenset(
         "eval",
         "code",
         "js",
+        "func",
         "formula",
         "regex",
         "file",
@@ -71,6 +73,17 @@ _DISPLAY_KEY_DENY_TOKENS: frozenset[str] = frozenset(
         "url",
         "note",
         "tag",
+        "struct",
+        "arraystruct",
+        "actor",
+        "skill",
+        "item",
+        "weapon",
+        "armor",
+        "enemy",
+        "state",
+        "map",
+        "animation",
     }
 )
 _KEY_SPLIT_RE = re.compile(r"[^a-z0-9]+")
@@ -81,16 +94,29 @@ _ASSET_EXT_RE = re.compile(
     r"\.(?:png|jpg|jpeg|webp|gif|bmp|ogg|m4a|wav|mp3|json|js|css|ttf|otf|woff2?)$",
     re.IGNORECASE,
 )
+_RM_ESCAPE_STRIP_RE = re.compile(
+    r"\\[A-Za-z]+\[[^\]\r\n]*\]|\\[A-Za-z]+<[^>\r\n]*>|\\[!.$^|{}><\\]"
+)
+_PATH_LIKE_RE = re.compile(
+    r"(?:https?://|^[./]|^\\\\|^\.\.\\|[A-Za-z]:\\|"
+    r"^(?:img|audio|data|js|css|fonts|movies|icon)[/\\]|"
+    r"[A-Za-z0-9_-]+/[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+|"
+    r"[A-Za-z0-9_-]+\\[A-Za-z0-9_-]+)",
+    re.IGNORECASE,
+)
 _JS_CODE_RE = re.compile(
-    r"(?:\bfunction\b|=>|\$game[A-Za-z0-9_]*|\$data[A-Za-z0-9_]*|\beval\s*\(|\breturn\s+|;)",
+    r"(?:\bfunction\b|=>|\$game[A-Za-z0-9_]*|\$data[A-Za-z0-9_]*"
+    r"|\bthis\.|\b(?:Scene|Audio|Image|Data)Manager\b|\bMath\."
+    r"|\b[A-Za-z_]\w*\.[A-Za-z_]\w*\s*\("
+    r"|\b[A-Za-z_]\w*\.[A-Za-z_]\w*\s*[+\-*/%=<>!&|]"
+    r"|\beval\s*\(|\breturn\s+|;)",
 )
 _IDENT_CAMEL_SNAKE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _JP_SCRIPT_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff]")
 
 
 def _tokenize_key(key: str) -> set[str]:
-    clean = str(key or "").split(":", 1)[0]
-    expanded = _CAMEL_SPLIT_RE.sub(r"\1 \2", clean).lower()
+    expanded = _CAMEL_SPLIT_RE.sub(r"\1 \2", str(key or "")).lower()
     return {tok for tok in _KEY_SPLIT_RE.split(expanded) if tok}
 
 
@@ -98,12 +124,13 @@ def is_safe_plugin_display_key(key: str) -> bool:
     """Layer 1: allowlist display/UI keys and strictly deny technical/script/asset keys."""
     if not isinstance(key, str) or not key.strip():
         return False
-    tokens = _tokenize_key(key)
-    if not tokens:
+    full_tokens = _tokenize_key(key)
+    if not full_tokens:
         return False
-    if tokens & _DISPLAY_KEY_DENY_TOKENS:
+    if full_tokens & _DISPLAY_KEY_DENY_TOKENS:
         return False
-    return bool(tokens & _DISPLAY_KEY_ALLOW_TOKENS)
+    base_tokens = _tokenize_key(key.split(":", 1)[0])
+    return bool(base_tokens & _DISPLAY_KEY_ALLOW_TOKENS)
 
 
 def is_safe_plugin_display_value(
@@ -121,7 +148,10 @@ def is_safe_plugin_display_value(
         return False
     if _HEX_COLOR_RE.fullmatch(stripped):
         return False
-    if "/" in stripped or "\\" in stripped or _ASSET_EXT_RE.search(stripped):
+    if _ASSET_EXT_RE.search(stripped):
+        return False
+    path_check_str = _RM_ESCAPE_STRIP_RE.sub("", stripped)
+    if _PATH_LIKE_RE.search(path_check_str):
         return False
     if _JS_CODE_RE.search(stripped):
         return False
@@ -160,6 +190,16 @@ def _try_parse_json_string(raw: str, *, label: str) -> tuple[bool, Any]:
         return False, None
 
 
+def _encode_plugin_key(key: str) -> str:
+    return (
+        key.replace("%", "%25")
+        .replace(".", "%2E")
+        .replace("[", "%5B")
+        .replace("]", "%5D")
+        .replace("$", "%24")
+    )
+
+
 def _extract_from_value(
     value: Any,
     *,
@@ -177,10 +217,11 @@ def _extract_from_value(
         for k, v in value.items():
             if not isinstance(k, str):
                 continue
+            enc_k = _encode_plugin_key(k)
             _extract_from_value(
                 v,
                 file_name=file_name,
-                unit_prefix=f"{unit_prefix}.{k}",
+                unit_prefix=f"{unit_prefix}.{enc_k}",
                 loc_prefix=f"{loc_prefix}.{k}",
                 key_hint=k,
                 protected_literals=protected_literals,
@@ -235,6 +276,9 @@ def _patch_value(
     translations: Mapping[str, str],
     key_hint: str,
     depth: int,
+    source_lang: str | None = None,
+    custom_tags: tuple[str, ...] = (),
+    enable_mz_slug_macros: bool = True,
 ) -> tuple[Any, bool]:
     if depth > _MAX_RECURSION_DEPTH:
         return value, False
@@ -244,12 +288,16 @@ def _patch_value(
         for k, v in value.items():
             if not isinstance(k, str):
                 continue
+            enc_k = _encode_plugin_key(k)
             nv, ch = _patch_value(
                 v,
-                unit_prefix=f"{unit_prefix}.{k}",
+                unit_prefix=f"{unit_prefix}.{enc_k}",
                 translations=translations,
                 key_hint=k,
                 depth=depth + 1,
+                source_lang=source_lang,
+                custom_tags=custom_tags,
+                enable_mz_slug_macros=enable_mz_slug_macros,
             )
             if ch:
                 new_dict[k] = nv
@@ -265,6 +313,9 @@ def _patch_value(
                 translations=translations,
                 key_hint=key_hint,
                 depth=depth + 1,
+                source_lang=source_lang,
+                custom_tags=custom_tags,
+                enable_mz_slug_macros=enable_mz_slug_macros,
             )
             if ch:
                 new_list[idx] = nv
@@ -279,13 +330,28 @@ def _patch_value(
                 translations=translations,
                 key_hint=key_hint,
                 depth=depth + 1,
+                source_lang=source_lang,
+                custom_tags=custom_tags,
+                enable_mz_slug_macros=enable_mz_slug_macros,
             )
             if ch:
                 return json.dumps(nv, ensure_ascii=False, separators=(",", ":")), True
             return value, False
         if unit_prefix in translations and is_safe_plugin_display_key(key_hint):
             cand = translations[unit_prefix]
-            if isinstance(cand, str) and cand.strip() and cand != value:
+            if (
+                isinstance(cand, str)
+                and cand.strip()
+                and cand != value
+                and validate_translation(
+                    value,
+                    cand,
+                    bucket="UI_MENU",
+                    source_lang=source_lang,
+                    custom_tags=custom_tags,
+                    enable_mz_slug_macros=enable_mz_slug_macros,
+                ).valid
+            ):
                 return cand, True
     return value, False
 
@@ -294,17 +360,27 @@ def extract_plugins_js_units(
     plugins_path: Path,
     *,
     protected_literals: frozenset[str] = frozenset(),
+    allowed_base: Path | None = None,
 ) -> list[TextUnit]:
     """Extract safe display TextUnits from active entries (`status: true`) in `js/plugins.js`."""
-    if not plugins_path.is_file() or plugins_path.stat().st_size > MAX_JSON_FILE_BYTES:
+    from lokarpg.engines.rm_json.inspector import _ensure_within_base, _is_reparse_or_symlink
+
+    if _is_reparse_or_symlink(plugins_path):
         return []
-    raw_text = plugins_path.read_bytes().decode("utf-8-sig", errors="strict")
-    arr_start = _find_plugins_array_start(raw_text)
-    if arr_start is None:
+    base_dir = (allowed_base if allowed_base is not None else plugins_path.parent).resolve()
+    try:
+        _ensure_within_base(plugins_path, base_dir, plugins_path.name)
+        if not plugins_path.is_file() or plugins_path.stat().st_size > MAX_JSON_FILE_BYTES:
+            return []
+        raw_text = plugins_path.read_bytes().decode("utf-8-sig", errors="strict")
+        arr_start = _find_plugins_array_start(raw_text)
+        if arr_start is None:
+            return []
+        _check_json_nesting_depth(raw_text[arr_start:], path=plugins_path)
+        decoder = json.JSONDecoder(parse_constant=_reject_non_standard_json_constant)
+        entries, _ = decoder.raw_decode(raw_text, arr_start)
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
         return []
-    _check_json_nesting_depth(raw_text[arr_start:], path=plugins_path)
-    decoder = json.JSONDecoder(parse_constant=_reject_non_standard_json_constant)
-    entries, _ = decoder.raw_decode(raw_text, arr_start)
     if not isinstance(entries, list):
         return []
     out: list[TextUnit] = []
@@ -318,15 +394,16 @@ def extract_plugins_js_units(
         for k, v in params.items():
             if not isinstance(k, str):
                 continue
+            enc_k = _encode_plugin_key(k)
             _extract_from_value(
                 v,
                 file_name="plugins.js",
-                unit_prefix=f"plugins.js:{idx}:{name}.{k}",
+                unit_prefix=f"plugins.js:{idx}:{name}.{enc_k}",
                 loc_prefix=f"plugins[{idx}].parameters.{k}",
                 key_hint=k,
                 protected_literals=protected_literals,
                 out=out,
-                depth=0,
+                depth=1,
             )
     return out
 
@@ -335,6 +412,10 @@ def inject_plugins_js_translations(
     raw_js: str,
     units: Sequence[TextUnit],
     translations: Mapping[str, str],
+    *,
+    source_lang: str | None = None,
+    custom_tags: tuple[str, ...] = (),
+    enable_mz_slug_macros: bool = True,
 ) -> str:
     """Patch safe active plugin parameters inside `var $plugins = [...];` preserving header/tail."""
     if not raw_js or not translations:
@@ -353,8 +434,11 @@ def inject_plugins_js_translations(
     arr_start = _find_plugins_array_start(raw_js)
     if arr_start is None:
         return raw_js
-    decoder = json.JSONDecoder(parse_constant=_reject_non_standard_json_constant)
-    entries, arr_end = decoder.raw_decode(raw_js, arr_start)
+    try:
+        decoder = json.JSONDecoder(parse_constant=_reject_non_standard_json_constant)
+        entries, arr_end = decoder.raw_decode(raw_js, arr_start)
+    except (ValueError, RecursionError):
+        return raw_js
     if not isinstance(entries, list):
         return raw_js
 
@@ -373,6 +457,9 @@ def inject_plugins_js_translations(
             translations=filtered_trans,
             key_hint="",
             depth=0,
+            source_lang=source_lang,
+            custom_tags=custom_tags,
+            enable_mz_slug_macros=enable_mz_slug_macros,
         )
         if ch:
             new_entry = dict(entry)
@@ -401,15 +488,16 @@ def extract_mz_357_units(
     for k, v in params[3].items():
         if not isinstance(k, str):
             continue
+        enc_k = _encode_plugin_key(k)
         _extract_from_value(
             v,
             file_name=file_name,
-            unit_prefix=f"{unit_prefix}:357.{k}",
+            unit_prefix=f"{unit_prefix}:357.{enc_k}",
             loc_prefix=f"{loc_prefix}.parameters[3].{k}",
             key_hint=k,
             protected_literals=protected_literals,
             out=out,
-            depth=0,
+            depth=1,
         )
 
 
@@ -418,6 +506,9 @@ def patch_mz_357_args(
     *,
     unit_prefix: str,
     translations: Mapping[str, str],
+    source_lang: str | None = None,
+    custom_tags: tuple[str, ...] = (),
+    enable_mz_slug_macros: bool = True,
 ) -> tuple[dict[str, Any], bool]:
     """Patch safe display strings back into MZ command 357 `params[3]` (keeps other keys)."""
     return _patch_value(
@@ -426,4 +517,7 @@ def patch_mz_357_args(
         translations=translations,
         key_hint="",
         depth=0,
+        source_lang=source_lang,
+        custom_tags=custom_tags,
+        enable_mz_slug_macros=enable_mz_slug_macros,
     )

@@ -1156,6 +1156,11 @@ class TranslationCache:
             isolation_level=None,
             check_same_thread=False,
         )
+        self._conn.create_function(
+            "casefold",
+            1,
+            lambda val: val.casefold() if isinstance(val, str) else val,
+        )
         self._conn.row_factory = sqlite3.Row
         self._closed = False
         try:
@@ -1204,10 +1209,13 @@ class TranslationCache:
                     for row in self._conn.execute(
                         "SELECT name FROM sqlite_master "
                         "WHERE type = 'table' "
-                        "AND name IN ('translations', 'jobs', 'translations_fts');"
+                        "AND name IN ("
+                        "'translations', 'jobs', 'translations_fts', "
+                        "'job_unit_progress', 'unit_repairs'"
+                        ");"
                     ).fetchall()
                 }
-                if len(tables) == 3:
+                if len(tables) == 5:
                     return
             self._conn.execute("BEGIN IMMEDIATE;")
             try:
@@ -1514,6 +1522,37 @@ class TranslationCache:
     def _fts5_trigram_phrase(raw: str) -> str:
         return '"' + raw.replace('"', '""') + '"'
 
+    @classmethod
+    def _fts5_trigram_or_query(cls, raw: str, *, max_tokens: int = 12) -> str:
+        """Build a bounded safe FTS5 OR query for trigram fuzzy recall."""
+        tokens: list[str] = []
+        seen: set[str] = set()
+        for word in re.findall(r"\w+", raw, flags=re.UNICODE):
+            if len(word) < 3:
+                continue
+            key = word.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            tokens.append(word)
+            if len(tokens) >= max_tokens:
+                break
+        if not tokens:
+            compact = re.sub(r"\s+", "", raw)
+            if len(compact) >= 3:
+                for idx in range(len(compact) - 2):
+                    tri = compact[idx : idx + 3]
+                    key = tri.casefold()
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    tokens.append(tri)
+                    if len(tokens) >= max_tokens:
+                        break
+        if not tokens:
+            tokens = [raw]
+        return " OR ".join(cls._fts5_trigram_phrase(tok) for tok in tokens)
+
     def search_tm_fuzzy(
         self,
         query: str,
@@ -1551,7 +1590,7 @@ class TranslationCache:
                     params,
                 ).fetchall()
             else:
-                fts_q = self._fts5_trigram_phrase(cleaned)
+                fts_q = self._fts5_trigram_or_query(cleaned)
                 params = [fts_q]
                 if source_lang is not None:
                     params.append(source_lang)
@@ -1670,6 +1709,355 @@ class TranslationCache:
                 [*params, eff_limit, eff_offset],
             ).fetchall()
         return [dict(r) for r in rows], total
+
+    def _editor_index_table_exists_locked(self) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'editor_unit_index';"
+        ).fetchone()
+        return row is not None
+
+    def _ensure_editor_unit_index_locked(self) -> None:
+        """Lazily create `editor_unit_index` without altering SCHEMA_USER_VERSION or __init__."""
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS editor_unit_index (
+                job_id TEXT NOT NULL,
+                unit_id TEXT NOT NULL,
+                unit_index INTEGER NOT NULL,
+                file_name TEXT NOT NULL,
+                location TEXT NOT NULL,
+                bucket TEXT NOT NULL,
+                speaker TEXT NOT NULL,
+                source_text TEXT NOT NULL,
+                translated_text TEXT NOT NULL,
+                machine_text TEXT NOT NULL,
+                base_text TEXT NOT NULL,
+                origin TEXT NOT NULL,
+                status TEXT NOT NULL,
+                source_tier TEXT NOT NULL,
+                base_tier TEXT NOT NULL,
+                is_edited INTEGER NOT NULL DEFAULT 0,
+                is_quarantined INTEGER NOT NULL DEFAULT 0,
+                has_unit_override INTEGER NOT NULL DEFAULT 0,
+                qa_flags TEXT NOT NULL DEFAULT '[]',
+                qa_severity TEXT NOT NULL DEFAULT '',
+                line_count INTEGER NOT NULL DEFAULT 0,
+                line_overflow INTEGER NOT NULL DEFAULT 0,
+                quarantine_reason TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (job_id, unit_id)
+            );
+            """
+        )
+        self._conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_editor_unit_index_job_file_status
+                ON editor_unit_index (job_id, file_name, status, unit_index);
+            """
+        )
+        self._conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_editor_unit_index_job_order
+                ON editor_unit_index (job_id, unit_index);
+            """
+        )
+
+    def has_editor_unit_index(self, job_id: str) -> bool:
+        """Return True when materialized index rows exist for `job_id` (zero DDL)."""
+        with self._lock:
+            self._ensure_open_locked()
+            if not self._editor_index_table_exists_locked():
+                return False
+            row = self._conn.execute(
+                "SELECT 1 FROM editor_unit_index WHERE job_id = ? LIMIT 1;",
+                (job_id,),
+            ).fetchone()
+            return row is not None
+
+    def clear_editor_unit_index(self, job_id: str | None = None) -> None:
+        """Clear materialized editor index rows without creating the table if absent."""
+        with self._lock:
+            self._ensure_open_locked()
+            if not self._editor_index_table_exists_locked():
+                return
+
+        def _clear(conn: sqlite3.Connection) -> None:
+            if job_id is None:
+                conn.execute("DELETE FROM editor_unit_index;")
+            else:
+                conn.execute("DELETE FROM editor_unit_index WHERE job_id = ?;", (job_id,))
+
+        self._run_write_tx(_clear)
+
+    def replace_editor_unit_index(
+        self,
+        job_id: str,
+        rows: Sequence[Mapping[str, Any]],
+    ) -> None:
+        """Atomically replace materialized editor index rows for `job_id`."""
+        insert_sql = """
+            INSERT INTO editor_unit_index (
+                job_id, unit_id, unit_index, file_name, location, bucket, speaker,
+                source_text, translated_text, machine_text, base_text, origin, status,
+                source_tier, base_tier, is_edited, is_quarantined, has_unit_override,
+                qa_flags, qa_severity, line_count, line_overflow, quarantine_reason
+            ) VALUES (
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+            );
+        """
+        payload = [
+            (
+                job_id,
+                str(r["unit_id"]),
+                int(r["unit_index"]),
+                str(r["file_name"]),
+                str(r["location"]),
+                str(r["bucket"]),
+                str(r["speaker"]),
+                str(r["source_text"]),
+                str(r["translated_text"]),
+                str(r["machine_text"]),
+                str(r["base_text"]),
+                str(r["origin"]),
+                str(r["status"]),
+                str(r["source_tier"]),
+                str(r["base_tier"]),
+                1 if r.get("is_edited") else 0,
+                1 if r.get("is_quarantined") else 0,
+                1 if r.get("has_unit_override") else 0,
+                json.dumps(list(r.get("qa_flags") or ()), ensure_ascii=False),
+                str(r.get("qa_severity") or ""),
+                int(r.get("line_count") or 0),
+                1 if r.get("line_overflow") else 0,
+                str(r.get("quarantine_reason") or ""),
+            )
+            for r in rows
+        ]
+
+        def _replace(conn: sqlite3.Connection) -> None:
+            self._ensure_editor_unit_index_locked()
+            conn.execute("DELETE FROM editor_unit_index WHERE job_id = ?;", (job_id,))
+            if payload:
+                conn.executemany(insert_sql, payload)
+
+        self._run_write_tx(_replace)
+
+    def upsert_editor_unit_index_row(
+        self,
+        job_id: str,
+        row: Mapping[str, Any],
+    ) -> None:
+        """Incrementally update a single materialized editor index row."""
+        upsert_sql = """
+            INSERT OR REPLACE INTO editor_unit_index (
+                job_id, unit_id, unit_index, file_name, location, bucket, speaker,
+                source_text, translated_text, machine_text, base_text, origin, status,
+                source_tier, base_tier, is_edited, is_quarantined, has_unit_override,
+                qa_flags, qa_severity, line_count, line_overflow, quarantine_reason
+            ) VALUES (
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+            );
+        """
+        values = (
+            job_id,
+            str(row["unit_id"]),
+            int(row["unit_index"]),
+            str(row["file_name"]),
+            str(row["location"]),
+            str(row["bucket"]),
+            str(row["speaker"]),
+            str(row["source_text"]),
+            str(row["translated_text"]),
+            str(row["machine_text"]),
+            str(row["base_text"]),
+            str(row["origin"]),
+            str(row["status"]),
+            str(row["source_tier"]),
+            str(row["base_tier"]),
+            1 if row.get("is_edited") else 0,
+            1 if row.get("is_quarantined") else 0,
+            1 if row.get("has_unit_override") else 0,
+            json.dumps(list(row.get("qa_flags") or ()), ensure_ascii=False),
+            str(row.get("qa_severity") or ""),
+            int(row.get("line_count") or 0),
+            1 if row.get("line_overflow") else 0,
+            str(row.get("quarantine_reason") or ""),
+        )
+
+        def _upsert(conn: sqlite3.Connection) -> None:
+            self._ensure_editor_unit_index_locked()
+            conn.execute(upsert_sql, values)
+
+        self._run_write_tx(_upsert)
+
+    def query_editor_index_page(
+        self,
+        job_id: str,
+        *,
+        file: str | None = None,
+        status: str = "all",
+        flag: str | None = None,
+        q: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Filter, search, aggregate, and paginate from materialized `editor_unit_index`."""
+        eff_limit = max(1, min(500, int(limit)))
+        eff_offset = max(0, int(offset))
+        where: list[str] = ["job_id = ?"]
+        params: list[Any] = [job_id]
+
+        if file:
+            where.append("file_name = ?")
+            params.append(file)
+        if flag == "__any__":
+            where.append("qa_flags != '[]'")
+        elif flag == "__none__":
+            where.append("qa_flags = '[]'")
+        elif flag == "__high__":
+            where.append("qa_flags != '[]' AND qa_severity = 'high'")
+        elif flag == "__medium__":
+            where.append("qa_flags != '[]' AND qa_severity = 'medium'")
+        elif flag == "__low__":
+            where.append("qa_flags != '[]' AND qa_severity = 'low'")
+        elif flag:
+            flag_like = f'%"{self._escape_like_pattern(flag)}"%'
+            where.append("qa_flags LIKE ? ESCAPE '\\'")
+            params.append(flag_like)
+
+        if status != "all":
+            if status == "edited":
+                where.append("is_edited = 1")
+            elif status == "flagged":
+                where.append("qa_flags != '[]'")
+            elif status == "quarantined":
+                where.append("is_quarantined = 1")
+            elif status == "translated":
+                where.append("is_quarantined = 0 AND translated_text != ''")
+            elif status == "unchanged":
+                where.append("status = 'unchanged'")
+            elif status == "skipped":
+                where.append("status = 'skipped'")
+
+        q_clean = (q or "").strip()
+        if q_clean:
+            q_like = f"%{self._escape_like_pattern(q_clean.casefold())}%"
+            where.append(
+                "(casefold(source_text) LIKE ? ESCAPE '\\' "
+                "OR casefold(translated_text) LIKE ? ESCAPE '\\' "
+                "OR casefold(speaker) LIKE ? ESCAPE '\\' "
+                "OR casefold(location) LIKE ? ESCAPE '\\')"
+            )
+            params.extend([q_like, q_like, q_like, q_like])
+
+        where_sql = " AND ".join(where)
+        with self._lock:
+            self._ensure_open_locked()
+            total_filtered = int(
+                self._conn.execute(
+                    f"SELECT COUNT(*) FROM editor_unit_index WHERE {where_sql};",
+                    params,
+                ).fetchone()[0]
+            )
+            page_rows = [
+                dict(r)
+                for r in self._conn.execute(
+                    f"""
+                    SELECT * FROM editor_unit_index
+                    WHERE {where_sql}
+                    ORDER BY unit_index ASC
+                    LIMIT ? OFFSET ?;
+                    """,
+                    [*params, eff_limit, eff_offset],
+                ).fetchall()
+            ]
+            file_rows = self._conn.execute(
+                """
+                SELECT
+                    file_name,
+                    COUNT(*) AS total,
+                    SUM(
+                        CASE WHEN is_quarantined = 0 AND translated_text != ''
+                        THEN 1 ELSE 0 END
+                    ) AS translated,
+                    SUM(is_edited) AS edited,
+                    SUM(CASE WHEN qa_flags != '[]' THEN 1 ELSE 0 END) AS flagged,
+                    SUM(is_quarantined) AS quarantined,
+                    SUM(
+                        CASE WHEN qa_flags != '[]' AND qa_severity = 'high'
+                        THEN 1 ELSE 0 END
+                    ) AS qa_high_count,
+                    SUM(
+                        CASE WHEN qa_flags != '[]' AND qa_severity = 'medium'
+                        THEN 1 ELSE 0 END
+                    ) AS qa_medium_count,
+                    SUM(
+                        CASE WHEN qa_flags != '[]' AND qa_severity = 'low'
+                        THEN 1 ELSE 0 END
+                    ) AS qa_low_count
+                FROM editor_unit_index
+                WHERE job_id = ?
+                GROUP BY file_name
+                ORDER BY MIN(unit_index) ASC;
+                """,
+                (job_id,),
+            ).fetchall()
+            flag_rows = self._conn.execute(
+                "SELECT qa_flags FROM editor_unit_index WHERE job_id = ? AND qa_flags != '[]';",
+                (job_id,),
+            ).fetchall()
+
+        qa_flag_counts: dict[str, int] = {}
+        for fr in flag_rows:
+            try:
+                parsed_flags = json.loads(fr["qa_flags"])
+            except (TypeError, ValueError):
+                continue
+            if isinstance(parsed_flags, list):
+                for code in parsed_flags:
+                    if isinstance(code, str) and code:
+                        qa_flag_counts[code] = qa_flag_counts.get(code, 0) + 1
+
+        file_stats: list[dict[str, Any]] = []
+        g_total = g_translated = g_edited = g_flagged = g_quarantined = 0
+        g_high = g_medium = g_low = 0
+        for fr in file_rows:
+            entry = {
+                "file_name": str(fr["file_name"]),
+                "total": int(fr["total"] or 0),
+                "translated": int(fr["translated"] or 0),
+                "edited": int(fr["edited"] or 0),
+                "flagged": int(fr["flagged"] or 0),
+                "quarantined": int(fr["quarantined"] or 0),
+                "qa_high_count": int(fr["qa_high_count"] or 0),
+                "qa_medium_count": int(fr["qa_medium_count"] or 0),
+                "qa_low_count": int(fr["qa_low_count"] or 0),
+            }
+            file_stats.append(entry)
+            g_total += entry["total"]
+            g_translated += entry["translated"]
+            g_edited += entry["edited"]
+            g_flagged += entry["flagged"]
+            g_quarantined += entry["quarantined"]
+            g_high += entry["qa_high_count"]
+            g_medium += entry["qa_medium_count"]
+            g_low += entry["qa_low_count"]
+
+        return {
+            "rows": page_rows,
+            "total_filtered": total_filtered,
+            "file_stats": file_stats,
+            "qa_flag_counts": qa_flag_counts,
+            "summary": {
+                "total": g_total,
+                "translated": g_translated,
+                "edited": g_edited,
+                "flagged": g_flagged,
+                "quarantined": g_quarantined,
+                "qa_high_count": g_high,
+                "qa_medium_count": g_medium,
+                "qa_low_count": g_low,
+            },
+        }
 
     def lookup_non_human_texts_batch(
         self,
@@ -2360,10 +2748,14 @@ class TranslationCache:
         return int(self._run_write_tx(_reset))
 
     def delete_job(self, job_id: str) -> None:
-        """Delete a job and cascade-delete its progress rows."""
-        self._run_write_tx(
-            lambda conn: conn.execute("DELETE FROM jobs WHERE job_id = ?;", (job_id,))
-        )
+        """Delete a job, its progress rows, and any materialized editor index rows."""
+
+        def _delete(conn: sqlite3.Connection) -> None:
+            if self._editor_index_table_exists_locked():
+                conn.execute("DELETE FROM editor_unit_index WHERE job_id = ?;", (job_id,))
+            conn.execute("DELETE FROM jobs WHERE job_id = ?;", (job_id,))
+
+        self._run_write_tx(_delete)
 
     def get_latest_job_for_project(
         self,

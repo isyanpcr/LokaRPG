@@ -249,53 +249,31 @@
           <div id="quickstart-preset-grid" class="preset-grid" role="group" aria-label="Pilihan Cepat Tanpa Jargon">
             <button type="button" class="preset-card" data-preset="free" aria-pressed="true">
               <span class="preset-card-head">
-                <strong class="preset-card-title">Gratis Tanpa API Key</strong>
-                <span class="mode-badge">Paling Mudah</span>
+                <strong class="preset-card-title">Gratis</strong>
               </span>
-              <span class="preset-card-desc">Langsung jalan gratis via Google Translate atau Chrome di browser (tanpa kuota).</span>
+              <span class="preset-card-desc">Google atau Chrome lokal</span>
             </button>
             <button type="button" class="preset-card" data-preset="local" aria-pressed="false">
               <span class="preset-card-head">
-                <strong class="preset-card-title">Lokal Offline (GPU 8 GB)</strong>
-                <span class="status-tag status-tag-muted">100% Privat</span>
+                <strong class="preset-card-title">Lokal Offline</strong>
               </span>
-              <span class="preset-card-desc">Jalan penuh di komputer sendiri memakai Ollama qwen3:8b tanpa kirim teks ke internet.</span>
+              <span class="preset-card-desc">Ollama di PC sendiri</span>
             </button>
             <button type="button" class="preset-card" data-preset="value" aria-pressed="false">
               <span class="preset-card-head">
-                <strong class="preset-card-title">Hemat &amp; Cepat (Cloud)</strong>
-                <span id="deepseek-preset-status" class="status-tag status-tag-muted hidden" role="status" aria-live="polite"></span>
+                <strong class="preset-card-title">Campuran (Hybrid)</strong>
               </span>
-              <span class="preset-card-desc">Cerita pakai DeepSeek / OpenRouter hemat biaya, sedangkan menu &amp; istilah diproses gratis.</span>
+              <span class="preset-card-desc">Cerita AI · Menu gratis</span>
             </button>
             <button type="button" class="preset-card" data-preset="quality" aria-pressed="false">
               <span class="preset-card-head">
-                <strong class="preset-card-title">Kualitas Tertinggi (Cloud)</strong>
-                <span class="status-tag status-tag-muted">Rekomendasi Cerita</span>
+                <strong class="preset-card-title">AI Penuh</strong>
               </span>
-              <span class="preset-card-desc">Terjemahan dialog paling alami dengan Gemini atau OpenAI gpt-6-luna.</span>
+              <span class="preset-card-desc">Semua teks pakai AI</span>
             </button>
           </div>
 
-          <div class="mode-switcher" role="tablist" aria-label="Pilihan Cara Terjemah">
-            <button id="tab-mode-free" type="button" class="mode-tab" role="tab" aria-selected="true" aria-controls="panel-mode-free" tabindex="0">
-              <span class="mode-title">Gratis Otomatis</span>
-              <span class="mode-sub">Tanpa kunci API</span>
-            </button>
-            <button id="tab-mode-hybrid" type="button" class="mode-tab" role="tab" aria-selected="false" aria-controls="panel-mode-ai" tabindex="-1">
-              <span class="mode-title-row">
-                <span class="mode-title">Campuran Pintar</span>
-                <span class="mode-badge">Hemat Kuota</span>
-              </span>
-              <span class="mode-sub">Cerita pakai AI &middot; Menu &amp; istilah otomatis</span>
-            </button>
-            <button id="tab-mode-ai" type="button" class="mode-tab" role="tab" aria-selected="false" aria-controls="panel-mode-ai" tabindex="-1">
-              <span class="mode-title">AI Penuh</span>
-              <span class="mode-sub">Semua teks diterjemahkan AI</span>
-            </button>
-          </div>
-
-          <div id="panel-mode-free" class="mode-panel" role="tabpanel" aria-labelledby="tab-mode-free">
+          <div id="panel-mode-free" class="mode-panel">
             <p class="hint">Menggunakan terjemahan gratis otomatis, kamus istilah RPG, dan perapian bahasa Indonesia (EN/JP &rarr; ID).</p>
 
             <div class="field-block" id="free-engine-group">
@@ -326,11 +304,7 @@
             </div>
           </div>
 
-          <div id="panel-mode-ai" class="mode-panel hidden" role="tabpanel" aria-labelledby="tab-mode-ai">
-            <div id="hybrid-routing-note" class="hybrid-routing-note hidden" role="status" aria-live="polite">
-              <strong>Mode Campuran Pintar:</strong> Dialog cerita dan narasi pertarungan diterjemahkan dengan AI agar lebih alami, sedangkan menu, pilihan tombol, serta frasa singkat diproses otomatis secara gratis ($0).
-            </div>
-
+          <div id="panel-mode-ai" class="mode-panel hidden">
             <div class="field-block hidden" id="hybrid-free-engine-group">
               <span class="field-label">Mesin Jalur Gratis</span>
               <div class="pill-group" role="group" aria-label="Pilih Mesin Jalur Gratis">
@@ -479,6 +453,14 @@
           <details id="advanced-settings-disclosure" class="disclosure advanced-drawer">
             <summary>Pengaturan Lanjutan</summary>
             <div class="disclosure-body">
+              <div id="ai-scope-group" class="field-block">
+                <span class="field-label">Cakupan Teks AI</span>
+                <div class="pill-group compact" role="group" aria-label="Pilih Cakupan Teks AI">
+                  <button type="button" class="choice-pill ai-scope-pill" data-ai-scope="hybrid" aria-pressed="false">Campuran Pintar</button>
+                  <button type="button" class="choice-pill ai-scope-pill" data-ai-scope="ai" aria-pressed="false">AI Penuh</button>
+                </div>
+                <small class="field-hint">Campuran Pintar menerjemahkan menu otomatis secara gratis.</small>
+              </div>
               <details id="custom-rules-disclosure" class="disclosure">
                 <summary>Kamus Istilah Game &amp; Aturan Kata (Opsional)</summary>
                 <div class="disclosure-body">

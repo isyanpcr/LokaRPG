@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any, Literal, cast
 
 import yaml
 
 from lokarpg import __version__
-from lokarpg._paths import resolve_game_work_dir
+from lokarpg._paths import is_reparse_or_symlink, resolve_game_work_dir
 from lokarpg.core.custom_rules import render_glossary_template_yaml
 from lokarpg.core.models import (
     GameStyleProfile,
@@ -28,18 +29,47 @@ from lokarpg.translators.ai_client import (
     estimate_translation_cost,
 )
 from lokarpg.translators.ai_translator import translation_items_from_parsed
+from lokarpg.web.security import read_bounded_workspace_text
 
 _VALID_BUCKETS: frozenset[str] = frozenset({"DIALOGUE", "CHOICE", "UI_MENU", "BATTLE_LOG"})
 _VALID_MODES: frozenset[str] = frozenset({"free", "hybrid", "ai"})
 
 
+def _is_unc_or_device_path(raw: str) -> bool:
+    return raw[:2].replace("\\", "/") == "//" or raw[:4].replace("\\", "/") == "/??/"
+
+
+def _normalize_source_lang(source_lang: str) -> str:
+    req = (source_lang or "auto").strip().lower()
+    if req in ("auto", "en", "ja"):
+        return req
+    raise ValueError(f"Unsupported source_lang: {source_lang!r}")
+
+
 def _validate_project_dir(game_dir: str) -> Path:
-    """Validate that `game_dir` is a non-empty existing directory without null bytes."""
+    """Validate that `game_dir` is a safe existing local directory without UNC/traversal."""
     if not isinstance(game_dir, str) or not game_dir.strip():
         raise ValueError("game_dir must be a non-empty directory path.")
     if "\x00" in game_dir:
         raise ValueError("game_dir contains an invalid null byte.")
-    path = Path(game_dir).expanduser().resolve()
+    cleaned = game_dir.strip()
+    if ".." in Path(cleaned).parts:
+        raise ValueError("Path traversal segments ('..') are not allowed in game_dir.")
+    if _is_unc_or_device_path(cleaned):
+        raise ValueError("UNC or device-namespace paths are not allowed for game_dir.")
+    expanded = os.path.expanduser(cleaned)
+    if _is_unc_or_device_path(expanded):
+        raise ValueError("UNC or device-namespace paths are not allowed for game_dir.")
+    # Anchor relative paths against cwd lexically so ancestor junctions/symlinks on cwd are checked.
+    expanded_path = Path(os.path.abspath(expanded))
+    for candidate in (expanded_path, *expanded_path.parents):
+        if candidate == candidate.parent:
+            break
+        if is_reparse_or_symlink(candidate):
+            raise ValueError("Symlink or reparse-point project directories are not allowed.")
+    path = expanded_path.resolve()
+    if _is_unc_or_device_path(str(path)):
+        raise ValueError("UNC or device-namespace paths are not allowed for game_dir.")
     if not path.exists():
         raise FileNotFoundError(f"Project directory does not exist: {path}")
     if not path.is_dir():
@@ -59,9 +89,14 @@ def _load_style_profile_readonly(project_root: Path) -> GameStyleProfile | None:
     """Read `.lokarpg/style_profile.yaml` (or legacy `.rpgmv_id`) without creating files."""
     work_dir = resolve_game_work_dir(project_root, validate=True)
     profile_path = work_dir / "style_profile.yaml"
-    if not profile_path.is_file():
+    if not (is_reparse_or_symlink(profile_path) or profile_path.is_file()):
         return None
-    raw = yaml.safe_load(profile_path.read_text(encoding="utf-8"))
+    text = read_bounded_workspace_text(
+        profile_path,
+        project_root,
+        label="style_profile.yaml",
+    )
+    raw = yaml.safe_load(text)
     if not isinstance(raw, dict):
         return None
     return sanitize_style_profile(GameStyleProfile.model_validate(raw))
@@ -70,8 +105,9 @@ def _load_style_profile_readonly(project_root: Path) -> GameStyleProfile | None:
 def mcp_scan_project(game_dir: str, *, source_lang: str = "auto") -> dict[str, Any]:
     """Read-only scan of an RPG Maker MV/MZ project directory."""
     root = _validate_project_dir(game_dir)
-    profile = inspect_project(root, source_lang=source_lang)
-    parsed = extract_project(profile, source_lang="auto")
+    eff_lang = _normalize_source_lang(source_lang)
+    profile = inspect_project(root, source_lang=eff_lang)
+    parsed = extract_project(profile, source_lang=eff_lang)
 
     eligible = [u for u in parsed.units if not u.protected_logic and not u.unsupported]
     protected = sum(1 for u in parsed.units if u.protected_logic)
@@ -80,7 +116,7 @@ def mcp_scan_project(game_dir: str, *, source_lang: str = "auto") -> dict[str, A
     for unit in eligible:
         bucket_counts[unit.bucket] = bucket_counts.get(unit.bucket, 0) + 1
 
-    resolved_lang = _resolve_source_lang(eligible, source_lang)
+    resolved_lang = _resolve_source_lang(eligible, eff_lang)
     return {
         "engine": profile.engine,
         "engine_display_name": profile.engine_display_name,
@@ -112,12 +148,18 @@ def mcp_list_units(
 ) -> dict[str, Any]:
     """List translatable text units in a read-only paginated slice."""
     root = _validate_project_dir(game_dir)
-    profile = inspect_project(root, source_lang=source_lang)
-    parsed = extract_project(profile, source_lang="auto")
+    eff_lang = _normalize_source_lang(source_lang)
+    profile = inspect_project(root, source_lang=eff_lang)
+    parsed = extract_project(profile, source_lang=eff_lang)
 
     eff_offset = max(0, int(offset))
     eff_limit = max(1, min(200, int(limit)))
-    bucket_filter = bucket.strip().upper() if bucket else None
+    bucket_filter: str | None = None
+    if bucket is not None:
+        cleaned_bucket = bucket.strip().upper()
+        if not cleaned_bucket or cleaned_bucket not in _VALID_BUCKETS:
+            raise ValueError(f"Unsupported bucket: {bucket!r}")
+        bucket_filter = cleaned_bucket
     file_filter = file_name.strip().lower() if file_name else None
 
     eligible = [
@@ -162,12 +204,13 @@ def mcp_check_qa_unit(
     if norm_bucket not in _VALID_BUCKETS:
         raise ValueError(f"Unsupported bucket: {bucket!r}")
     typed_bucket = cast(UnitBucket, norm_bucket)
+    eff_lang = _normalize_source_lang(source_lang)
 
     validation = validate_translation(
         source_text,
         translated_text,
         bucket=typed_bucket,
-        source_lang=source_lang,
+        source_lang=eff_lang,
     )
     unit = TextUnit(
         unit_id=unit_id,
@@ -180,7 +223,7 @@ def mcp_check_qa_unit(
     qa_issues = check_unit_qa(
         unit,
         translated_text,
-        source_lang=source_lang,
+        source_lang=eff_lang,
         force_no_lingua=True,
     )
     return {
@@ -206,21 +249,23 @@ def mcp_estimate_cost(
 ) -> dict[str, Any]:
     """Estimate token usage and min/max USD translation cost for a project (read-only)."""
     root = _validate_project_dir(game_dir)
-    if provider not in DEFAULT_MODEL_BY_PROVIDER:
+    norm_provider = (provider or "").strip().lower()
+    if norm_provider not in DEFAULT_MODEL_BY_PROVIDER:
         raise ValueError(f"Unsupported provider: {provider!r}")
     eff_mode = (mode or "hybrid").strip().lower()
     if eff_mode not in _VALID_MODES:
         raise ValueError(f"Unsupported mode: {mode!r}")
 
-    typed_provider = cast(AIProviderKind, provider)
+    typed_provider = cast(AIProviderKind, norm_provider)
     typed_mode = cast(TranslationMode, eff_mode)
     eff_model = model_id or DEFAULT_MODEL_BY_PROVIDER[typed_provider]
 
-    profile = inspect_project(root, source_lang=source_lang)
-    parsed = extract_project(profile, source_lang="auto")
+    eff_lang = _normalize_source_lang(source_lang)
+    profile = inspect_project(root, source_lang=eff_lang)
+    parsed = extract_project(profile, source_lang=eff_lang)
     items = translation_items_from_parsed(parsed)
     eligible = [u for u in parsed.units if not u.protected_logic and not u.unsupported]
-    resolved_lang = _resolve_source_lang(eligible, source_lang)
+    resolved_lang = _resolve_source_lang(eligible, eff_lang)
 
     cost = estimate_translation_cost(
         items,
@@ -246,10 +291,11 @@ def mcp_estimate_cost(
 def mcp_get_glossary_template(game_dir: str, *, source_lang: str = "auto") -> dict[str, Any]:
     """Return a YAML custom glossary template derived from existing style_profile.yaml."""
     root = _validate_project_dir(game_dir)
-    profile = inspect_project(root, source_lang=source_lang)
-    parsed = extract_project(profile, source_lang="auto")
+    eff_lang = _normalize_source_lang(source_lang)
+    profile = inspect_project(root, source_lang=eff_lang)
+    parsed = extract_project(profile, source_lang=eff_lang)
     eligible = [u for u in parsed.units if not u.protected_logic and not u.unsupported]
-    resolved_lang = _resolve_source_lang(eligible, source_lang)
+    resolved_lang = _resolve_source_lang(eligible, eff_lang)
     style_profile = _load_style_profile_readonly(root)
     yaml_text = render_glossary_template_yaml(style_profile, source_lang=resolved_lang)
     return {
@@ -264,6 +310,7 @@ def create_mcp_server() -> Any:
     """Create and configure a read-only `MCPServer` (mcp>=2,<3) with 5 LokaRPG tools."""
     try:
         from mcp.server import MCPServer
+        from mcp.types import ToolAnnotations
     except ImportError as exc:
         raise RuntimeError(
             'Optional dependency "mcp" is not installed. Run: pip install "lokarpg[mcp]"'
@@ -277,13 +324,19 @@ def create_mcp_server() -> Any:
             "checking localization QA, estimating cost, and reading glossary templates."
         ),
     )
+    read_only_ann = ToolAnnotations(
+        readOnlyHint=True,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    )
 
-    @server.tool(name="scan_project")
+    @server.tool(name="scan_project", annotations=read_only_ann)
     def scan_project(game_dir: str, source_lang: str = "auto") -> dict[str, Any]:
         """Scan an RPG Maker MV/MZ project directory and return counts without mutating files."""
         return mcp_scan_project(game_dir, source_lang=source_lang)
 
-    @server.tool(name="list_units")
+    @server.tool(name="list_units", annotations=read_only_ann)
     def list_units(
         game_dir: str,
         source_lang: str = "auto",
@@ -302,7 +355,7 @@ def create_mcp_server() -> Any:
             limit=limit,
         )
 
-    @server.tool(name="check_qa_unit")
+    @server.tool(name="check_qa_unit", annotations=read_only_ann)
     def check_qa_unit(
         source_text: str,
         translated_text: str,
@@ -321,7 +374,7 @@ def create_mcp_server() -> Any:
             unit_id=unit_id,
         )
 
-    @server.tool(name="estimate_cost")
+    @server.tool(name="estimate_cost", annotations=read_only_ann)
     def estimate_cost(
         game_dir: str,
         provider: str = "gemini",
@@ -338,7 +391,7 @@ def create_mcp_server() -> Any:
             source_lang=source_lang,
         )
 
-    @server.tool(name="get_glossary_template")
+    @server.tool(name="get_glossary_template", annotations=read_only_ann)
     def get_glossary_template(game_dir: str, source_lang: str = "auto") -> dict[str, Any]:
         """Render a read-only custom glossary YAML template from the project style profile."""
         return mcp_get_glossary_template(game_dir, source_lang=source_lang)

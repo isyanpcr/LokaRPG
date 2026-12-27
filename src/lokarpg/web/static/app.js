@@ -1458,7 +1458,15 @@
     if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") {
       return;
     }
-    const pageInert = Boolean(confirmModalOpen || glossaryDrawerIsOpen);
+    const wysModal = byId("wysiwyg-preview-modal");
+    const wysOpen = Boolean(
+      wysModal &&
+        wysModal.classList &&
+        !wysModal.classList.contains("hidden") &&
+        wysModal.dataset &&
+        wysModal.dataset.open === "true"
+    );
+    const pageInert = Boolean(confirmModalOpen || glossaryDrawerIsOpen || wysOpen);
     document.querySelectorAll("header, nav.stepper, #active-config-bar, main").forEach((el) => {
       if (el) {
         el.inert = pageInert;
@@ -1467,6 +1475,9 @@
     const drawer = byId("glossary-drawer");
     if (drawer) {
       drawer.inert = Boolean(confirmModalOpen && glossaryDrawerIsOpen);
+    }
+    if (wysModal) {
+      wysModal.inert = Boolean(confirmModalOpen && wysOpen);
     }
     if (document.body && document.body.classList) {
       document.body.classList.toggle("modal-open", pageInert);
@@ -1488,7 +1499,7 @@
     syncBackgroundInert();
     const prev = confirmModalReturnFocusEl;
     confirmModalReturnFocusEl = null;
-    if (prev && typeof prev.focus === "function") {
+    if (prev && prev.isConnected !== false && typeof prev.focus === "function") {
       prev.focus();
     }
     if (typeof resolver === "function") {
@@ -2089,11 +2100,17 @@
     const seq = ++credentialsSeq;
     const provider = byId("ai-provider").value;
     const isOllama = provider === "ollama";
-    byId("credential-panel").classList.toggle("hidden", isOllama);
-    byId("base-url-group").classList.toggle(
-      "hidden",
-      provider !== "ollama" && provider !== "openai_compat"
-    );
+    const credPanel = byId("credential-panel");
+    if (credPanel) {
+      credPanel.classList.toggle("hidden", isOllama);
+    }
+    const baseUrlGroup = byId("base-url-group");
+    if (baseUrlGroup) {
+      baseUrlGroup.classList.toggle(
+        "hidden",
+        provider !== "ollama" && provider !== "openai_compat"
+      );
+    }
     if (isOllama) {
       return;
     }
@@ -2249,35 +2266,23 @@
     state.mode = normalized;
     const isFree = normalized === "free";
     const isHybrid = normalized === "hybrid";
-    const isAi = normalized === "ai";
 
-    const tabs = [
-      { id: "tab-mode-free", active: isFree },
-      { id: "tab-mode-hybrid", active: isHybrid },
-      { id: "tab-mode-ai", active: isAi },
-    ];
-    tabs.forEach(({ id, active }) => {
-      const el = byId(id);
-      if (el) {
-        if (typeof el.removeAttribute === "function") {
-          el.removeAttribute("aria-pressed");
-        }
-        el.setAttribute("aria-selected", active ? "true" : "false");
-        el.setAttribute("tabindex", active ? "0" : "-1");
+    document.querySelectorAll("[data-ai-scope]").forEach((btn) => {
+      if (typeof btn.setAttribute === "function") {
+        const scope = btn.dataset && btn.dataset.aiScope;
+        btn.setAttribute("aria-pressed", !isFree && scope === normalized ? "true" : "false");
       }
     });
 
-    byId("panel-mode-free").classList.toggle("hidden", !isFree);
+    const panelModeFree = byId("panel-mode-free");
+    if (panelModeFree) {
+      panelModeFree.classList.toggle("hidden", !isFree);
+    }
     const panelModeAi = byId("panel-mode-ai");
-    panelModeAi.classList.toggle("hidden", isFree);
-    if (!isFree && typeof panelModeAi.setAttribute === "function") {
-      panelModeAi.setAttribute("aria-labelledby", isHybrid ? "tab-mode-hybrid" : "tab-mode-ai");
+    if (panelModeAi) {
+      panelModeAi.classList.toggle("hidden", isFree);
     }
 
-    const hybridNote = byId("hybrid-routing-note");
-    if (hybridNote) {
-      hybridNote.classList.toggle("hidden", !isHybrid);
-    }
     const hybridFreeGroup = byId("hybrid-free-engine-group");
     if (hybridFreeGroup) {
       hybridFreeGroup.classList.toggle("hidden", !isHybrid);
@@ -2298,7 +2303,7 @@
     if (!cards || !cards.length) {
       return;
     }
-    let activeKey = state.activePreset || "free";
+    let activeKey = "";
     if (state.mode === "free") {
       activeKey = "free";
     } else {
@@ -2306,16 +2311,19 @@
       const prov = provEl ? provEl.value : "";
       if (prov === "ollama") {
         activeKey = "local";
-      } else if (state.mode === "hybrid" && (prov === "deepseek" || prov === "openrouter")) {
+      } else if (state.mode === "hybrid") {
         activeKey = "value";
-      } else if (prov === "gemini" || prov === "openai_compat") {
+      } else if (state.mode === "ai") {
         activeKey = "quality";
       }
     }
     state.activePreset = activeKey;
     cards.forEach((card) => {
       if (typeof card.setAttribute === "function") {
-        card.setAttribute("aria-pressed", card.dataset.preset === activeKey ? "true" : "false");
+        card.setAttribute(
+          "aria-pressed",
+          Boolean(activeKey) && card.dataset.preset === activeKey ? "true" : "false"
+        );
       }
     });
   }
@@ -2324,21 +2332,6 @@
     const presetBadge = byId("deepseek-preset-status");
     if (!presetBadge) {
       return;
-    }
-    const offPeak =
-      (state.providerCatalog &&
-        state.providerCatalog.deepseek &&
-        state.providerCatalog.deepseek.off_peak) ||
-      state.deepseekOffPeak ||
-      null;
-    if (offPeak) {
-      const isOffPeak = Boolean(offPeak.is_off_peak);
-      presetBadge.textContent = isOffPeak ? "Sedang Jam Hemat" : "Jam Normal";
-      presetBadge.classList.remove("hidden", "status-tag-muted", "status-tag-ok", "status-tag-warn");
-      presetBadge.classList.add(isOffPeak ? "status-tag-ok" : "status-tag-warn");
-    } else {
-      presetBadge.textContent = "";
-      presetBadge.classList.add("hidden");
     }
   }
 
@@ -2954,7 +2947,13 @@
 
   function setResumeBusy(busy) {
     state.isResumingJob = busy;
-    ["btn-resume-same", "btn-resume-free", "btn-resume-switch", "btn-job-resume"].forEach((id) => {
+    [
+      "btn-resume-same",
+      "btn-resume-free",
+      "btn-resume-switch",
+      "btn-job-resume",
+      "btn-retry-quarantined",
+    ].forEach((id) => {
       const btn = byId(id);
       if (btn) {
         btn.disabled = busy;
@@ -4306,6 +4305,7 @@
       layoutProfileEl && layoutProfileEl.value === "joiplay-safe" ? "joiplay-safe" : "default";
     const saveSafeEl = byId("chk-save-safe");
     body.save_safe = Boolean(saveSafeEl && saveSafeEl.checked);
+    body.sfx_mode = state.sfxMode || "localize";
     if (state.customGlossaryYaml !== null) {
       body.custom_glossary_yaml = state.customGlossaryYaml;
     }
@@ -4552,6 +4552,27 @@
     }
   }
 
+  function filterCatalogForMainProvider(catalog, scope) {
+    const source = catalog || FALLBACK_PROVIDER_CATALOG;
+    const filtered = {};
+    Object.keys(source).forEach((provId) => {
+      if (scope === "local" ? provId === "ollama" : provId !== "ollama") {
+        filtered[provId] = source[provId];
+      }
+    });
+    return Object.keys(filtered).length > 0 ? filtered : source;
+  }
+
+  function syncMainProviderOptions(scope, preferredProvider) {
+    const aiProvSel = byId("ai-provider");
+    if (!aiProvSel) {
+      return;
+    }
+    const normalizedScope = scope === "local" ? "local" : "cloud";
+    const filtered = filterCatalogForMainProvider(state.providerCatalog, normalizedScope);
+    populateProviderSelect(aiProvSel, filtered, preferredProvider, true);
+  }
+
   function populateProviderSelect(selectEl, catalog, preferredProvider, includeDefaultModel = true) {
     if (!selectEl) {
       return;
@@ -4649,7 +4670,7 @@
       noticeEl.textContent = noticeText;
       noticeEl.classList.toggle("hidden", !noticeText);
     }
-    const dsBadgeEl = byId("deepseek-offpeak-badge");
+    const dsBadgeEl = targets.offPeakBadgeEl || null;
     if (dsBadgeEl) {
       const offPeak =
         (state.providerCatalog.deepseek && state.providerCatalog.deepseek.off_peak) ||
@@ -4971,6 +4992,7 @@
       hintEl: byId("ai-model-hint"),
       noticeEl: byId("ai-provider-notice"),
       billingGroupEl: byId("gemini-billing-tier-group"),
+      offPeakBadgeEl: byId("deepseek-offpeak-badge"),
     });
     renderBaseUrlPresets(provider);
     syncRefreshModelsVisibility(provider);
@@ -5027,7 +5049,8 @@
         const prevModelEl = byId("ai-model");
         const prevPreset = prevPresetEl ? prevPresetEl.value : "";
         const prevModel = prevModelEl ? prevModelEl.value : "";
-        populateProviderSelect(aiProvSel, state.providerCatalog, prevAiProv, true);
+        const prevScope = prevAiProv === "ollama" ? "local" : "cloud";
+        syncMainProviderOptions(prevScope, prevAiProv);
         if (aiProvSel) {
           applyProviderPresets(aiProvSel.value);
           const presetSel = byId("ai-model-preset");
@@ -5088,8 +5111,10 @@
     }
 
     setGeminiBillingTier(state.geminiBillingTier);
-    populateProviderSelect(byId("ai-provider"), state.providerCatalog, byId("ai-provider").value, true);
-    applyProviderPresets(byId("ai-provider").value);
+    const initAiProvSel = byId("ai-provider");
+    const initAiProv = initAiProvSel ? initAiProvSel.value : "gemini";
+    syncMainProviderOptions(initAiProv === "ollama" ? "local" : "cloud", initAiProv);
+    applyProviderPresets(initAiProvSel ? initAiProvSel.value : "gemini");
     populateProviderSelect(byId("resume-provider"), state.providerCatalog, "gemini", true);
     applyResumeProviderPresets("gemini");
     const fbProvInit = byId("fallback-provider-select");
@@ -5349,6 +5374,20 @@
         }
       });
     }
+    const applyCloudPreset = (targetMode, fallbackProv, aiProvSel) => {
+      setMode(targetMode);
+      if (aiProvSel) {
+        const currentProv = aiProvSel.value || "";
+        const nextProv = currentProv && currentProv !== "ollama" ? currentProv : fallbackProv;
+        syncMainProviderOptions("cloud", nextProv);
+        const resolvedProv = aiProvSel.value || nextProv;
+        state.prevAiProvider = resolvedProv;
+        applyProviderPresets(resolvedProv);
+        syncCustomSelect(aiProvSel);
+      }
+      refreshCredentials();
+      refreshEstimate();
+    };
     document.querySelectorAll(".preset-card[data-preset]").forEach((card) => {
       card.addEventListener("click", () => {
         if (isMutationLocked()) {
@@ -5360,9 +5399,11 @@
         if (preset === "free") {
           setMode("free");
         } else if (preset === "local") {
-          setMode("hybrid");
+          setMode("ai");
           if (aiProvSel) {
+            syncMainProviderOptions("local", "ollama");
             aiProvSel.value = "ollama";
+            state.prevAiProvider = "ollama";
             applyProviderPresets("ollama");
             syncCustomSelect(aiProvSel);
           }
@@ -5376,26 +5417,13 @@
             }
             syncCustomSelect(presetSel);
           }
+          refreshCredentials();
           checkOllamaStatus();
           refreshEstimate();
         } else if (preset === "value") {
-          setMode("hybrid");
-          if (aiProvSel) {
-            aiProvSel.value = "deepseek";
-            applyProviderPresets("deepseek");
-            syncCustomSelect(aiProvSel);
-          }
-          refreshCredentials();
-          refreshEstimate();
+          applyCloudPreset("hybrid", "deepseek", aiProvSel);
         } else if (preset === "quality") {
-          setMode("ai");
-          if (aiProvSel) {
-            aiProvSel.value = "gemini";
-            applyProviderPresets("gemini");
-            syncCustomSelect(aiProvSel);
-          }
-          refreshCredentials();
-          refreshEstimate();
+          applyCloudPreset("ai", "gemini", aiProvSel);
         }
         syncPresetCardsFromState();
       });
@@ -5421,7 +5449,7 @@
             body: JSON.stringify({
               target: "profile",
               base_yaml: curYaml,
-              glossary: [],
+              glossary: null,
               meta: { sfx_mode: state.sfxMode },
               dirty: true,
             }),
@@ -5436,76 +5464,21 @@
       });
     }
 
-    byId("tab-mode-free").addEventListener("click", () => {
-      if (isMutationLocked()) {
-        return;
-      }
-      setMode("free");
-    });
-    const hybridTab = byId("tab-mode-hybrid");
-    if (hybridTab) {
-      hybridTab.addEventListener("click", () => {
+    document.querySelectorAll("[data-ai-scope]").forEach((btn) => {
+      btn.addEventListener("click", () => {
         if (isMutationLocked()) {
           return;
         }
-        setMode("hybrid");
+        const scope = btn.dataset && btn.dataset.aiScope === "hybrid" ? "hybrid" : "ai";
+        setMode(scope);
         refreshCredentials();
         refreshEstimate();
-        if (byId("ai-provider").value === "ollama") {
+        const provSel = byId("ai-provider");
+        const prov = provSel ? provSel.value : "";
+        if (prov === "ollama") {
           checkOllamaStatus();
         } else {
-          syncOllamaCardForProvider(byId("ai-provider").value);
-        }
-      });
-    }
-    byId("tab-mode-ai").addEventListener("click", () => {
-      if (isMutationLocked()) {
-        return;
-      }
-      setMode("ai");
-      refreshCredentials();
-      refreshEstimate();
-      if (byId("ai-provider").value === "ollama") {
-        checkOllamaStatus();
-      } else {
-        syncOllamaCardForProvider(byId("ai-provider").value);
-      }
-    });
-
-    const modeTabs = [
-      byId("tab-mode-free"),
-      byId("tab-mode-hybrid"),
-      byId("tab-mode-ai"),
-    ].filter(Boolean);
-    modeTabs.forEach((tabEl, idx) => {
-      tabEl.addEventListener("keydown", (ev) => {
-        if (!ev || isMutationLocked()) {
-          return;
-        }
-        let nextIdx = -1;
-        if (ev.key === "ArrowRight") {
-          nextIdx = (idx + 1) % modeTabs.length;
-        } else if (ev.key === "ArrowLeft") {
-          nextIdx = (idx - 1 + modeTabs.length) % modeTabs.length;
-        } else if (ev.key === "Home") {
-          nextIdx = 0;
-        } else if (ev.key === "End") {
-          nextIdx = modeTabs.length - 1;
-        }
-        if (nextIdx === -1) {
-          return;
-        }
-        if (typeof ev.preventDefault === "function") {
-          ev.preventDefault();
-        }
-        const targetTab = modeTabs[nextIdx];
-        if (targetTab) {
-          if (typeof targetTab.focus === "function") {
-            targetTab.focus();
-          }
-          if (typeof targetTab.click === "function") {
-            targetTab.click();
-          }
+          syncOllamaCardForProvider(prov);
         }
       });
     });
@@ -5628,24 +5601,25 @@
     });
 
     const aiProviderSelect = byId("ai-provider");
-    let prevAiProvider = aiProviderSelect ? aiProviderSelect.value || "gemini" : "gemini";
+    state.prevAiProvider = aiProviderSelect ? aiProviderSelect.value || "gemini" : "gemini";
     aiProviderSelect.addEventListener("change", () => {
       const prov = byId("ai-provider").value;
       const tempEl = byId("ai-temperature");
       const extraEl = byId("ai-extra-params");
       const baseUrlEl = byId("ai-base-url");
+      const prevProv = state.prevAiProvider || "gemini";
       if (!state.providerParams || typeof state.providerParams !== "object") {
         state.providerParams = {};
       }
       if (!state.providerBaseUrls || typeof state.providerBaseUrls !== "object") {
         state.providerBaseUrls = {};
       }
-      state.providerParams[prevAiProvider] = {
+      state.providerParams[prevProv] = {
         temperature: tempEl ? tempEl.value : "0.2",
         extraParamsText: extraEl ? extraEl.value : "",
       };
-      if (prevAiProvider === "ollama" || prevAiProvider === "openai_compat") {
-        state.providerBaseUrls[prevAiProvider] = baseUrlEl ? baseUrlEl.value.trim() : "";
+      if (prevProv === "ollama" || prevProv === "openai_compat") {
+        state.providerBaseUrls[prevProv] = baseUrlEl ? baseUrlEl.value.trim() : "";
       }
       if (prov !== "openai_compat") {
         if (modelsAbort) {
@@ -5666,7 +5640,7 @@
         extraEl.value = nextSlot && typeof nextSlot.extraParamsText === "string" ? nextSlot.extraParamsText : "";
         validateExtraParamsInput();
       }
-      prevAiProvider = prov;
+      state.prevAiProvider = prov;
       setCredTestBadge("", "muted");
       applyProviderPresets(prov);
       refreshCredentials();
@@ -6304,8 +6278,13 @@
         }
         state.resumePausedJobId = null;
         applyJobSnapshot(snap);
-        if (!["completed", "cancelled", "failed"].includes(snap.status) && !state.sseController) {
-          connectJobStream(snap.job_id);
+        if (!["completed", "cancelled", "failed"].includes(snap.status)) {
+          if (state.currentStep !== 3) {
+            goToStep(3);
+          }
+          if (!state.sseController) {
+            connectJobStream(snap.job_id);
+          }
         }
         if (snap.free_engine === "chrome_builtin" && state.chromeTranslator) {
           runChromeBridgeLoop(snap.job_id);
@@ -6613,7 +6592,10 @@
       }
       const aiProvSel = byId("ai-provider");
       if (snap.provider && aiProvSel && state.providerCatalog[snap.provider]) {
+        const snapScope = snap.provider === "ollama" ? "local" : "cloud";
+        syncMainProviderOptions(snapScope, snap.provider);
         aiProvSel.value = snap.provider;
+        state.prevAiProvider = snap.provider;
         applyProviderPresets(snap.provider);
         refreshCredentials();
         const snapModel = snap.model_id || snap.model;
@@ -7645,6 +7627,7 @@
         getQaFlagSeverities: () => Object.assign({}, getEffectiveQaSeverities()),
         apiFetch,
         openConfirmModal,
+        syncBackgroundInert,
         onClose: (updatedSummary) => {
           const edView = byId("result-editor-view");
           if (edView) edView.classList.add("hidden");

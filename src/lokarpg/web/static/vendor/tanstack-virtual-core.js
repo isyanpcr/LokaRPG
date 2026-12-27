@@ -8,7 +8,7 @@ function memo(getDeps, fn, opts) {
   let isInitial = true;
   function memoizedFunction() {
     var _a;
-    const debugEnabled = process.env.NODE_ENV !== "production" && !!opts.key && !!((_a = opts.debug) == null ? void 0 : _a.call(opts));
+    const debugEnabled = false && !!opts.key && !!((_a = opts.debug) == null ? void 0 : _a.call(opts));
     let depTime = 0;
     if (debugEnabled) depTime = Date.now();
     const newDeps = getDeps();
@@ -860,7 +860,7 @@ class Virtualizer {
         this.notify(isScrolling);
       },
       {
-        key: process.env.NODE_ENV !== "production" && "maybeNotify",
+        key: false && "maybeNotify",
         debug: () => this.options.debug,
         initialDeps: [
           this.isScrolling,
@@ -1434,7 +1434,7 @@ class Virtualizer {
         return measurements;
       },
       {
-        key: process.env.NODE_ENV !== "production" && "getMeasurements",
+        key: false && "getMeasurements",
         debug: () => this.options.debug
       }
     );
@@ -1468,7 +1468,7 @@ class Virtualizer {
         return this.range;
       },
       {
-        key: process.env.NODE_ENV !== "production" && "calculateRange",
+        key: false && "calculateRange",
         debug: () => this.options.debug
       }
     );
@@ -1501,7 +1501,7 @@ class Virtualizer {
         });
       },
       {
-        key: process.env.NODE_ENV !== "production" && "getVirtualIndexes",
+        key: false && "getVirtualIndexes",
         debug: () => this.options.debug
       }
     );
@@ -1739,7 +1739,7 @@ class Virtualizer {
         return virtualItems;
       },
       {
-        key: process.env.NODE_ENV !== "production" && "getVirtualItems",
+        key: false && "getVirtualItems",
         debug: () => this.options.debug
       }
     );
@@ -2121,7 +2121,7 @@ class Virtualizer {
   // synchronous so the grown transforms commit in the same paint (#1227).
   applyScrollAdjustment(delta, behavior) {
     if (delta === 0) return false;
-    if (process.env.NODE_ENV !== "production" && this.options.debug) {
+    if (false && this.options.debug) {
       console.info("correction", delta);
     }
     this._followOffsetTarget(delta);

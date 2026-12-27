@@ -33,7 +33,7 @@ if not "%ERRORLEVEL%"=="0" goto :venv_create_failed
 ".venv\Scripts\python.exe" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >nul 2>&1
 if not "%ERRORLEVEL%"=="0" goto :venv_broken
 
-".venv\Scripts\python.exe" -c "import lokarpg, fastapi, uvicorn, python_multipart, keyring, lingua, openpyxl, PIL, httpx, pydantic, yaml" >nul 2>&1
+".venv\Scripts\python.exe" -c "import lokarpg, fastapi, uvicorn, python_multipart, keyring, lingua, openpyxl, PIL, httpx, pydantic, yaml, rapidfuzz, polib" >nul 2>&1
 if not "%ERRORLEVEL%"=="0" goto :install_deps
 
 ".venv\Scripts\python.exe" -c "import importlib.metadata as m, re; floors=(('starlette',(0,49,1)),('python-multipart',(0,0,31)),('pillow',(13,0,0))); p=lambda r:(lambda mt:((tuple(int(x) for x in mt.group(1).split('.'))+(0,0,0))[:3],bool(re.search(r'(?:a|b|rc|dev)\d*',mt.group(2),re.I))) if mt else ((0,0,0),True))(re.match(r'^(\d+(?:\.\d+)*)(.*)$',r.strip())); ok=lambda k,f:(lambda v,pre:v>f or (v==f and not pre))(*p(m.version(k))); raise SystemExit(0 if all(ok(k,f) for k,f in floors) else 1)" >nul 2>&1

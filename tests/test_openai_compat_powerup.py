@@ -768,8 +768,7 @@ const allIds = [
   "scan-data-dir", "stat-total-units", "stat-dialogues", "stat-choices", "stat-scrolls",
   "stat-displaynames", "stat-protected", "scan-compact-total", "scan-compact-breakdown",
   "scan-details-summary", "scan-details-disclosure", "scan-engine-notes", "scan-plugins-list",
-  "tab-mode-free", "tab-mode-hybrid", "tab-mode-ai",
-  "panel-mode-free", "panel-mode-ai", "hybrid-routing-note",
+  "panel-mode-free", "panel-mode-ai",
   "ai-provider", "ai-model-preset", "ai-model", "ai-model-hint", "ai-provider-notice",
   "gemini-billing-tier-group", "base-url-group", "ai-base-url", "base-url-presets",
   "btn-refresh-models", "credential-panel", "cred-status-badge", "ai-api-key",
@@ -813,6 +812,13 @@ ids["step-2-fieldset"].appendChild(ids["ai-extra-params"]);
 ids["ai-temperature"].value = "0.2";
 ids["ai-provider"].value = "gemini";
 
+const aiScopeAiBtn = makeEl("scope-ai", {{ tagName: "BUTTON", dataset: {{ aiScope: "ai" }} }});
+const aiScopeHybridBtn = makeEl("scope-hybrid", {{
+  tagName: "BUTTON",
+  dataset: {{ aiScope: "hybrid" }},
+}});
+const aiScopeButtons = [aiScopeHybridBtn, aiScopeAiBtn];
+
 const docListeners = {{}};
 const catalogData = {catalog_json};
 let lastStartJobPayload = null;
@@ -829,7 +835,7 @@ global.window = {{
 }};
 global.document = {{
   getElementById: (id) => ids[id] || null,
-  querySelectorAll: () => [],
+  querySelectorAll: (sel) => (sel === "[data-ai-scope]" ? aiScopeButtons : []),
   querySelector: () => null,
   createElement: (tag) => makeEl("", {{ tagName: tag.toUpperCase() }}),
   addEventListener: (ev, fn) => {{ (docListeners[ev] = docListeners[ev] || []).push(fn); }},
@@ -899,7 +905,7 @@ eval(code);
   await ids["btn-scan-path"].click();
   await new Promise((r) => setTimeout(r, 20));
 
-  await ids["tab-mode-ai"].click();
+  await aiScopeAiBtn.click();
   ids["ai-provider"].value = "openai_compat";
   await ids["ai-provider"].dispatchEvent({{ type: "change" }});
   await new Promise((r) => setTimeout(r, 20));

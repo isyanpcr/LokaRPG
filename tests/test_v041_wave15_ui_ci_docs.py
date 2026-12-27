@@ -83,16 +83,27 @@ def test_w15_42_consume_frames_guards_aborted_and_job_id() -> None:
     assert "state.jobId !== jobId" in block
 
 
-def test_w15_43_mode_switcher_wai_aria_tabs() -> None:
+def test_w15_43_step2_presets_and_ai_scope_accessibility() -> None:
     html = INDEX_HTML.read_text(encoding="utf-8")
-    app = APP_JS.read_text(encoding="utf-8")
-    ms_html = _fn_body(html, "mode-switcher", 2000)
-    assert 'role="tablist"' in ms_html
-    assert 'role="tab"' in ms_html
-    assert "aria-controls=" in ms_html
-    assert 'role="tabpanel"' in html
-    assert "aria-pressed=" not in ms_html.split("</div>")[0]
-    assert "ArrowRight" in app and "ArrowLeft" in app
+    step2_match = re.search(r'<section id="step-2"[^>]*>(.*?)</section>', html, re.DOTALL)
+    assert step2_match is not None
+    step2_html = step2_match.group(1)
+
+    assert "mode-switcher" not in step2_html
+    assert 'role="tablist"' not in step2_html
+    assert 'role="tabpanel"' not in step2_html
+    assert 'aria-labelledby="tab-mode-' not in step2_html
+
+    preset_html = _fn_body(step2_html, 'id="quickstart-preset-grid"', 1500)
+    assert 'role="group"' in preset_html
+    assert preset_html.count("data-preset=") == 4
+    assert preset_html.count("aria-pressed=") == 4
+
+    scope_html = _fn_body(step2_html, 'id="ai-scope-group"', 1000)
+    assert 'role="group"' in scope_html
+    assert 'data-ai-scope="hybrid"' in scope_html
+    assert 'data-ai-scope="ai"' in scope_html
+    assert scope_html.count("aria-pressed=") == 2
 
 
 def test_w15_41_and_low_css_contrast_touch_wrap_and_no_white() -> None:

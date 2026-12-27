@@ -8,6 +8,8 @@
 
 <div align="center">
 
+**Bahasa Indonesia** | [English](README_EN.md)
+
 Alat lokalisasi game RPG Maker MV & MZ (`EN/JP → ID`) yang menjaga logika event tetap aman dan teks tidak terpotong.
 
 <a href="https://pypi.org/project/lokarpg/"><img src="https://img.shields.io/pypi/v/lokarpg?color=16A34A&label=PyPI&logo=pypi&logoColor=white" alt="PyPI" /></a>
@@ -26,7 +28,8 @@ Alat lokalisasi game RPG Maker MV & MZ (`EN/JP → ID`) yang menjaga logika even
 - **Anti-terpotong otomatis:** lebar font diukur langsung dan dialog panjang dibungkus maksimal 4 baris per kotak, termasuk saat pergantian *standalone namebox* di tengah dialog.
 - **Bahasa Indonesia natural & QA ketat:** post-editing merapikan pronoun, calque kaku, spasi kurung, dan tanda baca, dilengkapi audit QA, auto-repair selektif, serta glosarium dan aturan kustom (`--glossary`, `--qa-rules`).
 - **Fleksibel (`$0` sampai AI lokal):** pilih Mode Gratis (Google Web / Chrome-Edge on-device), Mode Hybrid, AI cloud/OpenAI-compatible, atau Ollama lokal.
-- **Tinggal klik lewat Web UI lokal:** jalankan di browser sendiri tanpa mengunggah file game, lengkap dengan editor 2-panel pasca-terjemah dan ekspor `<NamaGame>_patch_id.zip`, `review.xlsx`, serta `patch-delta.json`.
+- **Tinggal klik lewat Web UI lokal:** jalankan di browser sendiri tanpa mengunggah file game, lengkap dengan editor 2-panel pasca-terjemah, **Simulator WYSIWYG** dialog, dan ekspor `<NamaGame>_patch_id.zip`, `review.xlsx`, Gettext **`.po`**, serta `patch-delta.json`.
+- **Aman untuk JoiPlay, Save-Safe & QA lapangan:** profil layout `joiplay-safe`, mode `--save-safe` untuk mengunci slot perintah `401`/`405`, server **MCP** stdio read-only (`lokarpg[mcp]`), dan plugin **`LokaRPG_QAReporter.js`** (`F7` tangkap layar + konteks dialog).
 
 ## Pratinjau Web UI
 
@@ -51,17 +54,20 @@ Alat lokalisasi game RPG Maker MV & MZ (`EN/JP → ID`) yang menjaga logika even
 > - **Ruang disk:** `~1 GB` untuk instalasi standar LokaRPG, atau `10-15 GB` jika memakai Ollama beserta satu model lokal.
 > - **Koneksi:** Instalasi awal, Google Web, dan AI cloud membutuhkan koneksi internet. Pemrosesan **100% offline** tersedia lewat Chrome/Edge on-device atau Ollama setelah model terunduh.
 
-### 1. Windows Tanpa Terminal (Paling Mudah)
+### 1. Windows Tanpa Terminal (Portable ZIP - Paling Mudah)
 
-1. Unduh paket ZIP terbaru dari [itch.io LokaRPG](https://isyanpcr.itch.io/lokarpg).
-2. Ekstrak seluruh isi arsip ke folder yang mudah diakses (misalnya `Documents\LokaRPG`).
-3. Klik ganda `Jalankan-LokaRPG.bat`, lalu tunggu browser terbuka otomatis.
+1. Unduh **`LokaRPG-windows-portable.zip`** terbaru dari [GitHub Releases](https://github.com/isyanpcr/LokaRPG/releases) atau [itch.io LokaRPG](https://isyanpcr.itch.io/lokarpg).
+2. Jika muncul blokir **Windows SmartScreen**, klik kanan file ZIP (atau `LokaRPG.cmd`) → **Properties** → centang **Unblock** → **Apply** → **OK**.
+3. Ekstrak seluruh isi arsip ke folder yang mudah diakses (misalnya `Documents\LokaRPG`).
+4. Klik ganda **`LokaRPG.cmd`**; launcher otomatis mencari port localhost kosong mulai dari `18470` lalu membuka Web UI di browser.
 
 ### 2. Via PyPI: Windows, macOS, Linux (Disarankan)
 
 ```bash
 # Pasang LokaRPG
 pip install lokarpg
+pip install "lokarpg[mcp]"      # opsional: server MCP stdio read-only (mcp>=2,<3)
+pip install "lokarpg[bench]"    # opsional: runner LokaBench-ID Lite chrF++ (sacrebleu)
 
 # Jalankan Web UI lokal
 lokarpg web
@@ -96,10 +102,10 @@ lokarpg web
 
 ### Alur Cepat Web UI
 
-1. Jalankan `lokarpg web` (atau `Jalankan-LokaRPG.bat` / `run.bat`), lalu biarkan browser membuka antarmuka lokal `http://127.0.0.1:18470`.
+1. Jalankan `lokarpg web` (atau `LokaRPG.cmd` / `run.bat`), lalu biarkan browser membuka antarmuka lokal `http://127.0.0.1:18470` (bergeser otomatis ke `18471+` bila port sibuk).
 2. Pilih folder game RPG Maker MV atau MZ (atau unggah arsip data) lalu klik pindai.
-3. Pilih mode terjemahan (Gratis, Hybrid, AI Cloud, atau Ollama), atur bahasa sumber (`auto`, `en`, `ja`) dan gaya bahasa, lalu mulai proses.
-4. Tinjau hasil di **Editor 2-panel** (gunakan filter **Karantina** / **Perlu Cek**, edit manual, atau klik **Tolak Perbaikan AI** bila perlu), lalu unduh `<NamaGame>_patch_id.zip`.
+3. Pilih mode terjemahan (Gratis, Hybrid, AI Cloud, atau Ollama), atur bahasa sumber (`auto`, `en`, `ja`), profil layout (`default` / `joiplay-safe`), opsi **Save-Safe**, dan gaya bahasa, lalu mulai proses.
+4. Tinjau hasil di **Editor 2-panel** + pratinjau **WYSIWYG** (gunakan filter **Karantina** / **Perlu Cek**, edit manual, atau klik **Tolak Perbaikan AI** bila perlu), lalu unduh `<NamaGame>_patch_id.zip`.
 
 ### Memilih Mode Terjemahan
 
@@ -139,11 +145,20 @@ lokarpg scan "<game_dir>" --provider gemini
 # Terjemah Mode Gratis (EN -> ID)
 lokarpg translate "<game_dir>" --mode free --register santai
 
-# Terjemah Mode Hybrid (JP -> ID) dengan glosarium & aturan QA kustom
-lokarpg translate "<game_dir>" --source ja --mode hybrid --provider gemini --glossary glossary.yaml --qa-rules qa_rules.yaml
+# Terjemah Mode Hybrid (JP -> ID) dengan glosarium, aturan QA, mode Save-Safe, JoiPlay-safe, & Batch API
+lokarpg translate "<game_dir>" --source ja --mode hybrid --provider gemini --glossary glossary.yaml --qa-rules qa_rules.yaml --save-safe --layout-profile joiplay-safe
+lokarpg translate "<game_dir>" --mode ai --provider gemini --batch-api
 
-# Ekspor paket patch ZIP, delta komunitas, dan Excel review
-lokarpg export "<game_dir>" --zip out/NamaGame_patch_id.zip --delta out/patch-delta.json --xlsx out/review.xlsx --collapsed-review
+# Ekspor paket patch ZIP, delta komunitas, Excel review, dan katalog Gettext .po
+lokarpg export "<game_dir>" --zip out/NamaGame_patch_id.zip --delta out/patch-delta.json --xlsx out/review.xlsx --collapsed-review --po out/game_id.po
+
+# Impor ulang hasil suntingan Gettext .po dari Poedit / Weblate / Crowdin
+lokarpg import-po "<game_dir>" out/game_id.po
+
+# Jalankan server MCP stdio read-only (butuh extra: pip install "lokarpg[mcp]")
+lokarpg mcp
+# atau langsung lewat entry point:
+lokarpg-mcp
 
 # Terapkan patch-delta.json ke versi game terbaru
 lokarpg apply-delta "<game_v1_1>" out/patch-delta.json --out out/patch-v1_1.zip
@@ -154,8 +169,9 @@ lokarpg apply-delta "<game_v1_1>" out/patch-delta.json --out out/patch-v1_1.zip
 ## Dukungan Engine & Format
 
 - **RPG Maker MV (`www/data/`):** dukungan penuh `EN/JP → ID`, escape/ruby JP, `YEP_*`, `MOG_*`, `MPP_ChoiceEX`, `MPP_MessageEX`, `System.json`, dan `BATTLE_LOG`.
-- **RPG Maker MZ (`data/`):** dukungan `EN/JP → ID`, `VisuMZ_*`, `101[4]` speakerName, `System.json → advanced`, `BATTLE_LOG`, dan shielding `${...}`. Plugin command `357`/`657` tetap read-only demi keamanan runtime.
-- **Format impor / ekspor:** `<NamaGame>_patch_id.zip` (siap pakai lokal), `patch-delta.json` (distribusi komunitas aman), `review.xlsx` (koreksi manusia di Excel), **Hendrix CSV** (fallback `utf-8-sig` aman untuk karakter di luar CP932), dan **MTool JSON**.
+- **RPG Maker MZ (`data/`):** dukungan `EN/JP → ID`, `VisuMZ_*`, `101[4]` speakerName, `System.json → advanced`, `BATTLE_LOG`, shielding `${...}`, serta proteksi plugin command `357` (teks aman didukung; baris metadata editor `657` dilewati otomatis).
+- **Format impor / ekspor:** `<NamaGame>_patch_id.zip` (siap pakai lokal), `patch-delta.json` (distribusi komunitas aman), `review.xlsx` (koreksi manusia di Excel), **Gettext `.po`** (`polib`, kompatibel Poedit/Weblate/Crowdin), **Hendrix CSV** (fallback `utf-8-sig` aman untuk karakter di luar CP932), dan **MTool JSON**.
+- **Alat QA & Integrasi:** plugin RPG Maker MV/MZ **`LokaRPG_QAReporter.js`** (`F7`, simpan PNG+JSON ke `./qa_reports/` di NW.js atau unduhan PNG lokal + tautan Issue teks-saja di JoiPlay/browser), **server MCP** stdio read-only (`lokarpg[mcp]` memakai `MCPServer` `mcp>=2,<3`), serta **LokaBench-ID Lite** (`40` item uji `EN/JP → ID`, skor `chrF++` via `sacrebleu`).
 - **VX Ace / XP:** direncanakan pada roadmap `v1.0`.
 
 ## Benchmark Nyata
@@ -169,14 +185,15 @@ Ringkasan pengujian **`LokaRPG v0.4.0`** (`80` unit uji sintetis MIT-safe, `gemi
 | **`LokaRPG v0.4.0` (Mode AI Penuh)** | **100.0%** | **100.0%** | **100.0%** | 74.87 | 4.43 / 5.0 |
 | Raw Gemini (tanpa Shield/Layout/QA) | 100.0% | 100.0% | 27.5% | 75.79 | 4.67 / 5.0 |
 
-Rincian lengkap dan benchmark game nyata RPG Maker MZ (`Game-A`, `975` unit) tersedia di [`benchmarks/REPORT.md`](https://github.com/isyanpcr/LokaRPG/blob/main/benchmarks/REPORT.md).
+Rincian lengkap dan benchmark game nyata RPG Maker MZ (`Game-A`, `975` unit) tersedia di [`benchmarks/REPORT.md`](https://github.com/isyanpcr/LokaRPG/blob/main/benchmarks/REPORT.md). LokaRPG `v0.4.8` juga menyertakan **LokaBench-ID Lite** (`40` item uji `EN/JP → ID`, skor `chrF++` via `sacrebleu` dan tingkat kelulusan QA).
 
 ## Roadmap
 
 - [x] **`v0.2`:** RPG Maker MV (`EN → ID`), Mode Gratis & AI, Web UI lokal, Layout 4 baris, QA.
 - [x] **`v0.3`:** RPG Maker MZ, Mode Hybrid, Ollama lokal, Pause/Resume, telemetry.
-- [x] **`v0.4.7` (Saat ini):** Chrome on-device, editor 2-panel + kontrol **Tolak Perbaikan AI**, `JP → ID` Hybrid/auto-repair terparalel, Hendrix CSV fallback `utf-8-sig`, shared transport & reservasi pacer, serta dukungan Python `3.14`.
-- [ ] **`v0.5`:** Cakupan field `JP → ID` lanjutan, `ZH → ID`, serta plugin command MZ `357`/`657`.
+- [x] **`v0.4.7`:** Chrome on-device, editor 2-panel + kontrol **Tolak Perbaikan AI**, `JP → ID` Hybrid/auto-repair terparalel, Hendrix CSV fallback `utf-8-sig`, shared transport & reservasi pacer, serta dukungan Python `3.14`.
+- [x] **`v0.4.8` (Saat ini):** Paket portabel Windows (`LokaRPG-windows-portable.zip` + `LokaRPG.cmd` auto-port `18470+`), **JoiPlay-Safe** & **Save-Safe**, Simulator **WYSIWYG**, server **MCP** read-only (`lokarpg[mcp]`), Gettext **`.po`** (`polib`), plugin **`LokaRPG_QAReporter.js`**, **LokaBench-ID Lite** (`chrF++`), serta penguatan keamanan/CI.
+- [ ] **`v0.5`:** Cakupan field `JP → ID` lanjutan serta `ZH → ID`.
 - [ ] **`v1.0`:** Lintas keluarga RPG Maker (`EN / JP / ZH → ID`).
 
 Riwayat perubahan lengkap ada di [`CHANGELOG.md`](https://github.com/isyanpcr/LokaRPG/blob/main/CHANGELOG.md).
@@ -192,6 +209,8 @@ ruff check .
 ruff format --check .
 node --check src/lokarpg/web/static/app.js
 node --check src/lokarpg/web/static/editor.js
+node --check src/lokarpg/web/static/vendor/tanstack-virtual-core.js
+node --check src/lokarpg/data/plugins/LokaRPG_QAReporter.js
 ```
 
 </details>

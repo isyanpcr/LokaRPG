@@ -70,7 +70,10 @@
   let activeLoadSeq = 0;
   let activeComposingUnitId = null;
   let virtualizerInstance = null;
-  let virtualScrollBound = false;
+  let virtualUnmount = null;
+  let isRenderingVirtual = false;
+  let wysiwygReturnFocus = null;
+  let wysiwygReturnUnitId = null;
   const VIRTUAL_THRESHOLD = 30;
   const ESTIMATED_ROW_HEIGHT = 132;
   const SVG_NS = ["http:", "", "www.w3.org", "2000", "svg"].join("/");
@@ -81,6 +84,8 @@
   let replacePreviewController = null;
   let replaceApplySeq = 0;
   let batchOpSeq = 0;
+  let skippedRequestSeq = 0;
+  let activeSkippedController = null;
   let resetConfirmReturnFocus = null;
 
   const byId = (id) =>
@@ -397,7 +402,7 @@
         clearReplacePreview();
         hideResetConfirm();
         renderFileSidebar();
-        loadUnits();
+        loadUnits(false, { resetScroll: true });
       });
       return btn;
     };
@@ -992,11 +997,28 @@
     }
   }
 
-  function buildUnitRowNode(unit) {
+  function computeUnitRenderKey(unit, arrayIndex, isEditing) {
+    const flagsKey = Array.isArray(unit.qa_flags) ? unit.qa_flags.join(",") : "";
+    return [
+      arrayIndex,
+      unit.status || "",
+      unit.translated_text || "",
+      unit.line_count || 0,
+      unit.line_overflow ? 1 : 0,
+      flagsKey,
+      isEditing ? 1 : 0,
+    ].join("|");
+  }
+
+  function buildUnitRowNode(unit, arrayIndex) {
     const isEditing = editorState.activeUnitId === unit.unit_id;
     const card = document.createElement("article");
     card.className = "editor-unit-row";
     card.dataset.unitId = unit.unit_id;
+    if (typeof arrayIndex === "number" && arrayIndex >= 0) {
+      card.dataset.index = String(arrayIndex);
+      card.dataset.renderKey = computeUnitRenderKey(unit, arrayIndex, isEditing);
+    }
     if (isEditing) {
       card.classList.add("is-editing");
     }
@@ -1284,7 +1306,8 @@
 
   function patchUnitRowInDom(unitId) {
     const listEl = byId("editor-unit-list");
-    const updatedUnit = editorState.units.find((u) => u.unit_id === unitId);
+    const unitIdx = editorState.units.findIndex((u) => u.unit_id === unitId);
+    const updatedUnit = unitIdx >= 0 ? editorState.units[unitIdx] : null;
     if (!listEl || !updatedUnit || typeof listEl.querySelectorAll !== "function") {
       renderUnitList();
       return;
@@ -1294,7 +1317,14 @@
       const row = rows[i];
       if (row && row.dataset && row.dataset.unitId === unitId) {
         if (typeof row.replaceWith === "function") {
-          row.replaceWith(buildUnitRowNode(updatedUnit));
+          const newRow = buildUnitRowNode(updatedUnit, unitIdx);
+          row.replaceWith(newRow);
+          if (
+            virtualizerInstance &&
+            typeof virtualizerInstance.measureElement === "function"
+          ) {
+            virtualizerInstance.measureElement(newRow);
+          }
         } else {
           renderUnitList();
         }
@@ -1327,16 +1357,48 @@
     return null;
   }
 
-  function ensureVirtualScrollListener(listEl) {
-    if (virtualScrollBound || !listEl || typeof listEl.addEventListener !== "function") {
+  function destroyVirtualizer() {
+    if (typeof virtualUnmount === "function") {
+      try {
+        virtualUnmount();
+      } catch (_err) {
+        // Ignore cleanup errors on detached nodes.
+      }
+    }
+    virtualUnmount = null;
+    virtualizerInstance = null;
+  }
+
+  function reconcileListChildren(listEl, desiredNodes, preservedNode) {
+    if (!preservedNode || preservedNode.parentNode !== listEl) {
+      listEl.replaceChildren(...desiredNodes);
       return;
     }
-    virtualScrollBound = true;
-    listEl.addEventListener("scroll", () => {
-      if (editorState.units.length > VIRTUAL_THRESHOLD) {
-        renderUnitList();
+    const anchorIdx = desiredNodes.indexOf(preservedNode);
+    if (anchorIdx < 0) {
+      listEl.replaceChildren(...desiredNodes);
+      return;
+    }
+    const desiredSet = new Set(desiredNodes);
+    Array.from(listEl.children).forEach((child) => {
+      if (child !== preservedNode && !desiredSet.has(child)) {
+        listEl.removeChild(child);
       }
     });
+    for (let i = anchorIdx - 1; i >= 0; i -= 1) {
+      const node = desiredNodes[i];
+      const ref = desiredNodes[i + 1] || preservedNode;
+      if (node.nextSibling !== ref) {
+        listEl.insertBefore(node, ref);
+      }
+    }
+    for (let i = anchorIdx + 1; i < desiredNodes.length; i += 1) {
+      const node = desiredNodes[i];
+      const prev = desiredNodes[i - 1];
+      if (prev.nextSibling !== node) {
+        listEl.insertBefore(node, prev.nextSibling);
+      }
+    }
   }
 
   function renderUnitList() {
@@ -1345,6 +1407,7 @@
       return;
     }
     if (editorState.units.length === 0) {
+      destroyVirtualizer();
       const empty = document.createElement("p");
       empty.className = "editor-empty-state";
       empty.textContent = "Tidak ada baris terjemahan yang cocok dengan filter.";
@@ -1355,66 +1418,164 @@
     const vc = getVirtualCore();
     const totalCount = editorState.units.length;
     if (vc && totalCount > VIRTUAL_THRESHOLD) {
-      ensureVirtualScrollListener(listEl);
-      const opts = {
-        count: totalCount,
-        getScrollElement: () => listEl,
-        estimateSize: () => ESTIMATED_ROW_HEIGHT,
-        overscan: 4,
-        scrollToFn: vc.elementScroll,
-        observeElementOffset: vc.observeElementOffset,
-        observeElementRect: vc.observeElementRect,
-        onChange: () => {},
-      };
-      if (!virtualizerInstance) {
-        virtualizerInstance = new vc.Virtualizer(opts);
-      } else if (typeof virtualizerInstance.setOptions === "function") {
-        virtualizerInstance.setOptions(opts);
+      if (isRenderingVirtual) {
+        return;
       }
-      const vItems = virtualizerInstance.getVirtualItems();
-      const totalSize = virtualizerInstance.getTotalSize();
-      const children = [];
-      const mountedIndices = new Set();
-      if (vItems.length > 0) {
-        const topPx = vItems[0].start;
-        const bottomPx = Math.max(0, totalSize - vItems[vItems.length - 1].end);
-        if (topPx > 0) {
-          children.push(createSvgSpacer(topPx));
+      isRenderingVirtual = true;
+      try {
+        const opts = {
+          count: totalCount,
+          getScrollElement: () => listEl,
+          getItemKey: (index) =>
+            (editorState.units[index] && editorState.units[index].unit_id) || index,
+          estimateSize: () => ESTIMATED_ROW_HEIGHT,
+          gap: 8,
+          overscan: 4,
+          scrollToFn: vc.elementScroll,
+          observeElementOffset: vc.observeElementOffset,
+          observeElementRect: vc.observeElementRect,
+          onChange: () => {
+            if (!isRenderingVirtual && editorState.units.length > VIRTUAL_THRESHOLD) {
+              renderUnitList();
+            }
+          },
+        };
+        if (!virtualizerInstance) {
+          virtualizerInstance = new vc.Virtualizer(opts);
+          if (typeof virtualizerInstance._didMount === "function") {
+            virtualUnmount = virtualizerInstance._didMount();
+          }
+        } else if (typeof virtualizerInstance.setOptions === "function") {
+          virtualizerInstance.setOptions(opts);
         }
-        vItems.forEach((vi) => {
-          mountedIndices.add(vi.index);
-          const u = editorState.units[vi.index];
-          if (u) {
-            children.push(buildUnitRowNode(u));
+        if (typeof virtualizerInstance._willUpdate === "function") {
+          virtualizerInstance._willUpdate();
+        }
+        const activeEl =
+          typeof document !== "undefined" ? document.activeElement : null;
+        let focusedRow = null;
+        if (activeEl && activeEl.tagName === "TEXTAREA" && listEl.contains(activeEl)) {
+          focusedRow =
+            typeof activeEl.closest === "function"
+              ? activeEl.closest("[data-unit-id]")
+              : null;
+        }
+        const existingRowsById = new Map();
+        Array.from(listEl.children).forEach((child) => {
+          if (child && child.dataset && child.dataset.unitId) {
+            existingRowsById.set(child.dataset.unitId, child);
           }
         });
-        // IME composition guard: keep the actively composing row mounted until compositionend.
-        if (activeComposingUnitId) {
-          const compIdx = editorState.units.findIndex(
-            (u) => u.unit_id === activeComposingUnitId
+        const preservedUnitId =
+          activeComposingUnitId ||
+          (focusedRow && focusedRow.dataset ? focusedRow.dataset.unitId : null) ||
+          editorState.activeUnitId ||
+          null;
+        const preservedNode =
+          (focusedRow && focusedRow.parentNode === listEl ? focusedRow : null) ||
+          (preservedUnitId && existingRowsById.has(preservedUnitId)
+            ? existingRowsById.get(preservedUnitId)
+            : null);
+        const getOrBuildRow = (unit, index) => {
+          if (
+            preservedNode &&
+            preservedNode.dataset &&
+            preservedNode.dataset.unitId === unit.unit_id
+          ) {
+            preservedNode.dataset.index = String(index);
+            return preservedNode;
+          }
+          const existing = existingRowsById.get(unit.unit_id);
+          const expectedKey = computeUnitRenderKey(
+            unit,
+            index,
+            editorState.activeUnitId === unit.unit_id
           );
-          if (compIdx >= 0 && !mountedIndices.has(compIdx)) {
-            children.push(buildUnitRowNode(editorState.units[compIdx]));
+          if (
+            existing &&
+            existing.dataset &&
+            existing.dataset.renderKey === expectedKey
+          ) {
+            existing.dataset.index = String(index);
+            return existing;
+          }
+          return buildUnitRowNode(unit, index);
+        };
+
+        const vItems = virtualizerInstance.getVirtualItems();
+        const totalSize = virtualizerInstance.getTotalSize();
+        const children = [];
+        const mountedIndices = new Set();
+        const preservedIdx = preservedUnitId
+          ? editorState.units.findIndex((u) => u.unit_id === preservedUnitId)
+          : -1;
+        if (vItems.length > 0) {
+          const topPx = vItems[0].start;
+          const bottomPx = Math.max(0, totalSize - vItems[vItems.length - 1].end);
+          let adjustedTopPx = topPx;
+          let adjustedBottomPx = bottomPx;
+          const preservedRowHeight =
+            preservedIdx >= 0 && preservedNode && typeof preservedNode.getBoundingClientRect === "function"
+              ? Math.max(0, Math.round(preservedNode.getBoundingClientRect().height || ESTIMATED_ROW_HEIGHT))
+              : ESTIMATED_ROW_HEIGHT;
+          if (preservedIdx >= 0 && preservedIdx < vItems[0].index) {
+            adjustedTopPx = Math.max(0, topPx - preservedRowHeight);
+          } else if (preservedIdx >= 0 && preservedIdx > vItems[vItems.length - 1].index) {
+            adjustedBottomPx = Math.max(0, bottomPx - preservedRowHeight);
+          }
+          if (adjustedTopPx > 0) {
+            children.push(createSvgSpacer(adjustedTopPx));
+          }
+          if (preservedIdx >= 0 && preservedIdx < vItems[0].index) {
+            mountedIndices.add(preservedIdx);
+            children.push(getOrBuildRow(editorState.units[preservedIdx], preservedIdx));
+          }
+          vItems.forEach((vi) => {
+            mountedIndices.add(vi.index);
+            const u = editorState.units[vi.index];
+            if (u) {
+              children.push(getOrBuildRow(u, vi.index));
+            }
+          });
+          // Keep composing or focused row mounted until composition/edit finishes.
+          if (preservedIdx >= 0 && !mountedIndices.has(preservedIdx)) {
+            mountedIndices.add(preservedIdx);
+            children.push(getOrBuildRow(editorState.units[preservedIdx], preservedIdx));
+          }
+          if (adjustedBottomPx > 0) {
+            children.push(createSvgSpacer(adjustedBottomPx));
+          }
+        } else {
+          const sliceEnd = Math.min(totalCount, 20);
+          for (let i = 0; i < sliceEnd; i += 1) {
+            mountedIndices.add(i);
+            children.push(getOrBuildRow(editorState.units[i], i));
+          }
+          if (preservedIdx >= 0 && !mountedIndices.has(preservedIdx)) {
+            mountedIndices.add(preservedIdx);
+            children.push(getOrBuildRow(editorState.units[preservedIdx], preservedIdx));
+          }
+          const remainPx = Math.max(0, (totalCount - sliceEnd) * ESTIMATED_ROW_HEIGHT);
+          if (remainPx > 0) {
+            children.push(createSvgSpacer(remainPx));
           }
         }
-        if (bottomPx > 0) {
-          children.push(createSvgSpacer(bottomPx));
+        reconcileListChildren(listEl, children, preservedNode);
+        if (typeof virtualizerInstance.measureElement === "function") {
+          children.forEach((node) => {
+            if (node && node.dataset && node.dataset.unitId && node.dataset.index) {
+              virtualizerInstance.measureElement(node);
+            }
+          });
         }
-      } else {
-        const sliceEnd = Math.min(totalCount, 20);
-        for (let i = 0; i < sliceEnd; i += 1) {
-          children.push(buildUnitRowNode(editorState.units[i]));
-        }
-        const remainPx = Math.max(0, (totalCount - sliceEnd) * ESTIMATED_ROW_HEIGHT);
-        if (remainPx > 0) {
-          children.push(createSvgSpacer(remainPx));
-        }
+        renderPagination();
+        return;
+      } finally {
+        isRenderingVirtual = false;
       }
-      listEl.replaceChildren(...children);
-      renderPagination();
-      return;
     }
-    const cards = editorState.units.map(buildUnitRowNode);
+    destroyVirtualizer();
+    const cards = editorState.units.map((u, idx) => buildUnitRowNode(u, idx));
     listEl.replaceChildren(...cards);
     renderPagination();
   }
@@ -1469,7 +1630,8 @@
     }
   }
 
-  async function loadUnits(retriedClamp = false) {
+  async function loadUnits(retriedClamp = false, options = {}) {
+    const resetScroll = Boolean(options && options.resetScroll);
     const bridge = getBridge();
     const jobId = editorState.jobId || (bridge && bridge.getJobId());
     if (!bridge || !jobId) {
@@ -1535,6 +1697,12 @@
       renderFileSidebar();
       renderFlagDropdown();
       renderUnitList();
+      if (resetScroll) {
+        const listEl = byId("editor-unit-list");
+        if (listEl) {
+          listEl.scrollTop = 0;
+        }
+      }
     } catch (err) {
       if ((err && err.name === "AbortError") || seq !== activeLoadSeq) {
         return;
@@ -1627,6 +1795,11 @@
       activeSaveController.abort();
       activeSaveController = null;
     }
+    if (activeSkippedController) {
+      activeSkippedController.abort();
+      activeSkippedController = null;
+    }
+    skippedRequestSeq += 1;
     activeLoadSeq += 1;
     summaryRefreshSeq += 1;
     saveSeq += 1;
@@ -1646,6 +1819,9 @@
 
   function closeForNavigation() {
     cleanupPendingEditorWork();
+    destroyVirtualizer();
+    closeWysiwygPreview();
+    activeComposingUnitId = null;
     hideResetConfirm();
     editorState.isOpen = false;
     const summary = editorState.lastRebuiltSummary;
@@ -1755,10 +1931,25 @@
     if (repPanel) repPanel.classList.add("hidden");
     const repToggle = byId("btn-editor-replace-toggle");
     if (repToggle) repToggle.setAttribute("aria-expanded", "false");
+    skippedRequestSeq += 1;
+    if (activeSkippedController) {
+      activeSkippedController.abort();
+      activeSkippedController = null;
+    }
+    const skippedPanel = byId("skipped-inspector-panel");
+    if (skippedPanel) skippedPanel.classList.add("hidden");
+    const skippedBtn = byId("btn-skipped-inspector");
+    if (skippedBtn) skippedBtn.setAttribute("aria-expanded", "false");
+    const skippedSum = byId("skipped-inspector-summary");
+    if (skippedSum) skippedSum.textContent = "";
+    const skippedList = byId("skipped-inspector-list");
+    if (skippedList && typeof skippedList.replaceChildren === "function") {
+      skippedList.replaceChildren();
+    }
     clearReplacePreview();
     hideResetConfirm();
     showFeedback("");
-    loadUnits();
+    loadUnits(false, { resetScroll: true });
   }
 
   async function handleRebuildAndDownload() {
@@ -2175,7 +2366,7 @@
         editorState.activeUnitId = null;
         clearReplacePreview();
         updateToolbarControls();
-        loadUnits();
+        loadUnits(false, { resetScroll: true });
       });
     });
 
@@ -2198,7 +2389,7 @@
         editorState.activeUnitId = null;
         clearReplacePreview();
         updateFlagTriagePills();
-        loadUnits();
+        loadUnits(false, { resetScroll: true });
       });
     }
 
@@ -2231,7 +2422,7 @@
         }
         clearReplacePreview();
         updateFlagTriagePills();
-        loadUnits();
+        loadUnits(false, { resetScroll: true });
       });
     });
 
@@ -2257,7 +2448,7 @@
             editorState.q = val;
             editorState.offset = 0;
             editorState.activeUnitId = null;
-            loadUnits();
+            loadUnits(false, { resetScroll: true });
           }, 250);
         } else {
           if (editorState.isComposing) {
@@ -2274,7 +2465,7 @@
             }
             editorState.q = val;
             editorState.offset = 0;
-            loadUnits();
+            loadUnits(false, { resetScroll: true });
           });
         }
       };
@@ -2302,6 +2493,11 @@
         const opening = skippedPanel.classList.contains("hidden");
         skippedPanel.classList.toggle("hidden", !opening);
         skippedBtn.setAttribute("aria-expanded", opening ? "true" : "false");
+        skippedRequestSeq += 1;
+        if (activeSkippedController) {
+          activeSkippedController.abort();
+          activeSkippedController = null;
+        }
         if (!opening) {
           return;
         }
@@ -2310,13 +2506,22 @@
         if (!bridge || !jobId) {
           return;
         }
+        const reqSeq = skippedRequestSeq;
+        const controller =
+          typeof AbortController !== "undefined" ? new AbortController() : null;
+        activeSkippedController = controller;
         const sumEl = byId("skipped-inspector-summary");
         const listEl = byId("skipped-inspector-list");
         try {
+          const fetchOpts = controller ? { signal: controller.signal } : undefined;
           const resp = await bridge.apiFetch(
-            `/api/jobs/${encodeURIComponent(jobId)}/skipped?limit=50&offset=0`
+            `/api/jobs/${encodeURIComponent(jobId)}/skipped?limit=50&offset=0`,
+            fetchOpts
           );
           const data = await resp.json();
+          if (reqSeq !== skippedRequestSeq) {
+            return;
+          }
           if (sumEl) {
             sumEl.textContent =
               `Total dilewati: ${data.total || 0} unit ` +
@@ -2324,17 +2529,35 @@
               `Asset-bound: ${data.commands_skipped_asset_bound || 0})`;
           }
           if (listEl) {
-            const rows = (Array.isArray(data.items) ? data.items : []).map((it) => {
+            const items = Array.isArray(data.items) ? data.items : [];
+            const total = Number(data.total || 0);
+            const rows = items.map((it) => {
               const li = document.createElement("li");
               li.className = "editor-replace-sample skipped-inspector-item";
               li.textContent = `[${it.reason}] ${it.file_name} (${it.location}): ${it.source_text}`;
               return li;
             });
+            if (total > items.length) {
+              const notice = document.createElement("li");
+              notice.className = "editor-replace-sample skipped-inspector-item";
+              notice.textContent = `Menampilkan ${items.length} dari ${total} baris yang dilewati.`;
+              rows.push(notice);
+            }
             listEl.replaceChildren(...rows);
           }
-        } catch (_err) {
+        } catch (err) {
+          if (reqSeq !== skippedRequestSeq || (err && err.name === "AbortError")) {
+            return;
+          }
           if (sumEl) {
             sumEl.textContent = "Gagal memuat daftar baris yang dilewati.";
+          }
+          if (listEl && typeof listEl.replaceChildren === "function") {
+            listEl.replaceChildren();
+          }
+        } finally {
+          if (activeSkippedController === controller) {
+            activeSkippedController = null;
           }
         }
       });
@@ -2415,7 +2638,47 @@
         if (e.defaultPrevented || e.isComposing || e.keyCode === 229) {
           return;
         }
+        const confirmModal = byId("app-confirm-modal");
+        const confirmOpen = Boolean(
+          confirmModal && confirmModal.classList && !confirmModal.classList.contains("hidden")
+        );
+        const wysModal = byId("wysiwyg-preview-modal");
+        const wysOpen = Boolean(
+          wysModal && wysModal.classList && !wysModal.classList.contains("hidden")
+        );
+        if (wysOpen && !confirmOpen && e.key === "Tab") {
+          const focusables = Array.from(
+            wysModal.querySelectorAll(
+              'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+            )
+          ).filter((el) => el && typeof el.focus === "function" && (!el.classList || !el.classList.contains("hidden")));
+          if (focusables.length === 0) {
+            e.preventDefault();
+            if (typeof wysModal.focus === "function") {
+              wysModal.focus();
+            }
+            return;
+          }
+          const first = focusables[0];
+          const last = focusables[focusables.length - 1];
+          const active = typeof document !== "undefined" ? document.activeElement : null;
+          if (e.shiftKey) {
+            if (active === first || !wysModal.contains(active)) {
+              e.preventDefault();
+              last.focus();
+            }
+          } else if (active === last || !wysModal.contains(active)) {
+            e.preventDefault();
+            first.focus();
+          }
+          return;
+        }
         if (e.key !== "Escape") {
+          return;
+        }
+        if (wysOpen && !confirmOpen) {
+          e.preventDefault();
+          closeWysiwygPreview();
           return;
         }
         const box = byId("editor-reset-confirm");
@@ -2465,7 +2728,7 @@
         clearSearchTimer();
         editorState.offset = Math.max(0, editorState.offset - editorState.limit);
         editorState.activeUnitId = null;
-        loadUnits();
+        loadUnits(false, { resetScroll: true });
       });
     }
 
@@ -2485,7 +2748,7 @@
         clearSearchTimer();
         editorState.offset += editorState.limit;
         editorState.activeUnitId = null;
-        loadUnits();
+        loadUnits(false, { resetScroll: true });
       });
     }
   }
@@ -2561,6 +2824,10 @@
     const maxLines = Number(layout.max_lines || 4);
     ctx.textBaseline = "middle";
 
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(textStartX - 4, 6, Math.max(0, boxW - textStartX - 2), Math.max(0, boxH - 12));
+    ctx.clip();
     for (let r = 0; r < lines.length; r += 1) {
       const row = lines[r];
       const cy = pad + r * lineH + lineH * 0.5;
@@ -2600,7 +2867,30 @@
         ctx.strokeRect(guideX, cy - lineH * 0.4, Math.max(8, boxW - guideX - 4), lineH * 0.8);
       }
     }
+    ctx.restore();
 
+    ctx.restore();
+  }
+
+  function drawSpeakerNamebox(ctx, speakerLabel, x, y, maxWidth, height) {
+    const spLabel = String(speakerLabel || "");
+    if (!spLabel) {
+      return;
+    }
+    ctx.save();
+    ctx.font = '700 18px "Plus Jakarta Sans", sans-serif';
+    const boxW = Math.min(maxWidth, Math.max(120, Math.round(ctx.measureText(spLabel).width + 32)));
+    ctx.fillStyle = "#202b48";
+    ctx.fillRect(x, y, boxW, height);
+    ctx.strokeStyle = "#e8eaed";
+    ctx.lineWidth = 2;
+    ctx.strokeRect(x, y, boxW, height);
+    ctx.beginPath();
+    ctx.rect(x + 8, y, Math.max(12, boxW - 16), height);
+    ctx.clip();
+    ctx.fillStyle = "#f8fafc";
+    ctx.textBaseline = "middle";
+    ctx.fillText(spLabel, x + 16, y + Math.round(height / 2), Math.max(12, boxW - 32));
     ctx.restore();
   }
 
@@ -2619,24 +2909,22 @@
     const speakerOffset = hasSpeaker ? 40 : 0;
     const rows = Math.max(4, Math.min(8, Number(layout.line_count || 4)));
     const boxH = Math.max(180, rows * Number(layout.line_height || 36) + 36);
-    canvas.width = boxW;
-    canvas.height = boxH + speakerOffset;
+    const dpr =
+      typeof window !== "undefined" && Number(window.devicePixelRatio) > 0
+        ? Math.min(3, Number(window.devicePixelRatio))
+        : 1;
+    const logicalH = boxH + speakerOffset;
+    canvas.width = Math.round(boxW * dpr);
+    canvas.height = Math.round(logicalH * dpr);
+    if (typeof ctx.setTransform === "function") {
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
 
     ctx.fillStyle = "#182032";
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillRect(0, 0, boxW, logicalH);
 
     if (hasSpeaker) {
-      const spLabel = String(data.speaker);
-      ctx.font = '700 18px "Plus Jakarta Sans", sans-serif';
-      const sw = Math.min(boxW - 24, Math.max(120, Math.round(ctx.measureText(spLabel).width + 32)));
-      ctx.fillStyle = "#202b48";
-      ctx.fillRect(12, 6, sw, 32);
-      ctx.strokeStyle = "#e8eaed";
-      ctx.lineWidth = 2;
-      ctx.strokeRect(12, 6, sw, 32);
-      ctx.fillStyle = "#f8fafc";
-      ctx.textBaseline = "middle";
-      ctx.fillText(spLabel, 28, 22);
+      drawSpeakerNamebox(ctx, data.speaker, 12, 6, boxW - 24, 32);
     }
 
     drawTextboxScene(ctx, data, faceImg, 0, speakerOffset, boxW, boxH);
@@ -2674,24 +2962,107 @@
 
   function loadFaceImage(faceUrl) {
     return new Promise((resolve) => {
-      if (!faceUrl || typeof Image !== "function") {
+      const bridge = getBridge();
+      if (
+        !faceUrl ||
+        !bridge ||
+        typeof bridge.apiFetch !== "function" ||
+        typeof FileReader !== "function" ||
+        typeof Image !== "function"
+      ) {
         resolve(null);
         return;
       }
-      const img = new Image();
-      img.onload = () => resolve(img);
-      img.onerror = () => resolve(null);
-      img.src = faceUrl;
+      Promise.resolve(bridge.apiFetch(faceUrl))
+        .then((resp) => {
+          if (!resp || !resp.ok || typeof resp.blob !== "function") {
+            resolve(null);
+            return null;
+          }
+          return resp.blob();
+        })
+        .then((blob) => {
+          if (!blob) {
+            resolve(null);
+            return;
+          }
+          const reader = new FileReader();
+          reader.onload = () => {
+            const dataUrl = typeof reader.result === "string" ? reader.result : "";
+            if (!dataUrl.startsWith("data:image/")) {
+              resolve(null);
+              return;
+            }
+            const img = new Image();
+            img.onload = () => resolve(img);
+            img.onerror = () => resolve(null);
+            img.src = dataUrl;
+          };
+          reader.onerror = () => resolve(null);
+          reader.readAsDataURL(blob);
+        })
+        .catch(() => resolve(null));
     });
   }
 
   function closeWysiwygPreview() {
+    previewRequestSeq += 1;
     const modal = byId("wysiwyg-preview-modal");
     const backdrop = byId("wysiwyg-preview-backdrop");
-    if (modal) modal.classList.add("hidden");
+    const wasOpen = Boolean(modal && modal.classList && !modal.classList.contains("hidden"));
+    if (modal) {
+      modal.classList.add("hidden");
+      if (modal.dataset) {
+        modal.dataset.open = "false";
+      }
+    }
     if (backdrop) backdrop.classList.add("hidden");
-    if (document.body && document.body.classList) {
+    const confirmModal = byId("app-confirm-modal");
+    const confirmOpen = Boolean(
+      confirmModal && confirmModal.classList && !confirmModal.classList.contains("hidden")
+    );
+    const bridge = getBridge();
+    if (bridge && typeof bridge.syncBackgroundInert === "function") {
+      bridge.syncBackgroundInert();
+    } else if (!confirmOpen && document.body && document.body.classList) {
       document.body.classList.remove("modal-open");
+    }
+    const exportProofBtn = byId("btn-export-proof-card");
+    if (exportProofBtn) {
+      exportProofBtn.disabled = true;
+    }
+    const ret = wysiwygReturnFocus;
+    const retUnitId = wysiwygReturnUnitId;
+    wysiwygReturnFocus = null;
+    wysiwygReturnUnitId = null;
+    lastPreviewData = null;
+    lastPreviewFaceImg = null;
+    if (!wasOpen) {
+      return;
+    }
+    let focusTarget = ret && ret.isConnected !== false ? ret : null;
+    if (!focusTarget && retUnitId) {
+      const listEl = byId("editor-unit-list");
+      if (listEl && typeof listEl.querySelectorAll === "function") {
+        const rows = listEl.querySelectorAll("[data-unit-id]");
+        for (let i = 0; i < rows.length; i += 1) {
+          const row = rows[i];
+          if (row && row.dataset && row.dataset.unitId === retUnitId) {
+            focusTarget = row.querySelector(".btn-preview-unit") || row.querySelector(".editor-target-preview");
+            break;
+          }
+        }
+      }
+    }
+    if (!focusTarget) {
+      focusTarget = byId("editor-text-search") || byId("btn-editor-back");
+    }
+    if (focusTarget && typeof focusTarget.focus === "function") {
+      try {
+        focusTarget.focus();
+      } catch (_err) {
+        // Ignore focus errors on detached trigger nodes.
+      }
     }
   }
 
@@ -2701,13 +3072,46 @@
     if (!bridge || !jobId || !unit) {
       return;
     }
+    wysiwygReturnFocus =
+      typeof document !== "undefined" && document.activeElement
+        ? document.activeElement
+        : null;
+    wysiwygReturnUnitId = unit.unit_id || null;
+    lastPreviewData = null;
+    lastPreviewFaceImg = null;
+    const exportProofBtn = byId("btn-export-proof-card");
+    if (exportProofBtn) {
+      exportProofBtn.disabled = true;
+    }
+    const canvasEl = byId("wysiwyg-preview-canvas");
+    if (canvasEl && typeof canvasEl.getContext === "function") {
+      const clearCtx = canvasEl.getContext("2d");
+      if (clearCtx && typeof clearCtx.clearRect === "function") {
+        clearCtx.clearRect(0, 0, canvasEl.width, canvasEl.height);
+      }
+    }
+    const metricsEl = byId("wysiwyg-preview-metrics");
+    if (metricsEl && typeof metricsEl.replaceChildren === "function") {
+      metricsEl.replaceChildren();
+    }
     const modal = byId("wysiwyg-preview-modal");
     const backdrop = byId("wysiwyg-preview-backdrop");
     const sub = byId("wysiwyg-preview-subtitle");
-    if (modal) modal.classList.remove("hidden");
+    if (modal) {
+      modal.classList.remove("hidden");
+      if (modal.dataset) {
+        modal.dataset.open = "true";
+      }
+    }
     if (backdrop) backdrop.classList.remove("hidden");
-    if (document.body && document.body.classList) {
+    if (typeof bridge.syncBackgroundInert === "function") {
+      bridge.syncBackgroundInert();
+    } else if (document.body && document.body.classList) {
       document.body.classList.add("modal-open");
+    }
+    const closeBtn = byId("btn-wysiwyg-close");
+    if (closeBtn && typeof closeBtn.focus === "function") {
+      closeBtn.focus();
     }
     if (sub) {
       sub.textContent = `${unit.file_name} · ${unit.location}`;
@@ -2732,9 +3136,18 @@
       }
       lastPreviewData = data;
       lastPreviewFaceImg = faceImg;
+      if (exportProofBtn) {
+        exportProofBtn.disabled = false;
+      }
       renderWysiwygCanvas(data, faceImg);
       renderWysiwygMetrics(data);
     } catch (_err) {
+      if (seq !== previewRequestSeq) {
+        return;
+      }
+      if (exportProofBtn) {
+        exportProofBtn.disabled = true;
+      }
       if (sub) {
         sub.textContent = "Gagal memuat pratinjau kotak dialog.";
       }
@@ -2763,41 +3176,145 @@
     ctx.fillStyle = "#f1f5f9";
     ctx.font = '700 24px "Fraunces", serif';
     ctx.fillText("LokaRPG Proof Card", 36, 54);
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(36, 62, 828, 30);
+    ctx.clip();
     ctx.fillStyle = "#cbd5e1";
     ctx.font = '500 15px "Plus Jakarta Sans", sans-serif';
     ctx.fillText(
       `${data.game_title || "RPG Maker"} · ${data.engine_display_name || data.engine} · ${data.file_name} (${data.location})`,
       36,
-      82
+      82,
+      828
     );
+    ctx.restore();
 
     ctx.fillStyle = "#1c2438";
     ctx.fillRect(36, 104, 828, 106);
     ctx.strokeStyle = "#334155";
     ctx.lineWidth = 1;
     ctx.strokeRect(36, 104, 828, 106);
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(36, 104, 828, 106);
+    ctx.clip();
     ctx.fillStyle = "#94a3b8";
     ctx.font = '600 12px "Plus Jakarta Sans", sans-serif';
     ctx.fillText("TEKS ASLI", 52, 126);
     ctx.fillStyle = "#e2e8f0";
     ctx.font = '400 16px "Plus Jakarta Sans", sans-serif';
-    const srcLines = String(data.source_text || "").split(/\r?\n/).slice(0, 3);
+    const maxSrcLines = 3;
+    const maxSrcWidth = 796;
+    const measureW = (txt) =>
+      typeof ctx.measureText === "function" ? ctx.measureText(txt).width : txt.length * 9;
+    const pushWrappedWord = (outLines, cur, word) => {
+      if (measureW(word) <= maxSrcWidth) {
+        if (cur) {
+          outLines.push(cur);
+        }
+        return word;
+      }
+      if (cur) {
+        outLines.push(cur);
+      }
+      let active = "";
+      const chars = Array.from(word);
+      for (let ci = 0; ci < chars.length; ci += 1) {
+        const ch = chars[ci];
+        const nextChLine = active + ch;
+        if (active && measureW(nextChLine) > maxSrcWidth) {
+          outLines.push(active);
+          active = ch;
+        } else {
+          active = nextChLine;
+        }
+      }
+      return active;
+    };
+    const rawSrcParas = String(data.source_text || "").split(/\r?\n/);
+    const wrappedSrcLines = [];
+    for (let pi = 0; pi < rawSrcParas.length; pi += 1) {
+      const words = rawSrcParas[pi].split(/\s+/).filter(Boolean);
+      if (words.length === 0) {
+        wrappedSrcLines.push("");
+        continue;
+      }
+      let curLine = "";
+      for (let wi = 0; wi < words.length; wi += 1) {
+        const word = words[wi];
+        const nextLine = curLine ? `${curLine} ${word}` : word;
+        if (measureW(nextLine) > maxSrcWidth) {
+          curLine = pushWrappedWord(wrappedSrcLines, curLine, word);
+        } else {
+          curLine = nextLine;
+        }
+      }
+      if (curLine) {
+        wrappedSrcLines.push(curLine);
+      }
+    }
+    const truncatedSrc = wrappedSrcLines.length > maxSrcLines;
+    const srcLines = wrappedSrcLines.slice(0, maxSrcLines);
+    if (truncatedSrc && srcLines.length > 0) {
+      const codePoints = Array.from(srcLines[srcLines.length - 1]);
+      while (
+        codePoints.length > 0 &&
+        typeof ctx.measureText === "function" &&
+        ctx.measureText(`${codePoints.join("")}...`).width > maxSrcWidth
+      ) {
+        codePoints.pop();
+        while (codePoints.length > 0 && /\s/.test(codePoints[codePoints.length - 1])) {
+          codePoints.pop();
+        }
+      }
+      srcLines[srcLines.length - 1] = `${codePoints.join("").trimEnd()}...`;
+    }
     srcLines.forEach((ln, idx) => {
-      ctx.fillText(ln.slice(0, 92), 52, 152 + idx * 22);
+      ctx.fillText(ln, 52, 152 + idx * 22, maxSrcWidth);
     });
-
-    drawTextboxScene(ctx, data, lastPreviewFaceImg, 42, 232, 816, 198);
+    ctx.restore();
 
     const layout = data.layout || {};
+    const hasSpeaker = Boolean(data && data.speaker);
+    const speakerOffset = hasSpeaker ? 40 : 0;
+    const sceneW = Math.max(480, Number(layout.box_width || 816));
+    const sceneRows = Math.max(4, Math.min(8, Number(layout.line_count || 4)));
+    const boxH = Math.max(180, sceneRows * Number(layout.line_height || 36) + 36);
+    const sceneH = boxH + speakerOffset;
+    const areaX = 36;
+    const areaY = 224;
+    const areaW = 828;
+    const areaH = 212;
+    const scale = Math.min(1, areaW / sceneW, areaH / sceneH);
+    const drawX = areaX + Math.round((areaW - sceneW * scale) / 2);
+    const drawY = areaY + Math.round((areaH - sceneH * scale) / 2);
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(areaX, areaY, areaW, areaH);
+    ctx.clip();
+    ctx.translate(drawX, drawY);
+    ctx.scale(scale, scale);
+    if (hasSpeaker) {
+      drawSpeakerNamebox(ctx, data.speaker, 12, 4, sceneW - 24, 32);
+    }
+    drawTextboxScene(ctx, data, lastPreviewFaceImg, 0, speakerOffset, sceneW, boxH);
+    ctx.restore();
+
     const statusText =
       layout.overflow_row || Number(layout.overflow_px || 0) > 0
         ? `PERLU CEK · ${layout.line_count}/${layout.max_lines} baris · ${Math.round(layout.max_measured_px || 0)}/${Math.round(layout.max_width_px || 0)} px`
         : `AMAN · ${layout.line_count}/${layout.max_lines} baris · ${Math.round(layout.max_measured_px || 0)}/${Math.round(layout.max_width_px || 0)} px`;
     ctx.fillStyle = layout.overflow_row || Number(layout.overflow_px || 0) > 0 ? "#7f1d1d" : "#14532d";
     ctx.fillRect(36, 448, 828, 42);
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(36, 448, 828, 42);
+    ctx.clip();
     ctx.fillStyle = "#f8fafc";
     ctx.font = '600 14px "Plus Jakarta Sans", sans-serif';
-    ctx.fillText(statusText, 52, 474);
+    ctx.fillText(statusText, 52, 474, 796);
+    ctx.restore();
 
     const safeUnit = String(data.unit_id || "unit").replace(/[^a-zA-Z0-9_-]/g, "_");
     const filename = `lokarpg-proof-${safeUnit}.png`;
@@ -2850,7 +3367,10 @@
       if (closeBtn) closeBtn.addEventListener("click", closeWysiwygPreview);
       if (dismissBtn) dismissBtn.addEventListener("click", closeWysiwygPreview);
       if (backdrop) backdrop.addEventListener("click", closeWysiwygPreview);
-      if (exportBtn) exportBtn.addEventListener("click", exportProofCardPng);
+      if (exportBtn) {
+        exportBtn.disabled = true;
+        exportBtn.addEventListener("click", exportProofCardPng);
+      }
     });
   }
 })();

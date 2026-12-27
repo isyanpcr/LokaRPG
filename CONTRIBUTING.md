@@ -10,7 +10,7 @@ You may write **Issues**, **Discussions**, and **Pull Requests** in either **Eng
 ## 2. Quickstart Development Setup
 
 **Prerequisites:**
-- **Python 3.11+** (tested on 3.11, 3.12, and 3.13)
+- **Python 3.11+** (tested on 3.11, 3.12, 3.13, and 3.14)
 - **Git**
 - **Node.js** (for checking Web UI JavaScript syntax)
 
@@ -42,6 +42,8 @@ ruff check .
 ruff format --check .
 node --check src/lokarpg/web/static/app.js
 node --check src/lokarpg/web/static/editor.js
+node --check src/lokarpg/web/static/vendor/tanstack-virtual-core.js
+node --check src/lokarpg/data/plugins/LokaRPG_QAReporter.js
 ```
 
 ## 4. Commit & PR Title Convention (Conventional Commits)

@@ -6451,20 +6451,68 @@ def is_neutral_cross_speaker_dialogue(
 
 
 _EXEC_FULLWIDTH_TRANS = str.maketrans(
-    "\uff3c\uffe5\uff04\uff3b\uff3d\uff1c\uff1e\uff5b\uff5d",
-    "\\\\$[]<>{}",
+    "\uff3c\uffe5\uffe6\uff04\uff3b\uff3d\uff1c\uff1e\uff5b\uff5d",
+    "\\\u00a5\u20a9$[]<>{}",
 )
-_EXEC_BRACKET_RE = re.compile(r"\\(?:js|eval|script)\s*\[", re.IGNORECASE)
+_EXEC_BRACKET_RE = re.compile(r"\\(?:js|eval|script)\s*(\\?\[|<<|<)", re.IGNORECASE)
 _EXEC_EVALTEXT_RE = re.compile(r"\\evaltext\s*(<<|<)", re.IGNORECASE)
-_EXEC_HTML_EVAL_OPEN_RE = re.compile(r"<\s*eval\b[^>]*>", re.IGNORECASE)
+_EXEC_HTML_EVAL_OPEN_RE = re.compile(r"<\s*eval\b[^<>]*>", re.IGNORECASE)
 _EXEC_HTML_EVAL_CLOSE_RE = re.compile(r"</\s*eval\s*>", re.IGNORECASE)
+_EXEC_HTML_EVAL_EVENT_RE = re.compile(
+    r"<!--|<\s*eval\b[^<>]*>|</\s*eval\s*>",
+    re.IGNORECASE,
+)
+_EXEC_REGEX_PREFIX_KW = frozenset(
+    {
+        "return",
+        "throw",
+        "case",
+        "in",
+        "of",
+        "typeof",
+        "void",
+        "delete",
+        "new",
+        "yield",
+        "await",
+        "else",
+        "do",
+        "instanceof",
+    }
+)
 _EXEC_WS_COLLAPSE_RE = re.compile(r"\s+")
-_EXEC_TPL_EXPR_CONTENT_RE = re.compile(r"[A-Za-z_$]")
+_EXEC_PURE_NUM_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
+_EXEC_PREFIX_CASE_RE = re.compile(r"^(\\(?:evaltext|script|eval|js)|<\s*eval\b)", re.IGNORECASE)
+_EXEC_CLOSE_EVAL_CASE_RE = re.compile(r"(</\s*eval\s*>)$", re.IGNORECASE)
+_EXEC_EVASION_ZW_CHARS = (
+    "\u200b",
+    "\u00ad",
+    "\u2060",
+    "\ufeff",
+    "\u200c",
+    "\u200d",
+    "\u200e",
+    "\u200f",
+    "\u202a",
+    "\u202b",
+    "\u202c",
+    "\u202d",
+    "\u202e",
+    "\u2066",
+    "\u2067",
+    "\u2068",
+    "\u2069",
+    "\u061c",
+    "\u034f",
+    "\u180e",
+)
+_EXEC_EVASION_DELETE_TRANS = str.maketrans("", "", "".join(_EXEC_EVASION_ZW_CHARS))
 
 
 _EXEC_FW_CHARS = (
     "\uff3c",
     "\uffe5",
+    "\uffe6",
     "\uff04",
     "\uff3b",
     "\uff3d",
@@ -6478,39 +6526,491 @@ _EXEC_FW_CHARS = (
 def _normalize_exec_scan_text(text: str) -> str:
     if not text:
         return ""
-    if any(ch in text for ch in _EXEC_FW_CHARS):
-        return text.translate(_EXEC_FULLWIDTH_TRANS)
-    return text
+    out = text
+    if any(ch in out for ch in _EXEC_FW_CHARS):
+        out = out.translate(_EXEC_FULLWIDTH_TRANS)
+    if any(ch in out for ch in _EXEC_EVASION_ZW_CHARS):
+        out = out.translate(_EXEC_EVASION_DELETE_TRANS)
+    return out
+
+
+_EXEC_COND_HEADER_KW = frozenset({"if", "while", "for", "with"})
+_EXEC_REGEX_KW_LAST_CHARS = frozenset("netofsywde")
+_EXEC_REGEX_PREFIX_CHARS = frozenset("([{:,;!?&|~^+-*%<=>}")
+_EXEC_REGEX_FAST_CHECK = frozenset(" \t\r\n\v\f([{:,;!?&|~^+-*%<=>})netofsywde")
+_EXEC_ANGLE_SHIFT_NEXT_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_$(\"'`+-!~=> \t\r\n\v\f"
+)
+
+
+def _advance_eff_prev_idx(text: str, floor: int, end_pos: int, eff_prev_idx: int) -> int:
+    k = end_pos - 1
+    while k >= floor and text[k].isspace():
+        k -= 1
+    return k if k >= floor else eff_prev_idx
+
+
+def _preceding_word_is_in(text: str, start: int, end_pos: int, words: frozenset[str]) -> bool:
+    j = end_pos - 1
+    while j >= start and text[j].isspace():
+        j -= 1
+    if j < start:
+        return False
+    w_end = j + 1
+    while j >= start and (text[j].isalnum() or text[j] in ("_", "$")):
+        j -= 1
+    if j + 1 == w_end:
+        return False
+    return text[j + 1 : w_end].lower() in words
+
+
+def _is_regex_slash_start(
+    text: str,
+    start: int,
+    slash_idx: int,
+    *,
+    after_cond_paren: bool = False,
+    eff_prev_idx: int | None = None,
+) -> bool:
+    if eff_prev_idx is not None:
+        j = eff_prev_idx
+    else:
+        j = slash_idx - 1
+        while j >= start and text[j].isspace():
+            j -= 1
+    if j < start:
+        return True
+    prev_ch = text[j]
+    if prev_ch in _EXEC_REGEX_PREFIX_CHARS:
+        return True
+    if prev_ch == ")":
+        return after_cond_paren
+    if prev_ch in _EXEC_REGEX_KW_LAST_CHARS:
+        end_w = j + 1
+        while j >= start and (text[j].isalnum() or text[j] in ("_", "$")):
+            j -= 1
+        return text[j + 1 : end_w].lower() in _EXEC_REGEX_PREFIX_KW
+    return False
+
+
+def _scan_js_regex_end(text: str, slash_idx: int, n: int) -> int | None:
+    """Return index immediately after closing `/` (and flags), or None if unclosed on line."""
+    j = slash_idx + 1
+    in_class = False
+    while j < n:
+        c = text[j]
+        if c == "\n" or c == "\r":
+            return None
+        if c == "\\" and j + 1 < n:
+            j += 2
+            continue
+        if c == "[":
+            in_class = True
+        elif c == "]":
+            in_class = False
+        elif c == "/" and not in_class:
+            j += 1
+            while j < n and text[j].isalpha():
+                j += 1
+            return j
+        j += 1
+    return None
+
+
+def _scan_html_eval_end(text: str, start: int) -> tuple[int, bool]:
+    """Scan nested `<eval>...</eval>` linearly, ignoring `</eval>` inside HTML comments."""
+    n = len(text)
+    depth = 1
+    scan_pos = start
+    while depth > 0:
+        m_ev = _EXEC_HTML_EVAL_EVENT_RE.search(text, scan_pos)
+        if m_ev is None:
+            return n, True
+        tok = m_ev.group(0)
+        if tok == "<!--":
+            end_c = text.find("-->", m_ev.end())
+            if end_c == -1:
+                return n, True
+            scan_pos = end_c + 3
+        elif tok.startswith("</"):
+            depth -= 1
+            scan_pos = m_ev.end()
+        else:
+            depth += 1
+            scan_pos = m_ev.end()
+    return scan_pos, False
+
+
+_EXEC_BALANCED_SKIP_CACHE: dict[tuple[str, str], re.Pattern[str]] = {}
+
+
+def _balanced_skip_re(open_ch: str, close_ch: str) -> re.Pattern[str]:
+    key = (open_ch, close_ch)
+    pat = _EXEC_BALANCED_SKIP_CACHE.get(key)
+    if pat is None:
+        chars = {"'", '"', "`", "(", ")", "{", "}", open_ch, close_ch}
+        escaped = "".join(re.escape(c) for c in sorted(chars))
+        lb_chars = "".join(re.escape(c) for c in sorted(_EXEC_REGEX_FAST_CHECK | {open_ch}))
+        # Skip division `/` directly in C; emit `/` only for comments (`//`, `/*`),
+        # immediately after `*/`, string start, or positions that could start a JS regex.
+        pat = re.compile(rf"[{escaped}]|/(?=[/*])|(?<=[{lb_chars}])/|(?<=\*/)/|\A/")
+        _EXEC_BALANCED_SKIP_CACHE[key] = pat
+    return pat
 
 
 def _scan_balanced_delim(text: str, start: int, open_ch: str, close_ch: str) -> int:
-    """Scan balanced open/close delimiters linearly without any length cap."""
+    """Scan balanced open/close delimiters linearly, respecting strings, comments, and regex."""
     depth = 1
     quote: str | None = None
     idx = start
     n = len(text)
-    while idx < n and depth > 0:
-        ch = text[idx]
-        if quote is not None:
-            if ch == "\\" and idx + 1 < n:
-                idx += 2
-                continue
-            if ch == quote:
-                quote = None
-            idx += 1
+    regex_failed_line_end = -1
+    skip_re = _balanced_skip_re(open_ch, close_ch)
+    fast_regex_check = _EXEC_REGEX_FAST_CHECK
+    text_find = text.find
+    tpl_brace_stack: list[int] = []
+    sub_brace = 0
+    cond_paren_stack: list[bool] = []
+    last_closed_cond_paren_end = -1
+    eff_prev_idx = -1
+    prev_scan_floor = start
+    match_iter = skip_re.finditer(text, start)
+    for m in match_iter:
+        m_pos = m.start()
+        if m_pos < idx:
             continue
+        if quote is not None:
+            # Advance char-by-char inside the active quote starting from `idx`.
+            while idx < n and quote is not None:
+                ch = text[idx]
+                if ch == "\\" and idx + 1 < n:
+                    idx += 2
+                    continue
+                if quote == "`" and ch == "$" and idx + 1 < n and text[idx + 1] == "{":
+                    if open_ch == "{":
+                        tpl_brace_stack.append(depth)
+                        depth += 1
+                    else:
+                        tpl_brace_stack.append(sub_brace)
+                        sub_brace += 1
+                    quote = None
+                    idx += 2
+                    break
+                if ch == quote:
+                    quote = None
+                idx += 1
+            eff_prev_idx = idx - 1
+            prev_scan_floor = idx
+            if m_pos < idx or quote is not None:
+                continue
+        idx = m_pos
+        ch = text[idx]
         if ch in ("'", '"', "`"):
             quote = ch
-        elif ch == open_ch:
+            idx += 1
+            continue
+        if ch == "/" and idx + 1 < n:
+            nxt = text[idx + 1]
+            if nxt == "/":
+                eff_prev_idx = _advance_eff_prev_idx(text, prev_scan_floor, idx, eff_prev_idx)
+                nl = text_find("\n", idx + 2)
+                idx = n if nl == -1 else nl + 1
+                prev_scan_floor = idx
+                continue
+            if nxt == "*":
+                eff_prev_idx = _advance_eff_prev_idx(text, prev_scan_floor, idx, eff_prev_idx)
+                end_c = text_find("*/", idx + 2)
+                if end_c == -1:
+                    return n
+                idx = end_c + 2
+                prev_scan_floor = idx
+                continue
+            if idx >= regex_failed_line_end:
+                prev_ch = text[idx - 1] if idx > start else ""
+                if not prev_ch or prev_ch in fast_regex_check or prev_scan_floor == idx:
+                    eff_prev_idx = _advance_eff_prev_idx(text, prev_scan_floor, idx, eff_prev_idx)
+                    after_cond = (
+                        eff_prev_idx >= start and eff_prev_idx == last_closed_cond_paren_end
+                    )
+                    if _is_regex_slash_start(
+                        text,
+                        start,
+                        idx,
+                        after_cond_paren=after_cond,
+                        eff_prev_idx=eff_prev_idx,
+                    ):
+                        rx_end = _scan_js_regex_end(text, idx, n)
+                        if rx_end is not None:
+                            eff_prev_idx = rx_end - 1
+                            prev_scan_floor = rx_end
+                            idx = rx_end
+                            continue
+                        nl = text_find("\n", idx + 1)
+                        regex_failed_line_end = n if nl == -1 else nl + 1
+            eff_prev_idx = idx
+            prev_scan_floor = idx + 1
+            idx += 1
+            continue
+        if ch == "(":
+            eff_prev_idx = _advance_eff_prev_idx(text, prev_scan_floor, idx, eff_prev_idx)
+            cond_paren_stack.append(
+                _preceding_word_is_in(
+                    text,
+                    start,
+                    eff_prev_idx + 1 if eff_prev_idx >= start else start,
+                    _EXEC_COND_HEADER_KW,
+                )
+            )
+        elif ch == ")" and cond_paren_stack and cond_paren_stack.pop():
+            last_closed_cond_paren_end = idx
+        if ch == open_ch:
             depth += 1
         elif ch == close_ch:
+            if (
+                close_ch == "}"
+                and tpl_brace_stack
+                and open_ch == "{"
+                and depth - 1 == tpl_brace_stack[-1]
+            ):
+                tpl_brace_stack.pop()
+                depth -= 1
+                quote = "`"
+                idx += 1
+                continue
             depth -= 1
+            if depth == 0:
+                return idx + 1
+        elif open_ch != "{":
+            if ch == "{":
+                sub_brace += 1
+            elif ch == "}":
+                if tpl_brace_stack and sub_brace - 1 == tpl_brace_stack[-1]:
+                    tpl_brace_stack.pop()
+                    sub_brace -= 1
+                    quote = "`"
+                    idx += 1
+                    continue
+                if sub_brace > 0:
+                    sub_brace -= 1
+        eff_prev_idx = idx
+        prev_scan_floor = idx + 1
         idx += 1
-    return idx if depth == 0 else n
+    return n
+
+
+_EXEC_ANGLE_SKIP_RE = re.compile(r"['\"`/()\[\]{}]|>{2,}|>")
+_EXEC_ANGLE_NON_GT_RE = re.compile(r"['\"`/()\[\]{}]")
+
+
+def _scan_angle_delim(text: str, start: int, closer: str) -> int:
+    n = len(text)
+    idx = start
+    quote: str | None = None
+    paren = 0
+    bracket = 0
+    brace = 0
+    regex_failed_line_end = -1
+    fast_regex_check = _EXEC_REGEX_FAST_CHECK
+    text_find = text.find
+    tpl_brace_stack: list[int] = []
+    cond_paren_stack: list[bool] = []
+    last_closed_cond_paren_end = -1
+    eff_prev_idx = -1
+    prev_scan_floor = start
+    # Monotonic caches keep repeated lookaheads strictly O(n) on long inputs.
+    next_close = -2
+    next_open = -2
+    next_nl = -2
+    next_lt = -2
+    seg_end = -1
+    seg_last_gt = -2
+    for m in _EXEC_ANGLE_SKIP_RE.finditer(text, start):
+        m_pos = m.start()
+        if m_pos < idx:
+            continue
+        if quote is not None:
+            while idx < n and quote is not None:
+                ch = text[idx]
+                if ch == "\\" and idx + 1 < n:
+                    idx += 2
+                    continue
+                if quote == "`" and ch == "$" and idx + 1 < n and text[idx + 1] == "{":
+                    tpl_brace_stack.append(brace)
+                    brace += 1
+                    quote = None
+                    idx += 2
+                    break
+                if ch == quote:
+                    quote = None
+                idx += 1
+            eff_prev_idx = idx - 1
+            prev_scan_floor = idx
+            if m_pos < idx or quote is not None:
+                continue
+        idx = m_pos
+        ch = text[idx]
+        if ch in ("'", '"', "`"):
+            quote = ch
+            idx += 1
+            continue
+        if ch == "/" and idx + 1 < n:
+            nxt = text[idx + 1]
+            if nxt == "/":
+                eff_prev_idx = _advance_eff_prev_idx(text, prev_scan_floor, idx, eff_prev_idx)
+                nl = text_find("\n", idx + 2)
+                idx = n if nl == -1 else nl + 1
+                prev_scan_floor = idx
+                continue
+            if nxt == "*":
+                eff_prev_idx = _advance_eff_prev_idx(text, prev_scan_floor, idx, eff_prev_idx)
+                end_c = text_find("*/", idx + 2)
+                if end_c == -1:
+                    return n
+                idx = end_c + 2
+                prev_scan_floor = idx
+                continue
+            if idx >= regex_failed_line_end:
+                prev_ch = text[idx - 1] if idx > start else ""
+                if not prev_ch or prev_ch in fast_regex_check or prev_scan_floor == idx:
+                    eff_prev_idx = _advance_eff_prev_idx(text, prev_scan_floor, idx, eff_prev_idx)
+                    after_cond = (
+                        eff_prev_idx >= start and eff_prev_idx == last_closed_cond_paren_end
+                    )
+                    if _is_regex_slash_start(
+                        text,
+                        start,
+                        idx,
+                        after_cond_paren=after_cond,
+                        eff_prev_idx=eff_prev_idx,
+                    ):
+                        rx_end = _scan_js_regex_end(text, idx, n)
+                        if rx_end is not None:
+                            eff_prev_idx = rx_end - 1
+                            prev_scan_floor = rx_end
+                            idx = rx_end
+                            continue
+                        nl = text_find("\n", idx + 1)
+                        regex_failed_line_end = n if nl == -1 else nl + 1
+            eff_prev_idx = idx
+            prev_scan_floor = idx + 1
+            idx += 1
+            continue
+        if ch == "(":
+            eff_prev_idx = _advance_eff_prev_idx(text, prev_scan_floor, idx, eff_prev_idx)
+            cond_paren_stack.append(
+                _preceding_word_is_in(
+                    text,
+                    start,
+                    eff_prev_idx + 1 if eff_prev_idx >= start else start,
+                    _EXEC_COND_HEADER_KW,
+                )
+            )
+            paren += 1
+        elif ch == ")" and paren > 0:
+            paren -= 1
+            if cond_paren_stack and cond_paren_stack.pop():
+                last_closed_cond_paren_end = idx
+        elif ch == "[":
+            bracket += 1
+        elif ch == "]" and bracket > 0:
+            bracket -= 1
+        elif ch == "{":
+            brace += 1
+        elif ch == "}":
+            if tpl_brace_stack and brace - 1 == tpl_brace_stack[-1]:
+                tpl_brace_stack.pop()
+                brace -= 1
+                quote = "`"
+                idx += 1
+                continue
+            if brace > 0:
+                brace -= 1
+        elif paren == 0 and bracket == 0 and brace == 0 and ch == ">":
+            if closer == ">>":
+                if idx + 1 < n and text[idx + 1] == ">":
+                    prev_ch = text[idx - 1] if idx > start else ""
+                    next_after = text[idx + 2] if idx + 2 < n else ""
+                    is_shift_op = (
+                        (prev_ch.isspace() and next_after.isspace())
+                        or next_after in ("=", ">")
+                        or (
+                            bool(prev_ch)
+                            and (prev_ch.isalnum() or prev_ch in "_$)]'\"`")
+                            and next_after in _EXEC_ANGLE_SHIFT_NEXT_CHARS
+                        )
+                    )
+                    if is_shift_op:
+                        base_from = idx + 2
+                        if next_close == -2 or (next_close != -1 and next_close < base_from):
+                            next_close = text_find(">>", base_from)
+                        if next_open == -2 or (next_open != -1 and next_open < base_from):
+                            next_open = text_find("<<", base_from)
+                        if next_close != -1 and (next_open == -1 or next_close < next_open):
+                            idx += 3 if next_after == ">" else 2
+                            eff_prev_idx = idx - 1
+                            prev_scan_floor = idx
+                            continue
+                    return idx + 2
+            else:
+                if idx + 1 < n and text[idx + 1] == ">":
+                    end_gt = m.end()
+                    run_len = end_gt - idx
+                    if run_len == 1 or run_len % 2 == 0:
+                        idx = idx + 2 if run_len == 1 else end_gt
+                        continue
+                    idx = end_gt - 1
+                prev_ch = text[idx - 1] if idx > start else ""
+                next_ch = text[idx + 1] if idx + 1 < n else ""
+                # Skip comparison/arrow operators (>, >=, =>) inside JS expressions.
+                if prev_ch == "=" or next_ch == "=" or (prev_ch == " " and next_ch == " "):
+                    idx += 1
+                    continue
+                # Also skip unspaced `>` comparison (e.g. `\evalText<x>0>`) when another
+                # closing `>` appears later on the same line without an intervening `<`.
+                if idx >= seg_end:
+                    if next_nl == -2 or (next_nl != -1 and next_nl <= idx):
+                        next_nl = text_find("\n", idx + 1)
+                    if next_lt == -2 or (next_lt != -1 and next_lt <= idx):
+                        next_lt = text_find("<", idx + 1)
+                    if next_nl == -1:
+                        seg_end = n if next_lt == -1 else next_lt
+                    elif next_lt == -1:
+                        seg_end = next_nl
+                    else:
+                        seg_end = min(next_lt, next_nl)
+                    seg_last_gt = text.rfind(">", idx + 1, seg_end)
+                    if (
+                        seg_last_gt > idx
+                        and _EXEC_ANGLE_NON_GT_RE.search(text, idx + 1, seg_last_gt) is None
+                    ):
+                        lg_prev = text[seg_last_gt - 1] if seg_last_gt > start else ""
+                        lg_next = text[seg_last_gt + 1] if seg_last_gt + 1 < n else ""
+                        if (
+                            lg_prev != "="
+                            and lg_next != "="
+                            and not (lg_prev == " " and lg_next == " ")
+                        ):
+                            return seg_last_gt + 1
+                        idx = seg_last_gt
+                        continue
+                if seg_last_gt > idx:
+                    eff_prev_idx = idx
+                    prev_scan_floor = idx + 1
+                    idx += 1
+                    continue
+                return idx + 1
+        eff_prev_idx = idx
+        prev_scan_floor = idx + 1
+        idx += 1
+    return n
 
 
 def _canonicalize_exec_token(raw: str) -> str:
-    return _EXEC_WS_COLLAPSE_RE.sub(" ", raw.lower()).strip()
+    collapsed = _EXEC_WS_COLLAPSE_RE.sub(" ", raw).strip()
+    out = _EXEC_PREFIX_CASE_RE.sub(lambda m: m.group(1).lower(), collapsed, count=1)
+    if out.startswith("<eval"):
+        out = _EXEC_CLOSE_EVAL_CASE_RE.sub(lambda m: m.group(1).lower(), out, count=1)
+    return out
 
 
 def extract_executable_syntax_tokens(text: str) -> list[str]:
@@ -6525,11 +7025,11 @@ def extract_executable_syntax_tokens(text: str) -> list[str]:
     if not text:
         return []
     norm = _normalize_exec_scan_text(text)
-    # Also map U+00A5 yen sign when directly followed by an exec keyword (e.g. ¥eval[...]).
-    if "\u00a5" in norm:
+    # Also map U+00A5 yen / U+20A9 won sign when followed by an exec keyword.
+    if "\u00a5" in norm or "\u20a9" in norm:
         norm = re.sub(
-            r"\u00a5(?=(?:js|eval|script|evaltext)\s*[\[<])",
-            "\\",
+            r"[\u00a5\u20a9]\s*(?=(?:js|eval|script|evaltext)\s*\\?[\[<])",
+            lambda _: "\\",
             norm,
             flags=re.IGNORECASE,
         )
@@ -6537,12 +7037,19 @@ def extract_executable_syntax_tokens(text: str) -> list[str]:
     tokens: list[str] = []
     n = len(norm)
     pos = 0
+    html_close_exhausted = False
     while pos < n:
         ch = norm[pos]
         if ch == "\\":
             m_br = _EXEC_BRACKET_RE.match(norm, pos)
             if m_br is not None:
-                end = _scan_balanced_delim(norm, m_br.end(), "[", "]")
+                opener = m_br.group(1)
+                if opener in ("[", r"\["):
+                    end = _scan_balanced_delim(norm, m_br.end(), "[", "]")
+                elif opener == "<<":
+                    end = _scan_angle_delim(norm, m_br.end(), ">>")
+                else:
+                    end = _scan_angle_delim(norm, m_br.end(), ">")
                 tokens.append(_canonicalize_exec_token(norm[pos:end]))
                 pos = end
                 continue
@@ -6550,16 +7057,19 @@ def extract_executable_syntax_tokens(text: str) -> list[str]:
             if m_et is not None:
                 opener = m_et.group(1)
                 closer = ">>" if opener == "<<" else ">"
-                close_idx = norm.find(closer, m_et.end())
-                end = (close_idx + len(closer)) if close_idx != -1 else n
+                end = _scan_angle_delim(norm, m_et.end(), closer)
                 tokens.append(_canonicalize_exec_token(norm[pos:end]))
                 pos = end
                 continue
         elif ch == "<":
             m_open = _EXEC_HTML_EVAL_OPEN_RE.match(norm, pos)
             if m_open is not None:
-                m_close = _EXEC_HTML_EVAL_CLOSE_RE.search(norm, m_open.end())
-                end = m_close.end() if m_close is not None else m_open.end()
+                if html_close_exhausted:
+                    end = n
+                else:
+                    end, exhausted = _scan_html_eval_end(norm, m_open.end())
+                    if exhausted:
+                        html_close_exhausted = True
                 tokens.append(_canonicalize_exec_token(norm[pos:end]))
                 pos = end
                 continue
@@ -6570,7 +7080,8 @@ def extract_executable_syntax_tokens(text: str) -> list[str]:
                 if end <= n and norm[end - 1 : end] == "}"
                 else norm[pos + 2 : end]
             )
-            if inner.strip() and _EXEC_TPL_EXPR_CONTENT_RE.search(inner) is not None:
+            inner_stripped = inner.strip()
+            if inner_stripped and _EXEC_PURE_NUM_RE.fullmatch(inner_stripped) is None:
                 tokens.append(_canonicalize_exec_token(norm[pos:end]))
                 pos = end
                 continue

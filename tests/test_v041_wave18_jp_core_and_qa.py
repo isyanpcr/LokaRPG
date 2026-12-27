@@ -425,11 +425,17 @@ def test_parser_actors_json_jp_extract_and_roundtrip_inject(tmp_path: Path) -> N
     profile = inspect_project(game_dir)
 
     parsed_en = extract_project(profile, source_lang="en")
-    assert not any(u.file_name == "Actors.json" for u in parsed_en.units)
+    assert [u.source_text for u in parsed_en.units if u.file_name == "Actors.json"] == [
+        "デルカ",
+        "蒼き刃",
+        r"\N[1]",
+        r"\C[2]マイリ\C[0]",
+        "Chrono",
+    ]
 
     parsed_auto = extract_project(profile, source_lang="auto")
     auto_actor_texts = [u.source_text for u in parsed_auto.units if u.file_name == "Actors.json"]
-    assert auto_actor_texts == ["デルカ", "蒼き刃", r"\C[2]マイリ\C[0]"]
+    assert auto_actor_texts == ["デルカ", "蒼き刃", r"\C[2]マイリ\C[0]", r"\N[1]", "Chrono"]
 
     parsed_ja = extract_project(profile, source_lang="ja")
     actor_units = [u for u in parsed_ja.units if u.file_name == "Actors.json"]
@@ -438,6 +444,7 @@ def test_parser_actors_json_jp_extract_and_roundtrip_inject(tmp_path: Path) -> N
         "蒼き刃",
         r"\C[2]マイリ\C[0]",
         "Chrono",
+        r"\N[1]",
     ]
     assert all(u.bucket == "UI_MENU" for u in actor_units)
 
@@ -459,7 +466,8 @@ def test_parser_actors_json_jp_extract_and_roundtrip_inject(tmp_path: Path) -> N
     assert len(patched) == len(actors)
     assert patched[0] is None
     assert patched[1]["id"] == 1
-    assert patched[1]["name"] == "Deruka"
+    # Actor 1 name is locked by cross_ref_lock:320 (Troops.json code 320 references actor 1).
+    assert patched[1]["name"] == "デルカ"
     assert patched[1]["nickname"] == "Bilah Biru"
     assert patched[2] == {"id": 2, "name": r"\N[1]", "nickname": ""}
     # Dropped \C[2]/\C[0] macro must fail validation and keep original text intact.

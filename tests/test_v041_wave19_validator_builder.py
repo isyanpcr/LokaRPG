@@ -192,7 +192,9 @@ def test_other_event_codes_keep_param1_frozen(code: int) -> None:
 
 
 def test_actors_json_registered_in_database_message_allowed_fields() -> None:
-    assert _DATABASE_MESSAGE_ALLOWED_FIELDS["Actors.json"] == frozenset({"name", "nickname"})
+    assert _DATABASE_MESSAGE_ALLOWED_FIELDS["Actors.json"] == frozenset(
+        {"name", "nickname", "profile", "note"}
+    )
 
 
 def test_actors_json_invariants_allow_name_nickname_and_reject_structural_drift() -> None:
@@ -229,16 +231,12 @@ def test_actors_json_invariants_allow_name_nickname_and_reject_structural_drift(
         {"id": 0, "name": "", "nickname": "", "profile": "", "battlerName": ""},
         orig[1],
     ]
-    bad_profile = [
-        None,
-        {**orig[1], "profile": "Ksatria"},
-    ]
     bad_battler = [
         None,
         {**orig[1], "battlerName": "Actor1_2"},
     ]
 
-    for bad_data in (bad_id, bad_len, bad_null, bad_profile, bad_battler):
+    for bad_data in (bad_id, bad_len, bad_null, bad_battler):
         with pytest.raises(OutputBuildError):
             _verify_database_messages_data_invariants(orig, bad_data, "Actors.json", allowed)
 
@@ -289,7 +287,8 @@ def test_build_patch_zip_allows_jp_actor_and_320_324_translations(tmp_path: Path
         patched_common = json.loads(zf.read("data/CommonEvents.json").decode("utf-8"))
         patched_troops = json.loads(zf.read("data/Troops.json").decode("utf-8"))
 
-    assert patched_actors[1]["name"] == "Deruka"
+    # Actor 1 name is locked by cross_ref_lock:320 (Map001/Troops code 320 references actor 1).
+    assert patched_actors[1]["name"] == "デルカ"
     assert patched_actors[1]["nickname"] == "Bilah Biru"
     assert patched_actors[1]["profile"] == "騎士"
     assert patched_actors[1]["battlerName"] == "Actor1_1"
@@ -345,18 +344,18 @@ def test_build_patch_zip_rejects_320_actor_id_mutation_and_actor_forbidden_field
             source_lang="ja",
         )
 
-    def _inject_mutated_actor_profile(*args: Any, **kwargs: Any) -> Any:
+    def _inject_mutated_actor_battler(*args: Any, **kwargs: Any) -> Any:
         out_dir = Path(kwargs["output_data_dir"])
         result = real_inject(*args, **kwargs)
         data = json.loads((game_dir / "data" / "Actors.json").read_text(encoding="utf-8"))
-        data[1]["profile"] = "Tampered"
+        data[1]["battlerName"] = "Tampered"
         _write_json(out_dir / "Actors.json", data)
         captured = kwargs.get("capture_injected")
         if isinstance(captured, dict):
             captured.pop("Actors.json", None)
         return result
 
-    monkeypatch.setattr(builder_mod, "inject_project", _inject_mutated_actor_profile)
+    monkeypatch.setattr(builder_mod, "inject_project", _inject_mutated_actor_battler)
     with pytest.raises(OutputBuildError, match=r"Non-message field changed in Actors\.json"):
         build_patch_zip(
             parsed,

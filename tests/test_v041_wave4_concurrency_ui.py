@@ -212,45 +212,45 @@ async def test_h5_editor_mutations_invalidate_sibling_editor_cache(tmp_path: Pat
     assert eligible
     unit = eligible[0]
 
-    # Seed editor_state_cache via list_editor_units on both sibling jobs.
-    job_a.editor_state_cache = None  # type: ignore[attr-defined]
-    job_b.editor_state_cache = None  # type: ignore[attr-defined]
+    # Seed SQLite editor_unit_index via list_editor_units on both sibling jobs.
+    job_a.editor_index_rev = -1  # type: ignore[attr-defined]
+    job_b.editor_index_rev = -1  # type: ignore[attr-defined]
     await jm.list_editor_units("job-a")
     await jm.list_editor_units("job-b")
-    assert job_a.editor_state_cache is not None  # type: ignore[attr-defined]
-    assert job_b.editor_state_cache is not None  # type: ignore[attr-defined]
+    assert job_a.editor_index_rev >= 0  # type: ignore[attr-defined]
+    assert job_b.editor_index_rev >= 0  # type: ignore[attr-defined]
 
-    # update_editor_unit on job-a must invalidate job-b's cache.
+    # update_editor_unit on job-a must invalidate job-b's editor index.
     await jm.update_editor_unit("job-a", unit.unit_id, "Halo pahlawan!")
-    assert job_b.editor_state_cache is None  # type: ignore[attr-defined]
+    assert job_b.editor_index_rev == -1  # type: ignore[attr-defined]
 
     # Re-seed job-b and run reset_editor_unit on job-a.
     await jm.list_editor_units("job-b")
-    assert job_b.editor_state_cache is not None  # type: ignore[attr-defined]
+    assert job_b.editor_index_rev >= 0  # type: ignore[attr-defined]
     await jm.reset_editor_unit("job-a", unit.unit_id)
-    assert job_b.editor_state_cache is None  # type: ignore[attr-defined]
+    assert job_b.editor_index_rev == -1  # type: ignore[attr-defined]
 
     # Re-seed job-b and run apply_replace_units on job-a.
     await jm.update_editor_unit("job-a", unit.unit_id, "Halo dunia")
     await jm.list_editor_units("job-b")
-    assert job_b.editor_state_cache is not None  # type: ignore[attr-defined]
+    assert job_b.editor_index_rev >= 0  # type: ignore[attr-defined]
     res = await jm.apply_replace_units("job-a", find="dunia", replace="desa", scope="all")
     assert res.updated_count >= 1
-    assert job_b.editor_state_cache is None  # type: ignore[attr-defined]
+    assert job_b.editor_index_rev == -1  # type: ignore[attr-defined]
 
     # Re-seed job-b and run undo_editor_batch on job-a.
     await jm.list_editor_units("job-b")
-    assert job_b.editor_state_cache is not None  # type: ignore[attr-defined]
+    assert job_b.editor_index_rev >= 0  # type: ignore[attr-defined]
     undo_res = await jm.undo_editor_batch("job-a")
     assert undo_res.affected_count >= 1
-    assert job_b.editor_state_cache is None  # type: ignore[attr-defined]
+    assert job_b.editor_index_rev == -1  # type: ignore[attr-defined]
 
     # Re-seed job-b and run reset_editor_units on job-a.
     await jm.list_editor_units("job-b")
-    assert job_b.editor_state_cache is not None  # type: ignore[attr-defined]
+    assert job_b.editor_index_rev >= 0  # type: ignore[attr-defined]
     bulk_reset = await jm.reset_editor_units("job-a", scope="all")
     assert bulk_reset.affected_count >= 1
-    assert job_b.editor_state_cache is None  # type: ignore[attr-defined]
+    assert job_b.editor_index_rev == -1  # type: ignore[attr-defined]
 
 
 def test_m2_resume_job_running_without_override_is_safe_noop(tmp_path: Path) -> None:

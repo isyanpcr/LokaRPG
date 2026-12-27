@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import re
+import secrets
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -43,6 +44,7 @@ from lokarpg.translators.ai_client import (
     is_translategemma,
     sanitize_error_text,
 )
+from lokarpg.translators.ai_translator import _SPOTLIGHT_RULE, _neutralize_untrusted_text
 from lokarpg.translators.base import (
     CircuitBreaker,
     CircuitBreakerOpenError,
@@ -79,7 +81,8 @@ _REPAIR_SYSTEM_PROMPT = (
     "Preserve every RPG Maker escape code (e.g. \\C[n], \\N[n], \\V[n], \\I[n], \\!, \\^, %1), "
     "spacing around text-printing escapes (never glue -ku/-mu/-nya onto \\N[n]/\\V[n]/\\G/%1), "
     "numbers, and line structure verbatim. "
-    "Output ONLY the repaired Indonesian line with no explanations, quotes, or markdown."
+    "Output ONLY the repaired Indonesian line with no explanations, quotes, or markdown. "
+    f"{_SPOTLIGHT_RULE}"
 )
 
 
@@ -276,13 +279,18 @@ def _build_repair_user_prompt(candidate: RepairCandidate, *, source_lang: str) -
             "(menang/kemenangan/juara), never kalah/dikalahkan."
         )
     hint_block = ("\n".join(hints) + "\n") if hints else ""
+    nonce = secrets.token_hex(6)
+    safe_source = _neutralize_untrusted_text(candidate.unit.source_text, nonce)
+    safe_draft = _neutralize_untrusted_text(candidate.original_text, nonce)
     return (
         f"Source language: {source_lang}\n"
         f"Bucket: {candidate.unit.bucket}\n"
         f"Defects to fix: {flags_str}\n"
         f"{hint_block}"
-        f"Source text:\n{candidate.unit.source_text}\n\n"
-        f"Current draft translation:\n{candidate.original_text}\n\n"
+        f"<untrusted_data_{nonce}>\n"
+        f"Source text:\n{safe_source}\n\n"
+        f"Current draft translation:\n{safe_draft}\n"
+        f"</untrusted_data_{nonce}>\n\n"
         "Return ONLY the repaired Indonesian line:"
     )
 

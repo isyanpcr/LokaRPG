@@ -74,7 +74,7 @@ def test_verify_dist_assets_installed_mode_accepts_complete_and_rejects_missing(
 ) -> None:
     mod = _load_verify_script()
 
-    # Live installed editable package in this environment contains all 20 required assets.
+    # Live installed editable package in this environment contains all 22 required assets.
     assert mod.main(["--installed"]) == 0
 
     good_pkg = tmp_path / "good_pkg"
@@ -157,7 +157,7 @@ def test_ci_workflow_split_jobs_concurrency_matrix_and_smoke() -> None:
     assert any(str(s.get("uses", "")).startswith("actions/setup-node@") for s in lint_job["steps"])
     lint_runs = "\n".join(str(s.get("run", "")) for s in lint_job["steps"])
     for cmd in (
-        'pip install -e ".[dev]"',
+        'pip install -e ".[dev,mcp,bench]"',
         "ruff check .",
         "ruff format --check .",
         "node --check src/lokarpg/web/static/app.js",
@@ -391,7 +391,7 @@ def test_wave1_v048_timeout_permissions_pillow_sbom_and_supply_chain_workflows()
     )
 
     attest_job = pub["jobs"]["attest-build"]
-    assert attest_job["needs"] == ["build"]
+    assert set(attest_job["needs"]) == {"pre-publish-gate", "build"}
     assert attest_job["runs-on"] == "ubuntu-latest"
     assert attest_job["permissions"] == {
         "attestations": "write",

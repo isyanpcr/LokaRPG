@@ -67,7 +67,8 @@ DEEPSEEK_FLASH_OFFPEAK_PRICING: dict[str, float] = {
 
 def is_deepseek_peak(dt: datetime | None = None) -> bool:
     """Return True during DeepSeek Peak hours (Mon-Fri 01:00-04:00 & 06:00-10:00 UTC)."""
-    now_utc = (dt if dt is not None else datetime.now(UTC)).astimezone(UTC)
+    raw_dt = dt if dt is not None else datetime.now(UTC)
+    now_utc = raw_dt.replace(tzinfo=UTC) if raw_dt.tzinfo is None else raw_dt.astimezone(UTC)
     if now_utc.weekday() >= 5:
         return False
     mins = now_utc.hour * 60 + now_utc.minute
@@ -76,7 +77,8 @@ def is_deepseek_peak(dt: datetime | None = None) -> bool:
 
 def get_deepseek_offpeak_status(dt: datetime | None = None) -> dict[str, Any]:
     """Return DeepSeek Peak/Off-Peak schedule status and deepseek-flash pricing per 1M tokens."""
-    now_utc = (dt if dt is not None else datetime.now(UTC)).astimezone(UTC)
+    raw_dt = dt if dt is not None else datetime.now(UTC)
+    now_utc = raw_dt.replace(tzinfo=UTC) if raw_dt.tzinfo is None else raw_dt.astimezone(UTC)
     now_wib = now_utc + timedelta(hours=7)
     peak = is_deepseek_peak(now_utc)
     return {
@@ -664,7 +666,9 @@ _OPENROUTER_JSONL_AUTO_HINTS: tuple[str, ...] = (
     "llama",
     "hy4",
 )
-_OPENAI_REASONING_MODEL_RE = re.compile(r"^(?:o[134](?:$|[-._])|gpt-5(?:$|[-._]))")
+_OPENAI_REASONING_MODEL_RE = re.compile(r"^(?:o[134](?:$|[-._:])|gpt-5(?:$|[-._:]))")
+_OPENAI_GPT6_LUNA_RE = re.compile(r"^gpt-6-luna(?:$|[-._:])")
+_OPENAI_REASONING_PREFIX_RE = re.compile(r"^(?:o[134]|gpt-5)(?:$|[-._:])")
 _REASONING_MODEL_HINTS_RE = re.compile(
     r"(?:deepseek-reasoner|deepseek-r1|(?:^|[/:_-])r1(?:$|[-._:])|gpt-oss|qwq|magistral)"
 )
@@ -681,8 +685,57 @@ def openrouter_prefers_prompt_json(model_id: str) -> bool:
 
 def is_openai_reasoning_model(model_id: str) -> bool:
     """Return True for OpenAI o-series/GPT-5 models needing max_completion_tokens."""
-    bare = model_id.strip().lower().split("/", 1)[-1]
-    return _OPENAI_REASONING_MODEL_RE.match(bare) is not None
+    lower = model_id.strip().lower()
+    if not lower:
+        return False
+    bare = lower.rsplit("/", 1)[-1]
+    if _OPENAI_REASONING_MODEL_RE.match(bare) is not None:
+        return True
+    parts = lower.split("/")
+    return len(parts) >= 2 and _OPENAI_REASONING_PREFIX_RE.match(parts[-2]) is not None
+
+
+def _parse_official_openai_base_url(base_url: str | None) -> str:
+    """Validate and normalize an official HTTPS api.openai.com base URL, or raise ValueError."""
+    raw = (base_url or "").strip() or "https://api.openai.com/v1"
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid OpenAI batch base URL: {base_url!r}") from exc
+    host = (parsed.hostname or "").strip().lower()
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        raise ValueError(f"Invalid OpenAI batch base URL (https required): {base_url!r}")
+    if host != "api.openai.com" or port not in (None, 443):
+        raise ValueError(
+            f"Unsupported OpenAI batch base URL host/port (must be https://api.openai.com): "
+            f"{base_url!r}"
+        )
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"OpenAI batch base URL must not include userinfo: {base_url!r}")
+    if parsed.query or parsed.fragment:
+        raise ValueError(f"OpenAI batch base URL must not include query or fragment: {base_url!r}")
+    path = parsed.path.rstrip("/")
+    if not path:
+        path = "/v1"
+    elif path != "/v1":
+        raise ValueError(f"Unsupported OpenAI batch base URL path: {base_url!r}")
+    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
+
+
+def _is_official_openai_base_url(base_url: str | None) -> bool:
+    """Return True only for official HTTPS api.openai.com endpoints (strict host/path/no dot)."""
+    try:
+        _parse_official_openai_base_url(base_url)
+    except ValueError:
+        return False
+    return True
+
+
+def is_gpt6_luna_model(model_id: str) -> bool:
+    """Return True when `model_id` refers to the gpt-6-luna family (exact stem match)."""
+    bare = model_id.strip().lower().rsplit("/", 1)[-1]
+    return _OPENAI_GPT6_LUNA_RE.match(bare) is not None
 
 
 def is_reasoning_model(provider: AIProviderKind, model_id: str) -> bool:
@@ -1904,7 +1957,7 @@ def resolve_thinking_suppression(
         return None
 
     if provider == "openai_compat":
-        if "gpt-6-luna" in lower_model:
+        if is_gpt6_luna_model(lower_model):
             return ("reasoning_effort", "none")
         if is_openai_reasoning_model(lower_model):
             return ("reasoning_effort", "low")
@@ -2108,6 +2161,29 @@ def _safe_token_int(value: Any) -> int:
     except (ValueError, TypeError, OverflowError):
         return 0
     return max(0, num)
+
+
+def _extract_gemini_usage_tokens(data: dict[str, Any]) -> tuple[int, int]:
+    usage = data.get("usageMetadata") if isinstance(data.get("usageMetadata"), dict) else {}
+    in_toks = _safe_token_int(usage.get("promptTokenCount"))
+    thoughts_toks = _safe_token_int(usage.get("thoughtsTokenCount"))
+    out_toks = _safe_token_int(usage.get("candidatesTokenCount")) + thoughts_toks
+    return in_toks, out_toks
+
+
+def _extract_openai_usage_tokens(data: dict[str, Any]) -> tuple[int, int]:
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    in_tok_raw = (
+        usage.get("prompt_tokens")
+        if usage.get("prompt_tokens") is not None
+        else usage.get("input_tokens")
+    )
+    out_tok_raw = (
+        usage.get("completion_tokens")
+        if usage.get("completion_tokens") is not None
+        else usage.get("output_tokens")
+    )
+    return _safe_token_int(in_tok_raw), _safe_token_int(out_tok_raw)
 
 
 def sanitize_error_text(
@@ -2380,9 +2456,7 @@ def estimate_translation_cost(
     max_usd = (total_input_tokens / 1_000_000.0) * pricing.in_max_per_1m + (
         out_max / 1_000_000.0
     ) * pricing.out_max_per_1m
-    is_openai_default = provider == "openai_compat" and (
-        base_url is None or not base_url.strip() or "api.openai.com" in base_url.lower()
-    )
+    is_openai_default = provider == "openai_compat" and _is_official_openai_base_url(base_url)
     if is_batch and (provider == "gemini" or is_openai_default):
         min_usd *= 0.5
         max_usd *= 0.5
@@ -2392,7 +2466,7 @@ def estimate_translation_cost(
     if provider == "gemini" and eff_date >= GEMINI_2027_RATE_HIKE_DATE:
         if any(tok in model_id.lower() for tok in ("gemini-3.6-flash", "gemini-3.8-flash")):
             pricing_note = "Tarif Gemini 3.6/3.8 Flash 2x berlaku mulai 1 Jan 2027."
-        if eff_date >= GEMINI_2027_CACHE_WRITE_SURCHARGE_DATE and not is_batch:
+        if pricing.cache_write_factor > 1.0 and not is_batch:
             suffix = "Surcharge cache-write 1.25x berlaku mulai 12 Jan 2027 (non-Batch)."
             pricing_note = f"{pricing_note} {suffix}".strip()
 
@@ -3185,7 +3259,17 @@ class AIClient:
         uses_oai_reasoning = self.config.provider == "openai_compat" and is_openai_reasoning_model(
             self.config.model_id
         )
-        if not is_gemini_3_or_4(self.config.model_id) and not uses_oai_reasoning:
+        is_official_oai = _is_official_openai_base_url(base_url)
+        omit_temp = (
+            is_gemini_3_or_4(self.config.model_id)
+            or uses_oai_reasoning
+            or (
+                self.config.provider == "openai_compat"
+                and is_official_oai
+                and is_gpt6_luna_model(self.config.model_id)
+            )
+        )
+        if not omit_temp:
             body["temperature"] = effective_temp
         if eff_max_tokens is not None:
             if uses_oai_reasoning:
@@ -3226,10 +3310,13 @@ class AIClient:
             )
 
         if self.config.provider == "gemini":
+            in_toks, out_toks = _extract_gemini_usage_tokens(data)
             prompt_fb = data.get("promptFeedback")
             if isinstance(prompt_fb, dict) and prompt_fb.get("blockReason"):
                 return AIChatResult(
                     text="",
+                    input_tokens=in_toks,
+                    output_tokens=out_toks,
                     refused=True,
                     refusal_reason="gemini_prompt_blocked",
                     refusal_detail=str(prompt_fb.get("blockReason")),
@@ -3238,6 +3325,8 @@ class AIClient:
             if not isinstance(candidates, list) or not candidates:
                 return AIChatResult(
                     text="",
+                    input_tokens=in_toks,
+                    output_tokens=out_toks,
                     refused=True,
                     refusal_reason="gemini_empty_candidates",
                     refusal_detail="No candidates returned",
@@ -3247,6 +3336,8 @@ class AIClient:
             if finish_reason in _GEMINI_BLOCK_FINISH_REASONS:
                 return AIChatResult(
                     text="",
+                    input_tokens=in_toks,
+                    output_tokens=out_toks,
                     refused=True,
                     refusal_reason="gemini_finish_blocked",
                     refusal_detail=finish_reason,
@@ -3259,10 +3350,6 @@ class AIClient:
                 if isinstance(p, dict) and not p.get("thought") and isinstance(p.get("text"), str)
             ]
             joined = "".join(text_chunks).strip()
-            usage = data.get("usageMetadata") if isinstance(data.get("usageMetadata"), dict) else {}
-            in_toks = _safe_token_int(usage.get("promptTokenCount"))
-            thoughts_toks = _safe_token_int(usage.get("thoughtsTokenCount"))
-            out_toks = _safe_token_int(usage.get("candidatesTokenCount")) + thoughts_toks
             return self._finalize_parsed_text(
                 joined, in_toks, out_toks, truncated=(finish_reason == "MAX_TOKENS")
             )
@@ -3277,9 +3364,12 @@ class AIClient:
             return self._finalize_parsed_text(text, in_toks, out_toks, truncated=is_truncated)
 
         # OpenAI-compatible (plus Anthropic stop_reason proxy normalization).
+        in_toks, out_toks = _extract_openai_usage_tokens(data)
         if data.get("stop_reason") == "refusal":
             return AIChatResult(
                 text="",
+                input_tokens=in_toks,
+                output_tokens=out_toks,
                 refused=True,
                 refusal_reason="anthropic_refusal",
                 refusal_detail="stop_reason=refusal",
@@ -3288,6 +3378,8 @@ class AIClient:
         if not isinstance(choices, list) or not choices:
             return AIChatResult(
                 text="",
+                input_tokens=in_toks,
+                output_tokens=out_toks,
                 refused=True,
                 refusal_reason="empty_choices",
                 refusal_detail="No choices returned",
@@ -3297,6 +3389,8 @@ class AIClient:
         if finish_reason == "content_filter":
             return AIChatResult(
                 text="",
+                input_tokens=in_toks,
+                output_tokens=out_toks,
                 refused=True,
                 refusal_reason="openai_content_filter",
                 refusal_detail="finish_reason=content_filter",
@@ -3304,6 +3398,8 @@ class AIClient:
         if choice.get("stop_reason") == "refusal":
             return AIChatResult(
                 text="",
+                input_tokens=in_toks,
+                output_tokens=out_toks,
                 refused=True,
                 refusal_reason="anthropic_refusal",
                 refusal_detail="stop_reason=refusal",
@@ -3313,6 +3409,8 @@ class AIClient:
         if isinstance(refusal_field, str) and refusal_field.strip():
             return AIChatResult(
                 text="",
+                input_tokens=in_toks,
+                output_tokens=out_toks,
                 refused=True,
                 refusal_reason="openai_message_refusal",
                 refusal_detail=refusal_field.strip(),
@@ -3927,6 +4025,10 @@ class AIClient:
 
                 active_breaker.record_success()
                 result = self._parse_response(payload)
+                if result.input_tokens > 0:
+                    self.telemetry.input_tokens += result.input_tokens
+                if result.output_tokens > 0:
+                    self.telemetry.output_tokens += result.output_tokens
                 active_pacer.record_success()
                 self.telemetry.current_rpm = active_pacer.rpm
                 actual_tokens = result.input_tokens + result.output_tokens

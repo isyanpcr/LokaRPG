@@ -2455,7 +2455,7 @@ def test_free_google_persists_nonverbal_onomatopoeia_to_cache_and_exports(
     with TranslationCache(db_path) as cache:
         resolved, quarantined = resolve_cached_translations(parsed, cache, job_id="job_nv")
     assert quarantined == []
-    assert len(resolved) == len(items) == 3
+    assert len(resolved) == len(items) == 4
 
     xlsx_path = tmp_path / "review.xlsx"
     export_review_xlsx(parsed, resolved, xlsx_path)
@@ -2478,7 +2478,7 @@ def test_free_google_persists_nonverbal_onomatopoeia_to_cache_and_exports(
 
     cov = build_coverage_report(parsed, resolved, quarantined_items=quarantined)
     assert cov.translated_percent == 100.0
-    assert cov.translated_units == 3
+    assert cov.translated_units == 4
 
     mtool_path = tmp_path / "ManualTransFile.json"
     export_mtool_json(parsed, resolved, mtool_path)

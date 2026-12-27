@@ -472,12 +472,105 @@ _STIFF_DIALOGUE_FORMAL_WORDS_RE = re.compile(
     re.IGNORECASE,
 )
 _NARRATOR_SLANG_RE = re.compile(
-    r"\b(?:nggak|nih|tuh|banget|bodo\s+amat)\b",
+    r"\b(?:nggak|gak|enggak|gue|gua|lu|lo|nih|tuh|banget|bodo\s+amat)\b",
     re.IGNORECASE,
 )
 _QUOTED_SPAN_RE = re.compile(r'"[^"\r\n]*"|“[^”\r\n]*”')
-_SINGLE_QUOTED_SPAN_RE = re.compile(r"(?<![A-Za-z])(?:'[^'\r\n]*'|‘[^’\r\n]*’)(?![A-Za-z])")
+_SINGLE_QUOTED_SPAN_RE = re.compile(
+    r"(?<![A-Za-z])(?:"
+    r"'(?!n'\s+[A-Za-z])(?:[^'\r\n]|(?<=[A-Za-z])'(?=[A-Za-z])|(?<=\s)'[nN]'(?=\s))*'"
+    r"|‘(?!n’\s+[A-Za-z])(?:[^’\r\n]|(?<=[A-Za-z])’(?=[A-Za-z])|(?<=\s)\u2019[nN]\u2019(?=\s))*’"
+    r")(?![A-Za-z])",
+    re.IGNORECASE,
+)
 _JP_QUOTED_SPAN_RE = re.compile(r"「[^」\r\n]*」|『[^』\r\n]*』")
+_CAVE_GUA_PREV_WORDS: frozenset[str] = frozenset(
+    {
+        "di",
+        "dalam",
+        "ke",
+        "dari",
+        "pintu",
+        "mulut",
+        "lorong",
+        "memasuki",
+        "masuk",
+        "keluar",
+        "menjelajahi",
+        "menuju",
+        "dasar",
+        "ujung",
+        "dinding",
+        "atap",
+        "lantai",
+        "gelap",
+        "bawah",
+        "terowongan",
+        "sebuah",
+        "sisi",
+        "dekat",
+        "luar",
+        "tengah",
+        "sudut",
+        "lubang",
+        "celah",
+        "gua",
+    }
+)
+_CAVE_GUA_NEXT_WORDS: frozenset[str] = frozenset(
+    {
+        "gelap",
+        "dalam",
+        "bawah",
+        "batu",
+        "es",
+        "naga",
+        "itu",
+        "ini",
+        "tersebut",
+        "kuno",
+        "tua",
+        "rahasia",
+        "sunyi",
+        "dingin",
+        "besar",
+        "kecil",
+        "sempit",
+        "luas",
+        "tersembunyi",
+        "angker",
+        "lembap",
+        "berbahaya",
+        "kristal",
+        "lava",
+        "terdalam",
+    }
+)
+_GUA_WORD_RE = re.compile(r"\bgua\b", re.IGNORECASE)
+_GUA_PREV_WORD_RE = re.compile(r"([A-Za-z]+)[ \t]+$")
+_GUA_NEXT_WORD_RE = re.compile(r"^[ \t]+([A-Za-z]+)(?:[ \t]+([A-Za-z]+))?")
+
+
+def _mask_cave_gua_nouns(text: str) -> str:
+    """Mask Indonesian noun 'gua' (cave) so pronoun and slang regexes ignore it."""
+    if "gua" not in text.lower():
+        return text
+
+    def _repl(match: re.Match[str]) -> str:
+        pm = _GUA_PREV_WORD_RE.search(text[: match.start()])
+        if pm is not None and pm.group(1).lower() in _CAVE_GUA_PREV_WORDS:
+            return "goa"
+        nm = _GUA_NEXT_WORD_RE.match(text[match.end() :])
+        if nm is not None:
+            w1 = nm.group(1).lower()
+            w2 = (nm.group(2) or "").lower()
+            if w1 in _CAVE_GUA_NEXT_WORDS or (w1 == "yang" and w2 in _CAVE_GUA_NEXT_WORDS):
+                return "goa"
+        return match.group(0)
+
+    return _GUA_WORD_RE.sub(_repl, text)
+
+
 _INTERNAL_SENT_END_RE = re.compile(r"[.!?]")
 _ID_FRAME_WORDS: frozenset[str] = frozenset(
     {
@@ -521,7 +614,10 @@ _PRONOUN_SAYA_RE = re.compile(r"\bsaya\b", re.IGNORECASE)
 _PRONOUN_GUE_RE = re.compile(r"\b(?:gue|gua)\b", re.IGNORECASE)
 _PRONOUN_LU_RE = re.compile(r"\b(?:lu|lo)\b", re.IGNORECASE)
 _PRONOUN_ANDA_RE = re.compile(r"\banda\b", re.IGNORECASE)
-_PRONOUN_KAMU_OR_MU_RE = re.compile(r"\b(?:kamu|[a-z]{3,}mu)\b", re.IGNORECASE)
+_PRONOUN_KAMU_OR_MU_RE = re.compile(
+    r"\b(?:kamu|(?:hp|mp|ep|sp)[\s-]+mu|[a-z]{2,}-?mu)\b",
+    re.IGNORECASE,
+)
 _VOICE_DRIFT_STREET_SLANG_RE = re.compile(
     r"\b(?:gue|gua|lu|lo|mager|gabut|bro|anjir|anjay)\b",
     re.IGNORECASE,
@@ -721,9 +817,14 @@ def split_match_jp(text: str, glossary_terms: Sequence[str]) -> list[str]:
             if any(cs <= pos and end <= ce for cs, ce in consumed):
                 continue
             if pure_kata:
-                if pos > 0 and "\u30a0" <= norm_text[pos - 1] <= "\u30ff":
+                if pos > 0 and (
+                    "\u30a1" <= norm_text[pos - 1] <= "\u30fa"
+                    or "\u30fc" <= norm_text[pos - 1] <= "\u30ff"
+                ):
                     continue
-                if end < n and "\u30a0" <= norm_text[end] <= "\u30ff":
+                if end < n and (
+                    "\u30a1" <= norm_text[end] <= "\u30fa" or "\u30fc" <= norm_text[end] <= "\u30ff"
+                ):
                     continue
             elif short_kanji:
                 if pos > 0 and "\u4e00" <= norm_text[pos - 1] <= "\u9fff":
@@ -746,20 +847,30 @@ def _detect_pronoun_mix(
     if not dst_body_clean:
         return None
     unquoted = _QUOTED_SPAN_RE.sub(" ", dst_body_clean)
+    unquoted = _JP_QUOTED_SPAN_RE.sub(" ", unquoted)
     unquoted = _SINGLE_QUOTED_SPAN_RE.sub(" ", unquoted)
+    unquoted_no_cave = _mask_cave_gua_nouns(unquoted)
 
     # Hard Error Tier: contrasting register pairs within a single utterance.
-    gue_hit = _PRONOUN_GUE_RE.search(unquoted)
+    gue_hit = _PRONOUN_GUE_RE.search(unquoted_no_cave)
     if gue_hit is not None:
         if _PRONOUN_AKU_RE.search(unquoted) is not None:
             return f"Hard pronoun collision: 'aku' mixed with {gue_hit.group(0)!r}"
         if _PRONOUN_SAYA_RE.search(unquoted) is not None:
             return f"Hard pronoun collision: 'saya' mixed with {gue_hit.group(0)!r}"
 
+    if (
+        _PRONOUN_SAYA_RE.search(unquoted) is not None
+        and _PRONOUN_AKU_RE.search(unquoted) is not None
+    ):
+        return "Hard pronoun collision: 'saya' mixed with 'aku'"
+
     lu_hit = _PRONOUN_LU_RE.search(unquoted)
     if lu_hit is not None:
+        if _PRONOUN_ANDA_RE.search(unquoted) is not None:
+            return f"Hard pronoun collision: 'Anda' mixed with {lu_hit.group(0)!r}"
         for match in _PRONOUN_KAMU_OR_MU_RE.finditer(unquoted):
-            word = match.group(0).lower()
+            word = match.group(0).lower().replace("-", "")
             if word == "kamu" or not word.endswith(_MU_NON_CLITIC_ENDINGS):
                 return f"Hard pronoun collision: {match.group(0)!r} mixed with {lu_hit.group(0)!r}"
 
@@ -769,7 +880,7 @@ def _detect_pronoun_mix(
     if register != "netral" and _PRONOUN_AKU_RE.search(unquoted) is not None:
         return "Hard pronoun collision: 'aku' mixed with 'Anda'"
     for match in _PRONOUN_KAMU_OR_MU_RE.finditer(unquoted):
-        word = match.group(0).lower()
+        word = match.group(0).lower().replace("-", "")
         if word == "kamu" or not word.endswith(_MU_NON_CLITIC_ENDINGS):
             return f"Hard pronoun collision: 'Anda' mixed with {match.group(0)!r}"
     return None
@@ -1390,6 +1501,13 @@ def _resolve_qa_register(
             return "netral"
         return default_reg
     if speaker_lower:
+        if style_profile is not None:
+            sp_rule = style_profile.resolve_speaker_rule(speaker)
+            if sp_rule is not None:
+                if sp_rule.voice_archetype in ("noble_formal", "elder_archaic"):
+                    return "formal"
+                if sp_rule.casualness_tier == "tier_1_sopan_santai":
+                    return "netral"
         formal, formal_faces, _, _ = _load_postedit_qa_meta()
         sp_clean = speaker.strip()
         if sp_clean in _JP_FORMAL_SPEAKERS or sp_clean.endswith(_JP_FORMAL_SUFFIXES):
@@ -4206,7 +4324,24 @@ def check_unit_qa(
                     f"Glossary target {tr_rule.target!r} for {tr_rule.term!r} not found",
                 )
     elif style_profile is not None:
-        for term, entry in style_profile.glossary.items():
+        ordered_glossary = sorted(
+            style_profile.glossary.items(),
+            key=lambda kv: (-len(kv[0].strip()), kv[0]),
+        )
+        jp_matched_terms: set[str] | None = None
+        if source_lang == "ja":
+            jp_tr_terms = [
+                term
+                for term, entry in ordered_glossary
+                if entry.mode != "keep"
+                and (not entry.buckets or unit.bucket in entry.buckets)
+                and term.strip()
+            ]
+            jp_matched_terms = (
+                set(split_match_jp(src_check_masked, jp_tr_terms)) if jp_tr_terms else set()
+            )
+        consumed_tr_spans: list[tuple[int, int]] = []
+        for term, entry in ordered_glossary:
             if entry.buckets and unit.bucket not in entry.buckets:
                 continue
             if entry.mode == "keep":
@@ -4220,13 +4355,28 @@ def check_unit_qa(
                     continue
                 if not _keep_term_in_target(term, dst_body):
                     add("qa_glossary_mismatch", f"Keep-term {term!r} missing from translation")
-            elif _word_boundary_search(
-                term,
-                src_check_masked,
-                ignore_case=True,
-                source_lang=source_lang,
-            ) and not _glossary_target_present(entry.target, dst_body):
+            else:
                 cleaned_term = term.strip()
+                if not cleaned_term:
+                    continue
+                if source_lang == "ja":
+                    if jp_matched_terms is None or term not in jp_matched_terms:
+                        continue
+                else:
+                    term_pat = re.compile(rf"(?<!\w){re.escape(cleaned_term)}(?!\w)", re.IGNORECASE)
+                    matched_spans: list[tuple[int, int]] = []
+                    unconsumed_match = False
+                    for m in term_pat.finditer(src_check_masked):
+                        s, e = m.start(), m.end()
+                        if any(cs <= s and e <= ce for cs, ce in consumed_tr_spans):
+                            continue
+                        matched_spans.append((s, e))
+                        unconsumed_match = True
+                    if not unconsumed_match:
+                        continue
+                    consumed_tr_spans.extend(matched_spans)
+                if _glossary_target_present(entry.target, dst_body):
+                    continue
                 if (
                     _is_polysemous_stat_entry(term, entry)
                     and unit.bucket in ("DIALOGUE", "CHOICE", "SCROLL")
@@ -4385,10 +4535,9 @@ def check_unit_qa(
 
     if want_narrator_slang and is_standard_narrator:
         unquoted_narr = _QUOTED_SPAN_RE.sub(" ", dst_body_clean)
-        if source_lang == "ja":
-            unquoted_narr = _JP_QUOTED_SPAN_RE.sub(" ", unquoted_narr)
-            unquoted_narr = _SINGLE_QUOTED_SPAN_RE.sub(" ", unquoted_narr)
-        narr_hit = _NARRATOR_SLANG_RE.search(unquoted_narr)
+        unquoted_narr = _JP_QUOTED_SPAN_RE.sub(" ", unquoted_narr)
+        unquoted_narr = _SINGLE_QUOTED_SPAN_RE.sub(" ", unquoted_narr)
+        narr_hit = _NARRATOR_SLANG_RE.search(_mask_cave_gua_nouns(unquoted_narr))
         if narr_hit is not None and narr_hit.group(0).strip().lower() not in slang_allow:
             add(
                 "qa_narrator_slang_warning",
@@ -4409,7 +4558,9 @@ def check_unit_qa(
             "shy_polite",
         ):
             unquoted_arch = _QUOTED_SPAN_RE.sub(" ", dst_body_clean)
-            drift_hit = _VOICE_DRIFT_STREET_SLANG_RE.search(unquoted_arch)
+            unquoted_arch = _JP_QUOTED_SPAN_RE.sub(" ", unquoted_arch)
+            unquoted_arch = _SINGLE_QUOTED_SPAN_RE.sub(" ", unquoted_arch)
+            drift_hit = _VOICE_DRIFT_STREET_SLANG_RE.search(_mask_cave_gua_nouns(unquoted_arch))
             if drift_hit is not None:
                 add(
                     "qa_voice_archetype_drift_warning",
@@ -4767,6 +4918,7 @@ def audit_hapax_legomena(
     global_protected_frozen = frozenset(global_protected_words)
     speaker_words_cache: dict[str, frozenset[str]] = {}
     corpus_counts: Counter[str] = Counter()
+    unique_pair_counts: Counter[str] = Counter()
     pair_groups: dict[
         tuple[str, str],
         tuple[list[str], frozenset[str], frozenset[str], list[tuple[str, frozenset[str]]]],
@@ -4791,6 +4943,7 @@ def audit_hapax_legomena(
         pair_key = (unit.source_text, translated_text)
         existing_group = pair_groups.get(pair_key)
         if existing_group is not None:
+            corpus_counts.update(existing_group[0])
             existing_group[3].append((unit.unit_id, speaker_protected))
             continue
 
@@ -4822,6 +4975,7 @@ def audit_hapax_legomena(
                 src_words_set.add(low[:-1])
         src_words_lower = frozenset(src_words_set)
         corpus_counts.update(tokens)
+        unique_pair_counts.update(tokens)
         pair_groups[pair_key] = (
             tokens,
             src_words_lower,
@@ -4839,7 +4993,7 @@ def audit_hapax_legomena(
     seen_per_unit: set[tuple[str, str]] = set()
     for tokens, src_words_lower, non_initial_titles, members in pair_groups.values():
         for word in tokens:
-            if corpus_counts[word] != 1:
+            if unique_pair_counts[word] != 1:
                 continue
             if _is_protected_hapax_word(word, global_protected_frozen) or (
                 bool(src_words_lower) and _is_protected_hapax_word(word, src_words_lower)
@@ -4872,6 +5026,8 @@ def audit_hapax_legomena(
                         )
                     )
                 continue
+            if corpus_counts[word] != 1:
+                continue
             if len(word) >= 5 and word not in non_initial_titles and freq_by_len:
                 folded_len = len(_fold_indonesian_digraphs(word))
                 near_hit: str | None = None
@@ -4898,6 +5054,7 @@ def audit_hapax_legomena(
                                 unit_id=unit_id,
                                 code="qa_hapax_typo_warning",
                                 detail=f"Possible typo {word!r} (similar to {near_hit!r})",
+                                severity="warning",
                             )
                         )
     return issues

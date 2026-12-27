@@ -285,18 +285,26 @@ class UnsafeArchiveError(ValueError):
 def find_available_port(
     host: str = DEFAULT_WEB_HOST,
     preferred: int = DEFAULT_WEB_PORT,
+    *,
+    max_attempts: int = 20,
 ) -> int:
-    """Bind `preferred` on `host`, falling back cleanly to an ephemeral port if occupied."""
+    """Bind `preferred` (scanning sequentially up to `max_attempts`), else an ephemeral port."""
     if not (0 <= preferred <= 65535):
         raise ValueError(f"Port must be between 0 and 65535, got {preferred}")
+    if max_attempts < 1:
+        raise ValueError(f"max_attempts must be >= 1, got {max_attempts}")
     family = socket.AF_INET6 if ":" in host else socket.AF_INET
     if preferred > 0:
-        with socket.socket(family, socket.SOCK_STREAM) as sock:
-            try:
-                sock.bind((host, preferred))
-                return int(sock.getsockname()[1])
-            except OSError:
-                pass
+        for offset in range(max_attempts):
+            candidate = preferred + offset
+            if candidate > 65535:
+                break
+            with socket.socket(family, socket.SOCK_STREAM) as sock:
+                try:
+                    sock.bind((host, candidate))
+                    return int(sock.getsockname()[1])
+                except OSError:
+                    continue
     with socket.socket(family, socket.SOCK_STREAM) as sock:
         sock.bind((host, 0))
         return int(sock.getsockname()[1])

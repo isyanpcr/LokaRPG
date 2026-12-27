@@ -253,6 +253,10 @@ def _inject_cached_formula_value(xlsx_path: Path, cell_ref: str, value: str) -> 
                     updated_cell = cell_xml.replace("<v />", f"<v>{value}</v>", 1).replace(
                         f'<c r="{cell_ref}"', f'<c r="{cell_ref}" t="str"', 1
                     )
+                elif "<v></v>" in cell_xml:
+                    updated_cell = cell_xml.replace("<v></v>", f"<v>{value}</v>", 1).replace(
+                        f'<c r="{cell_ref}"', f'<c r="{cell_ref}" t="str"', 1
+                    )
                 elif "<v>" in cell_xml:
                     updated_cell = cell_xml
                 else:

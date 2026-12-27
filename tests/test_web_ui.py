@@ -158,8 +158,9 @@ async def test_web_ui_html_csp_static_assets_and_zero_external_cdns() -> None:
         assert 'id="scan-compact-breakdown"' in step2_html
         assert 'id="scan-details-disclosure"' in step2_html
         assert 'id="scan-details-summary"' in step2_html
-        assert 'id="tab-mode-free"' in step2_html
-        assert 'id="tab-mode-ai"' in step2_html
+        assert 'id="quickstart-preset-grid"' in step2_html
+        assert 'data-ai-scope="hybrid"' in step2_html
+        assert 'data-ai-scope="ai"' in step2_html
         assert 'id="btn-start-free"' in step2_html
         assert 'id="btn-start-free-label"' in step2_html
         assert 'id="btn-start-ai"' in step2_html
@@ -286,17 +287,46 @@ async def test_web_ui_html_csp_static_assets_and_zero_external_cdns() -> None:
 def test_web_ui_hybrid_mode_presets_cancel_and_cross_mode_resume() -> None:
     html, css, js = _read_web_assets()
 
-    # Step 2: 3-card mode switcher + shared panel with hybrid routing note.
+    # Step 2: 4 clean 1-line preset cards + manual AI scope pills inside Advanced Settings.
     step2_match = re.search(r'<section id="step-2"[^>]*>(.*?)</section>', html, re.DOTALL)
     assert step2_match is not None
     step2_html = step2_match.group(1)
-    assert 'id="tab-mode-free"' in step2_html
-    assert 'id="tab-mode-hybrid"' in step2_html
-    assert 'id="tab-mode-ai"' in step2_html
-    assert '<span class="mode-badge">Hemat Kuota</span>' in step2_html
-    assert 'id="hybrid-routing-note"' in step2_html
-    assert "Dialog cerita" in step2_html
-    assert "menu" in step2_html
+    assert 'id="quickstart-preset-grid"' in step2_html
+    assert 'class="mode-switcher"' not in step2_html
+    assert 'id="tab-mode-free"' not in step2_html
+    assert 'id="tab-mode-hybrid"' not in step2_html
+    assert 'id="tab-mode-ai"' not in step2_html
+    assert 'id="hybrid-routing-note"' not in step2_html
+    preset_match = re.search(
+        r'<div id="quickstart-preset-grid"[^>]*>(.*?)</div>\s*<div id="panel-mode-free"',
+        step2_html,
+        re.DOTALL,
+    )
+    assert preset_match is not None
+    preset_html = preset_match.group(1)
+    for preset_id, title, desc in (
+        ("free", "Gratis", "Google atau Chrome lokal"),
+        ("local", "Lokal Offline", "Ollama di PC sendiri"),
+        ("value", "Campuran (Hybrid)", "Cerita AI · Menu gratis"),
+        ("quality", "AI Penuh", "Semua teks pakai AI"),
+    ):
+        assert f'data-preset="{preset_id}"' in preset_html
+        assert f">{title}<" in preset_html
+        assert f">{desc}<" in preset_html
+    assert "mode-badge" not in preset_html
+    assert "status-tag" not in preset_html
+    assert "deepseek-preset-status" not in preset_html
+    assert 'id="deepseek-offpeak-badge"' in step2_html
+    adv_match = re.search(
+        r'<details id="advanced-settings-disclosure"[^>]*>(.*?)</fieldset>',
+        step2_html,
+        re.DOTALL,
+    )
+    assert adv_match is not None
+    adv_html = adv_match.group(1)
+    assert 'data-ai-scope="hybrid"' in adv_html
+    assert 'data-ai-scope="ai"' in adv_html
+    assert "Campuran Pintar menerjemahkan menu otomatis secara gratis." in adv_html
 
     # Step 3: PAUSED Cross-Mode Resume panel and preserved controls.
     step3_match = re.search(r'<section id="step-3"[^>]*>(.*?)</section>', html, re.DOTALL)
@@ -324,23 +354,38 @@ def test_web_ui_hybrid_mode_presets_cancel_and_cross_mode_resume() -> None:
     ):
         assert f'id="{required_id}"' in step3_html, required_id
 
-    # CSS: 3-column mode switcher on desktop, 1-column on <= 640px, and zero URLs.
+    # CSS: 4-column segmented preset bar on desktop, 2-col <= 900px, 1-col <= 640px.
     assert not re.search(r"https?://", css, re.IGNORECASE)
     assert re.search(
-        r"\.mode-switcher\s*\{[^}]*grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\)",
+        r"\.preset-grid\s*\{[^}]*grid-template-columns:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\)",
         css,
         re.DOTALL,
     )
-    assert ".mode-badge" in css
-    assert ".hybrid-routing-note" in css
-    assert "@media (max-width: 640px)" in css
+    m900 = re.search(r"@media\s*\(\s*max-width:\s*900px\s*\)\s*\{(.*?)\n\}", css, re.DOTALL)
+    assert m900 is not None
+    assert re.search(
+        r"\.preset-grid\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)",
+        m900.group(1),
+        re.DOTALL,
+    )
+    m640 = re.search(r"@media\s*\(\s*max-width:\s*640px\s*\)\s*\{(.*?)\n\}", css, re.DOTALL)
+    assert m640 is not None
+    assert re.search(
+        r"\.preset-grid\s*\{[^}]*grid-template-columns:\s*1fr\s*;",
+        m640.group(1),
+        re.DOTALL,
+    )
+    assert ".mode-switcher" not in css
+    assert ".mode-tab" not in css
+    assert ".hybrid-routing-note" not in css
+    assert ".mode-panel" in css
 
     # JS: zero innerHTML, zero URLs, Hybrid mode, updated presets, cancel/pause & resume UX.
     assert "innerHTML" not in js
     assert not re.search(r"https?://", js, re.IGNORECASE)
     for required_js_token in (
-        "tab-mode-hybrid",
-        "hybrid-routing-note",
+        "data-ai-scope",
+        "deepseek-offpeak-badge",
         "Mulai Campuran Pintar",
         "Mulai dengan AI Penuh",
         "teks AI",
@@ -516,8 +561,8 @@ const allIds = [
   "input-project-path", "btn-browse-folder", "btn-scan-path", "btn-scan-path-label",
   "scan-status-banner", "scan-status-text", "scan-elapsed", "btn-cancel-scan",
   "input-zip-file", "btn-scan-zip", "step-1", "step-2", "step-3", "step-4",
-  "btn-change-folder", "tab-mode-free", "tab-mode-hybrid", "tab-mode-ai",
-  "panel-mode-free", "panel-mode-ai", "hybrid-routing-note",
+  "btn-change-folder",
+  "panel-mode-free", "panel-mode-ai",
   "ai-provider", "ai-model-preset", "ai-model", "ai-model-hint", "ai-provider-notice",
   "gemini-billing-tier-group", "base-url-group", "ai-base-url", "credential-panel",
   "cred-status-badge", "ai-api-key", "btn-save-cred", "btn-delete-cred",
@@ -929,8 +974,7 @@ const allIds = [
   "btn-close-alert", "btn-pick-folder", "btn-scan-path", "btn-scan-path-label",
   "input-project-path", "btn-scan-zip", "input-zip-file", "btn-cancel-scan",
   "scan-status-banner", "scan-status-text", "scan-elapsed", "btn-change-folder",
-  "tab-mode-free", "tab-mode-hybrid", "tab-mode-ai", "panel-mode-free",
-  "panel-mode-ai", "hybrid-routing-note", "ai-provider", "ai-model-preset",
+  "panel-mode-free", "panel-mode-ai", "ai-provider", "ai-model-preset",
   "ai-model", "ai-model-hint", "ai-provider-notice", "gemini-billing-tier-group",
   "base-url-group", "ai-base-url", "credential-panel", "cred-status-badge",
   "ai-api-key", "btn-save-cred", "btn-delete-cred", "ollama-status-card",
@@ -988,6 +1032,20 @@ const downloadXlsxBtn = makeEl("btn-dl-xlsx", {
 });
 const docListeners = {};
 const stepPills = [1, 2, 3, 4].map((n) => makeEl("pill-" + n, { dataset: { step: String(n) } }));
+const presetFreeCard = makeEl("preset-free", {
+  tagName: "BUTTON",
+  dataset: { preset: "free" },
+});
+const presetCards = [presetFreeCard];
+const aiScopeHybridPill = makeEl("scope-hybrid", {
+  tagName: "BUTTON",
+  dataset: { aiScope: "hybrid" },
+});
+const aiScopeAiPill = makeEl("scope-ai", {
+  tagName: "BUTTON",
+  dataset: { aiScope: "ai" },
+});
+const aiScopePills = [aiScopeHybridPill, aiScopeAiPill];
 
 let intervalIdSeq = 1;
 const activeIntervals = new Map();
@@ -1021,6 +1079,8 @@ global.document = {
   querySelectorAll: (sel) => {
     if (sel === ".step-pill") return stepPills;
     if (sel === ".btn-download") return [downloadXlsxBtn];
+    if (sel === ".preset-card[data-preset]") return presetCards;
+    if (sel === "[data-ai-scope]") return aiScopePills;
     return [];
   },
   createElement: (tag) => makeEl("", { tagName: tag.toUpperCase() }),
@@ -1235,7 +1295,7 @@ eval(code);
   assert(!ids["step-2"].classList.contains("hidden"));
 
   // Switch to AI + Ollama: checks /api/ollama/status & marks [Terpasang] cleanly.
-  await ids["tab-mode-ai"].click();
+  await aiScopeAiPill.click();
   ids["ai-provider"].value = "ollama";
   await ids["ai-provider"].dispatchEvent({ type: "change" });
   await new Promise((r) => setTimeout(r, 20));
@@ -1357,7 +1417,7 @@ eval(code);
 
   // Mode Gratis or non-Ollama provider must NOT mislocalize generic transport errors as Ollama.
   assert.strictEqual(ids["ai-provider"].value, "ollama");
-  await ids["tab-mode-free"].click();
+  await presetFreeCard.click();
   nextJobSnap = {
     job_id: "job-free-1",
     scan_id: "scan-1",
@@ -1375,7 +1435,7 @@ eval(code);
   assert(ids["global-alert-text"].textContent.includes("AI transport error"));
   await ids["btn-job-back-settings"].click();
   await new Promise((r) => setTimeout(r, 15));
-  await ids["tab-mode-ai"].click();
+  await aiScopeAiPill.click();
   await new Promise((r) => setTimeout(r, 15));
 
   // Switching away from Ollama hides card and clears [Terpasang] annotations.
@@ -2289,7 +2349,8 @@ def test_web_ui_v1_placeholders_plain_language_and_advanced_drawer() -> None:
     for plain_label in (
         ">Pilih Game<",
         ">Atur Terjemahan<",
-        "Gratis Otomatis",
+        "Gratis",
+        "Lokal Offline",
         "Campuran Pintar",
         "AI Penuh",
         "Kamus Istilah Game",
@@ -4023,11 +4084,20 @@ const getOrCreateEl = (id) => {
   "btn-scan-path",
   "ai-provider",
   "ai-model",
-  "tab-mode-ai",
-  "tab-mode-hybrid",
-  "tab-mode-free",
 ].forEach(getOrCreateEl);
 ids["ai-provider"].value = "gemini";
+
+const aiScopeHybridBtn = makeEl("scope-hybrid", {
+  tagName: "BUTTON",
+  dataset: { aiScope: "hybrid" },
+  attrs: { "aria-pressed": "false" },
+});
+const aiScopeAiBtn = makeEl("scope-ai", {
+  tagName: "BUTTON",
+  dataset: { aiScope: "ai" },
+  attrs: { "aria-pressed": "false" },
+});
+const aiScopeButtons = [aiScopeHybridBtn, aiScopeAiBtn];
 
 const enBtn = makeEl("slot-en", {
   dataset: { langSlot: "en-id" },
@@ -4053,9 +4123,11 @@ global.window = {
 global.document = {
   documentElement: { dataset: {} },
   getElementById: (id) => getOrCreateEl(id),
-  querySelectorAll: (sel) => (
-    sel === "[data-lang-slot]" || sel === ".slot-option" ? slotButtons : []
-  ),
+  querySelectorAll: (sel) => {
+    if (sel === "[data-lang-slot]" || sel === ".slot-option") return slotButtons;
+    if (sel === "[data-ai-scope]") return aiScopeButtons;
+    return [];
+  },
   createElement: (tag) => makeEl("", { tagName: tag.toUpperCase() }),
   addEventListener: (ev, fn) => { (docListeners[ev] = docListeners[ev] || []).push(fn); },
   body: { appendChild: () => {} },
@@ -4119,7 +4191,7 @@ eval(code);
   ids["input-project-path"].value = "D:/GameEN";
   await ids["btn-scan-path"].click();
   await new Promise((r) => setTimeout(r, 15));
-  await ids["tab-mode-ai"].click();
+  await aiScopeAiBtn.click();
   estimateBodies.length = 0;
   await jpBtn.click();
   await new Promise((r) => setTimeout(r, 15));

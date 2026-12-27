@@ -23,6 +23,8 @@ class BackendTelemetry:
     api_network_seconds: float = 0.0
     retry_backoff_seconds: float = 0.0
     requests_count: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
     rate_limit_429_count: int = 0
     retry_count: int = 0
     current_rpm: float | None = None

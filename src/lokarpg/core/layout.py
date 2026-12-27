@@ -650,6 +650,12 @@ _FALLBACK_ASCII_CACHE: dict[int, tuple[float, ...]] = {}
 
 
 def _fallback_char_width(ch: str, font_size: int) -> float:
+    if ch in ("\t", "\n", "\r", "\u2028", "\u2029") or unicodedata.category(ch) in (
+        "Mn",
+        "Me",
+        "Cf",
+    ):
+        return 0.0
     if ch == " ":
         return 0.30 * font_size
     if ch in "ilI1!|.,:;'\"`":
@@ -1007,6 +1013,12 @@ def _split_plain_oversized_word(
             buf_toks.clear()
             buf_has_visible = False
 
+    def _tok_width(tok: EscapeToken) -> float:
+        return measurer.measure_tokens((tok,), base_font_size=line_size)[0]
+
+    def _count_visible(toks: Sequence[EscapeToken]) -> int:
+        return sum(1 for t in toks if _tok_width(t) > 0)
+
     for tok in tokens:
         if tok.kind == "TEXT":
             atoms = [(ch, EscapeToken(kind="TEXT", raw=ch)) for ch in tok.raw]
@@ -1015,49 +1027,98 @@ def _split_plain_oversized_word(
         for atom_raw, atom_tok in atoms:
             cand_toks = [*buf_toks, atom_tok]
             cand_width, _ = measurer.measure_tokens(cand_toks, base_font_size=line_size)
-            atom_width, _ = measurer.measure_tokens((atom_tok,), base_font_size=line_size)
+            atom_width = _tok_width(atom_tok)
             if buf and buf_has_visible and cand_width > max_width:
                 carry_raw: list[str] = []
                 carry_toks: list[EscapeToken] = []
-                if atom_tok.kind == "TEXT" and atom_raw in _KINSOKU_HEAD_FORBID:
-                    if len(buf) >= 2:
-                        while (
-                            len(buf) > 1
-                            and buf_toks[-1].kind == "TEXT"
-                            and buf[-1] in _KINSOKU_TAIL_FORBID
+                vis_count = _count_visible(buf_toks)
+
+                def _pop_trailing_tail_forbid(
+                    _buf: list[str] = buf,
+                    _buf_toks: list[EscapeToken] = buf_toks,
+                    _carry_raw: list[str] = carry_raw,
+                    _carry_toks: list[EscapeToken] = carry_toks,
+                ) -> None:
+                    nonlocal vis_count
+                    while vis_count > 1 and _buf_toks:
+                        # Peek backwards past zero-width tokens (e.g. \C[1], \>) to find the
+                        # last visible token.
+                        scan_i = len(_buf_toks) - 1
+                        while scan_i >= 0 and _tok_width(_buf_toks[scan_i]) == 0:
+                            scan_i -= 1
+                        if (
+                            scan_i < 0
+                            or _buf_toks[scan_i].kind != "TEXT"
+                            or _buf[scan_i] not in _KINSOKU_TAIL_FORBID
                         ):
-                            carry_raw.append(buf.pop())
-                            carry_toks.append(buf_toks.pop())
-                        if len(buf) >= 2 or not carry_raw:
-                            carry_raw.append(buf.pop())
-                            carry_toks.append(buf_toks.pop())
-                            while (
-                                len(buf) > 1
-                                and buf_toks[-1].kind == "TEXT"
-                                and buf[-1] in _KINSOKU_TAIL_FORBID
-                            ):
+                            break
+                        while len(_buf_toks) > scan_i:
+                            popped_tok = _buf_toks.pop()
+                            _carry_raw.append(_buf.pop())
+                            _carry_toks.append(popped_tok)
+                            if _tok_width(popped_tok) > 0:
+                                vis_count -= 1
+
+                if atom_tok.kind == "TEXT" and atom_raw in _KINSOKU_HEAD_FORBID:
+                    if vis_count >= 2:
+                        _pop_trailing_tail_forbid()
+                        if vis_count >= 2 or not carry_raw:
+                            pulled_visible = False
+                            while buf_toks and not pulled_visible:
+                                popped_tok = buf_toks.pop()
                                 carry_raw.append(buf.pop())
-                                carry_toks.append(buf_toks.pop())
+                                carry_toks.append(popped_tok)
+                                if _tok_width(popped_tok) > 0:
+                                    vis_count -= 1
+                                    pulled_visible = True
+                            _pop_trailing_tail_forbid()
+                            last_vis_i = len(buf_toks) - 1
+                            while last_vis_i >= 0 and _tok_width(buf_toks[last_vis_i]) == 0:
+                                last_vis_i -= 1
+                            if (
+                                vis_count == 1
+                                and last_vis_i >= 0
+                                and buf_toks[last_vis_i].kind == "TEXT"
+                                and buf[last_vis_i] in _KINSOKU_TAIL_FORBID
+                            ):
+                                if carry_raw:
+                                    buf.extend(reversed(carry_raw))
+                                    buf_toks.extend(reversed(carry_toks))
+                                buf.append(atom_raw)
+                                buf_toks.append(atom_tok)
+                                buf_has_visible = True
+                                continue
                     else:
                         buf.append(atom_raw)
                         buf_toks.append(atom_tok)
                         buf_has_visible = True
                         continue
                 else:
-                    while (
-                        len(buf) > 1
-                        and buf_toks[-1].kind == "TEXT"
-                        and buf[-1] in _KINSOKU_TAIL_FORBID
+                    _pop_trailing_tail_forbid()
+                    last_vis_i = len(buf_toks) - 1
+                    while last_vis_i >= 0 and _tok_width(buf_toks[last_vis_i]) == 0:
+                        last_vis_i -= 1
+                    if (
+                        vis_count == 1
+                        and last_vis_i >= 0
+                        and buf_toks[last_vis_i].kind == "TEXT"
+                        and buf[last_vis_i] in _KINSOKU_TAIL_FORBID
                     ):
-                        carry_raw.append(buf.pop())
-                        carry_toks.append(buf_toks.pop())
+                        # Avoid stranding a lone opening bracket on its own line; keep cluster.
+                        if carry_raw:
+                            buf.extend(reversed(carry_raw))
+                            buf_toks.extend(reversed(carry_toks))
+                        buf.append(atom_raw)
+                        buf_toks.append(atom_tok)
+                        buf_has_visible = True
+                        continue
                 flush()
                 if carry_raw:
                     carry_raw.reverse()
                     carry_toks.reverse()
                     buf.extend(carry_raw)
                     buf_toks.extend(carry_toks)
-                    buf_has_visible = True
+                    buf_has_visible = _count_visible(buf_toks) > 0
                 buf.append(atom_raw)
                 buf_toks.append(atom_tok)
                 if atom_width > 0:
@@ -1189,6 +1250,23 @@ def _hard_wrap_text(
     custom_tags: Sequence[str] | None = None,
     use_knuth_plass: bool = True,
 ) -> tuple[list[str], int]:
+    if "\n" in text:
+        all_lines: list[str] = []
+        cur_size = _clamp_font_size(initial_font_size)
+        for para in text.split("\n"):
+            if not para:
+                all_lines.append("")
+                continue
+            wrapped_para, cur_size = _hard_wrap_text(
+                para,
+                max_width=max_width,
+                measurer=measurer,
+                initial_font_size=cur_size,
+                custom_tags=custom_tags,
+                use_knuth_plass=use_knuth_plass,
+            )
+            all_lines.extend(wrapped_para)
+        return all_lines, cur_size
     tags = measurer._custom_tags if custom_tags is None else custom_tags
     base_size = _clamp_font_size(measurer.config.font_size)
     tokens = tokenize_mv_escapes(
@@ -1775,7 +1853,11 @@ def paginate_dialogue_lines(
         work_lines = list(page_lines)
         content_idx = 0
         if page_idx > 0:
-            if active_standalone_namebox and _STANDALONE_NAMEBOX_RE.match(work_lines[0]) is None:
+            if (
+                active_standalone_namebox
+                and _STANDALONE_NAMEBOX_RE.match(work_lines[0]) is None
+                and _LEADING_NAMEBOX_RE.match(work_lines[0]) is None
+            ):
                 if len(work_lines) >= max_rows:
                     keep = max(1, max_rows - 1)
                     pending_pages.insert(page_idx + 1, page_lines[keep:])
@@ -1783,6 +1865,8 @@ def paginate_dialogue_lines(
                     work_lines = list(page_lines)
                 work_lines.insert(0, active_standalone_namebox)
                 content_idx = 1 if len(work_lines) > 1 else 0
+            elif _STANDALONE_NAMEBOX_RE.match(work_lines[0]) is not None and len(work_lines) > 1:
+                content_idx = 1
             style_carry = _format_style_carry(active_color, size_steps, explicit_fs)
             ww_prefix = ""
             if work_lines[content_idx].lower().startswith("<wordwrap>"):
@@ -1805,6 +1889,8 @@ def paginate_dialogue_lines(
         for raw_line in page_lines:
             if _STANDALONE_NAMEBOX_RE.match(raw_line) is not None:
                 active_standalone_namebox = raw_line
+            elif _LEADING_NAMEBOX_RE.match(raw_line) is not None:
+                active_standalone_namebox = ""
 
         is_last_page = page_idx == len(pending_pages) - 1
         if not is_last_page:

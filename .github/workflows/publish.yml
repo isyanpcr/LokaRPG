@@ -26,7 +26,7 @@ jobs:
         with:
           node-version: "26"
       - name: Install package and dev dependencies
-        run: pip install -e ".[dev]"
+        run: pip install -e ".[dev,mcp,bench]"
       - name: Run pytest, Ruff, and Web UI syntax checks
         run: |
           pytest -q
@@ -34,6 +34,8 @@ jobs:
           ruff format --check .
           node --check src/lokarpg/web/static/app.js
           node --check src/lokarpg/web/static/editor.js
+          node --check src/lokarpg/web/static/vendor/tanstack-virtual-core.js
+          node --check src/lokarpg/data/plugins/LokaRPG_QAReporter.js
 
   build:
     runs-on: ubuntu-latest
@@ -87,21 +89,26 @@ jobs:
           )
           pathlib.Path("/tmp/wheel-reqs.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
           PY
-          # Ignore CVE-2026-137940 until Pillow (>=13.1.0) ships a fix; LokaRPG does not use PIL.ImageMath on TIFF.
+          # Ignore CVE-2026-137940 until Pillow (>=13.1.0) ships a fix (review-by: 2027-02-01); LokaRPG does not use PIL.ImageMath on TIFF.
           pip-audit --progress-spinner off --ignore-vuln CVE-2026-137940 -r /tmp/wheel-reqs.txt
           cyclonedx-py requirements /tmp/wheel-reqs.txt --spec-version 1.6 --output-format JSON --output-file sbom.cdx.json --output-reproducible
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: dist
           path: dist/
+          retention-days: 14
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: sbom
           path: sbom.cdx.json
+          retention-days: 14
 
   attest-build:
     name: Attest build artifacts and CycloneDX SBOM
-    needs: [build]
+    needs: [pre-publish-gate, build]
+    if: >-
+      (github.event_name == 'release' && !github.event.release.prerelease && startsWith(github.ref, 'refs/tags/v')) ||
+      (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -151,6 +158,81 @@ jobs:
           & "$env:TEMP\wheel-smoke\Scripts\python.exe" -m pip install $whl
           & "$env:TEMP\wheel-smoke\Scripts\lokarpg.exe" --version
           & "$env:TEMP\wheel-smoke\Scripts\python.exe" scripts/verify_dist_assets.py --installed
+
+  windows-portable-release:
+    name: Build Windows portable ZIP and publish release assets
+    needs: [pre-publish-gate, build]
+    if: github.event_name == 'release' && !github.event.release.prerelease && startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      HAS_BUTLER_API_KEY: ${{ secrets.BUTLER_API_KEY != '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          ref: ${{ github.ref }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: dist
+          path: dist/
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install uv and build portable Windows ZIP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip install "uv>=0.6,<1" "pip-audit>=2.7,<3"
+          $whl = (Get-ChildItem dist\*.whl | Select-Object -First 1).FullName
+          pwsh -NoProfile -File packaging/windows/build_portable_zip.ps1 -WheelPath $whl -OutputZip dist-portable\LokaRPG-windows-portable.zip
+          $auditStage = "$env:TEMP\lokarpg-portable-audit"
+          Remove-Item -Recurse -Force $auditStage -ErrorAction SilentlyContinue
+          Expand-Archive -Path "dist-portable\LokaRPG-windows-portable.zip" -DestinationPath $auditStage -Force
+          $reqFile = "$env:TEMP\portable-reqs.txt"
+          @'
+          import importlib.metadata as m, pathlib, sys
+          lines = sorted(
+              f"{name}=={dist.version}"
+              for dist in m.distributions()
+              if (name := (dist.metadata["Name"] or "").strip())
+              and name.lower() not in {"lokarpg", "pip"}
+          )
+          pathlib.Path(sys.argv[1]).write_text("\n".join(lines) + "\n", encoding="utf-8")
+          '@ | & "$auditStage\python\python.exe" - $reqFile
+          # review-by: 2027-02-01 (Pillow CVE-2026-137940 wait upstream >=13.1.0)
+          pip-audit --progress-spinner off --ignore-vuln CVE-2026-137940 -r $reqFile
+          Remove-Item -Recurse -Force $auditStage, $reqFile -ErrorAction SilentlyContinue
+      - name: Attach portable Windows ZIP to GitHub Release
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
+        with:
+          files: dist-portable/LokaRPG-windows-portable.zip
+      - name: Push Windows portable build to itch.io (optional)
+        if: ${{ env.HAS_BUTLER_API_KEY == 'true' }}
+        env:
+          BUTLER_API_KEY: ${{ secrets.BUTLER_API_KEY }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $butlerZip = "$env:TEMP\butler.zip"
+          $butlerDir = "$env:TEMP\butler-bin"
+          $expectedSha = "5902c488b86bb3518ca00bf4e706d7687f229e3f0f28653cd943348ea9ec8878"
+          Invoke-WebRequest -Uri "https://broth.itch.zone/butler/windows-amd64/15.32.0/archive/default" -OutFile $butlerZip
+          $actualSha = (Get-FileHash -Algorithm SHA256 -Path $butlerZip).Hash.ToLowerInvariant()
+          if ($actualSha -ne $expectedSha) {
+            throw "butler.zip SHA-256 mismatch: expected $expectedSha, got $actualSha"
+          }
+          Expand-Archive -Path $butlerZip -DestinationPath $butlerDir -Force
+          $stage = "$env:TEMP\lokarpg-butler-stage"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Expand-Archive -Path "dist-portable\LokaRPG-windows-portable.zip" -DestinationPath $stage -Force
+          & "$butlerDir\butler.exe" push $stage "isyanpcr/lokarpg:windows" --userversion "$env:RELEASE_TAG"
 
   pypi-publish:
     name: Upload release to PyPI

@@ -132,8 +132,8 @@ _MULTI_SPACE_RE = re.compile(r" {2,}")
 _SENTENCE_END_RE = re.compile(r"(?:[.!?…][\"')\]”’»]*|:(?![)D(\[/PpOo*]|3(?![0-9]))[\"'\]”’»]*)$")
 _LEADING_OPENERS_RE = re.compile(r'^[ \t"\'(\[“‘—–\-~♪«]*$')
 _AFTER_SENTENCE_END_RE = re.compile(
-    r'(?:[.!?…]["\')\]»]*|:(?![)D(\[/PpOo*]|3(?![0-9]))["\'\]»]*|\n)'
-    r'["\'(\[—–\-~♪« \t]*$'
+    r'(?:[.!?…;]["\')\]»]*|:(?![)D(\[/PpOo*]|3(?![0-9]))["\'\]»]*)'
+    r'["\'(\[—–\-~♪« \t\n]*$'
 )
 _CONTINUATION_PREFIX_RE = re.compile(
     r'(?:(?::[ \t"\'(\[“‘«]*|^[ \t]*["\'(\[“‘«]+)(?:\.{2,}|…|[—–])[ \t"\'(\[“‘«]*'
@@ -141,8 +141,8 @@ _CONTINUATION_PREFIX_RE = re.compile(
 )
 _CURVED_QUOTE_TRANS = str.maketrans({"“": '"', "”": '"', "‘": "'", "’": "'"})
 _DOUBLE_QUOTE_TRANS = str.maketrans({"“": '"', "”": '"'})
-_QUOTE_BOUNDARY_RE = re.compile(r'(["“”])')
-_NARRATOR_NGGAK_RE = re.compile(r"(?<!\w)(?:nggak|gak)(?!\w)", re.IGNORECASE)
+_QUOTE_BOUNDARY_RE = re.compile(r'(["“”]|(?<![A-Za-z])[\'‘’]|(?<=[A-Za-z])[\'‘’](?![A-Za-z]))')
+_NARRATOR_NGGAK_RE = re.compile(r"(?<!\w)(?:nggak|enggak|gak)(?!\w)", re.IGNORECASE)
 _NARRATOR_CLEANUP_BUCKETS: frozenset[str] = frozenset({"DIALOGUE", "CHOICE", "SCROLL"})
 _MEDAL_SOURCE_RE = re.compile(r"(?<!\w)medals?(?!\w)", re.IGNORECASE)
 _MEDAL_TERRAIN_EXEMPT_RE = re.compile(
@@ -474,9 +474,9 @@ _DEITY_CONTEXT_RE = re.compile(
 _MISUSED_DEITY_NYA_RE = re.compile(r"\b([A-Za-z]{2,})-Nya\b")
 _CLITIC_HYPHEN_RE = re.compile(r"(?<!\w)([A-Za-z]{2,})-(ku|mu|nya|Ku|Mu|Nya|KU|MU|NYA)(?!\w)")
 _CLITIC_HYPHEN_STOP_STEMS: frozenset[str] = frozenset({"ku", "mu", "nya", "di", "ke", "se"})
-_HP_GLUED_CLITIC_RE = re.compile(r"(?<!\w)(HP)(ku|mu|nya)(?!\w)", re.IGNORECASE)
+_HP_GLUED_CLITIC_RE = re.compile(r"(?<!\w)(HP|MP|EP|SP)(ku|mu|nya)(?!\w)", re.IGNORECASE)
 _HP_PRONOUN_CLITIC_RE = re.compile(
-    r"(?<!\w)(HP)[ \t]+(saya|aku|anda|kamu|dia)(?!\w)", re.IGNORECASE
+    r"(?<!\w)(HP|MP|EP|SP)[ \t]+(saya|aku|anda|kamu|dia)(?!\w)", re.IGNORECASE
 )
 _HP_PRONOUN_SUFFIX: dict[str, str] = {
     "saya": "ku",
@@ -1028,9 +1028,25 @@ def _compile_possessive_clitics(cfg: Any) -> _PossessiveClitics | None:
     )
 
 
-def _apply_possessive_clitics(text: str, clitics: _PossessiveClitics) -> str:
-    def _sub(pattern: re.Pattern[str], suffix: str, src: str) -> str:
+def _apply_possessive_clitics(
+    text: str,
+    clitics: _PossessiveClitics,
+    *,
+    register: RegisterKind | None = None,
+) -> str:
+    def _sub(
+        pattern: re.Pattern[str],
+        suffix: str,
+        src: str,
+        *,
+        skip_anda: bool = False,
+        skip_saya: bool = False,
+    ) -> str:
         def repl(match: re.Match[str]) -> str:
+            if skip_anda and re.search(r"[ \t]+anda$", match.group(0), re.IGNORECASE):
+                return match.group(0)
+            if skip_saya and re.search(r"[ \t]+saya$", match.group(0), re.IGNORECASE):
+                return match.group(0)
             noun = match.group(1)
             if noun.isupper() and len(noun) >= 2 and not match.group(0).isupper():
                 return match.group(0)
@@ -1040,16 +1056,17 @@ def _apply_possessive_clitics(text: str, clitics: _PossessiveClitics) -> str:
 
         return pattern.sub(repl, src)
 
-    out = _sub(clitics.first_person_re, "ku", text)
-    out = _sub(clitics.second_person_re, "mu", out)
+    out = _sub(clitics.first_person_re, "ku", text, skip_saya=(register == "netral"))
+    out = _sub(clitics.second_person_re, "mu", out, skip_anda=(register == "netral"))
     if clitics.third_person_re is not None:
         out = _sub(clitics.third_person_re, "nya", out)
     return out
 
 
 def _normalize_hp_clitic_spacing(text: str) -> str:
-    # Always split glued HP clitics ("HPmu" -> "HP mu") across all buckets and registers.
-    if "hp" not in text.lower():
+    # Always split glued HP/MP/EP/SP clitics ("HPmu" -> "HP mu", "EPmu" -> "EP mu").
+    lower = text.lower()
+    if not any(tok in lower for tok in ("hp", "mp", "ep", "sp")):
         return text
 
     def repl(match: re.Match[str]) -> str:
@@ -1062,14 +1079,18 @@ def _normalize_hp_clitic_spacing(text: str) -> str:
     return _HP_GLUED_CLITIC_RE.sub(repl, text)
 
 
-def _normalize_hp_possessives(text: str) -> str:
+def _normalize_hp_possessives(text: str, *, register: RegisterKind | None = None) -> str:
     # Convert pronouns ("HP kamu" -> "HP mu") only when possessive clitics apply.
-    if "hp" not in text.lower():
+    # Keep "HP Anda" and "HP saya" intact on netral register to preserve polite consistency.
+    lower = text.lower()
+    if not any(tok in lower for tok in ("hp", "mp", "ep", "sp")):
         return text
 
     def repl(match: re.Match[str]) -> str:
         stem = match.group(1)
         pronoun = match.group(2)
+        if register == "netral" and pronoun.lower() in ("anda", "saya"):
+            return match.group(0)
         suffix = _HP_PRONOUN_SUFFIX[pronoun.lower()]
         if match.group(0).isupper() and len(match.group(0)) > 1:
             return f"{stem.upper()} {suffix.upper()}"
@@ -1261,7 +1282,7 @@ def _fix_clitic_hyphens(text: str) -> str:
         stem, clitic = match.group(1), match.group(2)
         if stem.lower() in _CLITIC_HYPHEN_STOP_STEMS:
             return match.group(0)
-        if stem.upper() == "HP":
+        if stem.upper() in ("HP", "MP", "EP", "SP"):
             out_clitic = clitic if (stem.isupper() and clitic.isupper()) else clitic.lower()
             return f"{stem} {out_clitic}"
         if stem.isupper() and (clitic.isupper() or clitic.islower()):
@@ -1506,6 +1527,39 @@ _DUP_FURIGANA_PAREN_RE = re.compile(
 )
 
 
+_VISIBLE_RUBY_OR_ICON_RE = re.compile(
+    r"^(?:\\r[b]?\[|\uff3cr[b]?\[|\\(?:i|ii|iw|ia|is|it)\[)",
+    re.IGNORECASE,
+)
+_HTML_TRAILING_TAG_RE = re.compile(
+    r"(?:<(?:br\s*/?|/[A-Za-z][A-Za-z0-9]*|[A-Za-z][A-Za-z0-9]*\s*/?)>|\s)+$",
+    re.IGNORECASE,
+)
+
+
+def _is_nonprinting_trailing_control(tok: EscapeToken) -> bool:
+    if tok.kind not in _TRAILING_CONTROL_TOKEN_KINDS:
+        return False
+    return _VISIBLE_RUBY_OR_ICON_RE.match(tok.raw) is None
+
+
+def _rstrip_trailing_controls(text: str) -> str:
+    tokens = list(tokenize_mv_escapes(text))
+    while tokens:
+        tok = tokens[-1]
+        if _is_nonprinting_trailing_control(tok):
+            tokens.pop()
+            continue
+        if tok.kind == "TEXT":
+            trimmed = _HTML_TRAILING_TAG_RE.sub("", tok.raw)
+            if not trimmed:
+                tokens.pop()
+                continue
+            return "".join(t.raw for t in tokens[:-1]) + trimmed
+        break
+    return "".join(t.raw for t in tokens)
+
+
 def repair_unclosed_jp_quote(text: str, source_text: str) -> str:
     """Append missing closing `\"` when JP source is wrapped in a complete `「...」` pair."""
     if (
@@ -1513,14 +1567,44 @@ def repair_unclosed_jp_quote(text: str, source_text: str) -> str:
         or not source_text
         or source_text.count("「") != 1
         or source_text.count("」") != 1
-        or not source_text.rstrip().endswith("」")
+        or not _rstrip_trailing_controls(source_text).endswith("」")
     ):
         return text
     stripped = text.rstrip()
     if text.count('"') % 2 != 1 or stripped.endswith('"'):
         return text
-    trailing_ws = text[len(stripped) :]
-    return f'{stripped}"{trailing_ws}'
+    if "\\" not in stripped and "\uff3c" not in stripped and "<" not in stripped:
+        trailing_ws = text[len(stripped) :]
+        return f'{stripped}"{trailing_ws}'
+    tokens = list(tokenize_mv_escapes(text))
+    trailing_parts: list[str] = []
+    while tokens:
+        tok = tokens[-1]
+        if _is_nonprinting_trailing_control(tok):
+            trailing_parts.append(tok.raw)
+            tokens.pop()
+            continue
+        if tok.kind == "TEXT" and not tok.raw.strip():
+            trailing_parts.append(tok.raw)
+            tokens.pop()
+            continue
+        if tok.kind == "TEXT":
+            m_tail = _HTML_TRAILING_TAG_RE.search(tok.raw)
+            if m_tail is not None:
+                trailing_parts.append(m_tail.group(0))
+                core_rstrip = tok.raw[: m_tail.start()]
+            else:
+                core_rstrip = tok.raw
+            if not core_rstrip:
+                tokens.pop()
+                continue
+            if core_rstrip.endswith('"'):
+                return text
+            prefix = "".join(t.raw for t in tokens[:-1]) + core_rstrip
+            return f'{prefix}"{"".join(reversed(trailing_parts))}'
+        break
+    prefix = "".join(t.raw for t in tokens)
+    return f'{prefix}"{"".join(reversed(trailing_parts))}'
 
 
 def collapse_duplicate_furigana_parens(text: str, source_text: str | None) -> str:
@@ -2448,7 +2532,7 @@ def _cleanup_narrator_nggak_with_quotes(span: str, in_quote: bool) -> tuple[str,
     out: list[str] = []
     cur_in_quote = in_quote
     for part in parts:
-        if part in ('"', "“", "”"):
+        if part in ('"', "“", "”", "'", "‘", "’"):
             cur_in_quote = not cur_in_quote
             out.append(part)
         elif not part:
@@ -2958,17 +3042,37 @@ class PostEditor:
         if speaker_style in ("santai", "netral", "formal"):
             return speaker_style
 
+        eff_default_reg: RegisterKind = (
+            "netral"
+            if self.default_register == "santai"
+            and style_profile is not None
+            and getattr(style_profile, "default_casualness_tier", None) == "tier_1_sopan_santai"
+            else self.default_register
+        )
+
         bucket_key = bucket.strip().upper()
         speaker_lower = speaker.strip().lower()
         if speaker_lower == "narrator":
             narrator_tier = _resolve_narrator_tier(style_profile)
             if bucket_key in ("SCROLL", "UI_MENU", "BATTLE_LOG"):
                 if narrator_tier == "tier_3_sangat_gaul":
-                    return self.default_register
+                    return eff_default_reg
                 return "netral"
             if narrator_tier == "tier_1_sopan_santai":
                 return "netral"
-            return self.default_register
+            return eff_default_reg
+
+        if (
+            speaker_lower
+            and style_profile is not None
+            and hasattr(style_profile, "resolve_speaker_rule")
+        ):
+            sp_rule = style_profile.resolve_speaker_rule(speaker)
+            if sp_rule is not None:
+                if getattr(sp_rule, "voice_archetype", None) in ("noble_formal", "elder_archaic"):
+                    return "formal"
+                if getattr(sp_rule, "casualness_tier", None) == "tier_1_sopan_santai":
+                    return "netral"
 
         if speaker_lower.startswith("face:"):
             raw_face = speaker_lower[5:]
@@ -2976,11 +3080,20 @@ class PostEditor:
             if raw_face in self.formal_face_names or base_face in self.formal_face_names:
                 return "formal"
 
+        sp_clean = speaker.strip()
+        if sp_clean.endswith(("様", "先生", "殿")):
+            return "formal"
+        if style_profile is not None and getattr(style_profile, "formal_speakers", ()):
+            profile_formal_raw = style_profile.formal_speakers
+            profile_formal = {s.strip().lower() for s in profile_formal_raw if s.strip()}
+            if speaker_lower in profile_formal or sp_clean in profile_formal_raw:
+                return "formal"
+
         speaker_words = set(re.findall(r"[a-z]+", speaker_lower))
         if speaker_lower in self.formal_speakers or (speaker_words & self.formal_speakers):
             return "formal"
 
-        return self.default_register
+        return eff_default_reg
 
     def postedit(
         self,
@@ -3247,8 +3360,8 @@ class PostEditor:
                 and register in self._possessive_clitics.registers
                 and bucket_key in self._possessive_clitics.buckets
             ):
-                span = _apply_possessive_clitics(span, self._possessive_clitics)
-                span = _normalize_hp_possessives(span)
+                span = _apply_possessive_clitics(span, self._possessive_clitics, register=register)
+                span = _normalize_hp_possessives(span, register=register)
             span = _normalize_hp_clitic_spacing(span)
             span = _fix_duplicate_negations(span)
             if narrator_cleanup_active:

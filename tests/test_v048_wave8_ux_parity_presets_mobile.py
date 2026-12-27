@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import re
+import subprocess
 from pathlib import Path
 from typing import get_args
 
 import httpx
 import pytest
+from conftest import require_node
 
 from lokarpg.cli_ui import _EXTRA_FLAG_LABELS, QA_FLAG_LABELS
 from lokarpg.core.models import GameStyleProfile, QAFlagCode
@@ -177,14 +180,19 @@ def test_w8_preset_cards_markup_order_and_chrome_user_gesture() -> None:
     app_src = APP_JS.read_text(encoding="utf-8")
 
     preset_idx = html.find('id="quickstart-preset-grid"')
-    switcher_idx = html.find('class="mode-switcher"')
+    free_panel_idx = html.find('id="panel-mode-free"')
     assert preset_idx != -1
-    assert switcher_idx != -1
-    assert preset_idx < switcher_idx
+    assert free_panel_idx != -1
+    assert preset_idx < free_panel_idx
+    assert 'class="mode-switcher"' not in html
+    assert 'id="hybrid-routing-note"' not in html
 
-    preset_block = html[preset_idx:switcher_idx]
+    preset_block = html[preset_idx:free_panel_idx]
     for preset_id in ("free", "local", "value", "quality"):
         assert f'data-preset="{preset_id}"' in preset_block
+    assert "mode-badge" not in preset_block
+    assert "status-tag" not in preset_block
+    assert "deepseek-preset-status" not in preset_block
 
     # Preserve existing #panel-mode-free -> #panel-mode-ai -> #advanced-settings-disclosure order.
     assert re.search(
@@ -205,9 +213,10 @@ def test_w8_preset_cards_markup_order_and_chrome_user_gesture() -> None:
     assert confirm_call != -1
     assert chrome_call < confirm_call
 
-    # Preset card labels & badge helper stay free of raw token pricing jargon.
-    assert "deepseek-preset-status" in html
-    assert "Sedang Jam Hemat" in app_src
+    # Main provider DeepSeek off-peak badge remains intact; preset card badge stays removed.
+    assert 'id="deepseek-offpeak-badge"' in html
+    assert 'id="deepseek-preset-status"' not in html
+    assert 'id="ai-scope-group"' in html
 
 
 def test_w8_mobile_390_css_csp_and_app_js_hygiene() -> None:
@@ -234,9 +243,17 @@ def test_w8_mobile_390_css_csp_and_app_js_hygiene() -> None:
     assert "overflow-wrap: anywhere" in skip_css.group(1)
     assert "editor-replace-sample" in ed_src[ed_src.find("skipped-inspector-list") :]
 
-    # Preset grid collapses to 1 column on mobile.
-    assert ".preset-grid" in css
-    assert ".preset-grid" in m640_body
+    # Preset grid is a 4-col segmented bar on desktop and collapses to 1 column on mobile.
+    assert re.search(
+        r"\.preset-grid\s*\{[^}]*grid-template-columns:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\)",
+        css,
+        re.DOTALL,
+    )
+    assert re.search(
+        r"\.preset-grid\s*\{[^}]*grid-template-columns:\s*1fr\s*;",
+        m640_body,
+        re.DOTALL,
+    )
 
     # Error alert helper routes raw err.message through localizeErrorMessage.
     assert "function showErrorAlert(" in app_src
@@ -260,3 +277,354 @@ def test_w8_mobile_390_css_csp_and_app_js_hygiene() -> None:
             "javascript:",
         ):
             assert sink not in src, f"{sink!r} found in {name}"
+
+
+@pytest.mark.node
+def test_w8_provider_filter_local_vs_cloud_and_credential_panel(tmp_path: Path) -> None:
+    node_bin = require_node()
+
+    probe = tmp_path / "provider_filter_probe.js"
+    probe.write_text(
+        f"""
+const fs = require("fs");
+const assert = require("assert");
+const code = fs.readFileSync({json.dumps(str(APP_JS))}, "utf8");
+
+function makeClassList(initial = []) {{
+  const set = new Set(initial);
+  return {{
+    add: (...cs) => cs.forEach((c) => set.add(c)),
+    remove: (...cs) => cs.forEach((c) => set.delete(c)),
+    contains: (c) => set.has(c),
+    toggle: (c, force) => {{
+      const next = force === undefined ? !set.has(c) : Boolean(force);
+      if (next) set.add(c); else set.delete(c);
+      return next;
+    }},
+  }};
+}}
+
+function makeEl(id, extra = {{}}) {{
+  const attrs = {{}};
+  const listeners = {{}};
+  const children = [];
+  const el = {{
+    id,
+    tagName: extra.tagName || "DIV",
+    value: extra.value || "",
+    textContent: "",
+    disabled: false,
+    dataset: extra.dataset || {{}},
+    classList: makeClassList(extra.hidden ? ["hidden"] : []),
+    options: [],
+    children,
+    parentNode: null,
+    style: undefined,
+    setAttribute: (k, v) => {{ attrs[k] = String(v); }},
+    getAttribute: (k) => (k in attrs ? attrs[k] : null),
+    removeAttribute: (k) => {{ delete attrs[k]; }},
+    addEventListener: (ev, fn) => {{ (listeners[ev] = listeners[ev] || []).push(fn); }},
+    dispatchEvent: async (ev) => {{
+      for (const fn of (listeners[ev.type] || [])) await fn(ev);
+    }},
+    click: async () => {{
+      for (const fn of (listeners.click || [])) await fn({{ currentTarget: el, target: el }});
+    }},
+    insertBefore: (node, ref) => {{
+      node.parentNode = el;
+      const idx = children.indexOf(ref);
+      if (idx >= 0) children.splice(idx, 0, node);
+      else children.push(node);
+      return node;
+    }},
+    appendChild: (child) => {{
+      child.parentNode = el;
+      children.push(child);
+      if (el.tagName === "SELECT") el.options.push(child);
+      return child;
+    }},
+    append: (...nodes) => {{
+      nodes.forEach((n) => {{
+        if (typeof n === "string") children.push({{ textContent: n, children: [] }});
+        else {{
+          n.parentNode = el;
+          children.push(n);
+          if (el.tagName === "SELECT") el.options.push(n);
+        }}
+      }});
+    }},
+    replaceChildren: (...nodes) => {{
+      children.length = 0;
+      if (el.tagName === "SELECT") el.options = [];
+      nodes.forEach((n) => {{
+        if (typeof n === "string") children.push({{ textContent: n, children: [] }});
+        else {{
+          n.parentNode = el;
+          children.push(n);
+          if (el.tagName === "SELECT") el.options.push(n);
+        }}
+      }});
+    }},
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    closest: () => null,
+    contains: (target) => children.includes(target),
+    focus: () => {{}},
+    getBoundingClientRect: () => ({{ top: 10 }}),
+  }};
+  return el;
+}}
+
+const ids = {{}};
+const selectIds = new Set([
+  "ai-provider", "ai-model-preset", "resume-provider", "resume-model-preset",
+  "fallback-provider-select", "fallback-model-preset",
+]);
+[
+  "step-1", "step-2", "step-3", "step-4", "step-1-fieldset", "step-2-fieldset",
+  "panel-mode-free", "panel-mode-ai", "ai-provider", "ai-model-preset", "ai-model",
+  "ai-model-hint", "ai-provider-notice", "deepseek-offpeak-badge",
+  "gemini-billing-tier-group", "base-url-group", "ai-base-url", "base-url-presets",
+  "btn-refresh-models", "credential-panel", "cred-status-badge", "cred-test-badge",
+  "ai-api-key", "btn-save-cred", "btn-test-cred", "btn-delete-cred",
+  "ollama-status-card", "ollama-status-badge", "btn-ollama-recheck",
+  "ollama-status-message", "ollama-setup-guide", "ollama-download-row",
+  "ollama-pull-row", "ollama-pull-cmd", "btn-copy-ollama-pull", "ollama-copy-feedback",
+  "resume-provider", "resume-model-preset", "resume-model",
+  "fallback-provider-select", "fallback-model-preset", "fallback-model-input",
+  "btn-close-alert", "btn-scan-path", "btn-scan-zip", "input-project-path",
+  "global-alert", "global-alert-text", "status-connection",
+].forEach((id) => {{
+  ids[id] = makeEl(id, {{ tagName: selectIds.has(id) ? "SELECT" : "DIV" }});
+}});
+const provWrap = makeEl("prov-wrap");
+provWrap.appendChild(ids["ai-provider"]);
+ids["ai-provider"].value = "gemini";
+
+const presetCards = ["free", "local", "value", "quality"].map((p) =>
+  makeEl("preset-" + p, {{ tagName: "BUTTON", dataset: {{ preset: p }} }})
+);
+const cardByPreset = Object.fromEntries(presetCards.map((c) => [c.dataset.preset, c]));
+
+const docListeners = {{}};
+const sessionData = {{}};
+let savedJob = null;
+
+global.window = {{
+  __LOCAL_TOKEN__: "tok",
+  sessionStorage: {{
+    getItem: (k) => (k in sessionData ? sessionData[k] : null),
+    setItem: (k, v) => {{ sessionData[k] = String(v); }},
+    removeItem: (k) => {{ delete sessionData[k]; }},
+  }},
+  setTimeout: () => 1,
+  clearTimeout: () => {{}},
+  setInterval: () => 1,
+  clearInterval: () => {{}},
+  matchMedia: () => ({{ matches: false }}),
+}};
+const getOrCreateEl = (id) => {{
+  if (!ids[id]) {{
+    ids[id] = makeEl(id, {{ tagName: selectIds.has(id) ? "SELECT" : "DIV" }});
+  }}
+  return ids[id];
+}};
+
+global.document = {{
+  getElementById: (id) => getOrCreateEl(id),
+  querySelectorAll: (sel) => {{
+    if (sel === ".preset-card[data-preset]") return presetCards;
+    return [];
+  }},
+  querySelector: () => null,
+  createElement: (tag) => makeEl("", {{ tagName: tag.toUpperCase() }}),
+  addEventListener: (ev, fn) => {{ (docListeners[ev] = docListeners[ev] || []).push(fn); }},
+  body: {{ appendChild: () => {{}} }},
+  visibilityState: "visible",
+}};
+global.BroadcastChannel = undefined;
+
+const catalogProviders = {{
+  gemini: {{
+    label: "Google Gemini",
+    default_model: "gemini-3.5-flash-lite",
+    models: [{{ id: "gemini-3.5-flash-lite", label: "gemini-3.5-flash-lite" }}],
+  }},
+  deepseek: {{
+    label: "DeepSeek",
+    default_model: "deepseek-flash",
+    models: [{{ id: "deepseek-flash", label: "deepseek-flash" }}],
+  }},
+  groq: {{
+    label: "Groq Cloud",
+    default_model: "openai/gpt-oss-20b",
+    models: [{{ id: "openai/gpt-oss-20b", label: "openai/gpt-oss-20b" }}],
+  }},
+  openrouter: {{
+    label: "OpenRouter",
+    default_model: "openrouter/free",
+    models: [{{ id: "openrouter/free", label: "openrouter/free" }}],
+  }},
+  openai_compat: {{
+    label: "OpenAI / OpenAI-Compatible",
+    default_model: "gpt-6-luna",
+    models: [{{ id: "gpt-6-luna", label: "gpt-6-luna" }}],
+  }},
+  mistral: {{
+    label: "Mistral (Berbayar)",
+    default_model: "mistral-small-latest",
+    models: [{{ id: "mistral-small-latest", label: "mistral-small-latest" }}],
+  }},
+  ollama: {{
+    label: "Ollama (Lokal Offline)",
+    default_model: "qwen3:8b",
+    models: [{{ id: "qwen3:8b", label: "qwen3:8b" }}],
+  }},
+}};
+
+global.fetch = async (url) => {{
+  if (url === "/api/providers") {{
+    return {{
+      ok: true,
+      status: 200,
+      json: async () => ({{ providers: catalogProviders, default_provider: "gemini" }}),
+    }};
+  }}
+  if (url === "/api/credentials") {{
+    return {{ ok: true, status: 200, json: async () => ({{}}) }};
+  }}
+  if (url.startsWith("/api/ollama/status")) {{
+    return {{
+      ok: true,
+      status: 200,
+      json: async () => ({{ reachable: true, models: ["qwen3:8b"], message: "OK" }}),
+    }};
+  }}
+  if (url === "/api/jobs") {{
+    return {{ ok: true, status: 200, json: async () => (savedJob ? [savedJob] : []) }};
+  }}
+  if (url.startsWith("/api/jobs/")) {{
+    return {{ ok: true, status: 200, json: async () => savedJob }};
+  }}
+  if (url.startsWith("/api/scans/")) {{
+    return {{
+      ok: true,
+      status: 200,
+      json: async () => ({{ scan_id: "s1", engine: "mv", translatable_units: 1 }}),
+    }};
+  }}
+  return {{ ok: true, status: 200, json: async () => ({{}}) }};
+}};
+
+const getOptValues = () => ids["ai-provider"].options.map((o) => o.value);
+const getCustomOptValues = () => {{
+  const menu = provWrap.children
+    .flatMap((ch) => ch.children || [])
+    .find((ch) => ch.classList && ch.classList.contains("loka-select-menu"));
+  return menu ? menu.children.map((btn) => btn.dataset.value) : [];
+}};
+
+eval(code);
+(async () => {{
+  // Part A: fresh startup defaults to cloud list without ollama, credential panel visible.
+  for (const fn of (docListeners.DOMContentLoaded || [])) await fn();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepStrictEqual(
+    getOptValues(),
+    ["gemini", "deepseek", "groq", "openrouter", "openai_compat", "mistral"]
+  );
+  assert.deepStrictEqual(getCustomOptValues(), getOptValues());
+  assert(!ids["credential-panel"].classList.contains("hidden"));
+
+  // Part B: click Lokal Offline -> only ollama in select + custom menu, credential panel hidden.
+  await cardByPreset.local.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepStrictEqual(getOptValues(), ["ollama"]);
+  assert.deepStrictEqual(getCustomOptValues(), ["ollama"]);
+  assert.strictEqual(ids["ai-provider"].value, "ollama");
+  assert(ids["credential-panel"].classList.contains("hidden"));
+
+  // Part C: click Campuran (Hybrid) from ollama -> defaults to deepseek, cloud only, cred visible.
+  await cardByPreset.value.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert(!getOptValues().includes("ollama"));
+  assert(!getCustomOptValues().includes("ollama"));
+  assert.strictEqual(ids["ai-provider"].value, "deepseek");
+  assert.strictEqual(cardByPreset.value.getAttribute("aria-pressed"), "true");
+  assert.strictEqual(cardByPreset.quality.getAttribute("aria-pressed"), "false");
+  assert(!ids["credential-panel"].classList.contains("hidden"));
+
+  // Switching dropdown to Gemini while in hybrid keeps Campuran (Hybrid) highlighted.
+  ids["ai-provider"].value = "gemini";
+  await ids["ai-provider"].dispatchEvent({{ type: "change" }});
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(ids["ai-provider"].value, "gemini");
+  assert.strictEqual(cardByPreset.value.getAttribute("aria-pressed"), "true");
+  assert.strictEqual(cardByPreset.quality.getAttribute("aria-pressed"), "false");
+
+  // Part D: click AI Penuh from cloud provider (gemini) -> preserves gemini & highlights quality.
+  await cardByPreset.quality.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert(!getOptValues().includes("ollama"));
+  assert.strictEqual(ids["ai-provider"].value, "gemini");
+  assert.strictEqual(cardByPreset.quality.getAttribute("aria-pressed"), "true");
+  assert.strictEqual(cardByPreset.value.getAttribute("aria-pressed"), "false");
+  assert(!ids["credential-panel"].classList.contains("hidden"));
+
+  // Switching dropdown to DeepSeek while in AI Penuh keeps AI Penuh highlighted.
+  ids["ai-provider"].value = "deepseek";
+  await ids["ai-provider"].dispatchEvent({{ type: "change" }});
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(ids["ai-provider"].value, "deepseek");
+  assert.strictEqual(cardByPreset.quality.getAttribute("aria-pressed"), "true");
+  assert.strictEqual(cardByPreset.value.getAttribute("aria-pressed"), "false");
+
+  // Clicking Campuran (Hybrid) from cloud provider (deepseek) preserves deepseek.
+  await cardByPreset.value.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(ids["ai-provider"].value, "deepseek");
+  assert.strictEqual(cardByPreset.value.getAttribute("aria-pressed"), "true");
+
+  // Clicking AI Penuh from cloud provider (deepseek) preserves deepseek.
+  await cardByPreset.quality.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(ids["ai-provider"].value, "deepseek");
+  assert.strictEqual(cardByPreset.quality.getAttribute("aria-pressed"), "true");
+
+  // Clicking AI Penuh from ollama defaults to gemini.
+  await cardByPreset.local.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(ids["ai-provider"].value, "ollama");
+  assert(ids["credential-panel"].classList.contains("hidden"));
+  await cardByPreset.quality.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(ids["ai-provider"].value, "gemini");
+  assert.strictEqual(cardByPreset.quality.getAttribute("aria-pressed"), "true");
+  assert(!ids["credential-panel"].classList.contains("hidden"));
+
+  // Part E: restoreSession / attachJob with ollama switches filter back to local.
+  savedJob = {{
+    job_id: "job-ollama",
+    scan_id: "s1",
+    status: "completed",
+    mode: "ai",
+    provider: "ollama",
+    model_id: "qwen3:8b",
+    total_units: 1,
+    completed_units: 1,
+  }};
+  sessionData.rpgmv_id_session = JSON.stringify({{ jobId: "job-ollama" }});
+  for (const fn of (docListeners.DOMContentLoaded || [])) await fn();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepStrictEqual(getOptValues(), ["ollama"]);
+  assert.strictEqual(ids["ai-provider"].value, "ollama");
+  assert(ids["credential-panel"].classList.contains("hidden"));
+}})().catch((err) => {{
+  console.error(err);
+  process.exit(1);
+}});
+""",
+        encoding="utf-8",
+    )
+    proc = subprocess.run([node_bin, str(probe)], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"

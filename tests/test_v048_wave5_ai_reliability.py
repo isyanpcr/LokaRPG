@@ -170,14 +170,19 @@ def test_w5_cloud_timeout_bisection_splits_only_on_is_timeout() -> None:
     # Case 1: ReadTimeout on batch > 2 -> bisects and succeeds on halves of size 2.
     timeout_call_sizes: list[int] = []
 
+    def _extract_target_indices(user_msg: str) -> list[int]:
+        marker = "TARGET ITEMS TO TRANSLATE:"
+        section = user_msg.split(marker, 1)[1] if marker in user_msg else user_msg
+        return [i for i in range(4) if f"Line number {i} here." in section]
+
     def timeout_handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
         user_msg = body["messages"][1]["content"]
-        count = sum(1 for i in range(4) if f"Line number {i} here." in user_msg)
+        matched = _extract_target_indices(user_msg)
+        count = len(matched)
         timeout_call_sizes.append(count)
         if count > 2:
             raise httpx.ReadTimeout("cloud read timeout")
-        matched = [i for i in range(4) if f"Line number {i} here." in user_msg]
         rows = [
             json.dumps({"id": idx, "text": f"Baris nomor {orig}."})
             for idx, orig in enumerate(matched)
@@ -214,7 +219,7 @@ def test_w5_cloud_timeout_bisection_splits_only_on_is_timeout() -> None:
     def connect_handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
         user_msg = body["messages"][1]["content"]
-        count = sum(1 for i in range(4) if f"Line number {i} here." in user_msg)
+        count = len(_extract_target_indices(user_msg))
         connect_call_sizes.append(count)
         raise httpx.ConnectError("network down")
 

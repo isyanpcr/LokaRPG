@@ -672,45 +672,83 @@ def build_patch_zip(
                     )
 
                 # Patch active js/plugins.js display parameters when present and translated.
-                js_dir = inspector.find_child_ci(parsed.profile.app_root, "js", want_dir=True)
+                has_plugins_translations = any(
+                    u.file_name == "plugins.js"
+                    and not u.protected_logic
+                    and not u.unsupported
+                    and u.unit_id in plan.translations
+                    for u in parsed.units
+                )
+                js_dir = (
+                    inspector.find_child_ci(parsed.profile.app_root, "js", want_dir=True)
+                    if has_plugins_translations
+                    else None
+                )
                 orig_plugins_js = (
                     inspector.find_child_ci(js_dir, "plugins.js", want_dir=False)
                     if js_dir is not None
                     else None
                 )
-                if orig_plugins_js is not None and orig_plugins_js.is_file():
-                    from lokarpg.engines.rm_json.plugins_parser import (
-                        inject_plugins_js_translations,
-                    )
+                if orig_plugins_js is not None and js_dir is not None and orig_plugins_js.is_file():
+                    if inspector._is_reparse_or_symlink(js_dir) or inspector._is_reparse_or_symlink(
+                        orig_plugins_js
+                    ):
+                        logger.warning(
+                            "Skipping js/plugins.js patching (symlink/reparse point): %s",
+                            orig_plugins_js,
+                        )
+                    else:
+                        from lokarpg.engines.rm_json.plugins_parser import (
+                            inject_plugins_js_translations,
+                        )
 
-                    orig_p_bytes = _read_bytes_capped(
-                        orig_plugins_js, inspector.MAX_JSON_FILE_BYTES
-                    )
-                    orig_p_text = orig_p_bytes.decode("utf-8-sig", errors="strict")
-                    patched_p_text = inject_plugins_js_translations(
-                        orig_p_text,
-                        parsed.units,
-                        plan.translations,
-                    )
-                    if patched_p_text != orig_p_text:
-                        patched_p_bytes = patched_p_text.encode("utf-8")
-                        p_prefix = (
-                            "www/"
-                            if parsed.profile.engine == "mv"
-                            and rel_prefix.lower().startswith("www/")
-                            else ""
-                        )
-                        p_rel = f"{p_prefix}{js_dir.name}/{orig_plugins_js.name}"
-                        zf.writestr(p_rel, patched_p_bytes)
-                        file_records.append(
-                            {
-                                "archive_path": p_rel,
-                                "file_name": orig_plugins_js.name,
-                                "orig_sha256": _sha256_bytes(orig_p_bytes),
-                                "patched_sha256": _sha256_bytes(patched_p_bytes),
-                                "bytes_size": len(patched_p_bytes),
-                            }
-                        )
+                        try:
+                            safe_plugins_js = inspector._ensure_within_base(
+                                orig_plugins_js,
+                                parsed.profile.project_root.resolve(),
+                                "plugins.js",
+                            )
+                            orig_p_bytes = _read_bytes_capped(
+                                safe_plugins_js, inspector.MAX_JSON_FILE_BYTES
+                            )
+                            orig_p_text = orig_p_bytes.decode("utf-8-sig", errors="strict")
+                        except (UnicodeDecodeError, EncryptedOrCorruptDataError, OSError) as exc:
+                            logger.warning("Skipping invalid js/plugins.js during build: %s", exc)
+                            orig_p_text = ""
+                        if orig_p_text:
+                            patched_p_text = inject_plugins_js_translations(
+                                orig_p_text,
+                                parsed.units,
+                                plan.translations,
+                                source_lang=source_lang,
+                                custom_tags=parsed.profile.plugins.custom_text_macros,
+                                enable_mz_slug_macros=parsed.profile.engine != "mv",
+                            )
+                            if patched_p_text != orig_p_text:
+                                patched_p_bytes = patched_p_text.encode("utf-8")
+                                try:
+                                    app_rel = (
+                                        parsed.profile.app_root.resolve()
+                                        .relative_to(parsed.profile.project_root.resolve())
+                                        .as_posix()
+                                    )
+                                except ValueError:
+                                    app_rel = ""
+                                p_rel = (
+                                    f"{app_rel}/{js_dir.name}/{orig_plugins_js.name}"
+                                    if app_rel and app_rel != "."
+                                    else f"{js_dir.name}/{orig_plugins_js.name}"
+                                )
+                                zf.writestr(p_rel, patched_p_bytes)
+                                file_records.append(
+                                    {
+                                        "archive_path": p_rel,
+                                        "file_name": orig_plugins_js.name,
+                                        "orig_sha256": _sha256_bytes(orig_p_bytes),
+                                        "patched_sha256": _sha256_bytes(patched_p_bytes),
+                                        "bytes_size": len(patched_p_bytes),
+                                    }
+                                )
 
             manifest: dict[str, Any] = {
                 "schema_version": 1,
@@ -2131,13 +2169,22 @@ def import_gettext_po(
 
     candidates: list[tuple[TextUnit, str, str, str | None, str, bool]] = []
     lookup_keys: list[str] = []
+    blocked_sigs: set[tuple[str, str, str]] = set()
+    seen_uids: set[str] = set()
     for entry in po:
-        if entry.obsolete or "fuzzy" in entry.flags:
+        if entry.obsolete:
             continue
         uid = (entry.msgctxt or "").strip()
         if not uid or uid not in units_by_id:
             continue
+        if uid in seen_uids:
+            logger.warning("Skipping duplicate PO msgctxt entry for %s", uid)
+            continue
         unit = units_by_id[uid]
+        sig = (unit.speaker, unit.bucket, unit.source_text)
+        if "fuzzy" in entry.flags:
+            blocked_sigs.add(sig)
+            continue
         raw_src = (entry.msgid or "").replace("\r\n", "\n").replace("\r", "\n")
         norm_unit_src = unit.source_text.replace("\r\n", "\n").replace("\r", "\n")
         if raw_src != norm_unit_src:
@@ -2145,6 +2192,7 @@ def import_gettext_po(
             continue
         val = (entry.msgstr or "").replace("\r\n", "\n").replace("\r", "\n")
         if not val.strip():
+            blocked_sigs.add(sig)
             continue
         validation = validate_translation(
             unit.source_text,
@@ -2161,6 +2209,7 @@ def import_gettext_po(
                 "; ".join(iss.code for iss in validation.issues),
             )
             continue
+        seen_uids.add(uid)
         po_key = build_cache_key(
             mode="human",
             provider="manual",
@@ -2220,9 +2269,8 @@ def import_gettext_po(
         ):
             continue
         src_hash = hash_source_text(unit.source_text)
-        is_shared_collision = (
-            len(sig_distinct_dsts[(unit.speaker, unit.bucket, unit.source_text)]) > 1
-        )
+        sig = (unit.speaker, unit.bucket, unit.source_text)
+        is_shared_collision = sig in blocked_sigs or len(sig_distinct_dsts[sig]) > 1
         if _should_skip_existing_import(
             val,
             src_hash=src_hash,

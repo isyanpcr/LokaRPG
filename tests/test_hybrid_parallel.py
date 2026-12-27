@@ -232,14 +232,14 @@ async def test_hybrid_macro_batching_and_concurrent_execution(
 
     done = jm.get_snapshot(snap.job_id)
     assert done.status == "completed"
-    assert done.completed_units == done.total_units == 161
-    assert done.free_units == 40
+    assert done.completed_units == done.total_units == 173
+    assert done.free_units == 52
     assert done.ai_units == 119
     assert done.skipped_units == 2
-    assert done.translated_units == 159
-    assert len(clients5_batch_sizes) <= 2
-    assert sum(clients5_batch_sizes) == 40
-    assert ai_context_lengths == [161]
+    assert done.translated_units == 171
+    assert len(clients5_batch_sizes) <= 3
+    assert sum(clients5_batch_sizes) == 52
+    assert ai_context_lengths == [173]
 
 
 @pytest.mark.anyio
@@ -299,7 +299,7 @@ async def test_free_and_ai_modes_use_160_macro_chunks(
     assert free_job.task is not None
     await asyncio.wait_for(free_job.task, timeout=10.0)
     assert jm.get_snapshot(free_snap.job_id).status == "completed"
-    assert free_batch_calls == [103]
+    assert free_batch_calls == [115]
 
     ai_snap = await jm.start_job(
         scan_id=scan.scan_id,
@@ -311,7 +311,7 @@ async def test_free_and_ai_modes_use_160_macro_chunks(
     assert ai_job.task is not None
     await asyncio.wait_for(ai_job.task, timeout=10.0)
     assert jm.get_snapshot(ai_snap.job_id).status == "completed"
-    assert ai_batch_calls == [103]
+    assert ai_batch_calls == [115]
 
 
 @pytest.mark.anyio
@@ -388,7 +388,7 @@ async def test_hybrid_parallel_cooperative_pause_and_resume(
     ws = jm._get_workspace(scan.scan_id)
     with TranslationCache(ws.db_path) as cache:
         resumable = cache.get_resumable_units(snap.job_id)
-        assert 0 < len(resumable) < 403
+        assert 0 < len(resumable) < 415
 
     jm.resume_job(snap.job_id)
     job = jm._get_job(snap.job_id)
@@ -397,8 +397,8 @@ async def test_hybrid_parallel_cooperative_pause_and_resume(
 
     done_snap = jm.get_snapshot(snap.job_id)
     assert done_snap.status == "completed"
-    assert done_snap.completed_units == done_snap.total_units == 403
-    assert done_snap.translated_units == 403
+    assert done_snap.completed_units == done_snap.total_units == 415
+    assert done_snap.translated_units == 415
 
 
 @pytest.mark.anyio
@@ -566,7 +566,7 @@ async def test_hybrid_parallel_402_partial_progress_preserves_cache_keys_on_resu
 
     done = jm.get_snapshot(snap.job_id)
     assert done.status == "completed"
-    assert done.completed_units == done.total_units == 253
+    assert done.completed_units == done.total_units == 265
 
     with TranslationCache(ws.db_path) as cache:
         post_map = cache.get_unit_progress_map(snap.job_id)
@@ -883,7 +883,7 @@ async def test_hybrid_ai_chunks_use_175_while_free_chunks_stay_160(
     assert job.task is not None
     await asyncio.wait_for(job.task, timeout=15.0)
     assert jm.get_snapshot(snap.job_id).status == "completed"
-    assert free_chunk_sizes == [160, 11]
+    assert free_chunk_sizes == [160, 23]
     assert ai_chunk_sizes == [172]
 
 
@@ -938,7 +938,7 @@ async def test_ai_subbatch_sse_progress_streams_mid_chunk_without_double_count(
 
     final_snap = jm.get_snapshot(snap.job_id)
     assert final_snap.status == "completed"
-    assert final_snap.completed_units == final_snap.total_units == 108
+    assert final_snap.completed_units == final_snap.total_units == 120
 
     # Must emit intermediate sub-batch progress BEFORE the single outer chunk completes.
     mid_chunk_points = [c for c in progress_completed if 0 < c < final_snap.total_units]
@@ -1005,7 +1005,7 @@ async def test_hybrid_subbatch_sse_progress_and_anti_double_count(
 
     final_snap = jm.get_snapshot(snap.job_id)
     assert final_snap.status == "completed"
-    assert final_snap.completed_units == final_snap.total_units == 213
+    assert final_snap.completed_units == final_snap.total_units == 225
     assert max(progress_completed) == final_snap.total_units
     # Monotonic non-decreasing progress across concurrent free + AI sub-batches.
     assert progress_completed == sorted(progress_completed)

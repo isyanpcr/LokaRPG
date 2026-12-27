@@ -18,3 +18,5 @@ Jalankan seluruh perintah ini dan pastikan semuanya lulus tanpa error:
 - `ruff format --check .`
 - `node --check src/lokarpg/web/static/app.js`
 - `node --check src/lokarpg/web/static/editor.js`
+- `node --check src/lokarpg/web/static/vendor/tanstack-virtual-core.js`
+- `node --check src/lokarpg/data/plugins/LokaRPG_QAReporter.js`

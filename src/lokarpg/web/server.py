@@ -500,6 +500,7 @@ class _StartJobBody(BaseModel):
     auto_repair: bool = True
     layout_profile: LayoutProfile = "default"
     save_safe: bool = False
+    sfx_mode: SfxMode | None = None
 
     @field_validator("profile_yaml", "custom_glossary_yaml", "custom_qa_rules_yaml")
     @classmethod
@@ -557,7 +558,7 @@ class _GlossarySerializeMeta(BaseModel):
 class _GlossarySerializeBody(BaseModel):
     target: Literal["profile", "custom_glossary"]
     base_yaml: str | None = None
-    glossary: list[_GlossarySerializeEntry] = Field(default_factory=list, max_length=5000)
+    glossary: list[_GlossarySerializeEntry] | None = Field(default=None, max_length=5000)
     characters: list[_GlossarySerializeCharacter] | None = Field(default=None, max_length=5000)
     meta: _GlossarySerializeMeta | None = None
     dirty: bool = True
@@ -1594,7 +1595,7 @@ def create_app(
                     )
 
                 new_terms: dict[str, GlossaryTerm] = {}
-                for item in body.glossary:
+                for item in body.glossary or ():
                     if item.origin == "profile" and not item.edited:
                         continue
                     src = item.source.strip()
@@ -1666,40 +1667,45 @@ def create_app(
                     }
                 )
 
-            profile_items = [item for item in body.glossary if item.origin == "profile"]
-            has_edited_profile_term = any(item.edited for item in profile_items)
-            incoming_profile_keys = {
-                item.source.strip() for item in profile_items if item.source.strip()
-            }
-            removed_profile_term = base_profile is not None and incoming_profile_keys != set(
-                base_profile.glossary.keys()
-            )
-            if (
-                base_profile is not None
-                and not has_edited_profile_term
-                and not removed_profile_term
-            ):
-                new_glossary: dict[str, GlossaryTerm] = dict(base_profile.glossary)
+            if body.glossary is None:
+                new_glossary: dict[str, GlossaryTerm] = (
+                    dict(base_profile.glossary) if base_profile is not None else {}
+                )
             else:
-                new_glossary = {}
-                for item in profile_items:
-                    src = item.source.strip()
-                    if not src:
-                        continue
-                    target = item.target.strip()
-                    if item.mode == "keep" and not target:
-                        target = src
-                    if not target:
-                        raise ValueError(
-                            f"Profile glossary entry {src!r} requires a non-empty target"
+                profile_items = [item for item in body.glossary if item.origin == "profile"]
+                has_edited_profile_term = any(item.edited for item in profile_items)
+                incoming_profile_keys = {
+                    item.source.strip() for item in profile_items if item.source.strip()
+                }
+                removed_profile_term = base_profile is not None and incoming_profile_keys != set(
+                    base_profile.glossary.keys()
+                )
+                if (
+                    base_profile is not None
+                    and not has_edited_profile_term
+                    and not removed_profile_term
+                ):
+                    new_glossary = dict(base_profile.glossary)
+                else:
+                    new_glossary = {}
+                    for item in profile_items:
+                        src = item.source.strip()
+                        if not src:
+                            continue
+                        target = item.target.strip()
+                        if item.mode == "keep" and not target:
+                            target = src
+                        if not target:
+                            raise ValueError(
+                                f"Profile glossary entry {src!r} requires a non-empty target"
+                            )
+                        new_glossary[src] = GlossaryTerm(
+                            target=target,
+                            mode=item.mode,
+                            confidence=item.confidence,
+                            category=item.category.strip(),
+                            buckets=tuple(item.buckets),
                         )
-                    new_glossary[src] = GlossaryTerm(
-                        target=target,
-                        mode=item.mode,
-                        confidence=item.confidence,
-                        category=item.category.strip(),
-                        buckets=tuple(item.buckets),
-                    )
 
             if body.characters is not None:
                 new_matrix: dict[str, PronounRule] = {}
@@ -1860,6 +1866,7 @@ def create_app(
             auto_repair=body.auto_repair,
             layout_profile=body.layout_profile,
             save_safe=body.save_safe,
+            sfx_mode=body.sfx_mode,
         )
 
     @app.post("/api/jobs/{job_id}/pause", response_model=JobSnapshot)

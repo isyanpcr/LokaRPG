@@ -67,6 +67,60 @@ _SYNTHESIS_BLOCK_RE = re.compile(
 )
 _SYNTHESIS_ID_RE = re.compile(r"^(item|weapon|armor)\s+(\d+)$", re.IGNORECASE)
 _SYNTHESIS_NAME_PREFIX_RE = re.compile(r"^(?:item|weapon|armor)\s*:\s*(.+)$", re.IGNORECASE)
+_SYNTHESIS_NON_QTY_COLON_LABELS: frozenset[str] = frozenset(
+    {
+        "tier",
+        "level",
+        "lv",
+        "lvl",
+        "rank",
+        "stage",
+        "phase",
+        "floor",
+        "act",
+        "chapter",
+        "part",
+        "room",
+        "zone",
+        "type",
+        "class",
+        "grade",
+        "mark",
+        "mk",
+        "ver",
+        "version",
+    }
+)
+
+
+def _strip_synthesis_qty_suffix(raw_line: str) -> str:
+    """Strip trailing synthesis quantity suffixes in strict O(n) time."""
+    s = raw_line.strip()
+    n = len(s)
+    i = n
+    while i > 0 and ("0" <= s[i - 1] <= "9" or "\uff10" <= s[i - 1] <= "\uff19"):
+        i -= 1
+    if i == n:
+        return s
+    while i > 0 and s[i - 1].isspace():
+        i -= 1
+    if i == 0:
+        return s
+    sep = s[i - 1]
+    if sep in (":", "\uff1a", "\u00d7", "*"):
+        prefix = s[: i - 1].rstrip()
+        if not prefix:
+            return s
+        if sep in (":", "\uff1a") and prefix.casefold() in _SYNTHESIS_NON_QTY_COLON_LABELS:
+            return s
+        return prefix
+    if sep == "x":
+        j = i - 1
+        while j > 0 and s[j - 1].isspace():
+            j -= 1
+        if j < i - 1 and j > 0:
+            return s[:j]
+    return s
 
 
 def _scan_synthesis_ingredients(
@@ -78,7 +132,7 @@ def _scan_synthesis_ingredients(
         return
     for block_match in _SYNTHESIS_BLOCK_RE.finditer(note):
         for raw_line in block_match.group(1).splitlines():
-            line = raw_line.strip()
+            line = _strip_synthesis_qty_suffix(raw_line).strip()
             if not line:
                 continue
             id_m = _SYNTHESIS_ID_RE.fullmatch(line)
