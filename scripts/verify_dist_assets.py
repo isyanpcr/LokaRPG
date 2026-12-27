@@ -18,6 +18,7 @@ REQUIRED_ASSETS: tuple[str, ...] = (
     "lokarpg/data/en_id/system_messages_id.json",
     "lokarpg/data/ja_id/short_phrases_id.json",
     "lokarpg/data/ja_id/system_messages_id.json",
+    "lokarpg/data/plugins/LokaRPG_QAReporter.js",
     "lokarpg/web/static/app.js",
     "lokarpg/web/static/editor.js",
     "lokarpg/web/static/styles.css",

@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import tempfile
 import time
 import zipfile
@@ -238,10 +239,24 @@ def _system_message_placeholders(text: str) -> Counter[str]:
 
 
 _DATABASE_MESSAGE_ALLOWED_FIELDS: dict[str, frozenset[str]] = {
-    "Actors.json": frozenset({"name", "nickname"}),
-    "Skills.json": frozenset({"message1", "message2"}),
-    "States.json": frozenset({"message1", "message2", "message3", "message4"}),
+    "Actors.json": frozenset({"name", "nickname", "profile", "note"}),
+    "Classes.json": frozenset({"name", "note"}),
+    "Skills.json": frozenset({"name", "description", "message1", "message2", "note"}),
+    "Items.json": frozenset({"name", "description", "note"}),
+    "Weapons.json": frozenset({"name", "description", "note"}),
+    "Armors.json": frozenset({"name", "description", "note"}),
+    "Enemies.json": frozenset({"name", "note"}),
+    "States.json": frozenset({"name", "message1", "message2", "message3", "message4", "note"}),
 }
+
+_HELP_DESC_BLOCK_RE = re.compile(
+    r"(<Help\s+Description>)(.*?)(</Help\s+Description>)",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _strip_help_description_body(note: str) -> str:
+    return _HELP_DESC_BLOCK_RE.sub(lambda m: f"{m.group(1)}{m.group(3)}", note)
 
 
 def _verify_database_messages_data_invariants(
@@ -279,6 +294,12 @@ def _verify_database_messages_data_invariants(
             if type(o_val) is not type(p_val):
                 raise OutputBuildError(f"Type changed for {file_name}[{idx}].{key}")
             if isinstance(o_val, str):
+                if key == "note":
+                    if _strip_help_description_body(o_val) != _strip_help_description_body(p_val):
+                        raise OutputBuildError(
+                            f"Non-Help Description note content changed in {file_name}[{idx}].note"
+                        )
+                    continue
                 expected = _system_message_placeholders(o_val)
                 actual = _system_message_placeholders(p_val)
                 if expected != actual:
@@ -649,6 +670,47 @@ def build_patch_zip(
                             "bytes_size": len(patched_bytes),
                         }
                     )
+
+                # Patch active js/plugins.js display parameters when present and translated.
+                js_dir = inspector.find_child_ci(parsed.profile.app_root, "js", want_dir=True)
+                orig_plugins_js = (
+                    inspector.find_child_ci(js_dir, "plugins.js", want_dir=False)
+                    if js_dir is not None
+                    else None
+                )
+                if orig_plugins_js is not None and orig_plugins_js.is_file():
+                    from lokarpg.engines.rm_json.plugins_parser import (
+                        inject_plugins_js_translations,
+                    )
+
+                    orig_p_bytes = _read_bytes_capped(
+                        orig_plugins_js, inspector.MAX_JSON_FILE_BYTES
+                    )
+                    orig_p_text = orig_p_bytes.decode("utf-8-sig", errors="strict")
+                    patched_p_text = inject_plugins_js_translations(
+                        orig_p_text,
+                        parsed.units,
+                        plan.translations,
+                    )
+                    if patched_p_text != orig_p_text:
+                        patched_p_bytes = patched_p_text.encode("utf-8")
+                        p_prefix = (
+                            "www/"
+                            if parsed.profile.engine == "mv"
+                            and rel_prefix.lower().startswith("www/")
+                            else ""
+                        )
+                        p_rel = f"{p_prefix}{js_dir.name}/{orig_plugins_js.name}"
+                        zf.writestr(p_rel, patched_p_bytes)
+                        file_records.append(
+                            {
+                                "archive_path": p_rel,
+                                "file_name": orig_plugins_js.name,
+                                "orig_sha256": _sha256_bytes(orig_p_bytes),
+                                "patched_sha256": _sha256_bytes(patched_p_bytes),
+                                "bytes_size": len(patched_p_bytes),
+                            }
+                        )
 
             manifest: dict[str, Any] = {
                 "schema_version": 1,
@@ -1997,6 +2059,216 @@ def import_mtool_json(
         if entries:
             cache.upsert_translations(entries, allow_overwrite_human=allow_overwrite_human)
     return mapped
+
+
+def export_gettext_po(
+    parsed: ParsedProject,
+    translations: Mapping[str, str],
+    output_path: Path,
+    *,
+    source_lang: str = "en",
+    qa_flags_by_unit: Mapping[str, Sequence[str]] | None = None,
+) -> Path:
+    """Export eligible units and translations to UTF-8 Gettext `.po` format."""
+    import polib
+
+    po = polib.POFile(wrapwidth=0)
+    po.metadata = {
+        "Project-Id-Version": parsed.profile.game_title or "LokaRPG",
+        "Language": "id",
+        "MIME-Version": "1.0",
+        "Content-Type": "text/plain; charset=UTF-8",
+        "Content-Transfer-Encoding": "8bit",
+        "X-Source-Language": source_lang,
+    }
+    for unit in parsed.units:
+        if unit.protected_logic or unit.unsupported:
+            continue
+        comment_lines = [
+            f"speaker: {unit.speaker}",
+            f"location: {unit.location}",
+            f"bucket: {unit.bucket}",
+        ]
+        if qa_flags_by_unit:
+            flags = qa_flags_by_unit.get(unit.unit_id)
+            if flags:
+                comment_lines.append(f"qa: {', '.join(flags)}")
+        po.append(
+            polib.POEntry(
+                msgctxt=unit.unit_id,
+                msgid=unit.source_text,
+                msgstr=translations.get(unit.unit_id, ""),
+                comment="\n".join(comment_lines),
+            )
+        )
+    return _atomic_write_text(output_path, str(po))
+
+
+def import_gettext_po(
+    parsed: ParsedProject,
+    po_path: Path,
+    cache: TranslationCache,
+    *,
+    source_lang: str = "en",
+    allow_overwrite_human: bool = False,
+) -> dict[str, str]:
+    """Import edited Gettext `.po` entries back into `TranslationCache` as `human_edit`."""
+    import polib
+
+    _read_bytes_capped(po_path, inspector.MAX_JSON_FILE_BYTES)
+    po = polib.pofile(str(po_path), encoding="utf-8-sig")
+
+    units_by_id = {
+        u.unit_id: u for u in parsed.units if not u.protected_logic and not u.unsupported
+    }
+    prog_map = {}
+    latest_job = cache.get_latest_job_for_project(
+        parsed.profile.project_root,
+        prefer_completed=True,
+    )
+    if latest_job is not None:
+        prog_map = cache.get_unit_progress_map(latest_job.job_id)
+
+    candidates: list[tuple[TextUnit, str, str, str | None, str, bool]] = []
+    lookup_keys: list[str] = []
+    for entry in po:
+        if entry.obsolete or "fuzzy" in entry.flags:
+            continue
+        uid = (entry.msgctxt or "").strip()
+        if not uid or uid not in units_by_id:
+            continue
+        unit = units_by_id[uid]
+        raw_src = (entry.msgid or "").replace("\r\n", "\n").replace("\r", "\n")
+        norm_unit_src = unit.source_text.replace("\r\n", "\n").replace("\r", "\n")
+        if raw_src != norm_unit_src:
+            logger.warning("Skipping PO entry with mismatched msgid for %s", uid)
+            continue
+        val = (entry.msgstr or "").replace("\r\n", "\n").replace("\r", "\n")
+        if not val.strip():
+            continue
+        validation = validate_translation(
+            unit.source_text,
+            val,
+            bucket=unit.bucket,
+            source_lang=source_lang,
+            custom_tags=parsed.profile.plugins.custom_text_macros,
+            enable_mz_slug_macros=(parsed.profile.engine != "mv"),
+        )
+        if not validation.valid:
+            logger.warning(
+                "Skipping invalid PO entry for %s: %s",
+                unit.unit_id,
+                "; ".join(iss.code for iss in validation.issues),
+            )
+            continue
+        po_key = build_cache_key(
+            mode="human",
+            provider="manual",
+            model_id="po",
+            prompt_ver="v1",
+            glossary_hash="none",
+            pronoun_matrix_hash="none",
+            style_guide_hash="none",
+            speaker_id=unit.speaker,
+            context_bucket=unit.bucket,
+            normalized_source=unit.source_text,
+            source_lang=source_lang,
+        )
+        prog = prog_map.get(unit.unit_id)
+        is_quarantined = prog is not None and prog.status == "quarantined"
+        unit_manual_key = build_unit_manual_xlsx_key(
+            unit.unit_id,
+            unit.speaker,
+            unit.bucket,
+            unit.source_text,
+            source_lang=source_lang,
+        )
+        job_key = prog.cache_key if prog is not None and prog.cache_key else None
+        lookup_keys.append(unit_manual_key)
+        lookup_keys.append(po_key)
+        if job_key is not None and job_key != po_key:
+            lookup_keys.append(job_key)
+        candidates.append((unit, val, po_key, job_key, unit_manual_key, is_quarantined))
+
+    imported: dict[str, str] = {}
+    if not candidates:
+        return imported
+
+    existing_entries = cache.get_translations_batch(lookup_keys)
+    tm_keys = [(hash_source_text(u.source_text), u.bucket) for u, *_ in candidates]
+    human_tm = cache.lookup_human_tm_batch(tm_keys, source_lang=source_lang)
+    non_human_texts = cache.lookup_non_human_texts_batch(tm_keys, source_lang=source_lang)
+    sig_distinct_dsts: dict[tuple[str, str, str], set[str]] = defaultdict(set)
+    for unit, val, _po_key, _job_key, unit_manual_key, _is_q in candidates:
+        sig = (unit.speaker, unit.bucket, unit.source_text)
+        sig_distinct_dsts[sig].add(val)
+        existing_unit_manual = existing_entries.get(unit_manual_key)
+        if (
+            not allow_overwrite_human
+            and existing_unit_manual is not None
+            and existing_unit_manual.origin == "human_edit"
+        ):
+            sig_distinct_dsts[sig].add(existing_unit_manual.translated_text)
+
+    to_write: list[CacheEntry] = []
+    for unit, val, po_key, job_key, unit_manual_key, is_quarantined in candidates:
+        existing_unit_manual = existing_entries.get(unit_manual_key)
+        existing_job = existing_entries.get(job_key) if job_key is not None else None
+        if not allow_overwrite_human and (
+            (existing_unit_manual is not None and existing_unit_manual.origin == "human_edit")
+            or (existing_job is not None and existing_job.origin == "human_edit")
+        ):
+            continue
+        src_hash = hash_source_text(unit.source_text)
+        is_shared_collision = (
+            len(sig_distinct_dsts[(unit.speaker, unit.bucket, unit.source_text)]) > 1
+        )
+        if _should_skip_existing_import(
+            val,
+            src_hash=src_hash,
+            bucket_str=unit.bucket,
+            unit_manual_key=unit_manual_key,
+            manual_key=po_key,
+            job_key=job_key,
+            is_shared_collision=is_shared_collision,
+            is_quarantined=is_quarantined,
+            existing_entries=existing_entries,
+            human_tm=human_tm,
+            non_human_texts=non_human_texts,
+        ):
+            continue
+        keys_to_write = [unit_manual_key]
+        if not is_shared_collision and po_key not in keys_to_write:
+            keys_to_write.append(po_key)
+        if not allow_overwrite_human:
+            keys_to_write = [
+                k
+                for k in keys_to_write
+                if (prev := existing_entries.get(k)) is None or prev.origin != "human_edit"
+            ]
+            if not keys_to_write:
+                continue
+        for key in keys_to_write:
+            to_write.append(
+                CacheEntry(
+                    cache_key=key,
+                    source_hash=src_hash,
+                    context_bucket=unit.bucket,
+                    speaker_id=unit.speaker,
+                    mode="human",
+                    provider="manual",
+                    model_id="xlsx_unit" if key == unit_manual_key else "po",
+                    source_text=unit.source_text,
+                    translated_text=val,
+                    origin="human_edit",
+                    source_lang=source_lang,
+                )
+            )
+        imported[unit.unit_id] = val
+
+    if to_write:
+        cache.upsert_translations(to_write, allow_overwrite_human=allow_overwrite_human)
+    return imported
 
 
 def resolve_cached_translations(

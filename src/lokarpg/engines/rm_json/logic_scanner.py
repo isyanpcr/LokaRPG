@@ -61,6 +61,43 @@ def _is_js_quote_prefix_keyword(code: str, quote_pos: int) -> bool:
 
 _MAP_FILE_RE = re.compile(r"^Map\d{3,}\.json$", re.IGNORECASE)
 _NOTE_TABLES: tuple[str, ...] = (*DATABASE_TABLES, "Tilesets")
+_SYNTHESIS_BLOCK_RE = re.compile(
+    r"<Synthesis\s+Ingredients>(.*?)</Synthesis\s+Ingredients>",
+    re.IGNORECASE | re.DOTALL,
+)
+_SYNTHESIS_ID_RE = re.compile(r"^(item|weapon|armor)\s+(\d+)$", re.IGNORECASE)
+_SYNTHESIS_NAME_PREFIX_RE = re.compile(r"^(?:item|weapon|armor)\s*:\s*(.+)$", re.IGNORECASE)
+
+
+def _scan_synthesis_ingredients(
+    note: Any,
+    cross_ref_row_locks: dict[str, str],
+    cross_ref_name_locks: dict[str, str],
+) -> None:
+    if not isinstance(note, str) or "<" not in note:
+        return
+    for block_match in _SYNTHESIS_BLOCK_RE.finditer(note):
+        for raw_line in block_match.group(1).splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            id_m = _SYNTHESIS_ID_RE.fullmatch(line)
+            if id_m is not None:
+                tbl = f"{id_m.group(1).capitalize()}s.json"
+                cross_ref_row_locks.setdefault(
+                    f"{tbl}:{int(id_m.group(2))}",
+                    "cross_ref_lock:synthesis",
+                )
+                continue
+            pref_m = _SYNTHESIS_NAME_PREFIX_RE.fullmatch(line)
+            if pref_m is not None:
+                name = pref_m.group(1).strip()
+                if name:
+                    cross_ref_name_locks.setdefault(name.casefold(), "cross_ref_lock:synthesis")
+                continue
+            cross_ref_name_locks.setdefault(line.casefold(), "cross_ref_lock:synthesis")
+
+
 _TRIVIAL_LITERAL_RE = re.compile(
     r"^(?:[+-]?\d+(?:\.\d+)?|true|false|null|undefined)$",
     re.IGNORECASE,
@@ -470,6 +507,8 @@ def _scan_command_list(
     counts: dict[str, int],
     index_sensitive: set[str],
     mz_plugin_counts: list[int] | None = None,
+    cross_ref_row_locks: dict[str, str] | None = None,
+    cross_ref_name_locks: dict[str, str] | None = None,
 ) -> None:
     idx = 0
     length = len(cmd_list)
@@ -500,6 +539,10 @@ def _scan_command_list(
                         hits,
                         counts,
                     )
+                    if cross_ref_name_locks is not None and lit.strip():
+                        cross_ref_name_locks.setdefault(
+                            lit.strip().casefold(), "cross_ref_lock:111"
+                        )
             elif (
                 cond_type == 4
                 and len(params) >= 4
@@ -516,6 +559,24 @@ def _scan_command_list(
                     hits,
                     counts,
                 )
+                if cross_ref_row_locks is not None and type(params[1]) is int:
+                    cross_ref_row_locks.setdefault(f"Actors.json:{params[1]}", "cross_ref_lock:111")
+                if cross_ref_name_locks is not None and params[3].strip():
+                    cross_ref_name_locks.setdefault(
+                        params[3].strip().casefold(), "cross_ref_lock:111"
+                    )
+            idx += 1
+            continue
+
+        if code == 320 and params and type(params[0]) is int:
+            if cross_ref_row_locks is not None:
+                cross_ref_row_locks.setdefault(f"Actors.json:{params[0]}", "cross_ref_lock:320")
+            idx += 1
+            continue
+
+        if code == 303 and params and type(params[0]) is int:
+            if cross_ref_row_locks is not None:
+                cross_ref_row_locks.setdefault(f"Actors.json:{params[0]}", "cross_ref_lock:303")
             idx += 1
             continue
 
@@ -768,6 +829,8 @@ def _scan_map_file(
     mz_plugin_counts: list[int] | None = None,
     *,
     map_data: Any | None = None,
+    cross_ref_row_locks: dict[str, str] | None = None,
+    cross_ref_name_locks: dict[str, str] | None = None,
 ) -> None:
     if map_data is None:
         map_data = read_mv_json(map_path)
@@ -802,6 +865,8 @@ def _scan_map_file(
                     counts,
                     index_sensitive,
                     mz_plugin_counts=mz_plugin_counts,
+                    cross_ref_row_locks=cross_ref_row_locks,
+                    cross_ref_name_locks=cross_ref_name_locks,
                 )
 
 
@@ -833,6 +898,8 @@ def scan_project_logic(
     counts: dict[str, int] = {}
     index_sensitive: set[str] = set()
     mz_plugin_counts = [0]
+    cross_ref_row_locks: dict[str, str] = {}
+    cross_ref_name_locks: dict[str, str] = {}
     data_dir = profile.data_dir
     resolved_data_dir = data_dir.resolve()
 
@@ -851,6 +918,8 @@ def scan_project_logic(
                 index_sensitive,
                 mz_plugin_counts=mz_plugin_counts,
                 map_data=map_data,
+                cross_ref_row_locks=cross_ref_row_locks,
+                cross_ref_name_locks=cross_ref_name_locks,
             )
 
     common_path = find_child_ci(data_dir, "CommonEvents.json", want_dir=False)
@@ -873,6 +942,8 @@ def scan_project_logic(
                             counts,
                             index_sensitive,
                             mz_plugin_counts=mz_plugin_counts,
+                            cross_ref_row_locks=cross_ref_row_locks,
+                            cross_ref_name_locks=cross_ref_name_locks,
                         )
 
     troops_path = find_child_ci(data_dir, "Troops.json", want_dir=False)
@@ -898,6 +969,8 @@ def scan_project_logic(
                                 counts,
                                 index_sensitive,
                                 mz_plugin_counts=mz_plugin_counts,
+                                cross_ref_row_locks=cross_ref_row_locks,
+                                cross_ref_name_locks=cross_ref_name_locks,
                             )
 
     for table in _NOTE_TABLES:
@@ -926,6 +999,11 @@ def scan_project_logic(
                     protected,
                     hits,
                     counts,
+                )
+                _scan_synthesis_ingredients(
+                    row.get("note"),
+                    cross_ref_row_locks,
+                    cross_ref_name_locks,
                 )
 
     for plugin_name, params in profile.plugins.plugin_params.items():
@@ -967,4 +1045,6 @@ def scan_project_logic(
         untouched_english_like_total=sum(counts.values()),
         index_sensitive_locations=frozenset(index_sensitive),
         mz_plugin_command_count=mz_plugin_counts[0],
+        cross_ref_row_locks=cross_ref_row_locks,
+        cross_ref_name_locks=cross_ref_name_locks,
     )

@@ -103,6 +103,30 @@ _DATABASE_MESSAGE_FIELDS: tuple[
     ("Skills.json", ("message1", "message2")),
     ("States.json", ("message1", "message2", "message3", "message4")),
 )
+_FULL_DB_DISPLAY_FIELDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("Actors.json", ("name", "nickname", "profile")),
+    ("Classes.json", ("name",)),
+    ("Skills.json", ("name", "description")),
+    ("Items.json", ("name", "description")),
+    ("Weapons.json", ("name", "description")),
+    ("Armors.json", ("name", "description")),
+    ("Enemies.json", ("name",)),
+    ("States.json", ("name",)),
+)
+_HELP_DESC_RE = re.compile(
+    r"(<Help\s+Description>\r?\n?)(.*?)(\r?\n?</Help\s+Description>)",
+    re.IGNORECASE | re.DOTALL,
+)
+_HELP_DESC_LOC_RE = re.compile(r"^([A-Za-z]+)\[(\d+)\]\.note#help_description$")
+_DB_FIELD_LOC_RE = re.compile(
+    r"^(Actors|Classes|Skills|Items|Weapons|Armors|Enemies|States)\[(\d+)\]"
+    r"\.(name|nickname|profile|description)$"
+)
+_MZ_357_LOC_RE = re.compile(
+    r"^(?:events\[(\d+)\]\.pages\[(\d+)\]"
+    r"|commonEvents\[(\d+)\]"
+    r"|troops\[(\d+)\]\.pages\[(\d+)\])\.list\[(\d+)\]\.parameters\[3\]\."
+)
 _JP_ACTOR_FIELDS: tuple[str, ...] = ("name", "nickname")
 _PURE_ACTOR_REF_RE = re.compile(r"^\s*(?:\\[nN]\[\d+\]\s*)+$")
 _FULLWIDTH_DIGIT_TRANS = str.maketrans("０１２３４５６７８９", "0123456789")
@@ -873,6 +897,7 @@ def _extract_command_list(
     scroll_out: list[ScrollBlock],
     *,
     source_lang: str = "en",
+    plugin_protected_literals: frozenset[str] = frozenset(),
 ) -> None:
     idx = 0
     length = len(cmd_list)
@@ -1226,6 +1251,11 @@ def _extract_command_list(
             idx += 1
             continue
 
+        if code == 657:
+            # MZ command 657 is an editor-only preview continuation line; always skip.
+            idx += 1
+            continue
+
         if code in (356, 357):
             layout_rows, layout_width, layout_word_wrap = _update_page_layout_state(
                 code,
@@ -1234,8 +1264,116 @@ def _extract_command_list(
                 layout_width,
                 layout_word_wrap,
             )
+            if code == 357 and len(params) >= 4 and isinstance(params[3], Mapping):
+                from lokarpg.engines.rm_json.plugins_parser import extract_mz_357_units
+
+                extract_mz_357_units(
+                    params,
+                    file_name=loc.file_name,
+                    unit_prefix=f"{loc_prefix}:cmd{idx}",
+                    loc_prefix=f"{_format_container_loc(loc)}.list[{idx}]",
+                    protected_literals=plugin_protected_literals,
+                    out=units_out,
+                )
 
         idx += 1
+
+
+def _format_container_loc(loc: CommandLocation) -> str:
+    if loc.container_kind == "map_event":
+        return f"events[{loc.owner_id}].pages[{loc.page_index}]"
+    if loc.container_kind == "common_event":
+        return f"commonEvents[{loc.owner_id}]"
+    if loc.container_kind == "troop_page":
+        return f"troops[{loc.owner_id}].pages[{loc.page_index}]"
+    return loc.file_name
+
+
+def _extract_full_db_display_units(
+    data_dir: Path,
+    profile: ProjectProfile,
+    scan: LogicScanReport,
+    units_out: list[TextUnit],
+    *,
+    source_lang: str,
+    _read_json: Any = None,
+) -> None:
+    """Extract DB display fields and <Help Description> blocks with Cross-Ref Locks applied."""
+    read_fn = _read_json if _read_json is not None else read_mv_json
+    resolved_data_dir = data_dir.resolve()
+    existing_ids = {u.unit_id for u in units_out}
+    protected = scan.protected_literals
+    row_locks = scan.cross_ref_row_locks
+    name_locks = scan.cross_ref_name_locks
+
+    for file_name, fields in _FULL_DB_DISPLAY_FIELDS:
+        db_path = find_child_ci(data_dir, file_name, want_dir=False)
+        if db_path is None:
+            continue
+        if _is_reparse_or_symlink(db_path) or db_path.exists():
+            _ensure_within_base(db_path, resolved_data_dir, db_path.name)
+        if not db_path.is_file():
+            continue
+        rows = read_fn(db_path)
+        if not isinstance(rows, list):
+            continue
+        stem = db_path.stem
+        seen_row_ids: set[Any] = set()
+        for row_index, row in enumerate(rows):
+            if not isinstance(row, dict):
+                continue
+            raw_id = row.get("id")
+            row_id = raw_id if raw_id is not None else row_index
+            row_key = f"{row_id}_i{row_index}" if row_id in seen_row_ids else row_id
+            seen_row_ids.add(row_id)
+            row_lock_reason = row_locks.get(f"{file_name}:{row_id}")
+
+            for field in fields:
+                val = row.get(field)
+                if not isinstance(val, str) or not val.strip():
+                    continue
+                unit_id = f"{stem}:{row_key}:{field}"
+                if unit_id in existing_ids:
+                    continue
+                if field == "name":
+                    lock_reason = row_lock_reason or name_locks.get(val.strip().casefold())
+                else:
+                    lock_reason = None
+                is_prot = bool(lock_reason) or _is_protected_text(val, protected)
+                units_out.append(
+                    TextUnit(
+                        unit_id=unit_id,
+                        file_name=file_name,
+                        bucket="UI_MENU",
+                        source_text=val,
+                        speaker="NARRATOR",
+                        location=f"{stem}[{row_index}].{field}",
+                        protected_logic=is_prot,
+                        lock_reason=lock_reason,
+                    )
+                )
+                existing_ids.add(unit_id)
+
+            note_val = row.get("note")
+            if isinstance(note_val, str) and "<" in note_val:
+                m_help = _HELP_DESC_RE.search(note_val)
+                if m_help is not None:
+                    inner = m_help.group(2)
+                    if inner.strip():
+                        unit_id = f"{stem}:{row_key}:note:help_description"
+                        if unit_id not in existing_ids:
+                            units_out.append(
+                                TextUnit(
+                                    unit_id=unit_id,
+                                    file_name=file_name,
+                                    bucket="UI_MENU",
+                                    source_text=inner,
+                                    speaker="NARRATOR",
+                                    location=f"{stem}[{row_index}].note#help_description",
+                                    protected_logic=_is_protected_text(inner, protected),
+                                )
+                            )
+                            existing_ids.add(unit_id)
 
 
 def _extract_database_messages(
@@ -1400,6 +1538,11 @@ def extract_project(
         return read_mv_json(path, allowed_base=resolved_data_dir)
 
     protected = scan.protected_literals
+    non_plugin_protected = frozenset(
+        h.literal
+        for h in scan.occurrences
+        if h.source_kind not in ("plugin_param", "plugin_command")
+    )
     data_dir = profile.data_dir
     resolved_data_dir = data_dir.resolve()
     json_files = iter_json_files_ci(data_dir)
@@ -1546,6 +1689,7 @@ def extract_project(
                         choices_out=choice_groups,
                         scroll_out=scroll_blocks,
                         source_lang=source_lang,
+                        plugin_protected_literals=non_plugin_protected,
                     )
 
     _extract_database_messages(
@@ -1563,6 +1707,26 @@ def extract_project(
         source_lang=source_lang,
         _read_json=load_json,
     )
+    _extract_full_db_display_units(
+        data_dir,
+        profile,
+        scan,
+        units,
+        source_lang=source_lang,
+        _read_json=load_json,
+    )
+
+    js_dir = find_child_ci(profile.app_root, "js", want_dir=True)
+    plugins_js_path = find_child_ci(js_dir, "plugins.js", want_dir=False) if js_dir else None
+    if plugins_js_path is not None and plugins_js_path.is_file():
+        from lokarpg.engines.rm_json.plugins_parser import extract_plugins_js_units
+
+        units.extend(
+            extract_plugins_js_units(
+                plugins_js_path,
+                protected_literals=non_plugin_protected,
+            )
+        )
 
     return ParsedProject(
         profile=profile,
@@ -1912,6 +2076,108 @@ def inject_project(
         data = ensure_loaded(db_entry.file_name)
         data[db_entry.row_index][db_entry.field_name] = raw
         dirty_files.add(db_entry.file_name)
+
+    for unit in parsed.units:
+        if unit.unit_id not in eligible_ids:
+            continue
+        db_m = _DB_FIELD_LOC_RE.fullmatch(unit.location)
+        if db_m is not None:
+            stem = db_m.group(1)
+            if (
+                stem == "Actors"
+                and source_lang in ("ja", "auto")
+                and db_m.group(3) in ("name", "nickname")
+            ):
+                continue
+            row_idx = int(db_m.group(2))
+            field_name = db_m.group(3)
+            cand = translations[unit.unit_id]
+            if not isinstance(cand, str) or not cand.strip():
+                continue
+            fname = f"{stem}.json"
+            data = ensure_loaded(fname)
+            if (
+                isinstance(data, list)
+                and 0 <= row_idx < len(data)
+                and isinstance(data[row_idx], dict)
+                and isinstance(data[row_idx].get(field_name), str)
+            ):
+                data[row_idx][field_name] = cand
+                dirty_files.add(fname)
+            continue
+
+        help_m = _HELP_DESC_LOC_RE.fullmatch(unit.location)
+        if help_m is not None:
+            stem = help_m.group(1)
+            row_idx = int(help_m.group(2))
+            cand = translations[unit.unit_id]
+            if not isinstance(cand, str):
+                continue
+            fname = f"{stem}.json"
+            data = ensure_loaded(fname)
+            if (
+                isinstance(data, list)
+                and 0 <= row_idx < len(data)
+                and isinstance(data[row_idx], dict)
+                and isinstance(data[row_idx].get("note"), str)
+            ):
+                orig_note = data[row_idx]["note"]
+                new_note = _HELP_DESC_RE.sub(
+                    lambda m, replacement=cand: f"{m.group(1)}{replacement}{m.group(3)}",
+                    orig_note,
+                    count=1,
+                )
+                if new_note != orig_note:
+                    data[row_idx]["note"] = new_note
+                    dirty_files.add(fname)
+
+    # Apply MZ 357 safe display argument edits without touching 657 or non-display args.
+    mz_357_groups: dict[tuple[str, str, int, int | None, int], list[TextUnit]] = {}
+    for unit in parsed.units:
+        if unit.unit_id not in eligible_ids:
+            continue
+        m357 = _MZ_357_LOC_RE.match(unit.location)
+        if m357 is None:
+            continue
+        cmd_idx = int(m357.group(6))
+        if m357.group(1) is not None:
+            key = (unit.file_name, "map_event", int(m357.group(1)), int(m357.group(2)), cmd_idx)
+        elif m357.group(3) is not None:
+            key = (unit.file_name, "common_event", int(m357.group(3)), None, cmd_idx)
+        else:
+            key = (unit.file_name, "troop_page", int(m357.group(4)), int(m357.group(5)), cmd_idx)
+        mz_357_groups.setdefault(key, []).append(unit)
+    if mz_357_groups:
+        from lokarpg.engines.rm_json.plugins_parser import patch_mz_357_args
+
+        for (fname, ckind, oid, pidx, cmd_idx), g_units in mz_357_groups.items():
+            loc = CommandLocation(
+                file_name=fname,
+                container_kind=ckind,  # type: ignore[arg-type]
+                owner_id=oid,
+                page_index=pidx,
+            )
+            data = ensure_loaded(fname)
+            cmd_list = _get_command_list(data, loc)
+            if 0 <= cmd_idx < len(cmd_list):
+                cmd = cmd_list[cmd_idx]
+                params = cmd.get("parameters") if isinstance(cmd, dict) else None
+                if (
+                    isinstance(cmd, dict)
+                    and cmd.get("code") == 357
+                    and isinstance(params, list)
+                    and len(params) >= 4
+                    and isinstance(params[3], dict)
+                ):
+                    u_prefix = g_units[0].unit_id.split(":357.", 1)[0]
+                    new_args, changed = patch_mz_357_args(
+                        params[3],
+                        unit_prefix=u_prefix,
+                        translations=translations,
+                    )
+                    if changed:
+                        params[3] = new_args
+                        dirty_files.add(fname)
 
     for unit in parsed.units:
         if unit.file_name != "Actors.json" or unit.unit_id not in eligible_ids:

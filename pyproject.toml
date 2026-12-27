@@ -50,6 +50,7 @@ dependencies = [
     "python-multipart>=0.0.31",
     "keyring>=25.0",
     "rapidfuzz>=4.0.1",
+    "polib>=1.2.0",
 ]
 
 [project.urls]
@@ -60,6 +61,7 @@ Issues = "https://github.com/isyanpcr/LokaRPG/issues"
 [project.scripts]
 lokarpg = "lokarpg.cli:main"
 mv-id = "lokarpg.cli:main"
+lokarpg-mcp = "lokarpg.mcp_server:main"
 
 [project.optional-dependencies]
 dev = [
@@ -67,6 +69,12 @@ dev = [
     "pytest-xdist>=3.6",
     "pytest-timeout>=2.3",
     "ruff>=0.17.1,<0.18",
+]
+mcp = [
+    "mcp>=2,<3",
+]
+bench = [
+    "sacrebleu>=2.6.0",
 ]
 
 [tool.pytest.ini_options]

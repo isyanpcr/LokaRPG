@@ -6150,7 +6150,7 @@ class JobManager:
                 if u.unsupported:
                     u_reason = u.unsupported_reason or "unsupported"
                 elif u.protected_logic:
-                    u_reason = "protected_logic"
+                    u_reason = u.lock_reason or "protected_logic"
                 elif prog is not None and prog.status == "skipped":
                     u_reason = "skipped_by_pipeline"
                 else:

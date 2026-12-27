@@ -465,6 +465,8 @@ class LogicScanReport(BaseModel):
     untouched_english_like_total: int = 0
     index_sensitive_locations: frozenset[str] = Field(default_factory=frozenset)
     mz_plugin_command_count: int = 0
+    cross_ref_row_locks: dict[str, str] = Field(default_factory=dict)
+    cross_ref_name_locks: dict[str, str] = Field(default_factory=dict)
 
 
 class CommandLocation(BaseModel):
@@ -489,6 +491,7 @@ class TextUnit(BaseModel):
     source_text: str
     speaker: str = "NARRATOR"
     protected_logic: bool = False
+    lock_reason: str | None = None
     unsupported: bool = False
     unsupported_reason: str | None = None
     location: str

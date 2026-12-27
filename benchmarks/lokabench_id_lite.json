@@ -1,0 +1,402 @@
+[
+  {
+    "id": "lb_en_01",
+    "source_lang": "en",
+    "source_text": "I will protect you, no matter what happens!",
+    "reference_id": "Aku akan melindungimu, apa pun yang terjadi!",
+    "bucket": "DIALOGUE",
+    "speaker": "Raka",
+    "category": "pronouns",
+    "register": "santai"
+  },
+  {
+    "id": "lb_en_02",
+    "source_lang": "en",
+    "source_text": "Did you forget where we hid the silver key?",
+    "reference_id": "Apa kamu lupa di mana kita menyembunyikan kunci perak itu?",
+    "bucket": "DIALOGUE",
+    "speaker": "Lyra",
+    "category": "pronouns",
+    "register": "santai"
+  },
+  {
+    "id": "lb_en_03",
+    "source_lang": "en",
+    "source_text": "I am honored to serve you, Your Majesty.",
+    "reference_id": "Saya merasa terhormat dapat melayani Anda, Yang Mulia.",
+    "bucket": "DIALOGUE",
+    "speaker": "Aldric",
+    "category": "pronouns",
+    "register": "formal"
+  },
+  {
+    "id": "lb_en_04",
+    "source_lang": "en",
+    "source_text": "Leave the vanguard to me, and cover my back!",
+    "reference_id": "Serahkan barisan depan padaku, lalu lindungi punggungku!",
+    "bucket": "DIALOGUE",
+    "speaker": "Kael",
+    "category": "pronouns",
+    "register": "santai"
+  },
+  {
+    "id": "lb_en_05",
+    "source_lang": "en",
+    "source_text": "It is raining cats and dogs outside the castle gate.",
+    "reference_id": "Di luar gerbang kastel hujan turun sangat deras.",
+    "bucket": "DIALOGUE",
+    "speaker": "Rina",
+    "category": "calques",
+    "register": "santai"
+  },
+  {
+    "id": "lb_en_06",
+    "source_lang": "en",
+    "source_text": "Break a leg at the grand tournament tonight!",
+    "reference_id": "Semoga berhasil di turnamen besar malam ini!",
+    "bucket": "DIALOGUE",
+    "speaker": "Alden",
+    "category": "calques",
+    "register": "santai"
+  },
+  {
+    "id": "lb_en_07",
+    "source_lang": "en",
+    "source_text": "Keep an eye on the bridge while I inspect the ruins.",
+    "reference_id": "Awasi jembatan itu selagi aku memeriksa reruntuhan.",
+    "bucket": "DIALOGUE",
+    "speaker": "Raka",
+    "category": "calques",
+    "register": "santai"
+  },
+  {
+    "id": "lb_en_08",
+    "source_lang": "en",
+    "source_text": "That merchant is trying to pull my leg again.",
+    "reference_id": "Pedagang itu mencoba mengerjaiku lagi.",
+    "bucket": "DIALOGUE",
+    "speaker": "Lyra",
+    "category": "calques",
+    "register": "santai"
+  },
+  {
+    "id": "lb_en_09",
+    "source_lang": "en",
+    "source_text": "Boom! The stone door shattered into dust!",
+    "reference_id": "Duar! Pintu batu itu hancur berkeping-keping menjadi debu!",
+    "bucket": "DIALOGUE",
+    "speaker": "NARRATOR",
+    "category": "sfx",
+    "register": "netral"
+  },
+  {
+    "id": "lb_en_10",
+    "source_lang": "en",
+    "source_text": "Clang! His blade deflected the heavy arrow.",
+    "reference_id": "Trang! Pedangnya menangkis panah berat itu.",
+    "bucket": "BATTLE_LOG",
+    "speaker": "SYSTEM",
+    "category": "sfx",
+    "register": "netral"
+  },
+  {
+    "id": "lb_en_11",
+    "source_lang": "en",
+    "source_text": "Creak... the ancient cellar stairs groaned beneath us.",
+    "reference_id": "Kriet... tangga ruang bawah tanah kuno itu berderit di bawah kami.",
+    "bucket": "DIALOGUE",
+    "speaker": "NARRATOR",
+    "category": "sfx",
+    "register": "netral"
+  },
+  {
+    "id": "lb_en_12",
+    "source_lang": "en",
+    "source_text": "\\n<Raka>Take this \\C[2]Healing Herb\\C[0], \\N[1]!",
+    "reference_id": "\\n<Raka>Ambil \\C[2]Tanaman Obat\\C[0] ini, \\N[1]!",
+    "bucket": "DIALOGUE",
+    "speaker": "Raka",
+    "category": "escape_codes",
+    "register": "santai"
+  },
+  {
+    "id": "lb_en_13",
+    "source_lang": "en",
+    "source_text": "You earned \\V[12] \\G from clearing the cavern\\.",
+    "reference_id": "Kamu memperoleh \\V[12] \\G setelah menaklukkan gua itu\\.",
+    "bucket": "DIALOGUE",
+    "speaker": "SYSTEM",
+    "category": "escape_codes",
+    "register": "netral"
+  },
+  {
+    "id": "lb_en_14",
+    "source_lang": "en",
+    "source_text": "\\I[64]\\C[3]Iron Key\\C[0] was placed inside your pouch!",
+    "reference_id": "\\I[64]\\C[3]Kunci Besi\\C[0] telah dimasukkan ke kantongmu!",
+    "bucket": "DIALOGUE",
+    "speaker": "NARRATOR",
+    "category": "escape_codes",
+    "register": "netral"
+  },
+  {
+    "id": "lb_en_15",
+    "source_lang": "en",
+    "source_text": "\\C[2]\\N[1]\\C[0] dealt \\V[8] damage to the wolf!",
+    "reference_id": "\\C[2]\\N[1]\\C[0] memberi \\V[8] kerusakan pada serigala itu!",
+    "bucket": "BATTLE_LOG",
+    "speaker": "SYSTEM",
+    "category": "escape_codes",
+    "register": "netral"
+  },
+  {
+    "id": "lb_en_16",
+    "source_lang": "en",
+    "source_text": "The storm knocked out the lighthouse lantern last night,\nso ships sailing past the reef need a new signal fire\nbefore dusk falls over the harbor.",
+    "reference_id": "Badai memadamkan lentera mercusuar semalam,\njadi kapal yang melewati karang butuh api sinyal baru\nsebelum senja turun di pelabuhan.",
+    "bucket": "DIALOGUE",
+    "speaker": "Elder",
+    "category": "layout_wrap",
+    "register": "netral"
+  },
+  {
+    "id": "lb_en_17",
+    "source_lang": "en",
+    "source_text": "If you follow the mossy footpath behind the windmill,\nyou will reach an abandoned watchtower overlooking\nthe quiet valley where travelers often rest.",
+    "reference_id": "Jika kamu mengikuti jalan setapak berlumut di balik kincir,\nkamu akan tiba di menara pengawas terbengkalai\nyang menghadap lembah sunyi tempat musafir beristirahat.",
+    "bucket": "DIALOGUE",
+    "speaker": "Rina",
+    "category": "layout_wrap",
+    "register": "santai"
+  },
+  {
+    "id": "lb_en_18",
+    "source_lang": "en",
+    "source_text": "Gather three lantern shards from the flooded shrine,\nreturn them to the blacksmith before midnight,\nand he will forge a charm strong enough to hold.",
+    "reference_id": "Kumpulkan tiga pecahan lentera dari kuil yang banjir,\nserahkan pada pandai besi sebelum tengah malam,\ndan ia akan menempa jimat yang cukup kuat.",
+    "bucket": "DIALOGUE",
+    "speaker": "Aldric",
+    "category": "layout_wrap",
+    "register": "netral"
+  },
+  {
+    "id": "lb_en_19",
+    "source_lang": "en",
+    "source_text": "Please review the treaty carefully before signing it.",
+    "reference_id": "Mohon periksa perjanjian ini dengan saksama sebelum Anda menandatanganinya.",
+    "bucket": "DIALOGUE",
+    "speaker": "Chancellor",
+    "category": "register_formal_casual",
+    "register": "formal"
+  },
+  {
+    "id": "lb_en_20",
+    "source_lang": "en",
+    "source_text": "Hey, grab some bread before we hit the road!",
+    "reference_id": "Hei, ambil roti dulu sebelum kita berangkat!",
+    "bucket": "DIALOGUE",
+    "speaker": "Kael",
+    "category": "register_formal_casual",
+    "register": "santai"
+  },
+  {
+    "id": "lb_en_21",
+    "source_lang": "en",
+    "source_text": "Kindly state your business at the royal archive.",
+    "reference_id": "Silakan sampaikan keperluan Anda di arsip kerajaan.",
+    "bucket": "DIALOGUE",
+    "speaker": "Archivist",
+    "category": "register_formal_casual",
+    "register": "formal"
+  },
+  {
+    "id": "lb_en_22",
+    "source_lang": "en",
+    "source_text": "New Game",
+    "reference_id": "Permainan Baru",
+    "bucket": "UI_MENU",
+    "speaker": "SYSTEM",
+    "category": "rpg_ui",
+    "register": "netral"
+  },
+  {
+    "id": "lb_en_23",
+    "source_lang": "en",
+    "source_text": "Equipment",
+    "reference_id": "Perlengkapan",
+    "bucket": "UI_MENU",
+    "speaker": "SYSTEM",
+    "category": "rpg_ui",
+    "register": "netral"
+  },
+  {
+    "id": "lb_en_24",
+    "source_lang": "en",
+    "source_text": "Save Data",
+    "reference_id": "Simpan Data",
+    "bucket": "UI_MENU",
+    "speaker": "SYSTEM",
+    "category": "rpg_ui",
+    "register": "netral"
+  },
+  {
+    "id": "lb_en_25",
+    "source_lang": "en",
+    "source_text": "Rest at the inn",
+    "reference_id": "Beristirahat di penginapan",
+    "bucket": "CHOICE",
+    "speaker": "NARRATOR",
+    "category": "rpg_ui",
+    "register": "netral"
+  },
+  {
+    "id": "lb_ja_01",
+    "source_lang": "ja",
+    "source_text": "俺に任せてくれ、絶対に負けない！",
+    "reference_id": "Serahkan padaku, aku pasti tidak akan kalah!",
+    "bucket": "DIALOGUE",
+    "speaker": "Kael",
+    "category": "pronouns",
+    "register": "santai"
+  },
+  {
+    "id": "lb_ja_02",
+    "source_lang": "ja",
+    "source_text": "私がご案内いたしますので、どうぞご安心ください。",
+    "reference_id": "Saya yang akan memandu Anda, jadi silakan tenang saja.",
+    "bucket": "DIALOGUE",
+    "speaker": "Maid",
+    "category": "pronouns",
+    "register": "formal"
+  },
+  {
+    "id": "lb_ja_03",
+    "source_lang": "ja",
+    "source_text": "そんなの、猫の手も借りたいほど忙しいよ！",
+    "reference_id": "Saking sibuknya, bantuan apa pun bakal sangat menolong!",
+    "bucket": "DIALOGUE",
+    "speaker": "Rina",
+    "category": "calques",
+    "register": "santai"
+  },
+  {
+    "id": "lb_ja_04",
+    "source_lang": "ja",
+    "source_text": "あの商人はいつも鼻が高いから注意しろ。",
+    "reference_id": "Hati-hati, pedagang itu selalu bersikap sombong.",
+    "bucket": "DIALOGUE",
+    "speaker": "Raka",
+    "category": "calques",
+    "register": "santai"
+  },
+  {
+    "id": "lb_ja_05",
+    "source_lang": "ja",
+    "source_text": "ドカン！古い橋が一気に崩れ落ちた！",
+    "reference_id": "Brak! Jembatan tua itu langsung ambruk seketika!",
+    "bucket": "DIALOGUE",
+    "speaker": "NARRATOR",
+    "category": "sfx",
+    "register": "netral"
+  },
+  {
+    "id": "lb_ja_06",
+    "source_lang": "ja",
+    "source_text": "ザザッ……森の奥で何かが動いた！",
+    "reference_id": "Srek... ada sesuatu yang bergerak di dalam hutan!",
+    "bucket": "DIALOGUE",
+    "speaker": "Lyra",
+    "category": "sfx",
+    "register": "netral"
+  },
+  {
+    "id": "lb_ja_07",
+    "source_lang": "ja",
+    "source_text": "\\C[2]\\N[1]\\C[0]は\\V[5]個の薬草を受け取った！",
+    "reference_id": "\\C[2]\\N[1]\\C[0] menerima \\V[5] ramuan obat!",
+    "bucket": "DIALOGUE",
+    "speaker": "SYSTEM",
+    "category": "escape_codes",
+    "register": "netral"
+  },
+  {
+    "id": "lb_ja_08",
+    "source_lang": "ja",
+    "source_text": "\\n<レン>急げ、\\N[2]！もう時間が\\C[10]ない\\C[0]！",
+    "reference_id": "\\n<レン>Cepat, \\N[2]! Waktunya sudah \\C[10]habis\\C[0]!",
+    "bucket": "DIALOGUE",
+    "speaker": "Ren",
+    "category": "escape_codes",
+    "register": "santai"
+  },
+  {
+    "id": "lb_ja_09",
+    "source_lang": "ja",
+    "source_text": "北の灯台は昨夜の嵐で明かりが消えてしまった。\nこのままでは夜の海を進む船が危険だから、\nすぐに替えの燃料を届けてほしい。",
+    "reference_id": "Lampu mercusuar di utara padam akibat badai semalam.\nJika dibiarkan, kapal yang melintas malam akan berbahaya,\njadi tolong segera antarkan bahan bakar pengganti.",
+    "bucket": "DIALOGUE",
+    "speaker": "Elder",
+    "category": "layout_wrap",
+    "register": "netral"
+  },
+  {
+    "id": "lb_ja_10",
+    "source_lang": "ja",
+    "source_text": "遺跡の奥には三つの石碑が並んでいる。\n正しい順に炎を灯さなければ扉は開かないので、\n刻まれた紋様をよく確認してから進もう。",
+    "reference_id": "Di dalam reruntuhan berjajar tiga prasasti batu.\nPintu tak akan terbuka jika api tidak dinyalakan berurutan,\njadi mari periksa ukiran lambangnya dulu sebelum maju.",
+    "bucket": "DIALOGUE",
+    "speaker": "Lyra",
+    "category": "layout_wrap",
+    "register": "santai"
+  },
+  {
+    "id": "lb_ja_11",
+    "source_lang": "ja",
+    "source_text": "本日はお越しいただき、誠にありがとうございます。",
+    "reference_id": "Terima kasih banyak atas kunjungan Anda hari ini.",
+    "bucket": "DIALOGUE",
+    "speaker": "Merchant",
+    "category": "register_formal_casual",
+    "register": "formal"
+  },
+  {
+    "id": "lb_ja_12",
+    "source_lang": "ja",
+    "source_text": "おい、さっきの作戦どう思う？",
+    "reference_id": "Hei, menurutmu rencana barusan bagaimana?",
+    "bucket": "DIALOGUE",
+    "speaker": "Kael",
+    "category": "register_formal_casual",
+    "register": "santai"
+  },
+  {
+    "id": "lb_ja_13",
+    "source_lang": "ja",
+    "source_text": "恐れ入りますが、少々お待ちいただけますか？",
+    "reference_id": "Mohon maaf, bisakah Anda menunggu sebentar?",
+    "bucket": "DIALOGUE",
+    "speaker": "Guard",
+    "category": "register_formal_casual",
+    "register": "formal"
+  },
+  {
+    "id": "lb_ja_14",
+    "source_lang": "ja",
+    "source_text": "つづきから",
+    "reference_id": "Lanjutkan",
+    "bucket": "UI_MENU",
+    "speaker": "SYSTEM",
+    "category": "rpg_ui",
+    "register": "netral"
+  },
+  {
+    "id": "lb_ja_15",
+    "source_lang": "ja",
+    "source_text": "宿屋に泊まる",
+    "reference_id": "Menginap di penginapan",
+    "bucket": "CHOICE",
+    "speaker": "NARRATOR",
+    "category": "rpg_ui",
+    "register": "netral"
+  }
+]

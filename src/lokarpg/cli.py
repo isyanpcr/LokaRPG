@@ -97,6 +97,8 @@ def _should_show_banner(
     *,
     stream: Any = None,
 ) -> bool:
+    if raw_args and raw_args[0] == "mcp":
+        return False
     if os.environ.get("LOKARPG_NO_BANNER", "").strip().lower() in ("1", "true", "yes"):
         return False
     target = sys.stdout if stream is None else stream
@@ -250,7 +252,10 @@ def _resolve_project_source_lang(
         from lokarpg.translators.ai_translator import translation_items_from_parsed
 
         source_items = translation_items_from_parsed(parsed) if items is None else items
-        return detect_project_source_lang(it.source_text for it in source_items)[0]
+        # Prefer story prose buckets so untranslated EN DB stubs do not skew JP auto-detection.
+        story_items = [it for it in source_items if it.bucket in ("DIALOGUE", "CHOICE", "SCROLL")]
+        probe_items = story_items if story_items else source_items
+        return detect_project_source_lang(it.source_text for it in probe_items)[0]
     return req if req in ("en", "ja") else "en"
 
 
@@ -1830,6 +1835,7 @@ def _cmd_export(
         build_coverage_report,
         build_patch_zip,
         export_delta_patch,
+        export_gettext_po,
         export_mtool_json,
         export_review_xlsx,
     )
@@ -1994,7 +2000,9 @@ def _cmd_export(
 
         from lokarpg._paths import build_patch_zip_filename
 
-        any_explicit = any((args.zip, args.delta, args.xlsx, args.report, args.mtool))
+        any_explicit = any(
+            (args.zip, args.delta, args.xlsx, args.report, args.mtool, getattr(args, "po", None))
+        )
         default_zip_name = build_patch_zip_filename(
             project_profile.game_title,
             project_profile.project_root,
@@ -2053,6 +2061,18 @@ def _cmd_export(
             mtool_path = Path(args.mtool)
             export_mtool_json(parsed, raw_translations, mtool_path)
             written_files.append(("MTool JSON", str(mtool_path)))
+
+        po_arg = getattr(args, "po", None)
+        if po_arg:
+            po_path = Path(po_arg)
+            export_gettext_po(
+                parsed,
+                raw_translations,
+                po_path,
+                source_lang=export_source_lang,
+                qa_flags_by_unit=qa_report.unit_flags,
+            )
+            written_files.append(("Gettext PO", str(po_path)))
 
         if sys_report is None:
             from lokarpg.engines.rm_json.inspector import find_child_ci
@@ -2246,6 +2266,55 @@ def _cmd_import_mtool(args: argparse.Namespace) -> int:
         )
     console.status("ok", f"{len(mapped)} entri MTool disimpan ke memori lokal ({db_path}).")
     return 0
+
+
+def _cmd_import_po(args: argparse.Namespace) -> int:
+    from lokarpg.core.builder import import_gettext_po
+    from lokarpg.core.cache import TranslationCache
+    from lokarpg.engines.rm_json.inspector import inspect_project
+    from lokarpg.engines.rm_json.parser import extract_project
+
+    console = CliConsole(
+        no_color=bool(getattr(args, "no_color", False)),
+        quiet=bool(getattr(args, "quiet", False)),
+        verbose=bool(getattr(args, "verbose", False)),
+        no_progress=bool(getattr(args, "no_progress", False)),
+    )
+    game_dir = Path(args.game_dir)
+    work_dir = _default_work_dir(game_dir)
+    db_path = _assert_safe_cli_workspace_path(
+        Path(args.db) if args.db else work_dir / "cache.db",
+        game_dir,
+        is_default=not bool(args.db),
+        label="cache.db",
+    )
+    for suffix in ("-wal", "-shm", "-journal"):
+        _assert_safe_cli_workspace_path(
+            Path(f"{db_path}{suffix}"),
+            game_dir,
+            is_default=not bool(args.db),
+            label=f"cache.db{suffix}",
+        )
+    req_source_lang = str(getattr(args, "source", "auto") or "auto")
+    profile = inspect_project(game_dir, source_lang=req_source_lang)
+    parsed = extract_project(profile, source_lang="auto")
+    resolved_lang = _resolve_project_source_lang(parsed, req_source_lang)
+    with TranslationCache(db_path) as cache:
+        imported = import_gettext_po(
+            parsed,
+            Path(args.po_path),
+            cache,
+            source_lang=resolved_lang,
+            allow_overwrite_human=bool(getattr(args, "overwrite_human", False)),
+        )
+    console.status("ok", f"{len(imported)} entri Gettext .po disimpan ke memori lokal ({db_path}).")
+    return 0
+
+
+def _cmd_mcp(args: argparse.Namespace) -> int:
+    from lokarpg.mcp_server import main as mcp_main
+
+    return int(mcp_main() or 0)
 
 
 def _cmd_apply_delta(args: argparse.Namespace) -> int:
@@ -2693,6 +2762,11 @@ def build_parser() -> argparse.ArgumentParser:
     exp_fmt.add_argument("--report", default=None, help="Simpan ringkasan cakupan & QA (.json)")
     exp_fmt.add_argument("--mtool", default=None, help="Ekspor format ManualTransFile.json (MTool)")
     exp_fmt.add_argument(
+        "--po",
+        default=None,
+        help="Ekspor katalog Gettext (.po) untuk Poedit, Weblate, atau Crowdin",
+    )
+    exp_fmt.add_argument(
         "--font", default=None, help="Pakai berkas font (.ttf/.otf) pilihan untuk hitung baris"
     )
     exp_fmt.add_argument(
@@ -2758,6 +2832,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_mtool.add_argument("game_dir", help="Lokasi folder utama game (yang berisi Game.exe)")
     p_mtool.add_argument("mtool_path", help="Lokasi berkas ManualTransFile.json")
     p_mtool.add_argument("--db", default=None, help="Lokasi simpan berkas progres lokal")
+
+    p_po = sub.add_parser(
+        "import-po",
+        parents=[sub_flags],
+        formatter_class=LokaHelpFormatter,
+        help="Impor terjemahan dari file Gettext (.po) hasil Poedit/Weblate/Crowdin",
+    )
+    p_po.add_argument("game_dir", help="Lokasi folder utama game (yang berisi Game.exe)")
+    p_po.add_argument("po_path", help="Lokasi berkas .po yang sudah disunting")
+    p_po.add_argument("--db", default=None, help="Lokasi simpan berkas progres lokal")
+    p_po.add_argument(
+        "--overwrite-human",
+        action="store_true",
+        default=False,
+        help="Izinkan menimpa suntingan manual sebelumnya",
+    )
+
+    sub.add_parser(
+        "mcp",
+        parents=[sub_flags],
+        formatter_class=LokaHelpFormatter,
+        help="Jalankan server MCP stdio read-only untuk inspeksi proyek",
+    )
 
     p_delta = sub.add_parser(
         "apply-delta",
@@ -2936,6 +3033,10 @@ def main(
             return _cmd_import_xlsx(args)
         if args.command == "import-mtool":
             return _cmd_import_mtool(args)
+        if args.command == "import-po":
+            return _cmd_import_po(args)
+        if args.command == "mcp":
+            return _cmd_mcp(args)
         if args.command == "apply-delta":
             return _cmd_apply_delta(args)
         if args.command in ("web", "serve"):

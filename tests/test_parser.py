@@ -125,11 +125,21 @@ def test_extract_sample_mv_fixture_covers_maps_common_events_and_troops() -> Non
     assert all(isinstance(s, ScrollBlock) for s in parsed.scroll_blocks)
 
     touched_files = {u.file_name for u in parsed.units}
-    assert touched_files == {"Map001.json", "CommonEvents.json", "Troops.json", "Skills.json"}
+    assert touched_files == {
+        "Map001.json",
+        "CommonEvents.json",
+        "Troops.json",
+        "Actors.json",
+        "Items.json",
+        "Skills.json",
+        "States.json",
+    }
     assert "MapInfos.json" not in touched_files
     assert not any(u.source_text == "Slime*2" for u in parsed.units)
 
-    display_units = [u for u in parsed.units if u.bucket == "UI_MENU"]
+    display_units = [
+        u for u in parsed.units if u.bucket == "UI_MENU" and u.file_name == "Map001.json"
+    ]
     assert len(display_units) == 1
     assert display_units[0].source_text == "Silverbrook Village"
 
@@ -227,7 +237,7 @@ def test_target_files_strictly_match_map_nnn_and_skip_null_slots(tmp_path: Path)
     )
 
     parsed = extract_project(inspect_project(root))
-    sources = [u.source_text for u in parsed.units]
+    sources = [u.source_text for u in parsed.units if u.file_name != "Actors.json"]
     assert sources == ["Harbor", "Ahoy!", "Common hello", "Roar!"]
 
 
@@ -1018,7 +1028,7 @@ def test_multiline_slice_expansion_shrinking_partial_protection_and_output_dir(
     )
 
     parsed = extract_project(inspect_project(root))
-    assert [u.source_text for u in parsed.units] == [
+    assert [u.source_text for u in parsed.units if u.file_name != "Actors.json"] == [
         "Town",
         "ProtectedP1",
         "TranslateP2",
@@ -1304,7 +1314,11 @@ def test_extract_and_inject_skills_and_states_battle_log_roundtrip(tmp_path: Pat
     )
 
     parsed = extract_project(inspect_project(root))
-    db_units = [u for u in parsed.units if u.file_name in ("Skills.json", "States.json")]
+    db_units = [
+        u
+        for u in parsed.units
+        if u.file_name in ("Skills.json", "States.json") and u.bucket == "BATTLE_LOG"
+    ]
     assert [(u.unit_id, u.bucket, u.speaker, u.location, u.source_text) for u in db_units] == [
         ("Skills:1:message1", "BATTLE_LOG", "NARRATOR", "Skills[1].message1", " attacks!"),
         ("Skills:2:message1", "BATTLE_LOG", "NARRATOR", "Skills[2].message1", " casts %1!"),

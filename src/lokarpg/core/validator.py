@@ -947,6 +947,43 @@ def collect_command_skeleton(
                     *(_freeze_value(item) for item in params_list[2:]),
                 ),
             )
+        elif code == 357 and len(params_list) >= 4 and isinstance(params_list[3], dict):
+            from lokarpg.engines.rm_json.plugins_parser import (
+                _try_parse_json_string,
+                is_safe_plugin_display_key,
+            )
+
+            def _mask_357_val(val: Any, key_hint: str, depth: int = 0) -> Any:
+                if depth > 16:
+                    return _freeze_value(val)
+                if isinstance(val, dict):
+                    return (
+                        "dict",
+                        tuple(
+                            (str(k), _mask_357_val(v, str(k), depth + 1))
+                            for k, v in sorted(val.items(), key=lambda kv: str(kv[0]))
+                        ),
+                    )
+                if isinstance(val, list):
+                    return ("list", tuple(_mask_357_val(x, key_hint, depth + 1) for x in val))
+                if isinstance(val, str):
+                    ok, nested = _try_parse_json_string(val, label="357")
+                    if ok:
+                        return ("json_str", _mask_357_val(nested, key_hint, depth + 1))
+                    if is_safe_plugin_display_key(key_hint):
+                        return ("STR_SLOT",)
+                return _freeze_value(val)
+
+            frozen_params = (
+                "list",
+                (
+                    _freeze_value(params_list[0]),
+                    _freeze_value(params_list[1]),
+                    _freeze_value(params_list[2]),
+                    _mask_357_val(params_list[3], ""),
+                    *(_freeze_value(item) for item in params_list[4:]),
+                ),
+            )
         else:
             frozen_params = _freeze_value(params_list)
         skeleton.append(("CMD", code, indent_key, frozen_params))
