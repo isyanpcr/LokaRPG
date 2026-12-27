@@ -63,13 +63,15 @@ jobs:
               sys.exit(f"Tag version {tag_version!r} does not match pyproject.toml version {pkg_version!r}")
           print(f"Verified tag v{tag_version} matches pyproject.toml")
           PY
+      - name: Export SOURCE_DATE_EPOCH for reproducible builds
+        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --pretty=%ct)" >> "$GITHUB_ENV"
       - name: Build package
         run: |
           python -m pip install "build>=1.2.2,<2"
           python -m build
       - name: Check distribution metadata, smoke-test wheel, and audit dependencies
         run: |
-          python -m pip install "twine>=6.1.0,<7" "pip-audit>=2.7,<3"
+          python -m pip install "twine>=6.1.0,<7" "pip-audit>=2.7,<3" "cyclonedx-bom>=5,<8"
           twine check --strict dist/*
           python scripts/verify_dist_assets.py dist
           python -m venv /tmp/wheel-smoke
@@ -85,12 +87,41 @@ jobs:
           )
           pathlib.Path("/tmp/wheel-reqs.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
           PY
-          # Ignore CVE-2026-137940 until Pillow (>13.1.0) ships a fix; LokaRPG does not use PIL.ImageMath on TIFF.
+          # Ignore CVE-2026-137940 until Pillow (>=13.1.0) ships a fix; LokaRPG does not use PIL.ImageMath on TIFF.
           pip-audit --progress-spinner off --ignore-vuln CVE-2026-137940 -r /tmp/wheel-reqs.txt
+          cyclonedx-py requirements /tmp/wheel-reqs.txt --spec-version 1.6 --output-format JSON --output-file sbom.cdx.json --output-reproducible
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: dist
           path: dist/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: sbom
+          path: sbom.cdx.json
+
+  attest-build:
+    name: Attest build artifacts and CycloneDX SBOM
+    needs: [build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      attestations: write
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: dist
+          path: dist/
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: sbom
+          path: sbom/
+      - name: Attest build artifacts with CycloneDX SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: 'dist/*'
+          sbom-path: 'sbom/sbom.cdx.json'
 
   windows-wheel-smoke:
     name: Smoke-test wheel on Windows

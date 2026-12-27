@@ -3172,20 +3172,18 @@ def match_choice_directive_at(text: str, pos: int) -> tuple[str, int] | None:
     return text[pos:end_pos], end_pos
 
 
-def tokenize_mv_escapes(
+_TOKENIZE_CACHE_MAX_LEN = 1024
+
+
+def _tokenize_mv_escapes_impl(
     text: str,
-    *,
-    custom_tags: Iterable[str] = (),
-    enable_mz_slug_macros: bool = True,
+    custom_tag_set: frozenset[str],
+    enable_mz_slug_macros: bool,
 ) -> tuple[EscapeToken, ...]:
-    """Tokenize MV core, nested, printf, choice-cond, and Yanfly escape codes."""
-    if not text:
-        return ()
     tokens: list[EscapeToken] = []
     text_buf: list[str] = []
     pos = 0
     length = len(text)
-    custom_tag_set = _normalize_custom_tags(custom_tags)
     search_trigger = _TOKEN_TRIGGER_RE.search
 
     while pos < length:
@@ -3230,6 +3228,30 @@ def tokenize_mv_escapes(
         tokens.append(EscapeToken(kind="TEXT", raw="".join(text_buf)))
 
     return tuple(tokens)
+
+
+@lru_cache(maxsize=4096)
+def _tokenize_mv_escapes_cached(
+    text: str,
+    custom_tag_set: frozenset[str],
+    enable_mz_slug_macros: bool,
+) -> tuple[EscapeToken, ...]:
+    return _tokenize_mv_escapes_impl(text, custom_tag_set, enable_mz_slug_macros)
+
+
+def tokenize_mv_escapes(
+    text: str,
+    *,
+    custom_tags: Iterable[str] = (),
+    enable_mz_slug_macros: bool = True,
+) -> tuple[EscapeToken, ...]:
+    """Tokenize MV core, nested, printf, choice-cond, and Yanfly escape codes."""
+    if not text:
+        return ()
+    custom_tag_set = _normalize_custom_tags(custom_tags)
+    if len(text) <= _TOKENIZE_CACHE_MAX_LEN:
+        return _tokenize_mv_escapes_cached(text, custom_tag_set, enable_mz_slug_macros)
+    return _tokenize_mv_escapes_impl(text, custom_tag_set, enable_mz_slug_macros)
 
 
 def _sentence_case_segment(segment: str, capitalize_start: bool) -> tuple[str, bool]:
@@ -6426,3 +6448,131 @@ def is_neutral_cross_speaker_dialogue(
         cleaned = _JP_FALSE_POSITIVE_GUARD_RE.sub("", normalized_source)
         return not _JP_PRONOUN_OR_PARTICLE_RE.search(cleaned)
     return not _FIRST_SECOND_PERSON_PRONOUN_RE.search(normalized_source)
+
+
+_EXEC_FULLWIDTH_TRANS = str.maketrans(
+    "\uff3c\uffe5\uff04\uff3b\uff3d\uff1c\uff1e\uff5b\uff5d",
+    "\\\\$[]<>{}",
+)
+_EXEC_BRACKET_RE = re.compile(r"\\(?:js|eval|script)\s*\[", re.IGNORECASE)
+_EXEC_EVALTEXT_RE = re.compile(r"\\evaltext\s*(<<|<)", re.IGNORECASE)
+_EXEC_HTML_EVAL_OPEN_RE = re.compile(r"<\s*eval\b[^>]*>", re.IGNORECASE)
+_EXEC_HTML_EVAL_CLOSE_RE = re.compile(r"</\s*eval\s*>", re.IGNORECASE)
+_EXEC_WS_COLLAPSE_RE = re.compile(r"\s+")
+_EXEC_TPL_EXPR_CONTENT_RE = re.compile(r"[A-Za-z_$]")
+
+
+_EXEC_FW_CHARS = (
+    "\uff3c",
+    "\uffe5",
+    "\uff04",
+    "\uff3b",
+    "\uff3d",
+    "\uff1c",
+    "\uff1e",
+    "\uff5b",
+    "\uff5d",
+)
+
+
+def _normalize_exec_scan_text(text: str) -> str:
+    if not text:
+        return ""
+    if any(ch in text for ch in _EXEC_FW_CHARS):
+        return text.translate(_EXEC_FULLWIDTH_TRANS)
+    return text
+
+
+def _scan_balanced_delim(text: str, start: int, open_ch: str, close_ch: str) -> int:
+    """Scan balanced open/close delimiters linearly without any length cap."""
+    depth = 1
+    quote: str | None = None
+    idx = start
+    n = len(text)
+    while idx < n and depth > 0:
+        ch = text[idx]
+        if quote is not None:
+            if ch == "\\" and idx + 1 < n:
+                idx += 2
+                continue
+            if ch == quote:
+                quote = None
+            idx += 1
+            continue
+        if ch in ("'", '"', "`"):
+            quote = ch
+        elif ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+        idx += 1
+    return idx if depth == 0 else n
+
+
+def _canonicalize_exec_token(raw: str) -> str:
+    return _EXEC_WS_COLLAPSE_RE.sub(" ", raw.lower()).strip()
+
+
+def extract_executable_syntax_tokens(text: str) -> list[str]:
+    """Extract RPG Maker / JS executable-syntax tokens without 60/256-char length caps.
+
+    Normalizes fullwidth escapes (`\\uff3c`, `\\uffe5`, `\\uff04`, etc.) and detects:
+    - `\\js[...]`, `\\eval[...]`, `\\script[...]`
+    - `\\evalText<...>` / `\\evalText<<...>>`
+    - `<eval>...</eval>` (and bare `<eval>` tags)
+    - `${...}` JS template expressions of arbitrary length (including multi-line)
+    """
+    if not text:
+        return []
+    norm = _normalize_exec_scan_text(text)
+    # Also map U+00A5 yen sign when directly followed by an exec keyword (e.g. ¥eval[...]).
+    if "\u00a5" in norm:
+        norm = re.sub(
+            r"\u00a5(?=(?:js|eval|script|evaltext)\s*[\[<])",
+            "\\",
+            norm,
+            flags=re.IGNORECASE,
+        )
+
+    tokens: list[str] = []
+    n = len(norm)
+    pos = 0
+    while pos < n:
+        ch = norm[pos]
+        if ch == "\\":
+            m_br = _EXEC_BRACKET_RE.match(norm, pos)
+            if m_br is not None:
+                end = _scan_balanced_delim(norm, m_br.end(), "[", "]")
+                tokens.append(_canonicalize_exec_token(norm[pos:end]))
+                pos = end
+                continue
+            m_et = _EXEC_EVALTEXT_RE.match(norm, pos)
+            if m_et is not None:
+                opener = m_et.group(1)
+                closer = ">>" if opener == "<<" else ">"
+                close_idx = norm.find(closer, m_et.end())
+                end = (close_idx + len(closer)) if close_idx != -1 else n
+                tokens.append(_canonicalize_exec_token(norm[pos:end]))
+                pos = end
+                continue
+        elif ch == "<":
+            m_open = _EXEC_HTML_EVAL_OPEN_RE.match(norm, pos)
+            if m_open is not None:
+                m_close = _EXEC_HTML_EVAL_CLOSE_RE.search(norm, m_open.end())
+                end = m_close.end() if m_close is not None else m_open.end()
+                tokens.append(_canonicalize_exec_token(norm[pos:end]))
+                pos = end
+                continue
+        elif ch == "$" and pos + 1 < n and norm[pos + 1] == "{":
+            end = _scan_balanced_delim(norm, pos + 2, "{", "}")
+            inner = (
+                norm[pos + 2 : end - 1]
+                if end <= n and norm[end - 1 : end] == "}"
+                else norm[pos + 2 : end]
+            )
+            if inner.strip() and _EXEC_TPL_EXPR_CONTENT_RE.search(inner) is not None:
+                tokens.append(_canonicalize_exec_token(norm[pos:end]))
+                pos = end
+                continue
+        pos += 1
+    return tokens

@@ -16,7 +16,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field
@@ -82,6 +82,7 @@ from lokarpg.core.models import (
     GlossaryTerm,
     JobEventEntry,
     JobSnapshot,
+    LayoutProfile,
     ParsedProject,
     PauseReason,
     PhaseStep,
@@ -497,6 +498,47 @@ class _JobTelemetry:
     events: deque[JobEventEntry] = field(default_factory=lambda: deque(maxlen=30))
 
 
+_MAX_UNDO_SNAPSHOT_ENTRIES = 5_000
+_MAX_UNDO_TOTAL_BYTES = 8 * 1024 * 1024
+
+
+def _estimate_undo_snapshot_bytes(snapshot: Sequence[tuple[str, CacheEntry | None]]) -> int:
+    total = 0
+    for key, entry in snapshot:
+        total += len(key.encode("utf-8", errors="ignore")) + 64
+        if entry is not None:
+            total += (
+                len(entry.source_text.encode("utf-8", errors="ignore"))
+                + len(entry.translated_text.encode("utf-8", errors="ignore"))
+                + 128
+            )
+    return total
+
+
+def _append_undo_snapshot(
+    stack: deque[list[tuple[str, CacheEntry | None]]],
+    snapshot: list[tuple[str, CacheEntry | None]],
+) -> bool:
+    """Append an editor undo snapshot while bounding total entries and estimated RAM."""
+    if not snapshot:
+        return False
+    snap_entries = len(snapshot)
+    snap_bytes = _estimate_undo_snapshot_bytes(snapshot)
+    if snap_entries > _MAX_UNDO_SNAPSHOT_ENTRIES or snap_bytes > _MAX_UNDO_TOTAL_BYTES:
+        return False
+    total_entries = sum(len(s) for s in stack)
+    total_bytes = sum(_estimate_undo_snapshot_bytes(s) for s in stack)
+    while stack and (
+        total_entries + snap_entries > _MAX_UNDO_SNAPSHOT_ENTRIES
+        or total_bytes + snap_bytes > _MAX_UNDO_TOTAL_BYTES
+    ):
+        dropped = stack.popleft()
+        total_entries -= len(dropped)
+        total_bytes -= _estimate_undo_snapshot_bytes(dropped)
+    stack.append(snapshot)
+    return True
+
+
 @dataclass
 class _ManagedJob:
     workspace: _WorkspaceEntry
@@ -524,6 +566,8 @@ class _ManagedJob:
     resolved_source_lang: str = "en"
     jp_entity_mode: str = "default"
     auto_repair: bool = True
+    layout_profile: LayoutProfile = "default"
+    save_safe: bool = False
     repair_summary: Any = None
     profile_is_synthetic_custom: bool = False
     backend_dirty: bool = False
@@ -1113,7 +1157,7 @@ class JobManager:
         self.max_cached_scans = max(1, max_cached_scans)
         self.max_retained_terminal_jobs = max(1, max_retained_terminal_jobs)
         self.terminal_job_ttl_seconds = max(0.0, terminal_job_ttl_seconds)
-        self._workspaces: dict[str, _WorkspaceEntry] = {}
+        self._workspaces: OrderedDict[str, _WorkspaceEntry] = OrderedDict()
         self._jobs: dict[str, _ManagedJob] = {}
         self._lifecycle_lock = threading.RLock()
         self._db_locks: dict[str, asyncio.Lock] = {}
@@ -1193,10 +1237,12 @@ class JobManager:
             _wake_async()
 
     def _get_workspace(self, scan_id: str) -> _WorkspaceEntry:
-        ws = self._workspaces.get(scan_id)
-        if ws is None:
-            raise ScanNotFoundError(f"Unknown scan_id: {scan_id}")
-        return ws
+        with self._lifecycle_lock:
+            ws = self._workspaces.get(scan_id)
+            if ws is None:
+                raise ScanNotFoundError(f"Unknown scan_id: {scan_id}")
+            self._workspaces.move_to_end(scan_id)
+            return ws
 
     def _get_job(self, job_id: str) -> _ManagedJob:
         job = self._jobs.get(job_id)
@@ -1642,6 +1688,7 @@ class JobManager:
             custom_qa_rules_path=custom_qa_rules_path,
             temp_dir=temp_dir,
         )
+        self._workspaces.move_to_end(scan_id)
         summary = WebScanSummary(
             scan_id=scan_id,
             game_title=profile.game_title,
@@ -1727,18 +1774,30 @@ class JobManager:
     def _evict_old_scans(self, *, keep_scan_id: str | None = None) -> None:
         evicted_temp_dirs: list[Any] = []
         with self._lifecycle_lock:
-            if len(self._workspaces) <= self.max_cached_scans:
-                return
-            referenced_scan_ids = {job.workspace.scan_id for job in self._jobs.values()}
-            for sid in list(self._workspaces):
-                if len(self._workspaces) <= self.max_cached_scans:
-                    break
-                if sid == keep_scan_id or sid in referenced_scan_ids:
+            if len(self._workspaces) > self.max_cached_scans:
+                referenced_scan_ids = {job.workspace.scan_id for job in self._jobs.values()}
+                for sid in list(self._workspaces):
+                    if len(self._workspaces) <= self.max_cached_scans:
+                        break
+                    if sid == keep_scan_id or sid in referenced_scan_ids:
+                        continue
+                    old_ws = self._workspaces.pop(sid, None)
+                    if old_ws is not None and old_ws.temp_dir is not None:
+                        evicted_temp_dirs.append(old_ws.temp_dir)
+                        old_ws.temp_dir = None
+            live_db_keys = {_norm_db_path(ws.db_path) for ws in self._workspaces.values()} | {
+                _norm_db_path(job.workspace.db_path) for job in self._jobs.values()
+            }
+            for db_key in list(self._db_locks):
+                if db_key in live_db_keys:
                     continue
-                old_ws = self._workspaces.pop(sid, None)
-                if old_ws is not None and old_ws.temp_dir is not None:
-                    evicted_temp_dirs.append(old_ws.temp_dir)
-                    old_ws.temp_dir = None
+                lock = self._db_locks[db_key]
+                if not lock.locked():
+                    self._db_locks.pop(db_key, None)
+        with self._artifact_rev_lock:
+            for db_key in list(self._db_artifact_revs):
+                if db_key not in live_db_keys:
+                    self._db_artifact_revs.pop(db_key, None)
         for tmp_dir in evicted_temp_dirs:
             with suppress(OSError):
                 tmp_dir.cleanup()
@@ -1891,6 +1950,8 @@ class JobManager:
         source_lang: str = "auto",
         jp_entity_mode: str = "default",
         auto_repair: bool = True,
+        layout_profile: LayoutProfile = "default",
+        save_safe: bool = False,
     ) -> JobSnapshot:
         """Register a non-blocking job in `preparing` phase and launch its daemon worker."""
         if self.is_shutting_down:
@@ -2131,6 +2192,8 @@ class JobManager:
                     resolved_source_lang=resolved_source_lang,
                     jp_entity_mode=jp_entity_mode,
                     auto_repair=auto_repair,
+                    layout_profile=layout_profile,
+                    save_safe=save_safe,
                     worker=worker,
                     worker_thread=worker.thread,
                     loop=loop,
@@ -3306,7 +3369,12 @@ class JobManager:
                     source_lang=job.resolved_source_lang,
                 )
 
-        plan = apply_layout(ws.parsed, raw_translations)
+        plan = apply_layout(
+            ws.parsed,
+            raw_translations,
+            layout_profile=getattr(job, "layout_profile", "default"),
+            save_safe=bool(getattr(job, "save_safe", False)),
+        )
         emit("qa", "Menjalankan audit kualitas QA Bahasa Indonesia...", 96)
         qa_report = run_qa(
             ws.parsed,
@@ -3486,6 +3554,8 @@ class JobManager:
                 zip_path,
                 layout_plan=plan,
                 source_lang=job.resolved_source_lang,
+                layout_profile=getattr(job, "layout_profile", "default"),
+                save_safe=bool(getattr(job, "save_safe", False)),
             )
             sys_data = manifest.get("system_report")
             sys_report = (
@@ -4851,6 +4921,7 @@ class JobManager:
         temperature: float | None = None,
         extra_params: Mapping[str, Any] | None = None,
         source_lang: str | None = None,
+        retry_quarantined: bool = False,
         _precomputed_route_items: tuple[str, list[TranslationItem]] | None = None,
     ) -> JobSnapshot:
         """Resume a paused job, optionally switching mode, free engine, provider, or register."""
@@ -4880,7 +4951,30 @@ class JobManager:
             ):
                 raise JobConflictError("Cannot resume job that is being cancelled")
             if job.snapshot.status in _TERMINAL_STATUSES:
-                raise JobConflictError(f"Cannot resume job in status {job.snapshot.status!r}")
+                if retry_quarantined and job.snapshot.quarantined_units > 0:
+                    with self._open_workspace_cache(job.workspace) as local_cache:
+                        reset_n = local_cache.reset_quarantined_units(job_id)
+                    if reset_n <= 0:
+                        raise JobConflictError(
+                            f"Cannot resume job in status {job.snapshot.status!r}"
+                        )
+                    self._update_snapshot(
+                        job,
+                        status="paused",
+                        completed_units=max(0, job.snapshot.completed_units - reset_n),
+                        quarantined_units=max(0, job.snapshot.quarantined_units - reset_n),
+                    )
+                else:
+                    raise JobConflictError(f"Cannot resume job in status {job.snapshot.status!r}")
+            elif retry_quarantined and job.snapshot.quarantined_units > 0:
+                with self._open_workspace_cache(job.workspace) as local_cache:
+                    reset_n = local_cache.reset_quarantined_units(job_id)
+                if reset_n > 0:
+                    self._update_snapshot(
+                        job,
+                        completed_units=max(0, job.snapshot.completed_units - reset_n),
+                        quarantined_units=max(0, job.snapshot.quarantined_units - reset_n),
+                    )
             running = self.has_running_job()
             if running is not None and running is not job:
                 raise JobConflictError(
@@ -5102,6 +5196,7 @@ class JobManager:
         temperature: float | None = None,
         extra_params: Mapping[str, Any] | None = None,
         source_lang: str | None = None,
+        retry_quarantined: bool = False,
     ) -> JobSnapshot:
         """Resume a job, offloading EN<->JA re-extraction via asyncio.to_thread."""
         extract_args: tuple[ParsedProject, str] | None = None
@@ -5143,6 +5238,7 @@ class JobManager:
             temperature=temperature,
             extra_params=extra_params,
             source_lang=source_lang,
+            retry_quarantined=retry_quarantined,
             _precomputed_route_items=precomputed,
         )
 
@@ -6721,7 +6817,7 @@ class JobManager:
 
                 if to_upsert:
                     cache.upsert_translations(to_upsert, allow_overwrite_human=True)
-                    job.editor_undo_stack.append(undo_snapshot)
+                    _append_undo_snapshot(job.editor_undo_stack, undo_snapshot)
 
             dirty = bool(to_upsert or job.snapshot.artifacts_dirty)
             return EditorReplaceApplyResponse(
@@ -6815,7 +6911,7 @@ class JobManager:
                 if existing:
                     deleted = cache.delete_translations(list(existing.keys()))
                     if deleted:
-                        job.editor_undo_stack.append(list(existing.items()))
+                        _append_undo_snapshot(job.editor_undo_stack, list(existing.items()))
                 else:
                     deleted = 0
             dirty = bool(deleted or job.snapshot.artifacts_dirty)

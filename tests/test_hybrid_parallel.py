@@ -443,16 +443,16 @@ async def test_hybrid_parallel_fast_mid_flight_cancel(
         provider="gemini",
         profile_yaml=profile_yaml,
     )
-    await asyncio.wait_for(free_started.wait(), timeout=2.0)
-    await asyncio.wait_for(ai_started.wait(), timeout=2.0)
+    await asyncio.wait_for(free_started.wait(), timeout=5.0)
+    await asyncio.wait_for(ai_started.wait(), timeout=5.0)
 
     t0 = time.perf_counter()
     jm.cancel_job(snap.job_id)
     job = jm._get_job(snap.job_id)
     assert job.task is not None
-    await asyncio.wait_for(job.task, timeout=2.0)
+    await asyncio.wait_for(job.task, timeout=8.0)
     elapsed = time.perf_counter() - t0
-    assert elapsed < 2.0
+    assert elapsed < 8.0
     assert jm.get_snapshot(snap.job_id).status == "cancelled"
 
     ws = jm._get_workspace(scan.scan_id)

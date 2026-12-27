@@ -1839,6 +1839,17 @@ def snapshot_event_structure(orig: Any, file_name: str) -> EventStructureSnapsho
     )
 
 
+def _fit_lines_to_slot_count(lines: Sequence[str], slot_count: int) -> list[str]:
+    """Fit replacement lines into exact original 401/405 command count for Save-Safe mode."""
+    if slot_count <= 0:
+        return []
+    if len(lines) == slot_count:
+        return list(lines)
+    if len(lines) < slot_count:
+        return [*lines, *([""] * (slot_count - len(lines)))]
+    return [*lines[: slot_count - 1], "\n".join(lines[slot_count - 1 :])]
+
+
 def inject_project(
     parsed: ParsedProject,
     translations: Mapping[str, str | Sequence[str]],
@@ -1850,6 +1861,7 @@ def inject_project(
     capture_injected: dict[str, InjectedEventFile] | None = None,
     write_event_files: bool = True,
     source_lang: str = "en",
+    save_safe: bool = False,
 ) -> SystemTranslationReport | None:
     """Inject eligible translations into Maps, CommonEvents, Troops, and optionally System.json."""
     src_dir = parsed.profile.data_dir
@@ -1863,6 +1875,7 @@ def inject_project(
 
     loaded_files: dict[str, Any] = {}
     orig_snapshots: dict[str, EventStructureSnapshot | None] = {}
+    orig_file_names: dict[str, str] = {}
     dirty_files: set[str] = set()
 
     enable_mz_slug = parsed.profile.engine != "mv"
@@ -1873,6 +1886,7 @@ def inject_project(
             resolved_src = find_child_ci(src_dir, file_name, want_dir=False) or (
                 src_dir / file_name
             )
+            orig_file_names[file_name] = resolved_src.name
             data = read_mv_json(resolved_src, allowed_base=src_dir.resolve())
             if capture_injected is not None:
                 orig_snapshots[file_name] = snapshot_event_structure(data, file_name)
@@ -2025,7 +2039,8 @@ def inject_project(
         has_speaker_edit = speaker_translation is not None
         raw_pages = (
             [list(page) for page in paginated_blocks[block.block_id] if page]
-            if has_eligible
+            if not save_safe
+            and has_eligible
             and paginated_blocks is not None
             and isinstance(block, DialogueBlock)
             and block.block_id in paginated_blocks
@@ -2070,37 +2085,37 @@ def inject_project(
                         {"code": 401, "indent": block.indent, "parameters": [text_line]}
                     )
         else:
+            candidate_lines: list[str] = []
             for seg in block.segments:
                 if seg.is_spacer:
-                    for raw_sp in seg.original_lines or ("",):
-                        new_commands.append(
-                            {"code": line_code, "indent": block.indent, "parameters": [raw_sp]}
-                        )
+                    candidate_lines.extend(seg.original_lines or ("",))
                 elif seg.unit_id is not None and seg.unit_id in eligible_ids:
-                    for text_line in _resolve_line_replacement(translations[seg.unit_id]):
-                        new_commands.append(
-                            {"code": line_code, "indent": block.indent, "parameters": [text_line]}
-                        )
+                    candidate_lines.extend(_resolve_line_replacement(translations[seg.unit_id]))
                 else:
-                    for orig_line in seg.original_lines:
-                        new_commands.append(
-                            {"code": line_code, "indent": block.indent, "parameters": [orig_line]}
-                        )
+                    candidate_lines.extend(seg.original_lines)
+            if save_safe:
+                orig_slot_count = block.line_end_index - block.line_start_index
+                candidate_lines = _fit_lines_to_slot_count(candidate_lines, orig_slot_count)
+            for text_line in candidate_lines:
+                new_commands.append(
+                    {"code": line_code, "indent": block.indent, "parameters": [text_line]}
+                )
 
         cmd_list[block.line_start_index : block.line_end_index] = new_commands
         dirty_files.add(block.location.file_name)
 
     for file_name in sorted(dirty_files):
         data = loaded_files[file_name]
+        out_name = orig_file_names.get(file_name, file_name)
         if write_event_files:
-            patched_bytes = write_mv_json(dst_dir / file_name, data)
+            patched_bytes = write_mv_json(dst_dir / out_name, data)
         elif capture_injected is not None:
-            patched_bytes = _serialize_mv_json(data, dst_dir / file_name)
+            patched_bytes = _serialize_mv_json(data, dst_dir / out_name)
         else:
             patched_bytes = b""
 
         if capture_injected is not None:
-            capture_injected[file_name] = InjectedEventFile(
+            capture_injected[out_name] = InjectedEventFile(
                 orig_snapshot=orig_snapshots.get(file_name),
                 patched_data=data,
                 patched_bytes=patched_bytes,
@@ -2116,7 +2131,7 @@ def inject_project(
         )
         return translate_system_json(
             sys_path,
-            output_path=dst_dir / "System.json",
+            output_path=dst_dir / sys_path.name,
             system_dict_path=system_dict_path,
             protected_commands=protected_commands,
             skip_all_commands=skip_all_commands,

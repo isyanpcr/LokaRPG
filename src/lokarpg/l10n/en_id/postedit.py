@@ -1360,6 +1360,8 @@ def _apply_compiled_rules(
         ):
             continue
         if rule.replace_group is not None:
+            if rule.regex.search(out) is None:
+                continue
             out = rule.regex.sub(
                 partial(
                     _rule_group_repl,
@@ -1370,6 +1372,8 @@ def _apply_compiled_rules(
                 out,
             )
         elif rule.sentence_start_case:
+            if rule.regex.search(out) is None:
+                continue
             out = rule.regex.sub(
                 partial(
                     _rule_sent_repl, rule.replacement, out, span_starts_sentence, source_all_caps
@@ -1377,13 +1381,18 @@ def _apply_compiled_rules(
                 out,
             )
         elif rule.preserve_initial_case:
+            if rule.regex.search(out) is None:
+                continue
             out = rule.regex.sub(partial(_rule_case_repl, rule.replacement), out)
         else:
             # Literal rules must bypass re.sub template parsing so backslashes survive verbatim.
             if rule.is_regex:
                 out = rule.regex.sub(rule.replacement, out)
             else:
-                out = rule.regex.sub(lambda _, rep=rule.replacement: rep, out)
+                if rule.regex.search(out) is None:
+                    continue
+                rep = rule.replacement
+                out = rule.regex.sub(lambda _, r=rep: r, out)
     return out
 
 
@@ -2665,16 +2674,21 @@ def recover_hybrid_fantasy_words(
     return "".join(out)
 
 
-def _sorted_non_stat_terms(protected_terms: Sequence[str]) -> tuple[str, ...]:
+@lru_cache(maxsize=512)
+def _sorted_non_stat_terms_cached(terms: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(
         sorted(
-            {
-                t.strip()
-                for t in protected_terms
-                if t.strip() and t.strip().upper() not in STAT_ACRONYMS
-            },
+            {t.strip() for t in terms if t.strip() and t.strip().upper() not in STAT_ACRONYMS},
             key=lambda t: (-len(t), t),
         )
+    )
+
+
+def _sorted_non_stat_terms(protected_terms: Sequence[str]) -> tuple[str, ...]:
+    if not protected_terms:
+        return ()
+    return _sorted_non_stat_terms_cached(
+        protected_terms if isinstance(protected_terms, tuple) else tuple(protected_terms)
     )
 
 

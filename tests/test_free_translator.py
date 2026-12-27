@@ -822,8 +822,9 @@ def test_clients5_5xx_falls_back_directly_to_gtx_and_isolates_item_failure() -> 
     res = asyncio.run(run())
     by_id = {r.unit_id: r for r in res.results}
 
-    # No clients5 bisection after batch 502; Tier 1 goes directly to gtx per item.
-    assert calls[:3] == [
+    # Retries clients5 once on 502 before falling back directly to gtx per item (no bisection).
+    assert calls[:4] == [
+        ("clients5", 2, "Alpha dungeon line."),
         ("clients5", 2, "Alpha dungeon line."),
         ("gtx", 1, "Alpha dungeon line."),
         ("gtx", 1, "Beta castle line."),

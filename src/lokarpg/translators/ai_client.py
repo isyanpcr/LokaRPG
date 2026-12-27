@@ -16,7 +16,7 @@ import time
 import urllib.parse
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Literal, Self
 
@@ -56,6 +56,42 @@ AIStage = Literal["profiler", "translator", "repair"]
 AIOutputFormat = Literal["auto", "json_schema", "jsonl", "plain_text"]
 
 PRICING_TABLE_DATE = "2026-12"
+GEMINI_2027_RATE_HIKE_DATE = date(2027, 1, 1)
+GEMINI_2027_CACHE_WRITE_SURCHARGE_DATE = date(2027, 1, 12)
+DEEPSEEK_FLASH_OFFPEAK_PRICING: dict[str, float] = {
+    "cache_hit": 0.003,
+    "cache_miss": 0.15,
+    "output": 0.60,
+}
+
+
+def is_deepseek_peak(dt: datetime | None = None) -> bool:
+    """Return True during DeepSeek Peak hours (Mon-Fri 01:00-04:00 & 06:00-10:00 UTC)."""
+    now_utc = (dt if dt is not None else datetime.now(UTC)).astimezone(UTC)
+    if now_utc.weekday() >= 5:
+        return False
+    mins = now_utc.hour * 60 + now_utc.minute
+    return (60 <= mins < 240) or (360 <= mins < 600)
+
+
+def get_deepseek_offpeak_status(dt: datetime | None = None) -> dict[str, Any]:
+    """Return DeepSeek Peak/Off-Peak schedule status and deepseek-flash pricing per 1M tokens."""
+    now_utc = (dt if dt is not None else datetime.now(UTC)).astimezone(UTC)
+    now_wib = now_utc + timedelta(hours=7)
+    peak = is_deepseek_peak(now_utc)
+    return {
+        "is_peak": peak,
+        "is_off_peak": not peak,
+        "period": "peak" if peak else "off_peak",
+        "label": "Peak" if peak else "Off-Peak",
+        "checked_at_utc": now_utc.isoformat(),
+        "checked_at_wib": now_wib.strftime("%Y-%m-%d %H:%M WIB"),
+        "peak_hours_utc": "Mon-Fri 01:00-04:00 & 06:00-10:00 UTC",
+        "peak_hours_wib": "Sen-Jum 08:00-11:00 & 13:00-17:00 WIB",
+        "deepseek_flash_pricing_per_1m": dict(DEEPSEEK_FLASH_OFFPEAK_PRICING),
+    }
+
+
 _RATE_LIMIT_STATUSES = frozenset({429})
 _TRANSIENT_SERVER_STATUSES = frozenset({408, 500, 502, 503, 504, 520, 521, 522, 523, 524, 529})
 DEFAULT_RATE_LIMITS_BY_PROVIDER: dict[AIProviderKind, tuple[int | None, int | None]] = {
@@ -98,7 +134,7 @@ DEFAULT_MODEL_BY_PROVIDER: dict[AIProviderKind, str] = {
     "openrouter": "openrouter/free",
     "openai_compat": "gpt-6-luna",
     "mistral": "mistral-small-latest",
-    "ollama": "gemma4:12b",
+    "ollama": "qwen3:8b",
 }
 
 PROVIDER_MODEL_PRESETS: dict[AIProviderKind, tuple[dict[str, Any], ...]] = {
@@ -272,15 +308,39 @@ PROVIDER_MODEL_PRESETS: dict[AIProviderKind, tuple[dict[str, Any], ...]] = {
     ),
     "ollama": (
         {
-            "id": "gemma4:12b",
-            "label": "gemma4:12b",
-            "note": "Lokal 12B (~8 GB, RAM >=12 GB)",
+            "id": "qwen3:8b",
+            "label": "qwen3:8b",
+            "note": "Lokal 8B default (VRAM ~5 GB, RAM >=8 GB, Apache-2.0)",
+            "paid_only": False,
+        },
+        {
+            "id": "sailor2:8b",
+            "label": "sailor2:8b",
+            "note": "Model Asia Tenggara 8B (VRAM ~5 GB, RAM >=8 GB, Apache-2.0)",
+            "paid_only": False,
+        },
+        {
+            "id": "translategemma:4b",
+            "label": "translategemma:4b",
+            "note": "Khusus Stage 2 ringan 4B (VRAM ~3 GB, bukan Stage 1)",
             "paid_only": False,
         },
         {
             "id": "gemma4:e4b",
             "label": "gemma4:e4b",
-            "note": "Lokal ringan 4B (~5 GB, RAM >=8 GB)",
+            "note": "Lokal ringan 4B (VRAM ~5 GB, RAM >=8 GB)",
+            "paid_only": False,
+        },
+        {
+            "id": "gemma4:12b",
+            "label": "gemma4:12b",
+            "note": "Opsional 12B (VRAM >=10-12 GB, bisa spill di 8 GB)",
+            "paid_only": False,
+        },
+        {
+            "id": "qwen3:14b",
+            "label": "qwen3:14b",
+            "note": "Opsional 14B (VRAM >=12 GB, RAM >=16 GB)",
             "paid_only": False,
         },
         {
@@ -296,27 +356,9 @@ PROVIDER_MODEL_PRESETS: dict[AIProviderKind, tuple[dict[str, Any], ...]] = {
             "paid_only": False,
         },
         {
-            "id": "qwen3:8b",
-            "label": "qwen3:8b",
-            "note": "Lokal 8B (~5 GB, RAM >=8 GB)",
-            "paid_only": False,
-        },
-        {
-            "id": "qwen3:14b",
-            "label": "qwen3:14b",
-            "note": "Lokal 14B (~9 GB, RAM >=16 GB)",
-            "paid_only": False,
-        },
-        {
-            "id": "sailor2",
-            "label": "sailor2",
-            "note": "Model Asia Tenggara (~5 GB, RAM >=8 GB)",
-            "paid_only": False,
-        },
-        {
             "id": "translategemma:12b",
             "label": "translategemma:12b",
-            "note": "Khusus Stage 2 (~8 GB, bukan Stage 1)",
+            "note": "Khusus Stage 2 opsional 12B (~8 GB, bukan Stage 1)",
             "paid_only": False,
         },
     ),
@@ -392,7 +434,8 @@ PROVIDER_METADATA: dict[AIProviderKind, dict[str, Any]] = {
 
 
 def get_provider_catalog_payload() -> dict[str, Any]:
-    """Return provider metadata and verified Dec 2026 model presets for the Web UI."""
+    """Return provider metadata and verified model presets (plus DeepSeek Off-Peak) for Web UI."""
+    off_peak = get_deepseek_offpeak_status()
     providers: dict[str, Any] = {}
     for prov_id, meta in PROVIDER_METADATA.items():
         entry: dict[str, Any] = {
@@ -400,12 +443,15 @@ def get_provider_catalog_payload() -> dict[str, Any]:
             "default_model": DEFAULT_MODEL_BY_PROVIDER[prov_id],
             "models": list(PROVIDER_MODEL_PRESETS[prov_id]),
         }
+        if prov_id == "deepseek":
+            entry["off_peak"] = off_peak
         if "base_url_presets" in entry:
             entry["base_url_presets"] = [dict(p) for p in entry["base_url_presets"]]
         providers[prov_id] = entry
     return {
         "default_provider": "gemini",
         "max_fallback_chain": MAX_FALLBACK_CHAIN,
+        "deepseek_off_peak": off_peak,
         "providers": providers,
     }
 
@@ -510,7 +556,7 @@ def _is_context_length_error(
 ) -> bool:
     if status_code == 413:
         return True
-    if status_code != 400:
+    if status_code not in (400, 422):
         return False
     joined = _extract_error_text(err, body_text)
     return any(tok in joined for tok in _CONTEXT_OVERFLOW_TOKENS)
@@ -531,11 +577,15 @@ def _is_fatal_model_not_found_error(
     return status_code == 404 and not has_json_schema
 
 
-def _is_auth_key_error(status_code: int, body_text: str) -> bool:
+def _is_auth_key_error(
+    status_code: int,
+    body_text: str,
+    err: dict[str, Any] | None = None,
+) -> bool:
     if status_code == 401:
         return True
     if status_code == 403:
-        return not _is_moderation_403(status_code, body_text)
+        return not _is_moderation_403(status_code, body_text, err)
     if status_code == 400:
         upper_body = body_text.upper()
         return any(
@@ -558,7 +608,11 @@ _TEXT_REFUSAL_RE = re.compile(
     r"^\s*(?:As\s+an\s+AI\b"
     r"|(?:I(?:'m|\s+am)?\s+sorry,?\s+(?:but\s+)?)?"
     r"I\s+(?:cannot|can't|am\s+unable\s+to)\s+"
-    r"(?:translate|assist|help|process|fulfill|complete|continue)\b"
+    r"(?:translate|assist|process|fulfill|complete|continue)\b"
+    r"|(?:I(?:'m|\s+am)?\s+sorry,?\s+(?:but\s+)?)?"
+    r"I\s+(?:cannot|can't)\s+help\s+(?:with|you\s+with)\s+(?:this|that)\b"
+    r"|(?:This|That)\s+(?:request\s+)?(?:violates|goes\s+against)\s+"
+    r"(?:my|our)\s+(?:safety\s+)?(?:guidelines|policies|policy)\b"
     r"|Maaf,?\s*saya\s+tidak\s+(?:bisa|dapat)\s+"
     r"(?:menerjemahkan|membantu|memproses|melanjutkan|memenuhi)\b)",
     re.IGNORECASE,
@@ -572,6 +626,8 @@ class _ModelPricing:
     in_max_per_1m: float
     out_max_per_1m: float
     cache_hit_factor: float = 1.0
+    min_cache_tokens: int = 0
+    cache_write_factor: float = 1.0
 
 
 _PROVIDER_DEFAULT_PRICING: dict[AIProviderKind, _ModelPricing] = {
@@ -1970,6 +2026,62 @@ def detect_textual_refusal(text: str) -> str | None:
     return "soft_textual_refusal"
 
 
+def is_ollama_thought_leak_or_schema_mismatch(
+    text: str,
+    *,
+    expected_root_key: str = "translations",
+) -> bool:
+    """Return True when Ollama think:false+format returns {"thought": ...} or wrong schema."""
+    cleaned = strip_code_fences(text)
+    if not cleaned:
+        return True
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError:
+        return True
+    if not isinstance(parsed, dict):
+        return True
+    if expected_root_key in parsed and isinstance(parsed.get(expected_root_key), list):
+        return False
+    if "thought" in parsed and expected_root_key not in parsed:
+        return True
+    return not ("id" in parsed and "text" in parsed)
+
+
+def extract_json_object_from_text(
+    text: str,
+    *,
+    expected_root_key: str = "translations",
+) -> str | None:
+    """Recover the first valid JSON object matching the expected root key from free text."""
+    cleaned = strip_code_fences(text)
+    if not cleaned:
+        return None
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict) and (
+            (expected_root_key in parsed and isinstance(parsed.get(expected_root_key), list))
+            or ("id" in parsed and "text" in parsed)
+        ):
+            return cleaned
+    except json.JSONDecodeError:
+        pass
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(cleaned):
+        if ch != "{":
+            continue
+        try:
+            obj, end = decoder.raw_decode(cleaned, idx)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and (
+            (expected_root_key in obj and isinstance(obj.get(expected_root_key), list))
+            or ("id" in obj and "text" in obj)
+        ):
+            return cleaned[idx:end]
+    return None
+
+
 def _strip_url_secrets(raw_url: str) -> str:
     parsed = urllib.parse.urlsplit(raw_url)
     if not parsed.scheme or not parsed.netloc:
@@ -2043,19 +2155,45 @@ def _lookup_pricing(
     model_id: str,
     *,
     base_url: str | None = None,
+    as_of: date | None = None,
 ) -> _ModelPricing:
     if provider == "ollama" or is_local_openai_compat(provider, base_url):
         return _PROVIDER_DEFAULT_PRICING["ollama"]
+    eff_date = as_of if as_of is not None else datetime.now(UTC).date()
     lower = model_id.lower()
     if ":free" in lower or lower in ("openrouter/free", "gemma-4-31b-it", "gemma-4-26b-a4b-it"):
         return _ModelPricing(0.0, 0.0, 0.0, 0.0, cache_hit_factor=1.0)
     if "gemini-3.6-flash" in lower or "gemini-3.8-flash" in lower:
-        return _ModelPricing(0.75, 3.75, 0.75, 3.75, cache_hit_factor=0.25)
+        rate_2x = eff_date >= GEMINI_2027_RATE_HIKE_DATE
+        write_surcharge = 1.25 if eff_date >= GEMINI_2027_CACHE_WRITE_SURCHARGE_DATE else 1.0
+        in_rate = 1.50 if rate_2x else 0.75
+        out_rate = 7.50 if rate_2x else 3.75
+        return _ModelPricing(
+            in_rate,
+            out_rate,
+            in_rate,
+            out_rate,
+            cache_hit_factor=0.25,
+            min_cache_tokens=4096,
+            cache_write_factor=write_surcharge,
+        )
     if "gemini-3.5-flash-lite" in lower or "gemini-3.1-flash-lite" in lower:
-        return _ModelPricing(0.30, 2.50, 0.30, 2.50, cache_hit_factor=0.25)
+        write_surcharge = 1.25 if eff_date >= GEMINI_2027_CACHE_WRITE_SURCHARGE_DATE else 1.0
+        return _ModelPricing(
+            0.30,
+            2.50,
+            0.30,
+            2.50,
+            cache_hit_factor=0.25,
+            min_cache_tokens=4096,
+            cache_write_factor=write_surcharge,
+        )
     if "gemini-2.5-flash-lite" in lower:
         return _ModelPricing(0.10, 0.40, 0.10, 0.40, cache_hit_factor=0.25)
-    if "deepseek-flash" in lower or "deepseek" in lower:
+    if "deepseek-flash" in lower:
+        # Off-peak hit $0.003 (0.02 * $0.15), miss $0.15, output $0.60; peak max $0.30/$1.20.
+        return _ModelPricing(0.15, 0.60, 0.30, 1.20, cache_hit_factor=0.02)
+    if "deepseek" in lower:
         return _PROVIDER_DEFAULT_PRICING["deepseek"]
     if "gpt-oss-20b" in lower:
         return _PROVIDER_DEFAULT_PRICING["groq"]
@@ -2115,6 +2253,8 @@ def estimate_translation_cost(
     style_profile: GameStyleProfile | None = None,
     short_phrases: ShortPhraseDict | None = None,
     source_lang: str = "en",
+    as_of: date | None = None,
+    is_batch: bool = False,
 ) -> CostEstimate:
     """Estimate input/output tokens and min/max USD cost before executing AI translation."""
     normalized_items = [
@@ -2123,7 +2263,8 @@ def estimate_translation_cost(
         else TranslationItem(unit_id=f"u{idx}", source_text=str(u), bucket="DIALOGUE")
         for idx, u in enumerate(units)
     ]
-    pricing = _lookup_pricing(provider, model_id, base_url=base_url)
+    pricing = _lookup_pricing(provider, model_id, base_url=base_url, as_of=as_of)
+    ds_off_peak = (not is_deepseek_peak()) if provider == "deepseek" else None
     has_tt = _has_tiktoken()
     backend: Literal["tiktoken", "heuristic"] = "tiktoken" if has_tt else "heuristic"
 
@@ -2217,11 +2358,16 @@ def estimate_translation_cost(
     dynamic_input_tokens = source_tokens + num_batches * max(0, context_window_tokens)
     total_input_tokens = dynamic_input_tokens + num_batches * static_prefix_per_batch
 
-    # Prefix caching discounts the static system/profile prefix from batch 2 onward.
-    discounted_prefix_tokens = static_prefix_per_batch + (
-        max(0, num_batches - 1) * static_prefix_per_batch * pricing.cache_hit_factor
-    )
-    min_effective_input_tokens = dynamic_input_tokens + discounted_prefix_tokens
+    # Prefix caching discounts the static system/profile prefix from batch 2 onward when eligible.
+    cache_eligible = static_prefix_per_batch >= pricing.min_cache_tokens
+    if cache_eligible and num_batches > 1:
+        write_mult = 1.0 if is_batch else pricing.cache_write_factor
+        discounted_prefix_tokens = (static_prefix_per_batch * write_mult) + (
+            (num_batches - 1) * static_prefix_per_batch * pricing.cache_hit_factor
+        )
+        min_effective_input_tokens = dynamic_input_tokens + discounted_prefix_tokens
+    else:
+        min_effective_input_tokens = float(total_input_tokens)
 
     wrapper_overhead = 8 * len(texts)
     out_min = round(source_tokens * 1.25) + wrapper_overhead
@@ -2233,6 +2379,15 @@ def estimate_translation_cost(
     max_usd = (total_input_tokens / 1_000_000.0) * pricing.in_max_per_1m + (
         out_max / 1_000_000.0
     ) * pricing.out_max_per_1m
+
+    eff_date = as_of if as_of is not None else datetime.now(UTC).date()
+    pricing_note = ""
+    if provider == "gemini" and eff_date >= GEMINI_2027_RATE_HIKE_DATE:
+        if any(tok in model_id.lower() for tok in ("gemini-3.6-flash", "gemini-3.8-flash")):
+            pricing_note = "Tarif Gemini 3.6/3.8 Flash 2x berlaku mulai 1 Jan 2027."
+        if eff_date >= GEMINI_2027_CACHE_WRITE_SURCHARGE_DATE and not is_batch:
+            suffix = "Surcharge cache-write 1.25x berlaku mulai 12 Jan 2027 (non-Batch)."
+            pricing_note = f"{pricing_note} {suffix}".strip()
 
     return CostEstimate(
         provider=provider,
@@ -2250,6 +2405,8 @@ def estimate_translation_cost(
         skipped_units=skipped_units,
         estimated_requests=estimated_requests,
         rpd_limit=rpd_limit,
+        is_off_peak=ds_off_peak,
+        pricing_note=pricing_note,
     )
 
 
@@ -2770,8 +2927,10 @@ class AIClient:
         max_retries: int = 2,
         telemetry: BackendTelemetry | None = None,
         cancel_event: asyncio.Event | None = None,
+        session_id: str | None = None,
     ) -> None:
         self.config = config
+        self.session_id: str | None = session_id
         self._owns_client = client is None
         effective_transport = (
             transport
@@ -2920,6 +3079,9 @@ class AIClient:
         schema_name: str,
         temperature_override: float | None = None,
         max_tokens: int | None = None,
+        session_id: str | None = None,
+        repeat_penalty_override: float | None = None,
+        skip_json_format: bool = False,
     ) -> tuple[str, dict[str, str], dict[str, Any]]:
         base_url = self.config.resolved_base_url()
         headers: dict[str, str] = {"Content-Type": "application/json"}
@@ -2966,14 +3128,18 @@ class AIClient:
 
         if self.config.provider == "ollama":
             url = f"{base_url}/api/chat"
-            num_ctx = 16384 if stage == "profiler" else (4096 if stage == "repair" else 8192)
+            num_ctx = 16384 if stage == "profiler" else 4096
             messages: list[dict[str, str]] = []
             if system_prompt:
                 messages.append({"role": "system", "content": system_prompt})
             messages.append({"role": "user", "content": user_prompt})
+            eff_repeat_penalty = (
+                1.02 if repeat_penalty_override is None else float(repeat_penalty_override)
+            )
             options: dict[str, Any] = {
                 "num_ctx": num_ctx,
                 "temperature": effective_temp,
+                "repeat_penalty": eff_repeat_penalty,
             }
             if eff_max_tokens is not None:
                 options["num_predict"] = eff_max_tokens
@@ -2986,7 +3152,11 @@ class AIClient:
             }
             if suppression is not None and suppression[0] == "think":
                 body["think"] = suppression[1]
-            if json_schema is not None and not is_translategemma(self.config.model_id):
+            if (
+                json_schema is not None
+                and not skip_json_format
+                and not is_translategemma(self.config.model_id)
+            ):
                 body["format"] = json_schema
             return url, headers, body
 
@@ -3029,6 +3199,9 @@ class AIClient:
             }
             if self.config.provider == "openrouter" and self.config.output_format == "json_schema":
                 body["provider"] = {"require_parameters": True}
+        eff_session_id = (session_id if session_id is not None else self.session_id) or ""
+        if self.config.provider == "openrouter" and eff_session_id.strip():
+            body["session_id"] = eff_session_id.strip()
         body = merge_extra_params(
             body,
             self.config.extra_params,
@@ -3204,6 +3377,9 @@ class AIClient:
         max_retries_override: int | None = None,
         max_tokens: int | None = None,
         timeout_override: float | None = None,
+        session_id: str | None = None,
+        repeat_penalty_override: float | None = None,
+        skip_json_format: bool = False,
     ) -> AIChatResult:
         """Execute one chat completion request with circuit breaking and secret redaction."""
         if (
@@ -3257,6 +3433,9 @@ class AIClient:
             schema_name=schema_name,
             temperature_override=temperature_override,
             max_tokens=effective_max_tokens,
+            session_id=session_id,
+            repeat_penalty_override=repeat_penalty_override,
+            skip_json_format=skip_json_format,
         )
         secret = self._secret_value()
         if stage == "repair" and effective_max_tokens is not None:
@@ -3487,6 +3666,9 @@ class AIClient:
                         active_secret,
                         extra_secrets=self._all_secret_values(active_secret),
                     )
+                    is_read_timeout = isinstance(
+                        transport_exc, httpx.TimeoutException
+                    ) and not isinstance(transport_exc, httpx.ConnectTimeout)
                     if self.config.provider == "ollama" and isinstance(
                         transport_exc, httpx.TimeoutException
                     ):
@@ -3502,11 +3684,13 @@ class AIClient:
                             status_code=None,
                             retryable=True,
                             fail_fast=False,
+                            is_timeout=is_read_timeout,
                         ) from None
                     raise TranslationBackendError(
                         f"AI transport error: {msg}",
                         status_code=None,
                         retryable=True,
+                        is_timeout=is_read_timeout,
                     ) from None
 
                 assert resp is not None
@@ -3536,7 +3720,7 @@ class AIClient:
 
                 if (
                     not thinking_retried
-                    and resp.status_code == 400
+                    and resp.status_code in (400, 422)
                     and _is_thinking_param_error(resp, self.config.provider)
                     and _strip_thinking_param(body, self.config.provider)
                 ):
@@ -3681,7 +3865,7 @@ class AIClient:
                             refusal_reason="provider_moderation_403",
                             refusal_detail=detail or "HTTP 403 content moderation",
                         )
-                    is_auth_err = _is_auth_key_error(resp.status_code, resp.text)
+                    is_auth_err = _is_auth_key_error(resp.status_code, resp.text, err_payload)
                     is_ctx_overflow = _is_context_length_error(
                         resp.status_code, resp.text, err_payload
                     )

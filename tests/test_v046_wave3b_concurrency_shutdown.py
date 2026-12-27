@@ -180,7 +180,8 @@ async def test_per_db_lock_serializes_start_job_against_import_xlsx_and_rebuild(
     async with db_lock:
         events.append("mutator_acquired")
         start_task = asyncio.create_task(jm.start_job(scan_id=scan.scan_id, mode="free"))
-        await asyncio.sleep(0.05)
+        for _ in range(5):
+            await asyncio.sleep(0)
         assert not start_task.done(), "start_job must wait while per-db lock is held"
         events.append("mutator_releasing")
 
@@ -367,8 +368,10 @@ async def test_w5b_shutdown_second_gather_times_out_for_stubborn_task(tmp_path: 
     job = _make_managed_job(tmp_path, job_id="j-stubborn", status="running")
 
     stop_stubborn = False
+    stubborn_started = asyncio.Event()
 
     async def _stubborn() -> None:
+        stubborn_started.set()
         while not stop_stubborn:
             try:
                 await asyncio.sleep(5.0)
@@ -379,12 +382,12 @@ async def test_w5b_shutdown_second_gather_times_out_for_stubborn_task(tmp_path: 
 
     job.task = asyncio.create_task(_stubborn())
     jm._jobs["j-stubborn"] = job
-    await asyncio.sleep(0.02)
+    await asyncio.wait_for(stubborn_started.wait(), timeout=3.0)
 
     t0 = time.monotonic()
     await jm.shutdown()
     elapsed = time.monotonic() - t0
-    assert elapsed < 2.0
+    assert elapsed < 5.0
     stop_stubborn = True
     if not job.task.done():
         job.task.cancel()

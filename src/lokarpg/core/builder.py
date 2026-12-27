@@ -36,6 +36,7 @@ from lokarpg.core.models import (
     EncryptedOrCorruptDataError,
     ExternalLocalizationInfo,
     LayoutPlan,
+    LayoutProfile,
     LayoutReport,
     ParsedProject,
     QAReport,
@@ -408,6 +409,11 @@ def _cara_pasang_text(
     title = game_title or spec.display_name
     data_rel_path = f"{rel_prefix.rstrip('/')}/"
 
+    joiplay_note = (
+        "\nCatatan JoiPlay (Android):\n"
+        "- Ekstrak ZIP memakai ZArchiver agar struktur folder & huruf besar/kecil tetap utuh.\n"
+        "- Jika patch belum terbaca, hapus file .file_list dan .path_cache di folder game.\n"
+    )
     if external_localization is not None and external_localization.selected_source_language:
         plugin_label = _format_external_plugin_label(external_localization)
         ext_rel_path = external_localization.file_rel_path
@@ -417,6 +423,7 @@ def _cara_pasang_text(
             f"2. Ekstrak ZIP ini ke folder utama game (sejajar .exe).\n"
             f"3. Pilih Replace / Timpa saat diminta (folder {data_rel_path} tidak berubah).\n\n"
             f"Uninstall: kembalikan file {ext_rel_path} cadangan Anda.\n"
+            f"{joiplay_note}"
         )
 
     return (
@@ -425,6 +432,7 @@ def _cara_pasang_text(
         f"2. Ekstrak ZIP ini ke folder utama game (sejajar .exe).\n"
         f"3. Pilih Replace / Timpa saat diminta.\n\n"
         f"Uninstall: kembalikan folder {data_rel_path} cadangan Anda.\n"
+        f"{joiplay_note}"
     )
 
 
@@ -439,13 +447,18 @@ def build_patch_zip(
     font_path_override: Path | None = None,
     force_fallback_font: bool = False,
     source_lang: str = "en",
+    layout_profile: LayoutProfile = "default",
+    save_safe: bool = False,
 ) -> tuple[Path, dict[str, Any]]:
     """Verify structure invariants and package a strict-allowlist `<GameName>_patch_id.zip`."""
+    eff_save_safe = bool(save_safe or (layout_plan is not None and layout_plan.config.save_safe))
     plan = layout_plan or apply_layout(
         parsed,
         translations,
         font_path_override=font_path_override,
         force_fallback_font=force_fallback_font,
+        layout_profile=layout_profile,
+        save_safe=eff_save_safe,
     )
     src_data_dir = parsed.profile.data_dir
     try:
@@ -559,6 +572,7 @@ def build_patch_zip(
                     capture_injected=captured_events,
                     write_event_files=False,
                     source_lang=source_lang,
+                    save_safe=eff_save_safe,
                 )
 
                 staged_files = {
@@ -623,12 +637,13 @@ def build_patch_zip(
                             file_name,
                         )
 
-                    archive_path = f"{rel_prefix}/{file_name}"
+                    out_file_name = orig_file.name
+                    archive_path = f"{rel_prefix}/{out_file_name}"
                     zf.writestr(archive_path, patched_bytes)
                     file_records.append(
                         {
                             "archive_path": archive_path,
-                            "file_name": file_name,
+                            "file_name": out_file_name,
                             "orig_sha256": orig_sha,
                             "patched_sha256": patched_sha,
                             "bytes_size": len(patched_bytes),
@@ -641,6 +656,8 @@ def build_patch_zip(
                 "engine_id": parsed.profile.engine,
                 "game_title": parsed.profile.game_title,
                 "data_prefix": rel_prefix,
+                "layout_profile": plan.config.layout_profile,
+                "save_safe": eff_save_safe,
                 "created_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "active_plugins": list(parsed.profile.plugins.active_plugins),
                 "system_report": sys_report.model_dump(mode="json") if sys_report else None,

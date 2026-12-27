@@ -72,6 +72,7 @@ from lokarpg.core.models import (
     GlossaryTerm,
     JobSnapshot,
     JpEntityMode,
+    LayoutProfile,
     OllamaStatusResponse,
     ProjectInspectionError,
     PronounRule,
@@ -493,6 +494,8 @@ class _StartJobBody(BaseModel):
     source_lang: Literal["auto", "en", "ja"] = "auto"
     jp_entity_mode: JpEntityMode = "default"
     auto_repair: bool = True
+    layout_profile: LayoutProfile = "default"
+    save_safe: bool = False
 
     @field_validator("profile_yaml", "custom_glossary_yaml", "custom_qa_rules_yaml")
     @classmethod
@@ -570,6 +573,7 @@ class _ResumeJobBody(BaseModel):
     source_lang: Literal["auto", "en", "ja"] | None = None
     api_key: str | None = Field(default=None, max_length=4096)
     persist: Literal["session", "keyring"] = "session"
+    retry_quarantined: bool = False
 
 
 class _ClientBatchSubmitBody(BaseModel):
@@ -1054,7 +1058,13 @@ def create_app(
             "style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; "
             "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
         )
-        return HTMLResponse(content=html, headers={"Content-Security-Policy": csp})
+        return HTMLResponse(
+            content=html,
+            headers={
+                "Content-Security-Policy": csp,
+                "Cross-Origin-Resource-Policy": "same-origin",
+            },
+        )
 
     static_assets = build_static_asset_allowlist(_STATIC_DIR)
 
@@ -1816,6 +1826,8 @@ def create_app(
             source_lang=body.source_lang,
             jp_entity_mode=body.jp_entity_mode,
             auto_repair=body.auto_repair,
+            layout_profile=body.layout_profile,
+            save_safe=body.save_safe,
         )
 
     @app.post("/api/jobs/{job_id}/pause", response_model=JobSnapshot)
@@ -1858,6 +1870,8 @@ def create_app(
             extra_kwargs["extra_params"] = body.extra_params
         if body.source_lang is not None:
             extra_kwargs["source_lang"] = body.source_lang
+        if body.retry_quarantined:
+            extra_kwargs["retry_quarantined"] = True
         if hasattr(manager, "resume_job_async"):
             return await manager.resume_job_async(
                 job_id,

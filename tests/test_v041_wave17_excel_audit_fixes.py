@@ -367,7 +367,7 @@ def test_w17_run3_ai_restores_missing_terminal_punct_after_ellipsis() -> None:
         rows = [
             json.loads(ln)
             for ln in user_txt.split("TARGET ITEMS TO TRANSLATE:\n", 1)[1].splitlines()
-            if ln.strip()
+            if ln.strip().startswith("{")
         ]
         replies = [{"id": r["id"], "text": replies_by_src.get(r["text"], r["text"])} for r in rows]
         return httpx.Response(

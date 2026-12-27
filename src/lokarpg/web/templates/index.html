@@ -331,7 +331,7 @@
                   <option value="openrouter">OpenRouter (openrouter/free &middot; Qwen &middot; Mistral)</option>
                   <option value="openai_compat">OpenAI / OpenAI-Compatible (gpt-6-luna)</option>
                   <option value="mistral">Mistral (Berbayar: mistral-small-latest)</option>
-                  <option value="ollama">Ollama Lokal (gemma4:12b)</option>
+                  <option value="ollama">Ollama Lokal (qwen3:8b)</option>
                 </select>
               </div>
               <div class="form-field">
@@ -351,6 +351,7 @@
                 <input id="ai-model" type="text" class="hidden" value="gemini-3.5-flash-lite" placeholder="Masukkan nama Model ID kustom" aria-label="Nama Model ID kustom" autocomplete="off" />
                 <small id="ai-model-hint" class="field-hint">Rekomendasi cepat EN/JP&rarr;ID; batas gratis 500 permintaan/hari.</small>
                 <small id="ai-provider-notice" class="field-hint hidden"></small>
+                <span id="deepseek-offpeak-badge" class="status-tag status-tag-muted hidden" role="status" aria-live="polite"></span>
               </div>
             </div>
 
@@ -415,7 +416,7 @@
                 <div id="ollama-pull-row" class="ollama-pull-row">
                   <span class="field-label">Perintah unduh model terpilih:</span>
                   <div class="ollama-pull-cmd-group">
-                    <code id="ollama-pull-cmd">ollama pull gemma4:12b</code>
+                    <code id="ollama-pull-cmd">ollama pull qwen3:8b</code>
                     <button id="btn-copy-ollama-pull" type="button" class="btn btn-soft btn-compact">Salin Perintah</button>
                     <span id="ollama-copy-feedback" class="hint ollama-copy-feedback hidden" role="status" aria-live="polite"></span>
                   </div>

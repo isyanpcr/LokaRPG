@@ -1122,7 +1122,6 @@ def test_w5b_closed_cache_raises_runtime_error_and_async_writer_waits_executor(
     """Closed TranslationCache raises RuntimeError; AsyncCacheWriter waits for executor."""
     import asyncio
     import threading
-    import time
 
     from lokarpg.core import cache as cache_mod
 
@@ -1154,18 +1153,23 @@ def test_w5b_closed_cache_raises_runtime_error_and_async_writer_waits_executor(
         writer = c2.async_writer()
         await writer.__aenter__()
         orig = cache_mod._execute_write_batch
+        orig_wait = writer._wait_in_flight_executor_async
+
+        async def _release_during_wait() -> None:
+            threading.Thread(target=release.set, daemon=True).start()
+            await orig_wait()
+
         cache_mod._execute_write_batch = _slow_exec  # type: ignore[assignment]
+        writer._wait_in_flight_executor_async = _release_during_wait  # type: ignore[method-assign]
         try:
             submit_task = asyncio.create_task(writer.flush())
-            assert await asyncio.to_thread(entered.wait, 2.0)
+            assert await asyncio.to_thread(entered.wait, 3.0)
             close_task = asyncio.create_task(writer.close())
-            await asyncio.sleep(0.05)
-
-            def _release_soon() -> None:
-                time.sleep(0.12)
-                release.set()
-
-            threading.Thread(target=_release_soon, daemon=True).start()
+            for _ in range(5):
+                if writer._closed:
+                    break
+                await asyncio.sleep(0)
+            assert writer._closed
             close_task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await close_task

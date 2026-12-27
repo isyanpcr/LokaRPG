@@ -55,12 +55,16 @@ _LOGGER = logging.getLogger("lokarpg.translators.auto_repair")
 _REFUSAL_META_RE = re.compile(
     r"(?:"
     r"\bas\s+an\s+ai\b"
+    r"|\bi(?:'m|\s+am)?\s+sorry,?\s+(?:but\s+)?i\s+(?:cannot|can['’]t)\b"
+    r"|\b(?:i\s+am\s+)?unable\s+to\s+(?:translate|fulfill|assist|process)\b"
+    r"|\bagainst\s+(?:my|our)\s+(?:safety\s+)?(?:guidelines|policies|policy)\b"
+    r"|\bviolates\s+(?:my|our)\s+(?:safety\s+)?(?:guidelines|policies|policy)\b"
     r"|\bi\s+cannot\s+translate\b"
     r"|\bi\s+can['’]t\s+translate\b"
     r"|\bhere\s+is\s+the\s+(?:(?:indonesian|repaired|translated)\s+)?(?:line|text|translation)\s*:"
     r"|\bsure!\s+here\b"
     r"|\bsebagai\s+model\s+bahasa\s+ai\b"
-    r"|\bmaaf,?\s+saya\s+tidak\s+dapat\s+menerjemahkan\b"
+    r"|\bmaaf,?\s+saya\s+tidak\s+(?:dapat|bisa)\s+(?:menerjemahkan|membantu|memproses|memenuhi)\b"
     r"|\btentu[!,]?\s+berikut\b"
     r"|\bberikut\s+terjemahannya\s*:"
     r")",
@@ -596,7 +600,7 @@ async def run_auto_repair_pass(
                             user_prompt=_build_repair_user_prompt(rep, source_lang=source_lang),
                             stage="repair",
                             temperature_override=cfg.temperature,
-                            max_retries_override=0,
+                            max_retries_override=1,
                             max_tokens=eff_max_tokens,
                             timeout_override=timeout_val,
                         )
@@ -663,8 +667,10 @@ async def run_auto_repair_pass(
                                 and 400 <= status_code < 500
                                 and status_code != 429
                             ):
-                                aborted_reason = f"http_{status_code}"
-                                return
+                                if status_code in (401, 402, 403, 404):
+                                    aborted_reason = f"http_{status_code}"
+                                    return
+                                continue
                             consecutive_transient += 1
                             if consecutive_transient >= cfg.consecutive_transient_limit:
                                 aborted_reason = "transient_breaker_open"

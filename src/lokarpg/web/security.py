@@ -50,18 +50,21 @@ _SSE_EVENTS_PATH_RE = re.compile(r"^/api/jobs/[^/]+/events$")
 
 try:
     from keyring.errors import KeyringError as _KeyringError
+    from keyring.errors import PasswordDeleteError as _PasswordDeleteError
 except ImportError:
     _KeyringError = OSError
+    _PasswordDeleteError = OSError
 
 _SECURITY_HEADERS: dict[str, str] = {
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
     "Referrer-Policy": "no-referrer",
+    "Cross-Origin-Resource-Policy": "same-origin",
     "Cache-Control": "no-store, no-cache, must-revalidate",
     "Content-Security-Policy": (
         "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; "
         "img-src 'self' data:; connect-src 'self'; object-src 'none'; "
-        "base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+        "base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
     ),
 }
 
@@ -163,8 +166,10 @@ def _is_reparse_or_symlink(path: Path) -> bool:
 
 
 def _normalize_win_extended_path(path: Path) -> Path:
-    """Strip Windows extended-length drive prefix (`\\\\?\\X:\\`) for stable comparisons."""
+    """Strip Windows extended-length prefixes (`\\\\?\\X:\\` and `\\\\?\\UNC\\`) cleanly."""
     raw = str(path)
+    if len(raw) >= 8 and raw.startswith("\\\\?\\") and raw[4:8].upper() == "UNC\\":
+        return Path("\\\\" + raw[8:])
     if len(raw) >= 7 and raw.startswith("\\\\?\\") and raw[4].isalpha() and raw[5:7] == ":\\":
         return Path(raw[4:])
     return path
@@ -480,8 +485,11 @@ class CredentialStore:
         if not entries:
             try:
                 self._keyring.delete_password(KEYRING_SERVICE_NAME, provider)
-            except (_KeyringError, OSError, RuntimeError, ValueError):
+            except _PasswordDeleteError:
                 pass
+            except (_KeyringError, OSError, RuntimeError, ValueError):
+                self._mark_keyring_broken()
+                return False
             finally:
                 self._invalidate_keyring_cache(provider)
             return True
@@ -718,10 +726,16 @@ class CredentialStore:
             with self._keyring_io_lock:
                 try:
                     backend.delete_password(KEYRING_SERVICE_NAME, provider)
-                except (_KeyringError, OSError, RuntimeError, ValueError):
+                except _PasswordDeleteError:
                     pass
+                except (_KeyringError, OSError, RuntimeError, ValueError):
+                    self._mark_keyring_broken()
                 finally:
                     self._invalidate_keyring_cache(provider)
+
+    def delete_password(self, provider: AIProviderKind) -> None:
+        """Alias for `delete_key` matching the keyring `delete_password` contract."""
+        self.delete_key(provider)
 
     def get_status(self, provider: AIProviderKind) -> CredentialStatus:
         """Return non-secret credential availability, key count, and masked previews."""
@@ -906,7 +920,7 @@ def safe_extract_zip(
     max_files: int = MAX_ZIP_FILES,
 ) -> Path:
     """Safely extract a ZIP archive with symlink, traversal, and size caps."""
-    dest_resolved = dest_dir.resolve()
+    dest_resolved = _normalize_win_extended_path(dest_dir.resolve())
     dest_resolved.mkdir(parents=True, exist_ok=True)
     source: Path | io.BytesIO = archive if isinstance(archive, Path) else io.BytesIO(archive)
 
@@ -999,45 +1013,77 @@ def safe_extract_zip(
             if has_root_system_json and not has_nested_data
             else dest_resolved
         )
-        target_base.mkdir(parents=True, exist_ok=True)
+        created_files: list[Path] = []
+        created_dirs: list[Path] = []
+
+        def _mkdir_tracked(dir_path: Path) -> None:
+            missing: list[Path] = []
+            cur = dir_path
+            while cur != dest_resolved and not cur.exists():
+                missing.append(cur)
+                if cur == cur.parent:
+                    break
+                cur = cur.parent
+            dir_path.mkdir(parents=True, exist_ok=True)
+            for new_dir in reversed(missing):
+                if new_dir not in created_dirs:
+                    created_dirs.append(new_dir)
+
+        def _rollback_extracted() -> None:
+            for fpath in reversed(created_files):
+                try:
+                    fpath.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            for dpath in reversed(created_dirs):
+                try:
+                    dpath.rmdir()
+                except OSError:
+                    pass
 
         running_bytes = 0
-        for info, posix in validated:
-            raw_out = target_base.joinpath(*posix.parts)
-            cur_check = dest_resolved
-            for part in raw_out.relative_to(dest_resolved).parts:
-                cur_check = cur_check / part
-                if _is_reparse_or_symlink(cur_check):
+        try:
+            _mkdir_tracked(target_base)
+            for info, posix in validated:
+                raw_out = target_base.joinpath(*posix.parts)
+                cur_check = dest_resolved
+                for part in raw_out.relative_to(dest_resolved).parts:
+                    cur_check = cur_check / part
+                    if _is_reparse_or_symlink(cur_check):
+                        raise UnsafeArchiveError(
+                            f"Archive member traverses symlink or junction: {info.filename!r}"
+                        )
+                out_path = _normalize_win_extended_path(raw_out.resolve())
+                if not out_path.is_relative_to(dest_resolved):
                     raise UnsafeArchiveError(
-                        f"Archive member traverses symlink or junction: {info.filename!r}"
+                        f"Archive member escapes target dir: {info.filename!r}"
                     )
-            out_path = raw_out.resolve()
-            if not out_path.is_relative_to(dest_resolved):
-                raise UnsafeArchiveError(f"Archive member escapes target dir: {info.filename!r}")
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                with zf.open(info, "r") as src_stream, out_path.open("wb") as dst_stream:
-                    while chunk := src_stream.read(65536):
-                        running_bytes += len(chunk)
-                        if running_bytes > max_uncompressed_bytes:
-                            raise UnsafeArchiveError(
-                                f"Decompressed bytes exceed limit ({max_uncompressed_bytes})"
-                            )
-                        dst_stream.write(chunk)
-            except UnsafeArchiveError:
-                out_path.unlink(missing_ok=True)
-                raise
-            except (
-                zipfile.BadZipFile,
-                RuntimeError,
-                NotImplementedError,
-                zlib.error,
-                EOFError,
-            ) as exc:
-                out_path.unlink(missing_ok=True)
-                raise UnsafeArchiveError(
-                    f"Encrypted or unsupported ZIP entry {info.filename!r}: {exc}"
-                ) from exc
+                _mkdir_tracked(out_path.parent)
+                created_files.append(out_path)
+                try:
+                    with zf.open(info, "r") as src_stream, out_path.open("wb") as dst_stream:
+                        while chunk := src_stream.read(65536):
+                            running_bytes += len(chunk)
+                            if running_bytes > max_uncompressed_bytes:
+                                raise UnsafeArchiveError(
+                                    f"Decompressed bytes exceed limit ({max_uncompressed_bytes})"
+                                )
+                            dst_stream.write(chunk)
+                except UnsafeArchiveError:
+                    raise
+                except (
+                    zipfile.BadZipFile,
+                    RuntimeError,
+                    NotImplementedError,
+                    zlib.error,
+                    EOFError,
+                ) as exc:
+                    raise UnsafeArchiveError(
+                        f"Encrypted or unsupported ZIP entry {info.filename!r}: {exc}"
+                    ) from exc
+        except BaseException:
+            _rollback_extracted()
+            raise
 
     return dest_resolved
 

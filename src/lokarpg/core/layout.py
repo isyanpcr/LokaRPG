@@ -17,6 +17,7 @@ from lokarpg.core.models import (
     EscapeToken,
     LayoutConfig,
     LayoutPlan,
+    LayoutProfile,
     LayoutReport,
     LayoutWarning,
     ParsedProject,
@@ -38,6 +39,8 @@ from lokarpg.engines.rm_json.inspector import (
 _DEFAULT_SAFETY_MARGIN = 0.94
 _CUSTOM_FONT_SAFETY_MARGIN = 0.93
 _CONSERVATIVE_SAFETY_MARGIN = 0.82
+_JOIPLAY_SAFE_SAFETY_MARGIN = 0.78
+_JOIPLAY_SAFE_CHOICE_SCALE = 0.88
 _DEFAULT_ROWS = 4
 _DEFAULT_CHOICE_MARGIN = 72
 _MIN_FONT_SIZE = 12
@@ -296,6 +299,8 @@ def resolve_layout_config(
     profile: ProjectProfile,
     *,
     used_fallback_font: bool = False,
+    layout_profile: LayoutProfile = "default",
+    save_safe: bool = False,
 ) -> LayoutConfig:
     """Derive effective box geometry and plugin flags from active js/plugins.js settings."""
     plugins = profile.plugins
@@ -493,6 +498,9 @@ def resolve_layout_config(
         safety_margin = _CUSTOM_FONT_SAFETY_MARGIN
     else:
         safety_margin = _DEFAULT_SAFETY_MARGIN
+    if layout_profile == "joiplay-safe":
+        safety_margin = min(safety_margin, _JOIPLAY_SAFE_SAFETY_MARGIN)
+        choice_max_width = float(max(120, int(choice_max_width * _JOIPLAY_SAFE_CHOICE_SCALE)))
 
     return LayoutConfig(
         box_width=box_width,
@@ -505,6 +513,8 @@ def resolve_layout_config(
         yep_word_wrap=yep_word_wrap,
         visumz_word_wrap=visumz_word_wrap,
         mog_active=bool(plugins.mog_plugins),
+        layout_profile=layout_profile,
+        save_safe=save_safe,
     )
 
 
@@ -1782,10 +1792,17 @@ def apply_layout(
     *,
     font_path_override: Path | None = None,
     force_fallback_font: bool = False,
+    layout_profile: LayoutProfile = "default",
+    save_safe: bool = False,
 ) -> LayoutPlan:
     """Normalize typography, wrap paragraphs, paginate safe boxes, and flag overflows."""
     initial_fallback = force_fallback_font
-    config = resolve_layout_config(parsed.profile, used_fallback_font=initial_fallback)
+    config = resolve_layout_config(
+        parsed.profile,
+        used_fallback_font=initial_fallback,
+        layout_profile=layout_profile,
+        save_safe=save_safe,
+    )
     measurer = TextWidthMeasurer(
         parsed.profile,
         config=config,
@@ -1793,7 +1810,12 @@ def apply_layout(
         force_fallback=force_fallback_font,
     )
     if measurer.using_fallback_font and not initial_fallback:
-        config = resolve_layout_config(parsed.profile, used_fallback_font=True)
+        config = resolve_layout_config(
+            parsed.profile,
+            used_fallback_font=True,
+            layout_profile=layout_profile,
+            save_safe=save_safe,
+        )
         measurer.config = config
     warnings: list[LayoutWarning] = []
 
@@ -1926,7 +1948,9 @@ def apply_layout(
 
         scene_key = _block_scene_key(block)
         disabled_reason: str | None = None
-        if has_pixel_positioning(full_text):
+        if save_safe:
+            disabled_reason = "save-safe mode (401 slot lock)"
+        elif has_pixel_positioning(full_text):
             disabled_reason = "absolute pixel positioning (\\px/\\py)"
         elif has_layout_ctrl:
             disabled_reason = "VisuMZ layout/page control tag"

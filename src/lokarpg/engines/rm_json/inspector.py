@@ -282,7 +282,7 @@ def find_child_ci(
         return None
     target_cf = target_name.casefold()
     try:
-        entries = list(parent.iterdir())
+        entries = [parent / name for name in os.listdir(parent)]
     except OSError:
         return None
     matches: list[Path] = []
@@ -308,7 +308,7 @@ def iter_json_files_ci(data_dir: Path) -> list[Path]:
     if not data_dir.is_dir():
         return []
     try:
-        entries = list(data_dir.iterdir())
+        entries = [data_dir / name for name in os.listdir(data_dir)]
     except OSError:
         return []
     return sorted(

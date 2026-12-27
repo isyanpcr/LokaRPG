@@ -447,12 +447,18 @@ def test_cara_pasang_format_for_mz_mv_standard_and_external(tmp_path: Path) -> N
     )
     with zipfile.ZipFile(mz_std_zip, "r") as zf:
         cara_mz_std = zf.read("CARA_PASANG.txt").decode("utf-8")
+    joiplay_note = (
+        "\nCatatan JoiPlay (Android):\n"
+        "- Ekstrak ZIP memakai ZArchiver agar struktur folder & huruf besar/kecil tetap utuh.\n"
+        "- Jika patch belum terbaca, hapus file .file_list dan .path_cache di folder game.\n"
+    )
     assert cara_mz_std == (
         "CARA PASANG - GardenStory (RPG Maker MZ)\n\n"
         "1. Cadangkan folder data/ asli.\n"
         "2. Ekstrak ZIP ini ke folder utama game (sejajar .exe).\n"
         "3. Pilih Replace / Timpa saat diminta.\n\n"
         "Uninstall: kembalikan folder data/ cadangan Anda.\n"
+        f"{joiplay_note}"
     )
 
     # 2. MV standard (www/data/)
@@ -470,6 +476,7 @@ def test_cara_pasang_format_for_mz_mv_standard_and_external(tmp_path: Path) -> N
         "2. Ekstrak ZIP ini ke folder utama game (sejajar .exe).\n"
         "3. Pilih Replace / Timpa saat diminta.\n\n"
         "Uninstall: kembalikan folder www/data/ cadangan Anda.\n"
+        f"{joiplay_note}"
     )
 
     # 3. MZ external (game_messages.csv)
@@ -490,6 +497,7 @@ def test_cara_pasang_format_for_mz_mv_standard_and_external(tmp_path: Path) -> N
         "2. Ekstrak ZIP ini ke folder utama game (sejajar .exe).\n"
         "3. Pilih Replace / Timpa saat diminta (folder data/ tidak berubah).\n\n"
         "Uninstall: kembalikan file game_messages.csv cadangan Anda.\n"
+        f"{joiplay_note}"
     )
 
     # 4. MV external (www/game_messages.csv)
@@ -510,6 +518,7 @@ def test_cara_pasang_format_for_mz_mv_standard_and_external(tmp_path: Path) -> N
         "2. Ekstrak ZIP ini ke folder utama game (sejajar .exe).\n"
         "3. Pilih Replace / Timpa saat diminta (folder www/data/ tidak berubah).\n\n"
         "Uninstall: kembalikan file www/game_messages.csv cadangan Anda.\n"
+        f"{joiplay_note}"
     )
 
 

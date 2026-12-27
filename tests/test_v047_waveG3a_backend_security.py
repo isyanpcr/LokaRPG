@@ -448,7 +448,8 @@ def test_f18_evict_old_scans_pops_under_lock_and_cleans_up_outside_lock() -> Non
 
             t = threading.Thread(target=_probe)
             t.start()
-            t.join()
+            t.join(timeout=5.0)
+            assert not t.is_alive()
             pop_lock_states.append(held[0])
             return super().pop(*args, **kwargs)
 
@@ -466,7 +467,8 @@ def test_f18_evict_old_scans_pops_under_lock_and_cleans_up_outside_lock() -> Non
 
             t = threading.Thread(target=_probe)
             t.start()
-            t.join()
+            t.join(timeout=5.0)
+            assert not t.is_alive()
             cleanup_lock_states.append(held[0])
 
     jm._workspaces = _TrackingDict()

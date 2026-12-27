@@ -99,6 +99,7 @@ def _is_html_or_captcha_response(resp: httpx.Response, body: bytes) -> bool:
 
 
 _RATE_LIMIT_STATUSES = frozenset({302, 403, 429, 503})
+_TRANSIENT_FREE_STATUSES = frozenset({408, 500, 502, 504})
 _BISECT_STATUSES = frozenset({400, 414})
 _WORD_RE = re.compile(r"[A-Za-z]")
 _ALNUM_RE = re.compile(r"[A-Za-z0-9]")
@@ -2816,9 +2817,33 @@ class FreeGoogleTranslator(BaseFreeTranslator):
                     except httpx.HTTPError as exc:
                         self._clients5_non_5xx_failure_seen = True
                         self._clients5_open_via_5xx = False
+                        if (
+                            isinstance(exc, (httpx.TimeoutException, httpx.TransportError))
+                            and attempt < self.max_rate_limit_retries
+                        ):
+                            stats["rate_limit_retries"] = stats.get("rate_limit_retries", 0) + 1
+                            backoff = min(8.0, 1.0 * (2**attempt)) + 0.25 * self._rng()
+                            self.telemetry.retry_count += 1
+                            self.telemetry.retry_backoff_seconds += backoff
+                            await sleep_cancelable(
+                                self._sleep_fn,
+                                backoff,
+                                self._cancel_event,
+                                message="clients5 retry cancelled",
+                            )
+                            continue
                         self.circuit_breaker.record_failure()
                         outcome_recorded = True
-                        raise TranslationBackendError(f"clients5 network error: {exc}") from exc
+                        raise TranslationBackendError(
+                            f"clients5 network error: {exc}",
+                            retryable=isinstance(
+                                exc, (httpx.TimeoutException, httpx.TransportError)
+                            ),
+                            is_timeout=(
+                                isinstance(exc, httpx.TimeoutException)
+                                and not isinstance(exc, httpx.ConnectTimeout)
+                            ),
+                        ) from exc
                     finally:
                         self.telemetry.api_network_seconds += max(0.0, self._clock() - net_start)
 
@@ -2859,6 +2884,36 @@ class FreeGoogleTranslator(BaseFreeTranslator):
                 if resp.status_code in _BISECT_STATUSES:
                     raise _NeedsBisectionError()
 
+                if resp.status_code in _TRANSIENT_FREE_STATUSES:
+                    if attempt < self.max_rate_limit_retries:
+                        stats["rate_limit_retries"] = stats.get("rate_limit_retries", 0) + 1
+                        base_backoff = min(8.0, 1.0 * (2**attempt)) + 0.25 * self._rng()
+                        retry_after = _parse_retry_after_seconds(resp)
+                        backoff = (
+                            max(base_backoff, retry_after)
+                            if retry_after is not None
+                            else base_backoff
+                        )
+                        self.telemetry.retry_count += 1
+                        self.telemetry.retry_backoff_seconds += backoff
+                        await sleep_cancelable(
+                            self._sleep_fn,
+                            backoff,
+                            self._cancel_event,
+                            message="clients5 retry cancelled",
+                        )
+                        continue
+                    if resp.status_code >= 500:
+                        self.circuit_breaker.record_failure()
+                        outcome_recorded = True
+                        if self.circuit_breaker.state == "open":
+                            self._clients5_open_via_5xx = not self._clients5_non_5xx_failure_seen
+                    raise TranslationBackendError(
+                        f"clients5 HTTP {resp.status_code}",
+                        status_code=resp.status_code,
+                        retryable=True,
+                    )
+
                 if resp.status_code >= 500 or resp.status_code != 200:
                     if resp.status_code >= 500:
                         self.circuit_breaker.record_failure()
@@ -2885,15 +2940,27 @@ class FreeGoogleTranslator(BaseFreeTranslator):
                 try:
                     payload = resp.json()
                 except ValueError as exc:
+                    if attempt < self.max_rate_limit_retries:
+                        stats["rate_limit_retries"] = stats.get("rate_limit_retries", 0) + 1
+                        backoff = min(8.0, 1.0 * (2**attempt)) + 0.25 * self._rng()
+                        self.telemetry.retry_count += 1
+                        self.telemetry.retry_backoff_seconds += backoff
+                        await sleep_cancelable(
+                            self._sleep_fn,
+                            backoff,
+                            self._cancel_event,
+                            message="clients5 retry cancelled",
+                        )
+                        continue
                     self._clients5_non_5xx_failure_seen = True
                     self._clients5_open_via_5xx = False
                     self.circuit_breaker.record_failure()
                     outcome_recorded = True
-                    stats["fail_fast"] = stats.get("fail_fast", 0) + 1
                     raise TranslationBackendError(
                         "clients5 returned non-JSON HTTP 200 response",
-                        status_code=200,
-                        fail_fast=True,
+                        status_code=502,
+                        retryable=True,
+                        fail_fast=False,
                     ) from exc
 
                 decoded = _decode_clients5_payload(
@@ -2959,9 +3026,33 @@ class FreeGoogleTranslator(BaseFreeTranslator):
                         stats["fail_fast"] = stats.get("fail_fast", 0) + 1
                         raise
                     except httpx.HTTPError as exc:
+                        if (
+                            isinstance(exc, (httpx.TimeoutException, httpx.TransportError))
+                            and attempt < self.max_rate_limit_retries
+                        ):
+                            stats["rate_limit_retries"] = stats.get("rate_limit_retries", 0) + 1
+                            backoff = min(8.0, 1.0 * (2**attempt)) + 0.25 * self._rng()
+                            self.telemetry.retry_count += 1
+                            self.telemetry.retry_backoff_seconds += backoff
+                            await sleep_cancelable(
+                                self._sleep_fn,
+                                backoff,
+                                self._cancel_event,
+                                message="gtx retry cancelled",
+                            )
+                            continue
                         self._gtx_circuit_breaker.record_failure()
                         gtx_outcome_recorded = True
-                        raise TranslationBackendError(f"gtx network error: {exc}") from exc
+                        raise TranslationBackendError(
+                            f"gtx network error: {exc}",
+                            retryable=isinstance(
+                                exc, (httpx.TimeoutException, httpx.TransportError)
+                            ),
+                            is_timeout=(
+                                isinstance(exc, httpx.TimeoutException)
+                                and not isinstance(exc, httpx.ConnectTimeout)
+                            ),
+                        ) from exc
                     finally:
                         self.telemetry.api_network_seconds += max(0.0, self._clock() - net_start)
 
@@ -2997,6 +3088,34 @@ class FreeGoogleTranslator(BaseFreeTranslator):
                     )
                     continue
 
+                if resp.status_code in _TRANSIENT_FREE_STATUSES:
+                    if attempt < self.max_rate_limit_retries:
+                        stats["rate_limit_retries"] = stats.get("rate_limit_retries", 0) + 1
+                        base_backoff = min(8.0, 1.0 * (2**attempt)) + 0.25 * self._rng()
+                        retry_after = _parse_retry_after_seconds(resp)
+                        backoff = (
+                            max(base_backoff, retry_after)
+                            if retry_after is not None
+                            else base_backoff
+                        )
+                        self.telemetry.retry_count += 1
+                        self.telemetry.retry_backoff_seconds += backoff
+                        await sleep_cancelable(
+                            self._sleep_fn,
+                            backoff,
+                            self._cancel_event,
+                            message="gtx retry cancelled",
+                        )
+                        continue
+                    if resp.status_code >= 500:
+                        self._gtx_circuit_breaker.record_failure()
+                        gtx_outcome_recorded = True
+                    raise TranslationBackendError(
+                        f"gtx HTTP {resp.status_code}",
+                        status_code=resp.status_code,
+                        retryable=True,
+                    )
+
                 if resp.status_code != 200:
                     if resp.status_code >= 500:
                         self._gtx_circuit_breaker.record_failure()
@@ -3019,17 +3138,31 @@ class FreeGoogleTranslator(BaseFreeTranslator):
                 try:
                     payload = resp.json()
                 except ValueError as exc:
+                    if attempt < self.max_rate_limit_retries:
+                        stats["rate_limit_retries"] = stats.get("rate_limit_retries", 0) + 1
+                        backoff = min(8.0, 1.0 * (2**attempt)) + 0.25 * self._rng()
+                        self.telemetry.retry_count += 1
+                        self.telemetry.retry_backoff_seconds += backoff
+                        await sleep_cancelable(
+                            self._sleep_fn,
+                            backoff,
+                            self._cancel_event,
+                            message="gtx retry cancelled",
+                        )
+                        continue
                     self._gtx_circuit_breaker.record_failure()
                     gtx_outcome_recorded = True
-                    stats["fail_fast"] = stats.get("fail_fast", 0) + 1
                     raise TranslationBackendError(
                         "gtx returned non-JSON HTTP 200 response",
-                        status_code=200,
-                        fail_fast=True,
+                        status_code=502,
+                        retryable=True,
+                        fail_fast=False,
                     ) from exc
 
                 decoded = _decode_gtx_payload(payload, unescape=(fmt == "text"))
                 if decoded is None:
+                    self._gtx_circuit_breaker.record_failure()
+                    gtx_outcome_recorded = True
                     raise TranslationBackendError("Malformed gtx response payload")
 
                 self._gtx_circuit_breaker.record_success()

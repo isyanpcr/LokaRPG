@@ -23,6 +23,7 @@ from lokarpg.core.shield import (
     _LEADING_NAMEBOX_RE,
     _LEADING_ORNAMENTS_RE,
     _slice_tokens_range,
+    extract_executable_syntax_tokens,
     match_choice_directive_at,
     normalize_for_translation,
     strip_inline_speaker_for_check,
@@ -511,6 +512,22 @@ def validate_translation(
         custom_tags=custom_tags,
         enable_mz_slug_macros=enable_mz_slug_macros,
     )
+
+    # Layer 1: differential executable-syntax gate (blocks injected eval/js/script/${...}).
+    src_exec = Counter(extract_executable_syntax_tokens(ruby_stripped_source))
+    dst_exec = Counter(extract_executable_syntax_tokens(translated_text))
+    injected_exec = dst_exec - src_exec
+    if injected_exec:
+        issues.append(
+            ValidationIssue(
+                layer=1,
+                code="injected_executable_syntax",
+                message=(
+                    "Executable JS/eval syntax added or mutated in translation: "
+                    f"{sorted(injected_exec.keys())}"
+                ),
+            )
+        )
 
     # Layer 1: order-free multiset check for semantic/variable/printf tokens.
     src_l1 = Counter(t.code_key for t in src_tokens if _is_layer1_token(t))

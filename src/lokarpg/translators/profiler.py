@@ -23,6 +23,7 @@ from lokarpg.core.models import (
     ParsedProject,
     PronounRule,
     TextUnit,
+    sanitize_style_profile,
 )
 from lokarpg.core.script_detect import _ASCII_ALPHA_RE, _JP_SCRIPT_RE
 from lokarpg.core.shield import (
@@ -973,14 +974,16 @@ def _parse_profiler_response(
                         )
                         existing_lower.add(term.lower())
 
-    return GameStyleProfile(
-        version=1,
-        game_title=parsed.profile.game_title,
-        genre_and_tone=genre,
-        default_casualness_tier=default_tier,
-        genre_guard=genre_guard,
-        pronoun_matrix=pronoun_matrix,
-        glossary=glossary,
+    return sanitize_style_profile(
+        GameStyleProfile(
+            version=1,
+            game_title=parsed.profile.game_title,
+            genre_and_tone=genre,
+            default_casualness_tier=default_tier,
+            genre_guard=genre_guard,
+            pronoun_matrix=pronoun_matrix,
+            glossary=glossary,
+        )
     )
 
 

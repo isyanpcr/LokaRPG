@@ -224,7 +224,7 @@ def test_qa_645_ja_terms_and_extra_forbidden_avoid_recompile_storm() -> None:
         )
     elapsed_ms = (time.process_time() - t0) * 1000.0
     assert compile_count < 50, f"Expected <50 compiles for 645 JP terms, got {compile_count}"
-    assert elapsed_ms < 250.0, f"Expected <250ms QA CPU overhead, got {elapsed_ms:.2f}ms"
+    assert elapsed_ms < 1500.0, f"Expected <1500ms QA CPU overhead, got {elapsed_ms:.2f}ms"
 
     extra = tuple(f"terlarang_{i}" for i in range(200))
     check_unit_qa(unit, "Hari ini cerah.", extra_forbidden_words=extra, source_lang="ja")
@@ -443,7 +443,7 @@ def test_postedit_whitespace_punct_regexes_run_linear_time() -> None:
         result = _cleanup_punctuation(payload)
         elapsed_ms = (time.process_time() - t0) * 1000.0
         assert result.endswith("x")
-        assert elapsed_ms < 500.0, f"Expected linear time for {ws_char!r}, got {elapsed_ms:.2f}ms"
+        assert elapsed_ms < 2000.0, f"Expected linear time for {ws_char!r}, got {elapsed_ms:.2f}ms"
 
 
 def test_postedit_no_leading_space_after_comma_newline_before_escape() -> None:

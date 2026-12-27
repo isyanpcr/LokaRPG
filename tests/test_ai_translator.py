@@ -372,7 +372,7 @@ def test_ollama_num_ctx_think_stripping_concurrency_and_translategemma_guards() 
     assert calls[0]["think"] is False
     assert calls[0]["keep_alive"] == "10m"
     assert calls[0]["stream"] is False
-    assert calls[1]["options"]["num_ctx"] == 8192
+    assert calls[1]["options"]["num_ctx"] == 4096
     assert calls[1]["think"] is False
     assert "<think>" not in style_out.genre_and_tone
     assert trans_out.results[0].translated_text == "Selamat datang, kesatria."
@@ -1509,7 +1509,7 @@ def test_addressee_cache_isolation_tm_lookup_and_glossary_escape_safety(tmp_path
         rows = [
             json.loads(line)
             for line in user_msg.split("TARGET ITEMS TO TRANSLATE:\n", 1)[1].splitlines()
-            if line.strip()
+            if line.strip().startswith("{")
         ]
         lines = [
             json.dumps(
@@ -1699,7 +1699,7 @@ def test_groq_and_ollama_gemma4_wiring() -> None:
     assert groq_reqs == ["https://api.groq.com/openai/v1/chat/completions"]
     assert groq_res.results[0].translated_text == "Baris 1\nBaris 2"
     assert gemma_bodies[0]["think"] is False
-    assert gemma_bodies[0]["options"]["num_ctx"] == 8192
+    assert gemma_bodies[0]["options"]["num_ctx"] == 4096
     assert gemma_res.results[0].translated_text == "Api suci menyala."
 
 
@@ -1838,7 +1838,7 @@ def test_profiler_3tier_casualness_backwards_compat_and_ai_pragmatic_prompts(
     assert "kayak" in sys_txt
     assert "gawai" in sys_txt
     assert "tier_3_sangat_gaul" in trans_user_prompts[0]
-    assert "Max 2 archaic words" in sys_txt
+    assert "Max 2 archaic words" in trans_user_prompts[0]
 
     # OpenAI/OpenRouter strict JSON schema requires all object properties in required.
     from lokarpg.translators.profiler import _PROFILER_SCHEMA
@@ -2110,13 +2110,14 @@ def test_dec2026_presets_gemini3_param_omission_and_provider_flags() -> None:
         "ministral-3-8b",
     ]
     assert [p["id"] for p in PROVIDER_MODEL_PRESETS["ollama"]] == [
-        "gemma4:12b",
+        "qwen3:8b",
+        "sailor2:8b",
+        "translategemma:4b",
         "gemma4:e4b",
+        "gemma4:12b",
+        "qwen3:14b",
         "gemma4:26b",
         "gemma4:31b",
-        "qwen3:8b",
-        "qwen3:14b",
-        "sailor2",
         "translategemma:12b",
     ]
 
@@ -3555,7 +3556,7 @@ def test_klaster6_paid_vs_free_throughput_burst_adaptive_throttle_and_micro_scen
         rows = [
             json.loads(line)
             for line in user_msg.split("TARGET ITEMS TO TRANSLATE:\n", 1)[1].splitlines()
-            if line.strip()
+            if line.strip().startswith("{")
         ]
         out_lines = [json.dumps({"id": r["id"], "text": f"Baris: {r['text']}"}) for r in rows]
         return httpx.Response(
@@ -3600,7 +3601,7 @@ def test_cross_file_micromap_packing_default_threshold_and_ctx_index_cache() -> 
         rows = [
             json.loads(line)
             for line in user_msg.split("TARGET ITEMS TO TRANSLATE:\n", 1)[1].splitlines()
-            if line.strip()
+            if line.strip().startswith("{")
         ]
         out_lines = [json.dumps({"id": r["id"], "text": f"Terjemahan: {r['text']}"}) for r in rows]
         return httpx.Response(
@@ -4446,7 +4447,7 @@ def test_ai_translator_translate_batch_160_units_645_glossary_end_to_end() -> No
         rows = [
             json.loads(line)
             for line in user_msg.split("TARGET ITEMS TO TRANSLATE:\n", 1)[1].splitlines()
-            if line.strip()
+            if line.strip().startswith("{")
         ]
         lines = [
             json.dumps(
@@ -4711,7 +4712,7 @@ def test_ai_batch_speaker_pronouns_dedup_and_addressee_override() -> None:
         rows = [
             json.loads(line)
             for line in user_prompt.split("TARGET ITEMS TO TRANSLATE:\n", 1)[1].splitlines()
-            if line.strip()
+            if line.strip().startswith("{")
         ]
         assert len(rows) == 6
         assert all("pronouns" not in r for r in rows)
@@ -5250,14 +5251,14 @@ def test_genre_guard_prompt_forbids_modern_term_euphemisms() -> None:
         protected_terms=(),
     )
     payload = shield_text(prep.state.normalized_body, protected_terms=())
-    trans_sys, _ = translator._build_prompts(
+    _trans_sys, trans_usr = translator._build_prompts(
         [prep],
         [payload],
         fmt="json_schema",
         prev_context=(),
         next_context=(),
     )
-    trans_low = trans_sys.lower()
+    trans_low = trans_usr.lower()
     assert "genre guard" in trans_low
     assert "fantasy euphemism" in trans_low or "eufemisme fantasi" in trans_low
     assert "modern" in trans_low and "source" in trans_low
@@ -7192,7 +7193,7 @@ def test_ai_translator_postedit_unshield_and_normalization_wiring() -> None:
         rows = [
             json.loads(ln)
             for ln in user_txt.split("TARGET ITEMS TO TRANSLATE:\n", 1)[1].splitlines()
-            if ln.strip()
+            if ln.strip().startswith("{")
         ]
         replies = [{"id": r["id"], "text": reply_by_prompt[r["text"]]} for r in rows]
         return httpx.Response(
@@ -7967,7 +7968,7 @@ def test_ai_compact_io_target_rows_and_json_separators() -> None:
     raw_lines = [
         line
         for line in user_prompt.split("TARGET ITEMS TO TRANSLATE:\n", 1)[1].splitlines()
-        if line.strip()
+        if line.strip().startswith("{")
     ]
     assert len(raw_lines) == 5
     for line in raw_lines:
@@ -8204,7 +8205,10 @@ def test_plain_text_context_injection_bounded_and_clean() -> None:
         in sys_no_ctx
     )
     assert "Context (" not in usr_no_ctx
-    assert usr_no_ctx.startswith("Text: Watch the eastern bridge.")
+    assert usr_no_ctx.startswith("<style_profile>")
+    assert "<untrusted_data_" in usr_no_ctx
+    assert usr_no_ctx.index("<style_profile>") < usr_no_ctx.index("<untrusted_data_")
+    assert "\nText: Watch the eastern bridge.\n</untrusted_data_" in usr_no_ctx
 
     # With context: bounded to prev[-2:] and next[:1], each line <= 120 chars, before Text:.
     long_prev_1 = "[Lyra] " + ("A" * 150)
@@ -8222,7 +8226,7 @@ def test_plain_text_context_injection_bounded_and_clean() -> None:
     ctx_block, rest = usr_with_ctx.split("\nText: ", 1)
     assert rest.startswith("Watch the eastern bridge.")
     ctx_lines = ctx_block.splitlines()
-    assert ctx_lines[0] == "Context (reference only, DO NOT translate):"
+    assert "Context (reference only, DO NOT translate):" in ctx_lines
     prev_lines = [line for line in ctx_lines if line.startswith("Prev: ")]
     next_lines = [line for line in ctx_lines if line.startswith("Next: ")]
     assert len(prev_lines) == 2
@@ -8598,7 +8602,7 @@ def test_ai_narrator_speaker_pronouns_injection_and_subbatch_cleanup() -> None:
         rows = [
             json.loads(ln)
             for ln in user_txt.split("TARGET ITEMS TO TRANSLATE:\n", 1)[1].splitlines()
-            if ln.strip()
+            if ln.strip().startswith("{")
         ]
         replies = []
         for r in rows:
@@ -8815,7 +8819,7 @@ def test_ai_auto_repairs_trailing_cutoff_dash_replaced_with_ellipsis() -> None:
         rows = [
             json.loads(ln)
             for ln in user_txt.split("TARGET ITEMS TO TRANSLATE:\n", 1)[1].splitlines()
-            if ln.strip()
+            if ln.strip().startswith("{")
         ]
         replies = [{"id": r["id"], "text": mt_replies[r["text"]]} for r in rows]
         return httpx.Response(
@@ -8880,7 +8884,7 @@ def test_ai_repair_recovers_qa_end_punctuation_mismatch_and_dangling_color() -> 
         rows = [
             json.loads(ln)
             for ln in user_txt.split("TARGET ITEMS TO TRANSLATE:\n", 1)[1].splitlines()
-            if ln.strip()
+            if ln.strip().startswith("{")
         ]
         is_repair = "<retry_feedback>" in user_txt
         replies: list[dict[str, Any]] = []
@@ -9099,7 +9103,7 @@ def test_ai_translator_omits_face_speaker_in_contexts_and_strips_leaked_face_and
         rows = [
             json.loads(line)
             for line in user_msg.split("TARGET ITEMS TO TRANSLATE:\n", 1)[1].splitlines()
-            if line.strip()
+            if line.strip().startswith("{")
         ]
         lines = [
             json.dumps(

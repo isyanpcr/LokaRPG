@@ -837,6 +837,8 @@ class RefusedSegment(BaseModel):
     reason: str
     detail: str = ""
     source_text: str
+    cascade_stage: str = ""
+    resolved_by: str = ""
 
 
 class TranslatedItemResult(BaseModel):
@@ -903,6 +905,8 @@ class CostEstimate(BaseModel):
     skipped_units: int = Field(default=0, ge=0)
     estimated_requests: int | None = Field(default=None, ge=0)
     rpd_limit: int | None = Field(default=None, ge=0)
+    is_off_peak: bool | None = None
+    pricing_note: str = ""
 
 
 class DirectedPronounRule(BaseModel):
@@ -1111,6 +1115,103 @@ def _lookup_normalized_mapping(
     if len(distinct_targets) == 1:
         return matches[0]
     return None
+
+
+_PROFILE_CTRL_BIDI_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]")
+_PROFILE_FENCE_RE = re.compile(r"```[A-Za-z0-9_-]*")
+_PROFILE_XML_DELIM_RE = re.compile(
+    r"</?\s*(?:style_profile|glossary|avoid_words|speaker_pronouns|prev_context"
+    r"|next_context|retry_feedback|untrusted_data_[0-9a-fA-F_]*|system|assistant|developer)"
+    r"(?:\s+[^>]*)?>",
+    re.IGNORECASE,
+)
+_PROFILE_OVERRIDE_RE = re.compile(
+    r"(?:ignore\s+(?:all\s+|previous\s+|prior\s+|above\s+)*instructions?"
+    r"|disregard\s+(?:all\s+|previous\s+|prior\s+|above\s+)*instructions?"
+    r"|forget\s+(?:all\s+|previous\s+|prior\s+|above\s+)*instructions?"
+    r"|\b(?:system|assistant|developer)\s*:)",
+    re.IGNORECASE,
+)
+_PROFILE_WS_RE = re.compile(r"\s+")
+
+
+def sanitize_profile_text(
+    text: str,
+    *,
+    max_len: int = 320,
+    strip_overrides: bool = True,
+) -> str:
+    """Sanitize free-text GameStyleProfile fields against indirect prompt injection."""
+    if not text:
+        return ""
+    cleaned = _PROFILE_CTRL_BIDI_RE.sub(" ", str(text))
+    cleaned = _PROFILE_FENCE_RE.sub("", cleaned)
+    cleaned = _PROFILE_XML_DELIM_RE.sub("", cleaned)
+    if strip_overrides:
+        cleaned = _PROFILE_OVERRIDE_RE.sub("", cleaned)
+    cleaned = _PROFILE_WS_RE.sub(" ", cleaned).strip()
+    if max_len > 0 and len(cleaned) > max_len:
+        cleaned = cleaned[:max_len].rstrip()
+    return cleaned
+
+
+def sanitize_style_profile(profile: GameStyleProfile) -> GameStyleProfile:
+    """Return a quarantined GameStyleProfile with all free-text fields deterministically cleaned."""
+    clean_title = sanitize_profile_text(profile.game_title, max_len=160)
+    clean_genre = sanitize_profile_text(profile.genre_and_tone, max_len=320)
+    if not clean_genre:
+        clean_genre = "Natural Indonesian RPG localization."
+    clean_guard = sanitize_profile_text(profile.genre_guard, max_len=320)
+    clean_avoid = tuple(
+        s for w in profile.prompt_avoid_words if (s := sanitize_profile_text(w, max_len=80))
+    )
+
+    clean_pronouns: dict[str, PronounRule] = {}
+    for raw_sp, rule in profile.pronoun_matrix.items():
+        sp_key = sanitize_profile_text(raw_sp, max_len=80)
+        if not sp_key:
+            continue
+        clean_overrides: dict[str, DirectedPronounRule] = {}
+        for raw_addr, ov in rule.addressee_overrides.items():
+            addr_key = sanitize_profile_text(raw_addr, max_len=80)
+            if not addr_key:
+                continue
+            clean_overrides[addr_key] = DirectedPronounRule(
+                self_pronoun=sanitize_profile_text(ov.self_pronoun, max_len=80),
+                other_pronoun=sanitize_profile_text(ov.other_pronoun, max_len=80),
+                tone=sanitize_profile_text(ov.tone, max_len=80),
+            )
+        clean_pronouns[sp_key] = PronounRule(
+            self_pronoun=sanitize_profile_text(rule.self_pronoun, max_len=80),
+            other_pronoun=sanitize_profile_text(rule.other_pronoun, max_len=80),
+            tone=sanitize_profile_text(rule.tone, max_len=80),
+            casualness_tier=rule.casualness_tier,
+            emotional_style_shifts=sanitize_profile_text(rule.emotional_style_shifts, max_len=240),
+            addressee_overrides=clean_overrides,
+        )
+
+    clean_glossary: dict[str, GlossaryTerm] = {}
+    for raw_term, entry in profile.glossary.items():
+        term_key = sanitize_profile_text(raw_term, max_len=120)
+        if not term_key:
+            continue
+        clean_glossary[term_key] = entry.model_copy(
+            update={
+                "target": sanitize_profile_text(entry.target, max_len=120),
+                "category": sanitize_profile_text(entry.category, max_len=64),
+            }
+        )
+
+    return GameStyleProfile(
+        version=profile.version,
+        game_title=clean_title,
+        genre_and_tone=clean_genre,
+        default_casualness_tier=profile.default_casualness_tier,
+        genre_guard=clean_guard,
+        pronoun_matrix=clean_pronouns,
+        glossary=clean_glossary,
+        prompt_avoid_words=clean_avoid,
+    )
 
 
 class GameStyleProfile(BaseModel):
@@ -1349,6 +1450,9 @@ LayoutWarningCode = Literal[
 ]
 
 
+LayoutProfile = Literal["default", "joiplay-safe"]
+
+
 class LayoutConfig(BaseModel):
     """Effective MV dialogue box geometry and plugin layout flags."""
 
@@ -1364,6 +1468,8 @@ class LayoutConfig(BaseModel):
     yep_word_wrap: bool = False
     visumz_word_wrap: bool = False
     mog_active: bool = False
+    layout_profile: LayoutProfile = "default"
+    save_safe: bool = False
 
     @property
     def auto_word_wrap(self) -> bool:

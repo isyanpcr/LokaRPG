@@ -1606,9 +1606,34 @@ def _get_lingua_detector() -> Any | None:
         return None
 
 
+@lru_cache(maxsize=4)
+def _load_forbidden_word_prefilter(path_str: str) -> re.Pattern[str] | None:
+    word_patterns, _, _ = _load_forbidden_rules(path_str)
+    if not word_patterns:
+        return None
+    if any(
+        p.flags & re.IGNORECASE != word_patterns[0].flags & re.IGNORECASE for p in word_patterns
+    ):
+        return None
+    combined = "|".join(f"(?:{p.pattern})" for p in word_patterns)
+    try:
+        return re.compile(combined, word_patterns[0].flags)
+    except re.error:
+        return None
+
+
 def _mask_kaomoji(text: str) -> str:
     if not text:
         return text
+    if (
+        "(" not in text
+        and "\uff08" not in text
+        and "_" not in text
+        and not any(ch in text for ch in (">", "<", "^", ";", "Q", "U", "O", "T"))
+    ):
+        if "  " not in text and "\t" not in text and "\n" not in text and "\r" not in text:
+            return text.strip()
+        return _WHITESPACE_RE.sub(" ", text).strip()
     masked = _KAOMOJI_BRACKET_RE.sub(" ", text)
     masked = _KAOMOJI_BARE_RE.sub(" ", masked)
     return _WHITESPACE_RE.sub(" ", masked).strip()
@@ -4145,10 +4170,12 @@ def check_unit_qa(
         extra_forbidden_rules = ()
     if _want("qa_forbidden_word"):
         matched_forbidden: list[str] = []
-        for pat in word_patterns:
-            hit = pat.search(dst_masked)
-            if hit is not None:
-                matched_forbidden.append(hit.group(0))
+        prefilter = _load_forbidden_word_prefilter(str(DEFAULT_FORBIDDEN_WORDS_PATH))
+        if prefilter is None or prefilter.search(dst_masked) is not None:
+            for pat in word_patterns:
+                hit = pat.search(dst_masked)
+                if hit is not None:
+                    matched_forbidden.append(hit.group(0))
         if extra_forbidden_rules:
             resolved_extra_reg = (
                 _resolve_qa_register(

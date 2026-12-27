@@ -248,7 +248,7 @@ def test_ai_translator_short_phrases_dedup_retry_feedback_and_qa_retry(tmp_path:
         rows = [
             json.loads(line)
             for line in user_txt.split("TARGET ITEMS TO TRANSLATE:\n", 1)[1].splitlines()
-            if line.strip()
+            if line.strip().startswith("{")
         ]
         translations = []
         for row in rows:

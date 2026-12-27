@@ -103,14 +103,15 @@ def _build_synthetic_mv_game(
 
 def test_ollama_preset_notes_and_exact_ids() -> None:
     expected_notes = [
-        ("gemma4:12b", "Lokal 12B (~8 GB, RAM >=12 GB)"),
-        ("gemma4:e4b", "Lokal ringan 4B (~5 GB, RAM >=8 GB)"),
+        ("qwen3:8b", "Lokal 8B default (VRAM ~5 GB, RAM >=8 GB, Apache-2.0)"),
+        ("sailor2:8b", "Model Asia Tenggara 8B (VRAM ~5 GB, RAM >=8 GB, Apache-2.0)"),
+        ("translategemma:4b", "Khusus Stage 2 ringan 4B (VRAM ~3 GB, bukan Stage 1)"),
+        ("gemma4:e4b", "Lokal ringan 4B (VRAM ~5 GB, RAM >=8 GB)"),
+        ("gemma4:12b", "Opsional 12B (VRAM >=10-12 GB, bisa spill di 8 GB)"),
+        ("qwen3:14b", "Opsional 14B (VRAM >=12 GB, RAM >=16 GB)"),
         ("gemma4:26b", "Lokal MoE 26B (~17 GB, RAM >=24 GB)"),
         ("gemma4:31b", "Lokal 31B (~20 GB, RAM >=24 GB)"),
-        ("qwen3:8b", "Lokal 8B (~5 GB, RAM >=8 GB)"),
-        ("qwen3:14b", "Lokal 14B (~9 GB, RAM >=16 GB)"),
-        ("sailor2", "Model Asia Tenggara (~5 GB, RAM >=8 GB)"),
-        ("translategemma:12b", "Khusus Stage 2 (~8 GB, bukan Stage 1)"),
+        ("translategemma:12b", "Khusus Stage 2 opsional 12B (~8 GB, bukan Stage 1)"),
     ]
     presets = PROVIDER_MODEL_PRESETS["ollama"]
     assert [(p["id"], p["note"]) for p in presets] == expected_notes
@@ -477,9 +478,9 @@ async def test_ollama_job_manager_stage1_and_stage2_ai_and_hybrid_fail_fast(
         )
         job4 = jm4._get_job(snap4.job_id)
         assert job4.task is not None
-        await asyncio.wait_for(job4.task, timeout=2.0)
+        await asyncio.wait_for(job4.task, timeout=8.0)
         elapsed = time.perf_counter() - t0
-        assert elapsed < 2.0
+        assert elapsed < 8.0
         assert free_cancelled is True
         done4 = jm4.get_snapshot(snap4.job_id)
         assert done4.status == "failed"

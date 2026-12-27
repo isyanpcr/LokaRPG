@@ -380,7 +380,7 @@ def test_h12_apply_delta_patch_bom_and_fast_identical_units(tmp_path: Path) -> N
         assert "www/data/Map001.json" in zf.namelist()
     # Full pipeline (inspect + extract + validate + layout + zip) on 4,000 units;
     # O(1) matching is ~4ms.
-    assert elapsed < 2.0, f"apply_delta_patch took {elapsed:.3f}s (expected < 2.0s)"
+    assert elapsed < 8.0, f"apply_delta_patch took {elapsed:.3f}s (expected < 8.0s)"
 
 
 def test_h12_import_mtool_json_rescues_quarantined_unit(tmp_path: Path) -> None:

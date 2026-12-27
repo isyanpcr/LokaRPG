@@ -240,18 +240,20 @@ def test_chrome_bridge_close_and_cancel_unblock_waiters_cleanly() -> None:
     async def _run() -> None:
         bridge = ChromeBridgeTranslator(batch_timeout_seconds=5.0)
         claim_task = asyncio.create_task(bridge.claim_next_batch(timeout=5.0))
-        await asyncio.sleep(0.02)
+        for _ in range(5):
+            await asyncio.sleep(0)
         await bridge.aclose()
-        claimed = await asyncio.wait_for(claim_task, timeout=0.5)
+        claimed = await asyncio.wait_for(claim_task, timeout=3.0)
         assert claimed is None
 
         bridge2 = ChromeBridgeTranslator(batch_timeout_seconds=5.0)
         item = TranslationItem(unit_id="u1", source_text="Hello hero!", bucket="DIALOGUE")
         tr_task = asyncio.create_task(bridge2.translate_batch([item]))
-        await asyncio.sleep(0.02)
+        for _ in range(5):
+            await asyncio.sleep(0)
         await bridge2.aclose()
         with pytest.raises(PauseableBackendError):
-            await asyncio.wait_for(tr_task, timeout=0.5)
+            await asyncio.wait_for(tr_task, timeout=3.0)
 
     asyncio.run(_run())
 

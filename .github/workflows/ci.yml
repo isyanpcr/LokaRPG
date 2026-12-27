@@ -123,7 +123,7 @@ jobs:
           )
           pathlib.Path("/tmp/wheel-reqs.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
           PY
-          # Ignore CVE-2026-137940 until Pillow (>13.1.0) ships a fix; LokaRPG does not use PIL.ImageMath on TIFF.
+          # Ignore CVE-2026-137940 until Pillow (>=13.1.0) ships a fix; LokaRPG does not use PIL.ImageMath on TIFF.
           pip-audit --progress-spinner off --ignore-vuln CVE-2026-137940 -r /tmp/wheel-reqs.txt
 
   python-315-smoke:
@@ -140,7 +140,7 @@ jobs:
       - name: Set up Python 3.15
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
-          python-version: "3.15"
+          python-version: "3.15" # renovate: ignore
           allow-prereleases: true
           cache: pip
 

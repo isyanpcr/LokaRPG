@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import shutil
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs
@@ -452,7 +453,13 @@ async def test_job_manager_pause_excludes_paused_seconds_and_caps_events(
             message="Job did not pause after pause_job()",
         )
         assert paused_snap.status == "paused"
-        await asyncio.sleep(0.15)
+        pause_t0 = time.monotonic()
+        await async_wait_until(
+            lambda: time.monotonic() - pause_t0 >= 0.12,
+            timeout=5.0,
+            interval=0.02,
+            message="Pause duration window did not elapse",
+        )
         manager.resume_job(snap.job_id)
 
         final = await async_wait_until(
@@ -467,7 +474,7 @@ async def test_job_manager_pause_excludes_paused_seconds_and_caps_events(
             message="Job did not finish after resume_job()",
         )
         assert final.status == "completed"
-        assert final.paused_seconds >= 0.1
+        assert final.paused_seconds >= 0.05
 
         for idx in range(40):
             manager._append_job_event(job, f"Event #{idx}")

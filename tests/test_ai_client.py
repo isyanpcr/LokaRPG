@@ -1139,7 +1139,7 @@ def test_wave2a_max_tokens_mapping_repair_stage_and_timeout_override() -> None:
     # Ollama native
     oll_default, oll_repair = recorded[4][1], recorded[5][1]
     assert "num_predict" not in oll_default["options"]  # type: ignore[operator]
-    assert oll_default["options"]["num_ctx"] == 8192  # type: ignore[index]
+    assert oll_default["options"]["num_ctx"] == 4096  # type: ignore[index]
     assert oll_repair["options"]["num_predict"] == 512  # type: ignore[index]
     assert oll_repair["options"]["num_ctx"] == 4096  # type: ignore[index]
 

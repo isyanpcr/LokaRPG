@@ -752,7 +752,7 @@ def test_web_ui_ollama_status_card_presets_and_error_recovery() -> None:
     assert 'rel="noopener noreferrer"' in card_html
     assert 'id="ollama-pull-row"' in card_html
     assert 'id="ollama-pull-cmd"' in card_html
-    assert "ollama pull gemma4:12b" in card_html
+    assert "ollama pull qwen3:8b" in card_html
     assert 'id="btn-copy-ollama-pull"' in card_html
     assert "Salin Perintah" in card_html
     assert 'id="ollama-copy-feedback"' in card_html
@@ -800,14 +800,15 @@ def test_web_ui_ollama_status_card_presets_and_error_recovery() -> None:
         "btn-job-back-settings",
         "ollama.com/download",
         "ollama pull ",
-        "Lokal 12B (~8 GB, RAM >=12 GB)",
-        "Lokal ringan 4B (~5 GB, RAM >=8 GB)",
+        "Lokal 8B default (VRAM ~5 GB, RAM >=8 GB, Apache-2.0)",
+        "Model Asia Tenggara 8B (VRAM ~5 GB, RAM >=8 GB, Apache-2.0)",
+        "Khusus Stage 2 ringan 4B (VRAM ~3 GB, bukan Stage 1)",
+        "Lokal ringan 4B (VRAM ~5 GB, RAM >=8 GB)",
+        "Opsional 12B (VRAM >=10-12 GB, bisa spill di 8 GB)",
+        "Opsional 14B (VRAM >=12 GB, RAM >=16 GB)",
         "Lokal MoE 26B (~17 GB, RAM >=24 GB)",
         "Lokal 31B (~20 GB, RAM >=24 GB)",
-        "Lokal 8B (~5 GB, RAM >=8 GB)",
-        "Lokal 14B (~9 GB, RAM >=16 GB)",
-        "Model Asia Tenggara (~5 GB, RAM >=8 GB)",
-        "Khusus Stage 2 (~8 GB, bukan Stage 1)",
+        "Khusus Stage 2 opsional 12B (~8 GB, bukan Stage 1)",
     ):
         assert js_token in js, js_token
 
@@ -1034,7 +1035,7 @@ global.BroadcastChannel = undefined;
 let nextStatusImpl = async () => ({
   reachable: true,
   base_url: "http://localhost:11434",
-  models: ["gemma4:12b", "sailor2:latest"],
+  models: ["qwen3:8b", "sailor2:8b"],
   error_code: null,
   message: "Ollama lokal aktif (2 model terpasang).",
 });
@@ -1245,14 +1246,14 @@ eval(code);
   assert(ids["ollama-download-row"].classList.contains("hidden"));
 
   const getOpt = (val) => ids["ai-model-preset"].options.find((o) => o.value === val);
-  assert(getOpt("gemma4:12b").textContent.endsWith("[Terpasang]"));
-  assert(getOpt("sailor2").textContent.endsWith("[Terpasang]"));
-  assert(!getOpt("qwen3:8b").textContent.includes("[Terpasang]"));
+  assert(getOpt("qwen3:8b").textContent.endsWith("[Terpasang]"));
+  assert(getOpt("sailor2:8b").textContent.endsWith("[Terpasang]"));
+  assert(!getOpt("gemma4:12b").textContent.includes("[Terpasang]"));
 
   // Repeated check must never duplicate [Terpasang].
   await ids["btn-ollama-recheck"].click();
   await new Promise((r) => setTimeout(r, 20));
-  assert.strictEqual(getOpt("gemma4:12b").textContent.split("[Terpasang]").length - 1, 1);
+  assert.strictEqual(getOpt("qwen3:8b").textContent.split("[Terpasang]").length - 1, 1);
 
   // Race guard: stale slow response must not overwrite newer response.
   let resolveStale;
@@ -1262,7 +1263,7 @@ eval(code);
     return {
       reachable: true,
       base_url: "http://localhost:11434",
-      models: ["gemma4:12b"],
+      models: ["qwen3:8b"],
       error_code: null,
       message: "Ollama lokal aktif (1 model terpasang).",
     };
@@ -1283,12 +1284,12 @@ eval(code);
   assert.strictEqual(ids["ollama-status-badge"].textContent, "Aktif · 1 model");
 
   // Selecting uninstalled model shows pull command row while download stays hidden.
-  ids["ai-model-preset"].value = "qwen3:8b";
+  ids["ai-model-preset"].value = "gemma4:12b";
   await ids["ai-model-preset"].dispatchEvent({ type: "change" });
   assert(!ids["ollama-setup-guide"].classList.contains("hidden"));
   assert(ids["ollama-download-row"].classList.contains("hidden"));
   assert(!ids["ollama-pull-row"].classList.contains("hidden"));
-  assert.strictEqual(ids["ollama-pull-cmd"].textContent, "ollama pull qwen3:8b");
+  assert.strictEqual(ids["ollama-pull-cmd"].textContent, "ollama pull gemma4:12b");
 
   // Custom model input updates pull command live, and empty custom model hides pull row.
   ids["ai-model-preset"].value = "__custom__";

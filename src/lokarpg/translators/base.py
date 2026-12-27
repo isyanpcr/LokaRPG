@@ -50,12 +50,14 @@ class TranslationBackendError(RuntimeError):
         retryable: bool = False,
         fail_fast: bool = False,
         context_overflow: bool = False,
+        is_timeout: bool = False,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.retryable = retryable
         self.fail_fast = fail_fast
         self.context_overflow = context_overflow
+        self.is_timeout = is_timeout
 
 
 class PauseableBackendError(TranslationBackendError):
@@ -69,6 +71,7 @@ class PauseableBackendError(TranslationBackendError):
         retryable: bool = False,
         fail_fast: bool = False,
         context_overflow: bool = False,
+        is_timeout: bool = False,
         pause_reason: str | None = None,
     ) -> None:
         super().__init__(
@@ -77,6 +80,7 @@ class PauseableBackendError(TranslationBackendError):
             retryable=retryable,
             fail_fast=fail_fast,
             context_overflow=context_overflow,
+            is_timeout=is_timeout,
         )
         self.pause_reason = pause_reason
 

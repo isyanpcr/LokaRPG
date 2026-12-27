@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
-import time
 from pathlib import Path
 
 import httpx
@@ -489,24 +488,22 @@ def test_w2_6_async_cache_writer_close_does_not_block_event_loop(tmp_path: Path)
             async def heartbeat() -> None:
                 nonlocal ticks
                 while True:
-                    await asyncio.sleep(0.02)
+                    await asyncio.sleep(0.01)
                     ticks += 1
-
-            def release_later() -> None:
-                time.sleep(0.35)
-                ev.set()
+                    if ticks >= 3 and not ev.is_set():
+                        ev.set()
 
             hb = asyncio.create_task(heartbeat())
             await asyncio.sleep(0)
-            t = threading.Thread(target=release_later, daemon=True)
-            t.start()
-            await writer.close()
-            ticks_during_close = ticks
-            hb.cancel()
-            await asyncio.gather(hb, return_exceptions=True)
-            t.join(timeout=2.0)
-            # If close() blocked the event loop synchronously, heartbeat could not tick during wait.
-            assert ticks_during_close >= 2
+            try:
+                await asyncio.wait_for(writer.close(), timeout=5.0)
+                ticks_during_close = ticks
+            finally:
+                ev.set()
+                hb.cancel()
+                await asyncio.gather(hb, return_exceptions=True)
+            # If close() blocked the event loop synchronously, heartbeat could not reach 3 ticks.
+            assert ticks_during_close >= 3
 
     asyncio.run(run())
 

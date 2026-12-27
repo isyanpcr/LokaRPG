@@ -1171,6 +1171,18 @@ class TranslationCache:
             self._conn.execute("PRAGMA synchronous=NORMAL;")
             self._conn.execute("PRAGMA foreign_keys=ON;")
             self._conn.execute("PRAGMA cache_size=-16000;")
+            # Fast-open path: skip BEGIN IMMEDIATE and all DDL when schema is already current.
+            current_ver = int(self._conn.execute("PRAGMA user_version;").fetchone()[0])
+            if current_ver == SCHEMA_USER_VERSION:
+                tables = {
+                    row[0]
+                    for row in self._conn.execute(
+                        "SELECT name FROM sqlite_master "
+                        "WHERE type = 'table' AND name IN ('translations', 'jobs');"
+                    ).fetchall()
+                }
+                if len(tables) == 2:
+                    return
             self._conn.execute("BEGIN IMMEDIATE;")
             try:
                 current_ver = int(self._conn.execute("PRAGMA user_version;").fetchone()[0])
@@ -2040,19 +2052,59 @@ class TranslationCache:
             ).fetchone()
             return _row_to_job_record(row) if row is not None else None
 
-    def get_resumable_units(self, job_id: str) -> tuple[UnitProgressRecord, ...]:
-        """Return all pending units for a job in original registration order."""
+    def get_resumable_units(
+        self,
+        job_id: str,
+        *,
+        include_quarantined: bool = False,
+    ) -> tuple[UnitProgressRecord, ...]:
+        """Return pending (and optionally quarantined) units in original registration order."""
+        where_status = (
+            "status IN ('pending', 'quarantined')" if include_quarantined else "status = 'pending'"
+        )
         with self._lock:
             self._ensure_open_locked()
             rows = self._conn.execute(
-                """
+                f"""
                 SELECT * FROM job_unit_progress
-                WHERE job_id = ? AND status = 'pending'
+                WHERE job_id = ? AND {where_status}
                 ORDER BY rowid ASC;
                 """,
                 (job_id,),
             ).fetchall()
             return tuple(_row_to_progress_record(r) for r in rows)
+
+    def reset_quarantined_units(self, job_id: str) -> int:
+        """Reset quarantined units back to pending and resync jobs.completed_units."""
+        now = _utc_now_iso()
+
+        def _reset(conn: sqlite3.Connection) -> int:
+            cur = conn.execute(
+                """
+                UPDATE job_unit_progress
+                SET status = 'pending', error_detail = NULL, updated_at = ?
+                WHERE job_id = ? AND status = 'quarantined';
+                """,
+                (now, job_id),
+            )
+            reset_count = int(cur.rowcount)
+            if reset_count > 0:
+                done_count = int(
+                    conn.execute(
+                        """
+                        SELECT COUNT(*) FROM job_unit_progress
+                        WHERE job_id = ? AND status IN ('translated', 'skipped');
+                        """,
+                        (job_id,),
+                    ).fetchone()[0]
+                )
+                conn.execute(
+                    "UPDATE jobs SET completed_units = ?, updated_at = ? WHERE job_id = ?;",
+                    (done_count, now, job_id),
+                )
+            return reset_count
+
+        return int(self._run_write_tx(_reset))
 
     def list_job_progress(self, job_id: str) -> tuple[UnitProgressRecord, ...]:
         """Return all unit progress rows for a job in registration order."""

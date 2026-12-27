@@ -887,7 +887,13 @@ async def _run_translate_async_impl(
                         )
                     active_items = list(items)
                 else:
-                    resumable_ids = {r.unit_id for r in cache.get_resumable_units(job_id)}
+                    resumable_rows = cache.get_resumable_units(job_id)
+                    if not resumable_rows:
+                        q_rows = cache.get_resumable_units(job_id, include_quarantined=True)
+                        if q_rows:
+                            cache.reset_quarantined_units(job_id)
+                            resumable_rows = q_rows
+                    resumable_ids = {r.unit_id for r in resumable_rows}
                     active_items = [it for it in items if it.unit_id in resumable_ids]
             else:
                 active_items = list(items)
@@ -1966,11 +1972,15 @@ def _cmd_export(
         progress.start_stage(4, "Cek Kualitas")
         font_override = Path(args.font) if args.font else None
         force_fallback = bool(args.force_fallback_font)
+        eff_layout_profile = getattr(args, "layout_profile", "default") or "default"
+        eff_save_safe = bool(getattr(args, "save_safe", False))
         plan = apply_layout(
             parsed,
             raw_translations,
             font_path_override=font_override,
             force_fallback_font=force_fallback,
+            layout_profile=eff_layout_profile,
+            save_safe=eff_save_safe,
         )
         qa_report = run_qa(
             parsed,
@@ -2011,6 +2021,8 @@ def _cmd_export(
                 font_path_override=font_override,
                 force_fallback_font=force_fallback,
                 source_lang=export_source_lang,
+                layout_profile=eff_layout_profile,
+                save_safe=eff_save_safe,
             )
             sys_data = manifest.get("system_report")
             if isinstance(sys_data, dict):
@@ -2628,6 +2640,18 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Paksa pakai pilihan --source tanpa konfirmasi meski skrip teks berbeda",
     )
+    tr_adv.add_argument(
+        "--layout-profile",
+        choices=("default", "joiplay-safe"),
+        default="default",
+        help="Profil margin kotak dialog (joiplay-safe lebih aman untuk font Android/JoiPlay)",
+    )
+    tr_adv.add_argument(
+        "--save-safe",
+        action="store_true",
+        default=False,
+        help="Kunci jumlah slot 401/405 asli agar save file tengah-event tetap aman",
+    )
     _add_global_flags(tr_adv, suppress_defaults=True)
 
     exp_epilog = (
@@ -2668,6 +2692,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--force-fallback-font",
         action="store_true",
         help="Gunakan perkiraan lebar huruf bawaan tanpa membaca font game",
+    )
+    exp_fmt.add_argument(
+        "--layout-profile",
+        choices=("default", "joiplay-safe"),
+        default="default",
+        help="Profil margin kotak dialog (joiplay-safe lebih aman untuk font Android/JoiPlay)",
+    )
+    exp_fmt.add_argument(
+        "--save-safe",
+        action="store_true",
+        default=False,
+        help="Kunci jumlah slot 401/405 asli agar save file tengah-event tetap aman",
     )
 
     exp_qa = p_exp.add_argument_group("Kamus & Kualitas")

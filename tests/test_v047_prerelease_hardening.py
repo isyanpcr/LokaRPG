@@ -8,7 +8,6 @@ import os
 import re
 import subprocess
 import threading
-import time
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -375,21 +374,24 @@ def test_h05_workspace_job_lock_waits_for_fresh_empty_lock(tmp_path: Path) -> No
     lock_path.write_bytes(b"")
 
     holder_pid = os.getpid()
+    wrote_lock = threading.Event()
 
-    def _finish_write() -> None:
-        time.sleep(0.06)
-        lock_path.write_text(
-            json.dumps({"pid": holder_pid, "source": "cli", "created_at": "2026-01-01T00:00:00Z"}),
-            encoding="utf-8",
-        )
+    def _write_on_wait(_seconds: float) -> None:
+        if not wrote_lock.is_set():
+            wrote_lock.set()
+            lock_path.write_text(
+                json.dumps(
+                    {"pid": holder_pid, "source": "cli", "created_at": "2026-01-01T00:00:00Z"}
+                ),
+                encoding="utf-8",
+            )
 
-    t = threading.Thread(target=_finish_write, daemon=True)
-    t.start()
-    try:
-        with pytest.raises(JobLockConflictError, match=str(holder_pid)):
-            WorkspaceJobLock(game_dir, source="web", work_dir=work_dir).acquire()
-    finally:
-        t.join(timeout=2.0)
+    with (
+        patch("lokarpg.core.cache.time.sleep", side_effect=_write_on_wait),
+        pytest.raises(JobLockConflictError, match=str(holder_pid)),
+    ):
+        WorkspaceJobLock(game_dir, source="web", work_dir=work_dir).acquire()
+    assert wrote_lock.is_set()
 
 
 def test_h05_is_pid_alive_uses_windll_use_last_error() -> None:

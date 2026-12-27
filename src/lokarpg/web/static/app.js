@@ -164,21 +164,38 @@
     },
     ollama: {
       label: "Ollama (Lokal Offline)",
-      default_model: "gemma4:12b",
+      default_model: "qwen3:8b",
       hint: "100% offline di komputer sendiri tanpa API key.",
       notice: "",
       models: [
-        { id: "gemma4:12b", label: "gemma4:12b", note: "Lokal 12B (~8 GB, RAM >=12 GB)" },
-        { id: "gemma4:e4b", label: "gemma4:e4b", note: "Lokal ringan 4B (~5 GB, RAM >=8 GB)" },
+        {
+          id: "qwen3:8b",
+          label: "qwen3:8b",
+          note: "Lokal 8B default (VRAM ~5 GB, RAM >=8 GB, Apache-2.0)",
+        },
+        {
+          id: "sailor2:8b",
+          label: "sailor2:8b",
+          note: "Model Asia Tenggara 8B (VRAM ~5 GB, RAM >=8 GB, Apache-2.0)",
+        },
+        {
+          id: "translategemma:4b",
+          label: "translategemma:4b",
+          note: "Khusus Stage 2 ringan 4B (VRAM ~3 GB, bukan Stage 1)",
+        },
+        { id: "gemma4:e4b", label: "gemma4:e4b", note: "Lokal ringan 4B (VRAM ~5 GB, RAM >=8 GB)" },
+        {
+          id: "gemma4:12b",
+          label: "gemma4:12b",
+          note: "Opsional 12B (VRAM >=10-12 GB, bisa spill di 8 GB)",
+        },
+        { id: "qwen3:14b", label: "qwen3:14b", note: "Opsional 14B (VRAM >=12 GB, RAM >=16 GB)" },
         { id: "gemma4:26b", label: "gemma4:26b", note: "Lokal MoE 26B (~17 GB, RAM >=24 GB)" },
         { id: "gemma4:31b", label: "gemma4:31b", note: "Lokal 31B (~20 GB, RAM >=24 GB)" },
-        { id: "qwen3:8b", label: "qwen3:8b", note: "Lokal 8B (~5 GB, RAM >=8 GB)" },
-        { id: "qwen3:14b", label: "qwen3:14b", note: "Lokal 14B (~9 GB, RAM >=16 GB)" },
-        { id: "sailor2", label: "sailor2", note: "Model Asia Tenggara (~5 GB, RAM >=8 GB)" },
         {
           id: "translategemma:12b",
           label: "translategemma:12b",
-          note: "Khusus Stage 2 (~8 GB, bukan Stage 1)",
+          note: "Khusus Stage 2 opsional 12B (~8 GB, bukan Stage 1)",
         },
       ],
     },
@@ -4513,6 +4530,24 @@
       noticeEl.textContent = noticeText;
       noticeEl.classList.toggle("hidden", !noticeText);
     }
+    const dsBadgeEl = byId("deepseek-offpeak-badge");
+    if (dsBadgeEl) {
+      const offPeak =
+        (state.providerCatalog.deepseek && state.providerCatalog.deepseek.off_peak) ||
+        state.deepseekOffPeak ||
+        null;
+      if (provider === "deepseek" && offPeak) {
+        const isOffPeak = Boolean(offPeak.is_off_peak);
+        dsBadgeEl.textContent = isOffPeak
+          ? "DeepSeek Off-Peak ($0.003 hit / $0.15 miss / $0.60 out)"
+          : "DeepSeek Peak (Sen-Jum 08-11 & 13-17 WIB)";
+        dsBadgeEl.classList.remove("hidden", "status-tag-muted", "status-tag-ok", "status-tag-warn");
+        dsBadgeEl.classList.add(isOffPeak ? "status-tag-ok" : "status-tag-warn");
+      } else {
+        dsBadgeEl.textContent = "";
+        dsBadgeEl.classList.add("hidden");
+      }
+    }
     syncCustomSelect(presetSel);
   }
 
@@ -4846,6 +4881,9 @@
       const data = await resp.json();
       if (typeof data.max_fallback_chain === "number" && data.max_fallback_chain > 0) {
         state.maxFallbackChain = Math.floor(data.max_fallback_chain);
+      }
+      if (data && data.deepseek_off_peak) {
+        state.deepseekOffPeak = data.deepseek_off_peak;
       }
       if (data && data.providers) {
         state.providerCatalog = data.providers;

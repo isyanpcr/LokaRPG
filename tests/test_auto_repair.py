@@ -493,7 +493,7 @@ def test_run_auto_repair_breaker_5_transient_fast_fail_4xx_and_cancel(tmp_path: 
                 )
 
     s500 = asyncio.run(_run_500())
-    assert calls_500 == 5
+    assert calls_500 == 10
     assert s500.failed == 5
     assert s500.aborted_reason == "transient_breaker_open"
 
@@ -729,7 +729,7 @@ def test_w5a_auto_repair_bounded_concurrency_and_batch_upsert(
                 barrier_reached.set()
             try:
                 try:
-                    await asyncio.wait_for(barrier_reached.wait(), timeout=0.25)
+                    await asyncio.wait_for(barrier_reached.wait(), timeout=3.0)
                 except TimeoutError:
                     pass
                 text = json.loads(request.content.decode("utf-8"))["messages"][-1]["content"]

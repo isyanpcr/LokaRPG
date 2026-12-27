@@ -331,3 +331,135 @@ def test_renovate_caps_github_actions_python_below_3_15() -> None:
     assert matched, (
         "Expected a Renovate packageRule capping github-actions python to allowedVersions='<3.15'"
     )
+    assert "helpers:pinGitHubActionDigests" in (cfg.get("extends") or [])
+    grouped = [
+        rule
+        for rule in rules
+        if isinstance(rule, dict)
+        and "github-actions" in (rule.get("matchManagers") or [])
+        and rule.get("groupName") == "github-actions"
+    ]
+    assert grouped, "Expected a Renovate packageRule grouping github-actions updates"
+
+
+def test_wave1_v048_timeout_permissions_pillow_sbom_and_supply_chain_workflows() -> None:
+    # 1. pytest-timeout configuration in pyproject.toml.
+    pyproject = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
+    pytest_opts = pyproject["tool"]["pytest"]["ini_options"]
+    assert pytest_opts.get("timeout") == 60
+    assert pytest_opts.get("timeout_method") == "thread"
+
+    # 2. release-please.yml top-level contents: read and job-level write permissions.
+    rp_text = (WORKFLOWS_DIR / "release-please.yml").read_text(encoding="utf-8")
+    rp = yaml.safe_load(rp_text)
+    assert rp.get("permissions") == {"contents": "read"}
+    rp_job_perms = rp["jobs"]["release-please"].get("permissions")
+    assert rp_job_perms == {"contents": "write", "pull-requests": "write"}
+
+    # 3. Pillow CVE-2026-137940 comment parity across ci.yml and publish.yml.
+    ci_text = (WORKFLOWS_DIR / "ci.yml").read_text(encoding="utf-8")
+    pub_text = (WORKFLOWS_DIR / "publish.yml").read_text(encoding="utf-8")
+    assert "(>=13.1.0)" in ci_text
+    assert "(>13.1.0)" not in ci_text
+    assert "(>=13.1.0)" in pub_text
+    assert "(>13.1.0)" not in pub_text
+    assert "# renovate: ignore" in ci_text
+
+    # 4. publish.yml reproducible build, CycloneDX SBOM, and separate attest-build job.
+    pub = yaml.safe_load(pub_text)
+    build_runs = "\n".join(str(s.get("run", "")) for s in pub["jobs"]["build"]["steps"])
+    assert "SOURCE_DATE_EPOCH=" in build_runs
+    assert "git log -1 --pretty=%ct" in build_runs
+    assert "cyclonedx-bom" in build_runs
+    assert (
+        "cyclonedx-py requirements /tmp/wheel-reqs.txt --spec-version 1.6 "
+        "--output-format JSON --output-file sbom.cdx.json --output-reproducible"
+    ) in build_runs
+
+    upload_steps = [
+        s
+        for s in pub["jobs"]["build"]["steps"]
+        if str(s.get("uses", "")).startswith("actions/upload-artifact@")
+    ]
+    assert any(
+        s.get("with", {}).get("name") == "sbom" and s.get("with", {}).get("path") == "sbom.cdx.json"
+        for s in upload_steps
+    )
+    assert any(
+        s.get("with", {}).get("name") == "dist" and s.get("with", {}).get("path") == "dist/"
+        for s in upload_steps
+    )
+
+    attest_job = pub["jobs"]["attest-build"]
+    assert attest_job["needs"] == ["build"]
+    assert attest_job["runs-on"] == "ubuntu-latest"
+    assert attest_job["permissions"] == {
+        "attestations": "write",
+        "id-token": "write",
+        "contents": "read",
+    }
+    attest_step = next(
+        s
+        for s in attest_job["steps"]
+        if str(s.get("uses", "")).startswith(
+            "actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6"
+        )
+    )
+    assert attest_step["with"]["subject-path"] == "dist/*"
+    assert attest_step["with"]["sbom-path"] == "sbom/sbom.cdx.json"
+
+    # Existing pypi-publish contract must remain untouched.
+    assert pub["jobs"]["pypi-publish"]["permissions"] == {
+        "id-token": "write",
+        "contents": "read",
+    }
+    assert set(pub["jobs"]["pypi-publish"]["needs"]) == {
+        "pre-publish-gate",
+        "build",
+        "windows-wheel-smoke",
+    }
+
+    # 5. codeql.yml and scorecard.yml exist, valid YAML, pinned SHA-40, least privilege.
+    codeql_path = WORKFLOWS_DIR / "codeql.yml"
+    scorecard_path = WORKFLOWS_DIR / "scorecard.yml"
+    assert codeql_path.is_file()
+    assert scorecard_path.is_file()
+
+    codeql_text = codeql_path.read_text(encoding="utf-8")
+    codeql = yaml.safe_load(codeql_text)
+    assert codeql["permissions"] == {"contents": "read"}
+    assert codeql["concurrency"]["cancel-in-progress"] == "${{ github.ref != 'refs/heads/main' }}"
+    cql_triggers = _workflow_triggers(codeql)
+    assert cql_triggers["push"]["branches"] == ["main"]
+    assert cql_triggers["pull_request"]["branches"] == ["main"]
+    assert cql_triggers["schedule"] == [{"cron": "30 1 * * 1"}]
+    cql_job = codeql["jobs"]["analyze"]
+    assert cql_job["runs-on"] == "ubuntu-latest"
+    assert cql_job["timeout-minutes"] == 30
+    assert cql_job["strategy"]["fail-fast"] is False
+    assert cql_job["strategy"]["matrix"]["language"] == ["python", "javascript-typescript"]
+    assert cql_job["permissions"] == {
+        "security-events": "write",
+        "actions": "read",
+        "contents": "read",
+    }
+    assert "github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c" in codeql_text
+    assert "github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c" in codeql_text
+
+    sc_text = scorecard_path.read_text(encoding="utf-8")
+    sc = yaml.safe_load(sc_text)
+    assert sc["permissions"] == {"contents": "read"}
+    sc_triggers = _workflow_triggers(sc)
+    assert "branch_protection_rule" in sc_triggers
+    assert sc_triggers["push"]["branches"] == ["main"]
+    assert sc_triggers["schedule"] == [{"cron": "45 1 * * 1"}]
+    sc_job = sc["jobs"]["analysis"]
+    assert sc_job["runs-on"] == "ubuntu-latest"
+    assert sc_job["timeout-minutes"] == 15
+    assert sc_job["permissions"] == {
+        "security-events": "write",
+        "id-token": "write",
+        "contents": "read",
+    }
+    assert "ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5" in sc_text
+    assert "github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c" in sc_text
