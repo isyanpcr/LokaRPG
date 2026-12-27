@@ -1069,6 +1069,114 @@ def _split_plain_oversized_word(
     return out or [chunk]
 
 
+def _knuth_plass_wrap_lines(
+    clusters: Sequence[tuple[bool, str, list[EscapeToken]]],
+    *,
+    max_width: float,
+    measurer: TextWidthMeasurer,
+    initial_font_size: int,
+    base_size: int,
+    custom_tags: Sequence[str],
+) -> tuple[list[str], int] | None:
+    """Balance wrapped lines via Knuth-Plass DP optimizing (line_count, sum(slack^3))."""
+    words: list[tuple[str, list[EscapeToken]]] = []
+    seps: list[tuple[str, list[EscapeToken]]] = []
+    pending_sep_raw = ""
+    pending_sep_toks: list[EscapeToken] = []
+    for is_ws, chunk, chunk_toks in clusters:
+        if is_ws:
+            if words:
+                pending_sep_raw = chunk
+                pending_sep_toks = list(chunk_toks)
+            continue
+        if any(
+            t.kind in ("ESCAPE_YANFLY", "ESCAPE_NESTED")
+            and t.code_key.startswith(("\\px[", "\\py[", "\\pop["))
+            for t in chunk_toks
+        ):
+            return None
+        if any(
+            t.kind == "ESCAPE_SIZE"
+            or (t.kind == "ESCAPE_YANFLY" and t.code_key.startswith("\\fs["))
+            for t in chunk_toks
+        ):
+            return None
+        if words:
+            seps.append(
+                (pending_sep_raw or " ", pending_sep_toks or [EscapeToken(kind="TEXT", raw=" ")])
+            )
+        words.append((chunk, list(chunk_toks)))
+        pending_sep_raw = ""
+        pending_sep_toks = []
+
+    n = len(words)
+    if n < 2:
+        return None
+    line_size = _clamp_font_size(initial_font_size)
+    word_widths: list[float] = []
+    for _, w_toks in words:
+        w, _ = measurer.measure_tokens(w_toks, base_font_size=line_size)
+        if w > max_width:
+            return None
+        word_widths.append(w)
+
+    sep_widths: list[float] = [
+        measurer.measure_tokens(s_toks, base_font_size=line_size)[0] for _, s_toks in seps
+    ]
+
+    inf_score = (n + 1, float("inf"))
+    dp: list[tuple[int, float]] = [inf_score] * (n + 1)
+    nxt: list[int] = [n] * (n + 1)
+    dp[n] = (0, 0.0)
+
+    for i in range(n - 1, -1, -1):
+        cand_toks: list[EscapeToken] = []
+        width = 0.0
+        for j in range(i, n):
+            if j > i:
+                cand_toks.extend(seps[j - 1][1])
+                width += sep_widths[j - 1]
+            cand_toks.extend(words[j][1])
+            width += word_widths[j]
+            if j > i and width > max_width:
+                break
+            # Measure exact tokens so kerning/font shaping stays faithful to TextWidthMeasurer.
+            exact_w, _ = measurer.measure_tokens(cand_toks, base_font_size=line_size)
+            if j > i and exact_w > max_width:
+                break
+            is_last = j == n - 1
+            if is_last:
+                cost = 0.0
+            else:
+                slack = max(0.0, max_width - exact_w)
+                # Penalize single-word widow lines gently without increasing line count.
+                widow_penalty = 5000.0 if j == i else 0.0
+                cost = (slack**3) + widow_penalty
+            sub_lines, sub_cost = dp[j + 1]
+            cand_score = (1 + sub_lines, cost + sub_cost)
+            if cand_score < dp[i]:
+                dp[i] = cand_score
+                nxt[i] = j + 1
+
+    if dp[0][0] >= n + 1:
+        return None
+    out_lines: list[str] = []
+    idx = 0
+    cur_size = line_size
+    while idx < n:
+        end = nxt[idx]
+        parts: list[str] = []
+        for k in range(idx, end):
+            if k > idx:
+                parts.append(seps[k - 1][0])
+            parts.append(words[k][0])
+        line_str = "".join(parts)
+        out_lines.append(line_str)
+        cur_size = _advance_font_size(line_str, cur_size, base_size, custom_tags=custom_tags)
+        idx = end
+    return out_lines, cur_size
+
+
 def _hard_wrap_text(
     text: str,
     *,
@@ -1076,6 +1184,7 @@ def _hard_wrap_text(
     measurer: TextWidthMeasurer,
     initial_font_size: int,
     custom_tags: Sequence[str] | None = None,
+    use_knuth_plass: bool = True,
 ) -> tuple[list[str], int]:
     tags = measurer._custom_tags if custom_tags is None else custom_tags
     base_size = _clamp_font_size(measurer.config.font_size)
@@ -1174,6 +1283,18 @@ def _hard_wrap_text(
     if current_line:
         lines.append(current_line)
         line_base_size = current_end_size
+
+    if use_knuth_plass and len(lines) >= 2 and not (text and text[0].isspace()):
+        kp = _knuth_plass_wrap_lines(
+            clusters,
+            max_width=max_width,
+            measurer=measurer,
+            initial_font_size=_clamp_font_size(initial_font_size),
+            base_size=base_size,
+            custom_tags=tags,
+        )
+        if kp is not None and kp[0] and len(kp[0]) <= len(lines):
+            return kp
 
     return lines, line_base_size
 

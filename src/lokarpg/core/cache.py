@@ -33,7 +33,7 @@ from lokarpg.core.models import (
     canonical_json_sha256,
 )
 
-SCHEMA_USER_VERSION: int = 2
+SCHEMA_USER_VERSION: int = 3
 _SQLITE_MAX_PARAMS = 500
 _SQLITE_SNAPSHOT_CHUNK_SIZE = 499
 _REPAIR_BATCH_CHUNK_SIZE = 400
@@ -149,9 +149,34 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         WHERE origin = 'human_edit'
     """,
     """
-    CREATE INDEX IF NOT EXISTS idx_translations_non_human
-        ON translations (origin, source_hash, context_bucket, translated_text, source_lang)
-        WHERE origin != 'human_edit'
+    CREATE VIRTUAL TABLE IF NOT EXISTS translations_fts USING fts5(
+        source_text,
+        translated_text,
+        content='translations',
+        content_rowid='rowid',
+        tokenize='trigram'
+    )
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS translations_fts_ai AFTER INSERT ON translations BEGIN
+        INSERT INTO translations_fts(rowid, source_text, translated_text)
+        VALUES (new.rowid, new.source_text, new.translated_text);
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS translations_fts_ad AFTER DELETE ON translations BEGIN
+        INSERT INTO translations_fts(translations_fts, rowid, source_text, translated_text)
+        VALUES ('delete', old.rowid, old.source_text, old.translated_text);
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS translations_fts_au
+        AFTER UPDATE OF source_text, translated_text ON translations BEGIN
+        INSERT INTO translations_fts(translations_fts, rowid, source_text, translated_text)
+        VALUES ('delete', old.rowid, old.source_text, old.translated_text);
+        INSERT INTO translations_fts(rowid, source_text, translated_text)
+        VALUES (new.rowid, new.source_text, new.translated_text);
+    END
     """,
     """
     CREATE TABLE IF NOT EXISTS jobs (
@@ -1178,10 +1203,11 @@ class TranslationCache:
                     row[0]
                     for row in self._conn.execute(
                         "SELECT name FROM sqlite_master "
-                        "WHERE type = 'table' AND name IN ('translations', 'jobs');"
+                        "WHERE type = 'table' "
+                        "AND name IN ('translations', 'jobs', 'translations_fts');"
                     ).fetchall()
                 }
-                if len(tables) == 2:
+                if len(tables) == 3:
                     return
             self._conn.execute("BEGIN IMMEDIATE;")
             try:
@@ -1194,14 +1220,26 @@ class TranslationCache:
                         "ALTER TABLE translations "
                         "ADD COLUMN source_lang TEXT NOT NULL DEFAULT 'en';"
                     )
-                for idx_name in ("idx_translations_tm", "idx_translations_non_human"):
-                    idx_cols = {
-                        row[2] for row in self._conn.execute(f"PRAGMA index_info('{idx_name}');")
-                    }
-                    if idx_cols and "source_lang" not in idx_cols:
-                        self._conn.execute(f"DROP INDEX IF EXISTS {idx_name};")
+                idx_cols = {
+                    row[2]
+                    for row in self._conn.execute("PRAGMA index_info('idx_translations_tm');")
+                }
+                if idx_cols and "source_lang" not in idx_cols:
+                    self._conn.execute("DROP INDEX IF EXISTS idx_translations_tm;")
+                self._conn.execute("DROP INDEX IF EXISTS idx_translations_non_human;")
+                had_fts = (
+                    self._conn.execute(
+                        "SELECT 1 FROM sqlite_master "
+                        "WHERE type = 'table' AND name = 'translations_fts';"
+                    ).fetchone()
+                    is not None
+                )
                 for stmt in _SCHEMA_STATEMENTS:
                     self._conn.execute(stmt)
+                if current_ver < 3 or not had_fts:
+                    self._conn.execute(
+                        "INSERT INTO translations_fts(translations_fts) VALUES('rebuild');"
+                    )
                 if current_ver < SCHEMA_USER_VERSION:
                     self._conn.execute(f"PRAGMA user_version = {SCHEMA_USER_VERSION};")
                 self._conn.execute("COMMIT;")
@@ -1467,6 +1505,171 @@ class TranslationCache:
         with self._lock:
             self._ensure_open_locked()
             return self._lookup_human_tm_batch_locked(keys, source_lang=source_lang)
+
+    @staticmethod
+    def _escape_like_pattern(raw: str) -> str:
+        return raw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+    @staticmethod
+    def _fts5_trigram_phrase(raw: str) -> str:
+        return '"' + raw.replace('"', '""') + '"'
+
+    def search_tm_fuzzy(
+        self,
+        query: str,
+        *,
+        source_lang: str | None = None,
+        limit: int = 10,
+        score_cutoff: int = 70,
+    ) -> list[tuple[CacheEntry, float]]:
+        """Search translations using FTS5 trigram (>=3 chars) or LIKE (<3 chars) + RapidFuzz."""
+        cleaned = (query or "").strip()
+        eff_limit = max(1, int(limit))
+        eff_cutoff = max(0, min(100, int(score_cutoff)))
+        if not cleaned:
+            return []
+
+        from rapidfuzz import fuzz, process
+
+        lang_clause = " AND t.source_lang = ?" if source_lang is not None else ""
+        with self._lock:
+            self._ensure_open_locked()
+            if len(cleaned) < 3:
+                like_val = f"%{self._escape_like_pattern(cleaned)}%"
+                params: list[Any] = [like_val, like_val]
+                if source_lang is not None:
+                    params.append(source_lang)
+                params.append(max(200, eff_limit * 10))
+                rows = self._conn.execute(
+                    f"""
+                    SELECT t.* FROM translations t
+                    WHERE (t.source_text LIKE ? ESCAPE '\\' OR t.translated_text LIKE ? ESCAPE '\\')
+                    {lang_clause}
+                    ORDER BY t.origin = 'human_edit' DESC, t.updated_at DESC
+                    LIMIT ?;
+                    """,
+                    params,
+                ).fetchall()
+            else:
+                fts_q = self._fts5_trigram_phrase(cleaned)
+                params = [fts_q]
+                if source_lang is not None:
+                    params.append(source_lang)
+                params.append(max(200, eff_limit * 10))
+                rows = self._conn.execute(
+                    f"""
+                    SELECT t.* FROM translations_fts f
+                    JOIN translations t ON t.rowid = f.rowid
+                    WHERE translations_fts MATCH ?{lang_clause}
+                    ORDER BY bm25(translations_fts)
+                    LIMIT ?;
+                    """,
+                    params,
+                ).fetchall()
+
+        if not rows:
+            return []
+        entries_by_key = {row["cache_key"]: _row_to_cache_entry(row) for row in rows}
+        choices = {
+            ck: f"{entry.source_text} {entry.translated_text}"
+            for ck, entry in entries_by_key.items()
+        }
+        ranked = process.extract(
+            cleaned,
+            choices,
+            scorer=fuzz.partial_ratio if len(cleaned) < 3 else fuzz.WRatio,
+            limit=eff_limit,
+            score_cutoff=eff_cutoff,
+            workers=1,
+        )
+        return [(entries_by_key[ck], float(score)) for _match, score, ck in ranked]
+
+    def query_editor_units_page(
+        self,
+        job_id: str,
+        *,
+        file: str | None = None,
+        status: str = "all",
+        flag: str | None = None,
+        q: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Filter, search (FTS5 >=3 / LIKE <3), and paginate editor units directly in SQLite."""
+        eff_limit = max(1, min(500, int(limit)))
+        eff_offset = max(0, int(offset))
+        where: list[str] = ["p.job_id = ?"]
+        params: list[Any] = [job_id]
+        join_fts = False
+
+        if file:
+            where.append("p.file_name = ?")
+            params.append(file)
+        if status == "edited":
+            where.append("t.origin = 'human_edit'")
+        elif status == "quarantined":
+            where.append("p.status = 'quarantined'")
+        elif status == "translated":
+            where.append("p.status != 'quarantined' AND t.translated_text != ''")
+        elif status == "flagged":
+            where.append("t.qa_flags IS NOT NULL AND t.qa_flags != '[]'")
+        elif status == "skipped":
+            where.append("p.status = 'skipped'")
+
+        if flag == "__any__":
+            where.append("t.qa_flags IS NOT NULL AND t.qa_flags != '[]'")
+        elif flag == "__none__":
+            where.append("(t.qa_flags IS NULL OR t.qa_flags = '[]')")
+        elif flag and not flag.startswith("__"):
+            flag_like = f'%"{self._escape_like_pattern(flag)}"%'
+            where.append("t.qa_flags LIKE ? ESCAPE '\\'")
+            params.append(flag_like)
+
+        q_clean = (q or "").strip()
+        if q_clean:
+            if len(q_clean) >= 3:
+                join_fts = True
+                where.append("translations_fts MATCH ?")
+                params.append(self._fts5_trigram_phrase(q_clean))
+            else:
+                q_like = f"%{self._escape_like_pattern(q_clean)}%"
+                where.append(
+                    "(t.source_text LIKE ? ESCAPE '\\' OR t.translated_text LIKE ? ESCAPE '\\' "
+                    "OR t.speaker_id LIKE ? ESCAPE '\\' OR p.unit_id LIKE ? ESCAPE '\\')"
+                )
+                params.extend([q_like, q_like, q_like, q_like])
+
+        fts_join_sql = "JOIN translations_fts f ON f.rowid = t.rowid" if join_fts else ""
+        where_sql = " AND ".join(where)
+        with self._lock:
+            self._ensure_open_locked()
+            total = int(
+                self._conn.execute(
+                    f"""
+                    SELECT COUNT(*) FROM job_unit_progress p
+                    JOIN translations t ON t.cache_key = p.cache_key
+                    {fts_join_sql}
+                    WHERE {where_sql};
+                    """,
+                    params,
+                ).fetchone()[0]
+            )
+            rows = self._conn.execute(
+                f"""
+                SELECT
+                    p.unit_id, p.file_name, p.cache_key, p.status AS prog_status,
+                    t.source_text, t.translated_text, t.origin, t.qa_flags,
+                    t.speaker_id, t.context_bucket, t.provider, t.model_id, t.source_lang
+                FROM job_unit_progress p
+                JOIN translations t ON t.cache_key = p.cache_key
+                {fts_join_sql}
+                WHERE {where_sql}
+                ORDER BY p.rowid ASC
+                LIMIT ? OFFSET ?;
+                """,
+                [*params, eff_limit, eff_offset],
+            ).fetchall()
+        return [dict(r) for r in rows], total
 
     def lookup_non_human_texts_batch(
         self,

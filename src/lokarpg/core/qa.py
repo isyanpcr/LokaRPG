@@ -97,6 +97,8 @@ QA_FLAG_SEVERITY: dict[QAFlagCode, QASeverity] = {
     "qa_stiff_dialogue_formal_words_warning": "low",
     "qa_cek_kata_warning": "low",
     "qa_narrator_slang_warning": "low",
+    "qa_voice_archetype_drift_warning": "low",
+    "qa_hapax_typo_warning": "low",
 }
 
 _NON_CORE_FLAG_SEVERITY: dict[str, QASeverity] = {
@@ -515,8 +517,33 @@ def _is_polysemous_stat_entry(term: str, entry: GlossaryTerm) -> bool:
 
 
 _PRONOUN_AKU_RE = re.compile(r"\baku\b", re.IGNORECASE)
+_PRONOUN_SAYA_RE = re.compile(r"\bsaya\b", re.IGNORECASE)
+_PRONOUN_GUE_RE = re.compile(r"\b(?:gue|gua)\b", re.IGNORECASE)
+_PRONOUN_LU_RE = re.compile(r"\b(?:lu|lo)\b", re.IGNORECASE)
 _PRONOUN_ANDA_RE = re.compile(r"\banda\b", re.IGNORECASE)
 _PRONOUN_KAMU_OR_MU_RE = re.compile(r"\b(?:kamu|[a-z]{3,}mu)\b", re.IGNORECASE)
+_VOICE_DRIFT_STREET_SLANG_RE = re.compile(
+    r"\b(?:gue|gua|lu|lo|mager|gabut|bro|anjir|anjay)\b",
+    re.IGNORECASE,
+)
+_DEFAULT_SLANG_ALLOWLIST: frozenset[str] = frozenset({"ngechat", "vibesnya", "lho"})
+_JP_FORMAL_SPEAKERS: frozenset[str] = frozenset(
+    {
+        "王",
+        "国王",
+        "女王",
+        "姫",
+        "王子",
+        "将軍",
+        "騎士団長",
+        "長老",
+        "執事",
+        "司祭",
+        "先生",
+        "様",
+    }
+)
+_JP_FORMAL_SUFFIXES: tuple[str, ...] = ("様", "先生", "殿")
 _MU_NON_CLITIC_ENDINGS: tuple[str, ...] = (
     "ilmu",
     "tamu",
@@ -653,15 +680,93 @@ def _detect_script_leak(
     return jp_leak_msg or foreign_msg
 
 
-def _detect_pronoun_mix(dst_body_clean: str) -> str | None:
-    """Detect hard pronoun collisions (aku+Anda or Anda+-mu/kamu) outside quoted speech."""
+def _effective_slang_allowlist(style_profile: GameStyleProfile | None) -> frozenset[str]:
+    if style_profile is None or not style_profile.slang_allowlist:
+        return _DEFAULT_SLANG_ALLOWLIST
+    extra = {w.strip().lower() for w in style_profile.slang_allowlist if w and w.strip()}
+    return _DEFAULT_SLANG_ALLOWLIST | extra
+
+
+def split_match_jp(text: str, glossary_terms: Sequence[str]) -> list[str]:
+    """Match JP glossary terms without spaces using NFKC, longest-match-first, and boundaries."""
+    if not text or not glossary_terms:
+        return []
+    norm_text = unicodedata.normalize("NFKC", text)
+    candidates: list[tuple[str, str]] = []
+    seen_orig: set[str] = set()
+    for term in glossary_terms:
+        cleaned = term.strip()
+        if not cleaned or term in seen_orig:
+            continue
+        seen_orig.add(term)
+        norm_term = unicodedata.normalize("NFKC", cleaned)
+        if norm_term:
+            candidates.append((norm_term, term))
+    candidates.sort(key=lambda pair: (-len(pair[0]), pair[0]))
+    consumed: list[tuple[int, int]] = []
+    matched: list[str] = []
+    n = len(norm_text)
+    for norm_term, orig_term in candidates:
+        t_len = len(norm_term)
+        pure_kata = _is_pure_katakana(norm_term)
+        short_kanji = _is_short_kanji_term(norm_term)
+        start = 0
+        found_unconsumed = False
+        while True:
+            pos = norm_text.find(norm_term, start)
+            if pos == -1:
+                break
+            end = pos + t_len
+            start = pos + 1
+            if any(cs <= pos and end <= ce for cs, ce in consumed):
+                continue
+            if pure_kata:
+                if pos > 0 and "\u30a0" <= norm_text[pos - 1] <= "\u30ff":
+                    continue
+                if end < n and "\u30a0" <= norm_text[end] <= "\u30ff":
+                    continue
+            elif short_kanji:
+                if pos > 0 and "\u4e00" <= norm_text[pos - 1] <= "\u9fff":
+                    continue
+                if end < n and "\u4e00" <= norm_text[end] <= "\u9fff":
+                    continue
+            consumed.append((pos, end))
+            found_unconsumed = True
+        if found_unconsumed:
+            matched.append(orig_term)
+    return matched
+
+
+def _detect_pronoun_mix(
+    dst_body_clean: str,
+    *,
+    register: RegisterKind | None = None,
+) -> str | None:
+    """Detect 2-tier pronoun collisions outside quoted speech (suppress aku+Anda on netral)."""
     if not dst_body_clean:
         return None
     unquoted = _QUOTED_SPAN_RE.sub(" ", dst_body_clean)
     unquoted = _SINGLE_QUOTED_SPAN_RE.sub(" ", unquoted)
+
+    # Hard Error Tier: contrasting register pairs within a single utterance.
+    gue_hit = _PRONOUN_GUE_RE.search(unquoted)
+    if gue_hit is not None:
+        if _PRONOUN_AKU_RE.search(unquoted) is not None:
+            return f"Hard pronoun collision: 'aku' mixed with {gue_hit.group(0)!r}"
+        if _PRONOUN_SAYA_RE.search(unquoted) is not None:
+            return f"Hard pronoun collision: 'saya' mixed with {gue_hit.group(0)!r}"
+
+    lu_hit = _PRONOUN_LU_RE.search(unquoted)
+    if lu_hit is not None:
+        for match in _PRONOUN_KAMU_OR_MU_RE.finditer(unquoted):
+            word = match.group(0).lower()
+            if word == "kamu" or not word.endswith(_MU_NON_CLITIC_ENDINGS):
+                return f"Hard pronoun collision: {match.group(0)!r} mixed with {lu_hit.group(0)!r}"
+
     if _PRONOUN_ANDA_RE.search(unquoted) is None:
         return None
-    if _PRONOUN_AKU_RE.search(unquoted) is not None:
+    # Suppressed Tier: 'aku' + 'Anda' is permitted on neutral register.
+    if register != "netral" and _PRONOUN_AKU_RE.search(unquoted) is not None:
         return "Hard pronoun collision: 'aku' mixed with 'Anda'"
     for match in _PRONOUN_KAMU_OR_MU_RE.finditer(unquoted):
         word = match.group(0).lower()
@@ -1286,6 +1391,13 @@ def _resolve_qa_register(
         return default_reg
     if speaker_lower:
         formal, formal_faces, _, _ = _load_postedit_qa_meta()
+        sp_clean = speaker.strip()
+        if sp_clean in _JP_FORMAL_SPEAKERS or sp_clean.endswith(_JP_FORMAL_SUFFIXES):
+            return "formal"
+        if style_profile is not None and style_profile.formal_speakers:
+            profile_formal = {s.strip().lower() for s in style_profile.formal_speakers if s.strip()}
+            if speaker_lower in profile_formal or sp_clean in style_profile.formal_speakers:
+                return "formal"
         if speaker_lower.startswith("face:"):
             raw_face = speaker_lower[5:]
             base_face = raw_face.rsplit("_", 1)[0]
@@ -4030,31 +4142,15 @@ def check_unit_qa(
         tr_candidates = _qa_context.candidate_translate_terms(src_body)
         if tr_candidates:
             lazy_src_masked: str | None = src_check_masked if need_src_mask else None
-            for tr_term in tr_candidates:
+            # Span-consuming longest-match-first so compound terms suppress shadowed sub-terms.
+            ordered_tr_candidates = sorted(tr_candidates, key=lambda t: (-len(t.strip()), t))
+            consumed_tr_spans: list[tuple[int, int]] = []
+            for tr_term in ordered_tr_candidates:
                 tr_buckets = _qa_context._tr_buckets.get(tr_term, ())
                 if tr_buckets and unit.bucket not in tr_buckets:
                     continue
-                cleaned_tgt = _qa_context._tr_targets[tr_term].strip()
-                if (
-                    cleaned_tgt
-                    and cleaned_tgt.isascii()
-                    and _has_ascii_bounded_ci(cleaned_tgt.lower(), dst_body_lower)
-                ):
-                    continue
                 src_re = _qa_context._compile_translate_src(tr_term)
                 if src_re is None:
-                    continue
-                if (
-                    tr_term in _qa_context._tr_polysemous
-                    and unit.bucket in ("DIALOGUE", "CHOICE", "SCROLL")
-                    and not _is_stat_mechanic_context(
-                        tr_term,
-                        src_body,
-                        src_tokens,
-                        src_re,
-                        source_lang=source_lang,
-                    )
-                ):
                     continue
                 if lazy_src_masked is None:
                     extra_pats_lazy: tuple[re.Pattern[str], ...] = ()
@@ -4069,7 +4165,33 @@ def check_unit_qa(
                         extra_phrase=extra_sp_lazy,
                         extra_patterns=extra_pats_lazy,
                     )
-                if src_re.search(lazy_src_masked) is None:
+                unconsumed_match = False
+                for m in src_re.finditer(lazy_src_masked):
+                    s, e = m.start(), m.end()
+                    if any(cs <= s and e <= ce for cs, ce in consumed_tr_spans):
+                        continue
+                    consumed_tr_spans.append((s, e))
+                    unconsumed_match = True
+                if not unconsumed_match:
+                    continue
+                cleaned_tgt = _qa_context._tr_targets[tr_term].strip()
+                if (
+                    cleaned_tgt
+                    and cleaned_tgt.isascii()
+                    and _has_ascii_bounded_ci(cleaned_tgt.lower(), dst_body_lower)
+                ):
+                    continue
+                if (
+                    tr_term in _qa_context._tr_polysemous
+                    and unit.bucket in ("DIALOGUE", "CHOICE", "SCROLL")
+                    and not _is_stat_mechanic_context(
+                        tr_term,
+                        src_body,
+                        src_tokens,
+                        src_re,
+                        source_lang=source_lang,
+                    )
+                ):
                     continue
                 dst_main = _qa_context._compile_translate_dst_main(tr_term)
                 if dst_main is None or dst_main.search(dst_body) is not None:
@@ -4168,13 +4290,14 @@ def check_unit_qa(
     else:
         word_patterns, plain_formats, raw_formats = (), (), ()
         extra_forbidden_rules = ()
+    slang_allow = _effective_slang_allowlist(style_profile)
     if _want("qa_forbidden_word"):
         matched_forbidden: list[str] = []
         prefilter = _load_forbidden_word_prefilter(str(DEFAULT_FORBIDDEN_WORDS_PATH))
         if prefilter is None or prefilter.search(dst_masked) is not None:
             for pat in word_patterns:
                 hit = pat.search(dst_masked)
-                if hit is not None:
+                if hit is not None and hit.group(0).strip().lower() not in slang_allow:
                     matched_forbidden.append(hit.group(0))
         if extra_forbidden_rules:
             resolved_extra_reg = (
@@ -4193,7 +4316,7 @@ def check_unit_qa(
                 if registers and resolved_extra_reg not in registers:
                     continue
                 hit = pat.search(dst_masked)
-                if hit is not None:
+                if hit is not None and hit.group(0).strip().lower() not in slang_allow:
                     matched_forbidden.append(hit.group(0))
         if matched_forbidden:
             joined = ", ".join(dict.fromkeys(matched_forbidden))
@@ -4266,12 +4389,36 @@ def check_unit_qa(
             unquoted_narr = _JP_QUOTED_SPAN_RE.sub(" ", unquoted_narr)
             unquoted_narr = _SINGLE_QUOTED_SPAN_RE.sub(" ", unquoted_narr)
         narr_hit = _NARRATOR_SLANG_RE.search(unquoted_narr)
-        if narr_hit is not None:
+        if narr_hit is not None and narr_hit.group(0).strip().lower() not in slang_allow:
             add(
                 "qa_narrator_slang_warning",
                 f"Casual slang/particle in NARRATOR line: {narr_hit.group(0)!r}",
                 severity="warning",
             )
+
+    if (
+        style_profile is not None
+        and unit.speaker
+        and unit.speaker.strip().upper() != "NARRATOR"
+        and _want("qa_voice_archetype_drift_warning")
+    ):
+        sp_rule = style_profile.resolve_speaker_rule(unit.speaker)
+        if sp_rule is not None and sp_rule.voice_archetype in (
+            "noble_formal",
+            "elder_archaic",
+            "shy_polite",
+        ):
+            unquoted_arch = _QUOTED_SPAN_RE.sub(" ", dst_body_clean)
+            drift_hit = _VOICE_DRIFT_STREET_SLANG_RE.search(unquoted_arch)
+            if drift_hit is not None:
+                add(
+                    "qa_voice_archetype_drift_warning",
+                    (
+                        f"Voice archetype {sp_rule.voice_archetype!r} drifted to casual slang "
+                        f"{drift_hit.group(0)!r}"
+                    ),
+                    severity="warning",
+                )
 
     # 7. Forbidden formats: structural glued escape clitics (high) vs spelling lints (medium).
     if _want("qa_glued_escape_clitic"):
@@ -4453,7 +4600,13 @@ def check_unit_qa(
             add("qa_polarity_inversion", polarity_detail)
 
     if _want("qa_pronoun_mix"):
-        pronoun_mix_detail = _detect_pronoun_mix(dst_check_eval)
+        pm_register = _resolve_qa_register(
+            unit.speaker,
+            register,
+            bucket=unit.bucket,
+            style_profile=style_profile,
+        )
+        pronoun_mix_detail = _detect_pronoun_mix(dst_check_eval, register=pm_register)
         if pronoun_mix_detail is not None:
             add("qa_pronoun_mix", pronoun_mix_detail)
 
@@ -4546,6 +4699,48 @@ def _is_single_three_consonant_run(word: str) -> bool:
     return len(runs) == 1 and len(runs[0].group(0)) == 3
 
 
+_ID_DIGRAPH_MAP: tuple[tuple[str, str], ...] = (
+    ("ng", "\ue000"),
+    ("ny", "\ue001"),
+    ("sy", "\ue002"),
+    ("kh", "\ue003"),
+)
+
+
+def _fold_indonesian_digraphs(word: str) -> str:
+    """Fold Indonesian digraphs (ng, ny, sy, kh) into single sentinel units."""
+    out = word.lower()
+    for dg, sentinel in _ID_DIGRAPH_MAP:
+        out = out.replace(dg, sentinel)
+    return out
+
+
+def _digraph_edit_distance(a: str, b: str) -> int:
+    """Compute optimal string alignment distance on digraph-folded Indonesian words."""
+    fa = _fold_indonesian_digraphs(a)
+    fb = _fold_indonesian_digraphs(b)
+    if fa == fb:
+        return 0
+    la, lb = len(fa), len(fb)
+    if abs(la - lb) > 2:
+        return abs(la - lb)
+    d = [[0] * (lb + 1) for _ in range(la + 1)]
+    for i in range(la + 1):
+        d[i][0] = i
+    for j in range(lb + 1):
+        d[0][j] = j
+    for i in range(1, la + 1):
+        ca = fa[i - 1]
+        for j in range(1, lb + 1):
+            cb = fb[j - 1]
+            cost = 0 if ca == cb else 1
+            best = min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost)
+            if i > 1 and j > 1 and ca == fb[j - 2] and fa[i - 2] == cb:
+                best = min(best, d[i - 2][j - 2] + cost)
+            d[i][j] = best
+    return d[la][lb]
+
+
 def audit_hapax_legomena(
     units: Sequence[TextUnit],
     translations: Mapping[str, str],
@@ -4556,8 +4751,10 @@ def audit_hapax_legomena(
     source_lang: str = "en",
     custom_tags: Sequence[str] = (),
 ) -> list[QAIssue]:
-    """Flag corpus-wide hapax words that contain non-Indonesian 3+ consonant clusters."""
-    global_protected_words: set[str] = set(_LOANWORDS)
+    """Flag hapax 3+ consonant anomalies and digraph-aware edit-distance-1 typos."""
+    global_protected_words: set[str] = set(_LOANWORDS) | set(
+        _effective_slang_allowlist(style_profile)
+    )
     for term in protected_terms:
         for tok in _PLAIN_WORD_ALPHA_RE.findall(term):
             global_protected_words.add(tok.lower())
@@ -4610,13 +4807,8 @@ def audit_hapax_legomena(
             raw_tok = match.group(0)
             norm_tok = _normalize_hapax_token(raw_tok)
             tokens.append(norm_tok)
-            if (
-                source_lang == "ja"
-                and len(raw_tok) >= 2
-                and raw_tok[0].isupper()
-                and raw_tok[1:].islower()
-            ):
-                # Exempt mid-sentence JP proper nouns with a single 3-consonant cluster.
+            if len(raw_tok) >= 2 and raw_tok[0].isupper() and raw_tok[1:].islower():
+                # Exempt mid-sentence proper nouns (EN & JA) from hapax false positives.
                 prefix = masked_dst[: match.start()].rstrip(_SENTENCE_LEADING_OPENER_STRIP)
                 if prefix and prefix[-1] not in ".!?…\n\r":
                     non_initial_titles.add(norm_tok)
@@ -4637,6 +4829,12 @@ def audit_hapax_legomena(
             [(unit.unit_id, speaker_protected)],
         )
 
+    # Pre-index frequent corpus words (count >= 3, len >= 5) for digraph-aware typo warnings.
+    freq_by_len: dict[int, list[str]] = {}
+    for w, cnt in corpus_counts.items():
+        if cnt >= 3 and len(w) >= 5:
+            freq_by_len.setdefault(len(_fold_indonesian_digraphs(w)), []).append(w)
+
     issues: list[QAIssue] = []
     seen_per_unit: set[tuple[str, str]] = set()
     for tokens, src_words_lower, non_initial_titles, members in pair_groups.values():
@@ -4649,28 +4847,59 @@ def audit_hapax_legomena(
                 continue
             if _is_nonverbal_interjection(word) or is_expressive_vocalization(word):
                 continue
-            if (
+            bad_run = _find_unwhitelisted_consonant_run(word)
+            skip_cons_anomaly = (
                 source_lang == "ja"
                 and word in non_initial_titles
                 and _is_single_three_consonant_run(word)
-            ):
-                continue
-            bad_run = _find_unwhitelisted_consonant_run(word)
-            if bad_run is None:
-                continue
-            for unit_id, speaker_protected in members:
-                if bool(speaker_protected) and _is_protected_hapax_word(word, speaker_protected):
-                    continue
-                if (unit_id, word) in seen_per_unit:
-                    continue
-                seen_per_unit.add((unit_id, word))
-                issues.append(
-                    QAIssue(
-                        unit_id=unit_id,
-                        code="qa_hapax_consonant_anomaly",
-                        detail=(f"Hapax word {word!r} has unusual consonant cluster {bad_run!r}"),
+            )
+            if bad_run is not None and not skip_cons_anomaly:
+                for unit_id, speaker_protected in members:
+                    if bool(speaker_protected) and _is_protected_hapax_word(
+                        word, speaker_protected
+                    ):
+                        continue
+                    if (unit_id, word) in seen_per_unit:
+                        continue
+                    seen_per_unit.add((unit_id, word))
+                    issues.append(
+                        QAIssue(
+                            unit_id=unit_id,
+                            code="qa_hapax_consonant_anomaly",
+                            detail=(
+                                f"Hapax word {word!r} has unusual consonant cluster {bad_run!r}"
+                            ),
+                        )
                     )
-                )
+                continue
+            if len(word) >= 5 and word not in non_initial_titles and freq_by_len:
+                folded_len = len(_fold_indonesian_digraphs(word))
+                near_hit: str | None = None
+                for cand_len in (folded_len - 1, folded_len, folded_len + 1):
+                    for cand in freq_by_len.get(cand_len, ()):
+                        if cand[0] != word[0]:
+                            continue
+                        if _digraph_edit_distance(word, cand) == 1:
+                            near_hit = cand
+                            break
+                    if near_hit is not None:
+                        break
+                if near_hit is not None:
+                    for unit_id, speaker_protected in members:
+                        if bool(speaker_protected) and _is_protected_hapax_word(
+                            word, speaker_protected
+                        ):
+                            continue
+                        if (unit_id, word) in seen_per_unit:
+                            continue
+                        seen_per_unit.add((unit_id, word))
+                        issues.append(
+                            QAIssue(
+                                unit_id=unit_id,
+                                code="qa_hapax_typo_warning",
+                                detail=f"Possible typo {word!r} (similar to {near_hit!r})",
+                            )
+                        )
     return issues
 
 

@@ -68,6 +68,12 @@
 
   let activeLoadController = null;
   let activeLoadSeq = 0;
+  let activeComposingUnitId = null;
+  let virtualizerInstance = null;
+  let virtualScrollBound = false;
+  const VIRTUAL_THRESHOLD = 30;
+  const ESTIMATED_ROW_HEIGHT = 132;
+  const SVG_NS = ["http:", "", "www.w3.org", "2000", "svg"].join("/");
   let summaryRefreshSeq = 0;
   let saveSeq = 0;
   let activeSaveController = null;
@@ -1159,6 +1165,14 @@
       shortcutHint.textContent = "Ctrl+Enter simpan & lanjut · Esc batal · Alt+↑/↓ pindah";
       actions.appendChild(shortcutHint);
 
+      textarea.addEventListener("compositionstart", () => {
+        activeComposingUnitId = unit.unit_id;
+      });
+      textarea.addEventListener("compositionend", () => {
+        if (activeComposingUnitId === unit.unit_id) {
+          activeComposingUnitId = null;
+        }
+      });
       textarea.addEventListener("keydown", async (e) => {
         if (e.isComposing || e.keyCode === 229) {
           return;
@@ -1273,6 +1287,41 @@
     renderUnitList();
   }
 
+  function createSvgSpacer(heightPx) {
+    const h = Math.max(0, Math.round(heightPx));
+    const svg =
+      typeof document.createElementNS === "function"
+        ? document.createElementNS(SVG_NS, "svg")
+        : document.createElement("svg");
+    svg.setAttribute("aria-hidden", "true");
+    svg.setAttribute("width", "1");
+    svg.setAttribute("height", String(h));
+    svg.setAttribute("class", "virtual-spacer");
+    return svg;
+  }
+
+  function getVirtualCore() {
+    if (typeof globalThis !== "undefined" && globalThis.TanStackVirtualCore) {
+      return globalThis.TanStackVirtualCore;
+    }
+    if (typeof window !== "undefined" && window.TanStackVirtualCore) {
+      return window.TanStackVirtualCore;
+    }
+    return null;
+  }
+
+  function ensureVirtualScrollListener(listEl) {
+    if (virtualScrollBound || !listEl || typeof listEl.addEventListener !== "function") {
+      return;
+    }
+    virtualScrollBound = true;
+    listEl.addEventListener("scroll", () => {
+      if (editorState.units.length > VIRTUAL_THRESHOLD) {
+        renderUnitList();
+      }
+    });
+  }
+
   function renderUnitList() {
     const listEl = byId("editor-unit-list");
     if (!listEl) {
@@ -1283,6 +1332,68 @@
       empty.className = "editor-empty-state";
       empty.textContent = "Tidak ada baris terjemahan yang cocok dengan filter.";
       listEl.replaceChildren(empty);
+      renderPagination();
+      return;
+    }
+    const vc = getVirtualCore();
+    const totalCount = editorState.units.length;
+    if (vc && totalCount > VIRTUAL_THRESHOLD) {
+      ensureVirtualScrollListener(listEl);
+      const opts = {
+        count: totalCount,
+        getScrollElement: () => listEl,
+        estimateSize: () => ESTIMATED_ROW_HEIGHT,
+        overscan: 4,
+        scrollToFn: vc.elementScroll,
+        observeElementOffset: vc.observeElementOffset,
+        observeElementRect: vc.observeElementRect,
+        onChange: () => {},
+      };
+      if (!virtualizerInstance) {
+        virtualizerInstance = new vc.Virtualizer(opts);
+      } else if (typeof virtualizerInstance.setOptions === "function") {
+        virtualizerInstance.setOptions(opts);
+      }
+      const vItems = virtualizerInstance.getVirtualItems();
+      const totalSize = virtualizerInstance.getTotalSize();
+      const children = [];
+      const mountedIndices = new Set();
+      if (vItems.length > 0) {
+        const topPx = vItems[0].start;
+        const bottomPx = Math.max(0, totalSize - vItems[vItems.length - 1].end);
+        if (topPx > 0) {
+          children.push(createSvgSpacer(topPx));
+        }
+        vItems.forEach((vi) => {
+          mountedIndices.add(vi.index);
+          const u = editorState.units[vi.index];
+          if (u) {
+            children.push(buildUnitRowNode(u));
+          }
+        });
+        // IME composition guard: keep the actively composing row mounted until compositionend.
+        if (activeComposingUnitId) {
+          const compIdx = editorState.units.findIndex(
+            (u) => u.unit_id === activeComposingUnitId
+          );
+          if (compIdx >= 0 && !mountedIndices.has(compIdx)) {
+            children.push(buildUnitRowNode(editorState.units[compIdx]));
+          }
+        }
+        if (bottomPx > 0) {
+          children.push(createSvgSpacer(bottomPx));
+        }
+      } else {
+        const sliceEnd = Math.min(totalCount, 20);
+        for (let i = 0; i < sliceEnd; i += 1) {
+          children.push(buildUnitRowNode(editorState.units[i]));
+        }
+        const remainPx = Math.max(0, (totalCount - sliceEnd) * ESTIMATED_ROW_HEIGHT);
+        if (remainPx > 0) {
+          children.push(createSvgSpacer(remainPx));
+        }
+      }
+      listEl.replaceChildren(...children);
       renderPagination();
       return;
     }
@@ -2164,6 +2275,51 @@
           return;
         }
         scheduleTextSearch(textSearch.value || "");
+      });
+    }
+
+    const skippedBtn = byId("btn-skipped-inspector");
+    const skippedPanel = byId("skipped-inspector-panel");
+    if (skippedBtn && skippedPanel) {
+      skippedBtn.addEventListener("click", async () => {
+        const opening = skippedPanel.classList.contains("hidden");
+        skippedPanel.classList.toggle("hidden", !opening);
+        skippedBtn.setAttribute("aria-expanded", opening ? "true" : "false");
+        if (!opening) {
+          return;
+        }
+        const bridge = getBridge();
+        const jobId = editorState.jobId || (bridge && bridge.getJobId());
+        if (!bridge || !jobId) {
+          return;
+        }
+        const sumEl = byId("skipped-inspector-summary");
+        const listEl = byId("skipped-inspector-list");
+        try {
+          const resp = await bridge.apiFetch(
+            `/api/jobs/${encodeURIComponent(jobId)}/skipped?limit=50&offset=0`
+          );
+          const data = await resp.json();
+          if (sumEl) {
+            sumEl.textContent =
+              `Total dilewati: ${data.total || 0} unit ` +
+              `(Plugin MZ: ${data.mz_plugin_commands_skipped || 0}, ` +
+              `Asset-bound: ${data.commands_skipped_asset_bound || 0})`;
+          }
+          if (listEl) {
+            const rows = (Array.isArray(data.items) ? data.items : []).map((it) => {
+              const li = document.createElement("li");
+              li.className = "editor-replace-sample skipped-inspector-item";
+              li.textContent = `[${it.reason}] ${it.file_name} (${it.location}): ${it.source_text}`;
+              return li;
+            });
+            listEl.replaceChildren(...rows);
+          }
+        } catch (_err) {
+          if (sumEl) {
+            sumEl.textContent = "Gagal memuat daftar baris yang dilewati.";
+          }
+        }
       });
     }
 

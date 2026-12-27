@@ -223,6 +223,9 @@
     chromeBridgeJobId: null,
     chromeAvailability: "unknown",
     mode: "free",
+    activePreset: "free",
+    sfxMode: "localize",
+    qaMetadata: null,
     persistMode: "session",
     persistTouched: false,
     poolDrawerExpanded: false,
@@ -882,6 +885,17 @@
         window.matchMedia("(prefers-reduced-motion: reduce)").matches;
       box.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "nearest" });
     }
+  }
+
+  function showErrorAlert(err, fallback = "", options = {}) {
+    const rawMsg =
+      err && typeof err === "object" && typeof err.message === "string"
+        ? err.message
+        : typeof err === "string"
+          ? err
+          : "";
+    const effective = rawMsg.trim() || String(fallback || "Terjadi kesalahan yang tidak terduga.");
+    showAlert(localizeErrorMessage(effective, options), "error", Object.assign({}, options, { skipLocalize: true }));
   }
 
   function hideAlert() {
@@ -1841,7 +1855,7 @@
       if ((err && err.name === "AbortError") || seq !== estimateSeq) {
         return;
       }
-      showAlert(err.message);
+      showErrorAlert(err);
     } finally {
       if (seq === estimateSeq) {
         estimateAbort = null;
@@ -1925,7 +1939,7 @@
             );
             await Promise.all([refreshCredentials(), refreshResumeCredentials()]);
           } catch (err) {
-            showAlert(err.message);
+            showErrorAlert(err);
           } finally {
             setBusy(delBtn, false);
           }
@@ -1991,7 +2005,7 @@
         return;
       }
       setCredTestBadge("Gagal Tes", "danger");
-      showAlert(err.message);
+      showErrorAlert(err);
     } finally {
       if (seq === testCredSeq) {
         setBusy(triggerBtn, false);
@@ -2036,7 +2050,7 @@
         showAlert("Key cadangan ditambahkan ke pool.", "info");
       }
     } catch (err) {
-      showAlert(err.message);
+      showErrorAlert(err);
     } finally {
       setBusy(triggerBtn, false);
     }
@@ -2220,7 +2234,7 @@
         showAlert("API key tersimpan aman.", "info");
       }
     } catch (err) {
-      showAlert(err.message);
+      showErrorAlert(err);
     } finally {
       setBusy(triggerBtn, false);
     }
@@ -2275,6 +2289,56 @@
     const aiBtnLabel = byId("btn-start-ai-label");
     if (aiBtnLabel && !state.isStartingJob) {
       aiBtnLabel.textContent = getAiStartIdleLabel(normalized);
+    }
+    syncPresetCardsFromState();
+  }
+
+  function syncPresetCardsFromState() {
+    const cards = document.querySelectorAll(".preset-card[data-preset]");
+    if (!cards || !cards.length) {
+      return;
+    }
+    let activeKey = state.activePreset || "free";
+    if (state.mode === "free") {
+      activeKey = "free";
+    } else {
+      const provEl = byId("ai-provider");
+      const prov = provEl ? provEl.value : "";
+      if (prov === "ollama") {
+        activeKey = "local";
+      } else if (state.mode === "hybrid" && (prov === "deepseek" || prov === "openrouter")) {
+        activeKey = "value";
+      } else if (prov === "gemini" || prov === "openai_compat") {
+        activeKey = "quality";
+      }
+    }
+    state.activePreset = activeKey;
+    cards.forEach((card) => {
+      if (typeof card.setAttribute === "function") {
+        card.setAttribute("aria-pressed", card.dataset.preset === activeKey ? "true" : "false");
+      }
+    });
+  }
+
+  function syncDeepSeekPresetBadge() {
+    const presetBadge = byId("deepseek-preset-status");
+    if (!presetBadge) {
+      return;
+    }
+    const offPeak =
+      (state.providerCatalog &&
+        state.providerCatalog.deepseek &&
+        state.providerCatalog.deepseek.off_peak) ||
+      state.deepseekOffPeak ||
+      null;
+    if (offPeak) {
+      const isOffPeak = Boolean(offPeak.is_off_peak);
+      presetBadge.textContent = isOffPeak ? "Sedang Jam Hemat" : "Jam Normal";
+      presetBadge.classList.remove("hidden", "status-tag-muted", "status-tag-ok", "status-tag-warn");
+      presetBadge.classList.add(isOffPeak ? "status-tag-ok" : "status-tag-warn");
+    } else {
+      presetBadge.textContent = "";
+      presetBadge.classList.add("hidden");
     }
   }
 
@@ -2877,6 +2941,14 @@
       );
       disclosure.open = Boolean(snap.error || isAuthQuotaPause);
     }
+    const retryWrap = byId("retry-quarantined-wrap");
+    const retryChk = byId("chk-retry-quarantined");
+    if (retryChk) {
+      retryChk.checked = false;
+    }
+    if (retryWrap) {
+      retryWrap.classList.toggle("hidden", Number(snap.quarantined_units || 0) <= 0);
+    }
     refreshResumeCredentials();
   }
 
@@ -3118,6 +3190,8 @@
     qa_midword_truncation: "Ada kata yang terpotong di tengah",
     qa_cek_kata_warning: "Kata tidak baku terdeteksi",
     qa_narrator_slang_warning: "Narasi terlalu santai / bahasa gaul",
+    qa_voice_archetype_drift_warning: "Gaya bicara tokoh bergeser dari profil",
+    qa_hapax_typo_warning: "Kemungkinan salah ketik pada kata langka",
   };
 
   const EXTRA_FLAG_LABELS = {
@@ -3180,6 +3254,8 @@
     qa_stiff_dialogue_formal_words_warning: "low",
     qa_cek_kata_warning: "low",
     qa_narrator_slang_warning: "low",
+    qa_voice_archetype_drift_warning: "low",
+    qa_hapax_typo_warning: "low",
     qa_warning: "low",
     internal_tag_leak: "high",
     unexpected_angle_tag: "high",
@@ -3210,10 +3286,40 @@
 
   const SEVERITY_RANK = { high: 3, medium: 2, low: 1 };
 
+  function getEffectiveQaLabels() {
+    const meta = state.qaMetadata;
+    if (meta && meta.labels && typeof meta.labels === "object") {
+      return Object.assign({}, QA_FLAG_LABELS, meta.labels);
+    }
+    return QA_FLAG_LABELS;
+  }
+
+  function getEffectiveExtraLabels() {
+    const meta = state.qaMetadata;
+    if (meta && meta.extra_labels && typeof meta.extra_labels === "object") {
+      return Object.assign({}, EXTRA_FLAG_LABELS, meta.extra_labels);
+    }
+    return EXTRA_FLAG_LABELS;
+  }
+
+  function getEffectiveQaSeverities() {
+    const meta = state.qaMetadata;
+    if (meta && (meta.qa_flags || meta.non_core_flags)) {
+      return Object.assign(
+        {},
+        QA_FLAG_SEVERITY,
+        meta.non_core_flags && typeof meta.non_core_flags === "object" ? meta.non_core_flags : {},
+        meta.qa_flags && typeof meta.qa_flags === "object" ? meta.qa_flags : {}
+      );
+    }
+    return QA_FLAG_SEVERITY;
+  }
+
   function getQaFlagSeverity(rawFlag) {
     const key = String(rawFlag || "").trim();
-    if (key && Object.prototype.hasOwnProperty.call(QA_FLAG_SEVERITY, key)) {
-      return QA_FLAG_SEVERITY[key];
+    const map = getEffectiveQaSeverities();
+    if (key && Object.prototype.hasOwnProperty.call(map, key)) {
+      return map[key];
     }
     return "high";
   }
@@ -3472,6 +3578,10 @@
       }
     }
     byId("cov-quarantined").textContent = String(cov.quarantined_count);
+    const retryStep4Btn = byId("btn-retry-quarantined");
+    if (retryStep4Btn) {
+      retryStep4Btn.classList.toggle("hidden", Number(cov.quarantined_count || 0) <= 0);
+    }
     byId("cov-mapinfos").textContent = cov.mapinfos_untouched ? "Ya (Utuh)" : "Dimodifikasi";
     byId("cov-logic").textContent = String(cov.untouched_logic_total);
     updateInstallGuide(cov.engine || state.engine || "mv", state.externalLocalizationFile);
@@ -3599,7 +3709,7 @@
       if ((err && err.name === "AbortError") || seq !== summaryLoadSeq) {
         return;
       }
-      showAlert(err.message);
+      showErrorAlert(err);
     } finally {
       if (summaryLoadController === ctrl) {
         summaryLoadController = null;
@@ -3905,7 +4015,7 @@
           applyUiLockState();
         }
         setConnectionStatus("Terputus", "disconnected");
-        showAlert(err.message);
+        showErrorAlert(err);
         return;
       }
       scheduleReconnect();
@@ -4154,6 +4264,14 @@
       showAlert("Perbaiki atau hapus file aturan kustom yang tidak valid sebelum memulai.");
       return;
     }
+    const usesFreeLane = mode === "free" || mode === "hybrid";
+    const selectedFreeEngine = usesFreeLane ? state.freeEngine || "google_free" : "google_free";
+
+    // Create on-device Translator inside click gesture before ANY async confirmation modal or fetch.
+    if (usesFreeLane && selectedFreeEngine === "chrome_builtin") {
+      await prepareChromeTranslatorForGesture(mode);
+    }
+
     const mismatch = evaluateSourceLangMismatch(
       getEffectiveSourceLang(),
       state.rawDetectedSourceLang,
@@ -4172,6 +4290,9 @@
         cancelLabel: "Batal",
       });
       if (!confirmed) {
+        if (usesFreeLane && selectedFreeEngine === "chrome_builtin") {
+          destroyChromeTranslator({ clearCache: false });
+        }
         return;
       }
     }
@@ -4179,9 +4300,12 @@
 
     const body = { scan_id: state.scanId, mode };
     body.source_lang = state.sourceLang || "auto";
-    const usesFreeLane = mode === "free" || mode === "hybrid";
-    const selectedFreeEngine = usesFreeLane ? state.freeEngine || "google_free" : "google_free";
     body.free_engine = selectedFreeEngine;
+    const layoutProfileEl = byId("select-layout-profile");
+    body.layout_profile =
+      layoutProfileEl && layoutProfileEl.value === "joiplay-safe" ? "joiplay-safe" : "default";
+    const saveSafeEl = byId("chk-save-safe");
+    body.save_safe = Boolean(saveSafeEl && saveSafeEl.checked);
     if (state.customGlossaryYaml !== null) {
       body.custom_glossary_yaml = state.customGlossaryYaml;
     }
@@ -4265,11 +4389,6 @@
           model_id: entry.model_id || null,
         }));
       }
-    }
-
-    // Create on-device Translator inside click gesture before async /api/jobs fetch.
-    if (usesFreeLane && selectedFreeEngine === "chrome_builtin") {
-      await prepareChromeTranslatorForGesture(mode);
     }
 
     state.lastJobRequestBody = JSON.parse(JSON.stringify(body));
@@ -4427,7 +4546,7 @@
       link.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (err) {
-      showAlert(err.message);
+      showErrorAlert(err);
     } finally {
       setBusy(triggerBtn, false);
     }
@@ -4548,6 +4667,8 @@
         dsBadgeEl.classList.add("hidden");
       }
     }
+    syncDeepSeekPresetBadge();
+    syncPresetCardsFromState();
     syncCustomSelect(presetSel);
   }
 
@@ -4875,6 +4996,18 @@
     });
   }
 
+  async function loadAppMeta() {
+    try {
+      const resp = await apiFetch("/api/meta");
+      const data = await resp.json();
+      if (data && typeof data === "object") {
+        state.qaMetadata = data;
+      }
+    } catch (_err) {
+      // Keep bundled fallback QA metadata if startup fetch fails.
+    }
+  }
+
   async function loadProviderCatalog() {
     try {
       const resp = await apiFetch("/api/providers");
@@ -4884,6 +5017,7 @@
       }
       if (data && data.deepseek_off_peak) {
         state.deepseekOffPeak = data.deepseek_off_peak;
+        syncDeepSeekPresetBadge();
       }
       if (data && data.providers) {
         state.providerCatalog = data.providers;
@@ -4964,7 +5098,10 @@
       applyFallbackProviderPresets(fbProvInit.value);
     }
     initCustomSelects();
+    syncDeepSeekPresetBadge();
+    syncPresetCardsFromState();
     loadProviderCatalog();
+    loadAppMeta();
     refreshCredentials();
 
     byId("btn-close-alert").addEventListener("click", hideAlert);
@@ -5086,7 +5223,7 @@
         if (err && err.name === "AbortError") {
           return;
         }
-        showAlert(err.message);
+        showErrorAlert(err);
       } finally {
         window.clearTimeout(showTimer);
         window.clearInterval(elapsedTimer);
@@ -5135,7 +5272,7 @@
         chosenPath = data && data.path ? data.path : null;
         handingOffToScan = Boolean(chosenPath);
       } catch (err) {
-        showAlert(err.message);
+        showErrorAlert(err);
       } finally {
         setBusy(btn, false);
         if (!handingOffToScan) {
@@ -5212,6 +5349,93 @@
         }
       });
     }
+    document.querySelectorAll(".preset-card[data-preset]").forEach((card) => {
+      card.addEventListener("click", () => {
+        if (isMutationLocked()) {
+          return;
+        }
+        const preset = card.dataset.preset;
+        state.activePreset = preset;
+        const aiProvSel = byId("ai-provider");
+        if (preset === "free") {
+          setMode("free");
+        } else if (preset === "local") {
+          setMode("hybrid");
+          if (aiProvSel) {
+            aiProvSel.value = "ollama";
+            applyProviderPresets("ollama");
+            syncCustomSelect(aiProvSel);
+          }
+          const presetSel = byId("ai-model-preset");
+          const modelInput = byId("ai-model");
+          if (presetSel && Array.from(presetSel.options).some((opt) => opt.value === "qwen3:8b")) {
+            presetSel.value = "qwen3:8b";
+            if (modelInput) {
+              modelInput.value = "qwen3:8b";
+              modelInput.classList.add("hidden");
+            }
+            syncCustomSelect(presetSel);
+          }
+          checkOllamaStatus();
+          refreshEstimate();
+        } else if (preset === "value") {
+          setMode("hybrid");
+          if (aiProvSel) {
+            aiProvSel.value = "deepseek";
+            applyProviderPresets("deepseek");
+            syncCustomSelect(aiProvSel);
+          }
+          refreshCredentials();
+          refreshEstimate();
+        } else if (preset === "quality") {
+          setMode("ai");
+          if (aiProvSel) {
+            aiProvSel.value = "gemini";
+            applyProviderPresets("gemini");
+            syncCustomSelect(aiProvSel);
+          }
+          refreshCredentials();
+          refreshEstimate();
+        }
+        syncPresetCardsFromState();
+      });
+    });
+
+    const sfxModeSel = byId("select-sfx-mode");
+    if (sfxModeSel) {
+      sfxModeSel.addEventListener("change", async () => {
+        const nextSfx = sfxModeSel.value;
+        state.sfxMode = nextSfx === "keep" || nextSfx === "hybrid" ? nextSfx : "localize";
+        const profileEl = byId("profile-yaml");
+        if (!profileEl) {
+          return;
+        }
+        const curYaml = typeof profileEl.value === "string" ? profileEl.value : "";
+        if (!curYaml.trim()) {
+          return;
+        }
+        try {
+          const resp = await apiFetch("/api/glossary/serialize", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              target: "profile",
+              base_yaml: curYaml,
+              glossary: [],
+              meta: { sfx_mode: state.sfxMode },
+              dirty: true,
+            }),
+          });
+          const data = await resp.json();
+          if (data && typeof data.yaml === "string") {
+            profileEl.value = data.yaml;
+          }
+        } catch (err) {
+          showErrorAlert(err, "Gagal memperbarui mode efek suara (SFX) pada profil.");
+        }
+      });
+    }
+
     byId("tab-mode-free").addEventListener("click", () => {
       if (isMutationLocked()) {
         return;
@@ -5683,7 +5907,7 @@
         await refreshCredentials();
         showAlert("Kredensial dihapus.", "info");
       } catch (err) {
-        showAlert(err.message);
+        showErrorAlert(err);
       } finally {
         setBusy(deleteCredBtn, false);
       }
@@ -5718,7 +5942,7 @@
         }
         showAlert("Auto-Profiler selesai. Silakan periksa Pronoun Matrix di bawah.", "info");
       } catch (err) {
-        showAlert(err.message);
+        showErrorAlert(err);
       } finally {
         setBusy(btn, false);
       }
@@ -5770,7 +5994,7 @@
       try {
         await startJob(mode);
       } catch (err) {
-        showAlert(err.message);
+        showErrorAlert(err);
       } finally {
         setStartJobLoadingUi(mode, false);
         state.isStartingJob = false;
@@ -6013,11 +6237,20 @@
           await prepareChromeTranslatorForGesture(targetMode);
         }
 
+        const retryChk = byId("chk-retry-quarantined");
+        const wantsRetryQuarantined = Boolean(retryChk && retryChk.checked);
         const opts = { method: "POST" };
         const resumeKeyEl = byId("resume-api-key");
         const pendingResumeKey = getPendingResumeApiKey(targetMode, payload);
-        if (payload !== null && payload !== undefined || pendingResumeKey) {
+        if (
+          payload !== null && payload !== undefined ||
+          pendingResumeKey ||
+          wantsRetryQuarantined
+        ) {
           const reqPayload = Object.assign({}, payload || {});
+          if (wantsRetryQuarantined && reqPayload.retry_quarantined === undefined) {
+            reqPayload.retry_quarantined = true;
+          }
           if (pendingResumeKey) {
             reqPayload.api_key = pendingResumeKey;
           }
@@ -6079,7 +6312,7 @@
         }
       } catch (err) {
         destroyChromeTranslator();
-        showAlert(err.message);
+        showErrorAlert(err);
       } finally {
         setResumeBusy(false);
       }
@@ -6111,7 +6344,7 @@
         state.isPausingJob = false;
         pauseBtn.disabled = false;
         pauseBtn.textContent = "Jeda";
-        showAlert(err.message);
+        showErrorAlert(err);
       }
     });
 
@@ -6155,7 +6388,7 @@
         if (pauseBtn) {
           pauseBtn.disabled = false;
         }
-        showAlert(err.message);
+        showErrorAlert(err);
       }
     });
 
@@ -6168,6 +6401,11 @@
         }
         goToStep(2);
       });
+    }
+
+    const retryStep4Btn = byId("btn-retry-quarantined");
+    if (retryStep4Btn) {
+      retryStep4Btn.addEventListener("click", () => executeResume({ retry_quarantined: true }));
     }
 
     const resumeSameBtn = byId("btn-resume-same");
@@ -6303,7 +6541,7 @@
           );
         }
       } catch (err) {
-        showAlert(err.message);
+        showErrorAlert(err);
       } finally {
         input.value = "";
         state.isImportingXlsx = false;
@@ -7041,6 +7279,14 @@
           ? data.characters.map((ch) => Object.assign({}, ch))
           : [];
         glossaryDrawerState.meta = data.meta || null;
+        if (data.meta && (data.meta.sfx_mode === "localize" || data.meta.sfx_mode === "keep" || data.meta.sfx_mode === "hybrid")) {
+          state.sfxMode = data.meta.sfx_mode;
+          const sfxEl = byId("select-sfx-mode");
+          if (sfxEl) {
+            sfxEl.value = state.sfxMode;
+            syncCustomSelect(sfxEl);
+          }
+        }
         renderGlossaryDrawerTables();
       } catch (err) {
         if (err && err.name === "AbortError") {
@@ -7394,9 +7640,9 @@
       window.__LOKARPG_EDITOR_BRIDGE__ = {
         getJobId: () => state.jobId,
         getSourceLang: () => getEffectiveSourceLang(),
-        getQaFlagLabels: () => Object.assign({}, QA_FLAG_LABELS),
-        getExtraFlagLabels: () => Object.assign({}, EXTRA_FLAG_LABELS),
-        getQaFlagSeverities: () => Object.assign({}, QA_FLAG_SEVERITY),
+        getQaFlagLabels: () => Object.assign({}, getEffectiveQaLabels()),
+        getExtraFlagLabels: () => Object.assign({}, getEffectiveExtraLabels()),
+        getQaFlagSeverities: () => Object.assign({}, getEffectiveQaSeverities()),
         apiFetch,
         openConfirmModal,
         onClose: (updatedSummary) => {

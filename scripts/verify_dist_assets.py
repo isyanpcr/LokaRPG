@@ -21,6 +21,7 @@ REQUIRED_ASSETS: tuple[str, ...] = (
     "lokarpg/web/static/app.js",
     "lokarpg/web/static/editor.js",
     "lokarpg/web/static/styles.css",
+    "lokarpg/web/static/vendor/tanstack-virtual-core.js",
     "lokarpg/web/static/fonts/OFL.txt",
     "lokarpg/web/static/fonts/fraunces-latin-opsz-normal.woff2",
     "lokarpg/web/static/fonts/ibm-plex-mono-latin-400-normal.woff2",

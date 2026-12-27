@@ -62,6 +62,8 @@ QA_FLAG_LABELS: dict[str, str] = {
     "qa_midword_truncation": "Ada kata yang terpotong di tengah",
     "qa_cek_kata_warning": "Kata tidak baku terdeteksi",
     "qa_narrator_slang_warning": "Narasi terlalu santai / bahasa gaul",
+    "qa_voice_archetype_drift_warning": "Gaya bicara tokoh bergeser dari profil",
+    "qa_hapax_typo_warning": "Kemungkinan salah ketik pada kata langka",
 }
 
 _EXTRA_FLAG_LABELS: dict[str, str] = {

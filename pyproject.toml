@@ -49,6 +49,7 @@ dependencies = [
     "uvicorn>=0.32",
     "python-multipart>=0.0.31",
     "keyring>=25.0",
+    "rapidfuzz>=4.0.1",
 ]
 
 [project.urls]

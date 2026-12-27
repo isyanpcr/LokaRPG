@@ -634,6 +634,8 @@ def _resolve_pronoun_guidance_entry(
     }
     if sp_rule.emotional_style_shifts:
         guidance["emotional_style_shifts"] = sp_rule.emotional_style_shifts
+    if sp_rule.voice_archetype:
+        guidance["voice_archetype"] = sp_rule.voice_archetype
     return guidance, has_override
 
 
@@ -963,6 +965,26 @@ class _GlossaryIndex:
             ascii_in_ja_terms=tuple(ascii_in_ja_terms),
         )
 
+    @staticmethod
+    def _prune_shadowed_matches(haystack: str, matched_set: set[str]) -> set[str]:
+        if len(matched_set) <= 1:
+            return matched_set
+        sorted_hits = sorted(matched_set, key=lambda t: (-len(t.strip()), t))
+        consumed: list[tuple[int, int]] = []
+        kept: set[str] = set()
+        for term in sorted_hits:
+            pat = _compile_boundary_pattern(term.strip(), ignore_case=True)
+            has_unconsumed = False
+            for m in pat.finditer(haystack):
+                s, e = m.start(), m.end()
+                if any(cs <= s and e <= ce for cs, ce in consumed):
+                    continue
+                consumed.append((s, e))
+                has_unconsumed = True
+            if has_unconsumed:
+                kept.add(term)
+        return kept
+
     def match_keys(self, texts: Sequence[str]) -> set[str]:
         if not self.term_order or not texts:
             return set()
@@ -993,7 +1015,7 @@ class _GlossaryIndex:
             for term, pat in self.fallback_patterns:
                 if pat.search(haystack) is not None:
                     matched_set.add(term)
-            return matched_set
+            return self._prune_shadowed_matches(haystack, matched_set)
         if self.token_index:
             haystack_tokens = set(_WORD_TOKEN_RE.findall(_fold_token_text(haystack)))
             if haystack_tokens:
@@ -1002,7 +1024,7 @@ class _GlossaryIndex:
             for term, pat in self.fallback_patterns:
                 if pat.search(haystack) is not None:
                     matched_set.add(term)
-        return matched_set
+        return self._prune_shadowed_matches(haystack, matched_set)
 
     def match_terms(self, texts: Sequence[str]) -> dict[str, GlossaryTerm]:
         matched_set = self.match_keys(texts)
@@ -2183,6 +2205,12 @@ class AITranslator:
                     " Genre guard (style/slang only; never turn explicit modern/tech source "
                     f"terms into fantasy euphemisms): {safe_profile.genre_guard}."
                 )
+            if safe_profile.sfx_mode != "localize":
+                tone_hint += f" sfx_mode: {safe_profile.sfx_mode}."
+            if safe_profile.formal_speakers:
+                tone_hint += " formal_speakers: " + ", ".join(safe_profile.formal_speakers) + "."
+            if safe_profile.slang_allowlist:
+                tone_hint += " slang_allowlist: " + ", ".join(safe_profile.slang_allowlist) + "."
         if self.register == "santai":
             tone_hint += " Default register when no override applies: santai (aku/kamu)."
         elif self.register == "netral":

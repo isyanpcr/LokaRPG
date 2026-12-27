@@ -11,6 +11,7 @@
     <link rel="preload" as="font" type="font/woff2" href="/static/fonts/fraunces-latin-opsz-normal.woff2" crossorigin="anonymous" />
     <link rel="stylesheet" href="/static/styles.css" />
     <script nonce="__CSP_NONCE__">window.__LOCAL_TOKEN__ = __LOCAL_TOKEN_JSON__;</script>
+    <script defer src="/static/vendor/tanstack-virtual-core.js"></script>
     <script defer src="/static/app.js"></script>
     <script defer src="/static/editor.js"></script>
   </head>
@@ -244,6 +245,37 @@
               </p>
             </div>
           </details>
+
+          <div id="quickstart-preset-grid" class="preset-grid" role="group" aria-label="Pilihan Cepat Tanpa Jargon">
+            <button type="button" class="preset-card" data-preset="free" aria-pressed="true">
+              <span class="preset-card-head">
+                <strong class="preset-card-title">Gratis Tanpa API Key</strong>
+                <span class="mode-badge">Paling Mudah</span>
+              </span>
+              <span class="preset-card-desc">Langsung jalan gratis via Google Translate atau Chrome di browser (tanpa kuota).</span>
+            </button>
+            <button type="button" class="preset-card" data-preset="local" aria-pressed="false">
+              <span class="preset-card-head">
+                <strong class="preset-card-title">Lokal Offline (GPU 8 GB)</strong>
+                <span class="status-tag status-tag-muted">100% Privat</span>
+              </span>
+              <span class="preset-card-desc">Jalan penuh di komputer sendiri memakai Ollama qwen3:8b tanpa kirim teks ke internet.</span>
+            </button>
+            <button type="button" class="preset-card" data-preset="value" aria-pressed="false">
+              <span class="preset-card-head">
+                <strong class="preset-card-title">Hemat &amp; Cepat (Cloud)</strong>
+                <span id="deepseek-preset-status" class="status-tag status-tag-muted hidden" role="status" aria-live="polite"></span>
+              </span>
+              <span class="preset-card-desc">Cerita pakai DeepSeek / OpenRouter hemat biaya, sedangkan menu &amp; istilah diproses gratis.</span>
+            </button>
+            <button type="button" class="preset-card" data-preset="quality" aria-pressed="false">
+              <span class="preset-card-head">
+                <strong class="preset-card-title">Kualitas Tertinggi (Cloud)</strong>
+                <span class="status-tag status-tag-muted">Rekomendasi Cerita</span>
+              </span>
+              <span class="preset-card-desc">Terjemahan dialog paling alami dengan Gemini atau OpenAI gpt-6-luna.</span>
+            </button>
+          </div>
 
           <div class="mode-switcher" role="tablist" aria-label="Pilihan Cara Terjemah">
             <button id="tab-mode-free" type="button" class="mode-tab" role="tab" aria-selected="true" aria-controls="panel-mode-free" tabindex="0">
@@ -517,6 +549,15 @@
               <details id="profiler-disclosure" class="disclosure">
                 <summary>Analisis Gaya Bahasa &amp; Sapaan Tokoh</summary>
                 <div class="disclosure-body">
+                  <div class="form-field">
+                    <label class="field-label" for="select-sfx-mode">Penanganan Efek Suara (SFX)</label>
+                    <select id="select-sfx-mode">
+                      <option value="localize">Lokalkan ke bahasa Indonesia (Bawaan)</option>
+                      <option value="keep">Biarkan asli (Jangan diubah)</option>
+                      <option value="hybrid">Campuran (Pertahankan onomatope ikonik)</option>
+                    </select>
+                    <small class="field-hint">Mengatur bagaimana bunyi efek suara seperti &ldquo;Clang!&rdquo; atau &ldquo;ドカン&rdquo; diolah saat menerjemahkan dengan AI.</small>
+                  </div>
                   <div class="band-head">
                     <label class="field-label" for="profile-yaml">Daftar Sapaan Tokoh &amp; Gaya Bahasa (YAML)</label>
                     <div class="custom-rule-actions">
@@ -542,6 +583,24 @@
                     <small id="ai-extra-params-error" class="field-error hidden" role="alert"></small>
                     <small class="field-hint">Opsional. Digabung ke payload API OpenAI-Compatible (field inti seperti model, messages, stream tetap dilindungi).</small>
                   </div>
+                </div>
+              </details>
+
+              <details id="compat-options-disclosure" class="disclosure">
+                <summary>Kompatibilitas JoiPlay &amp; Keamanan Save</summary>
+                <div class="disclosure-body">
+                  <div class="form-field">
+                    <label class="field-label" for="select-layout-profile">Profil Margin Kotak Dialog</label>
+                    <select id="select-layout-profile">
+                      <option value="default">Standar Desktop (Bawaan)</option>
+                      <option value="joiplay-safe">JoiPlay Safe (Margin aman Android)</option>
+                    </select>
+                    <small class="field-hint">Pilih JoiPlay Safe jika game akan dimainkan di HP Android agar teks dialog tidak terpotong di tepi kotak.</small>
+                  </div>
+                  <label class="checkbox-inline" for="chk-save-safe">
+                    <input id="chk-save-safe" type="checkbox" />
+                    <span>Mode Aman Save File (kunci slot perintah 401 agar kompatibel dengan save lama)</span>
+                  </label>
                 </div>
               </details>
             </div>
@@ -643,6 +702,10 @@
             <p id="resume-summary-text" class="hint" role="status" aria-live="polite">
               Penerjemahan dijeda. Progres aman tersimpan di memori.
             </p>
+            <label id="retry-quarantined-wrap" class="checkbox-inline hidden" for="chk-retry-quarantined">
+              <input id="chk-retry-quarantined" type="checkbox" />
+              <span>Coba ulang unit yang dikarantina saat melanjutkan</span>
+            </label>
             <div class="resume-quick-actions">
               <button id="btn-resume-same" type="button" class="btn btn-primary">
                 Lanjutkan penyedia saat ini
@@ -808,6 +871,9 @@
             <button id="btn-open-glossary-drawer-step4" type="button" class="btn btn-soft btn-lg btn-open-glossary-drawer">
               Kamus &amp; Tokoh
             </button>
+            <button id="btn-retry-quarantined" type="button" class="btn btn-soft btn-lg hidden">
+              Coba Ulang Unit Karantina
+            </button>
           </div>
           <p id="install-guide-box" class="quiet-note">Panduan pasang: cadangkan folder data asli, lalu ekstrak file <code>&lt;NamaGame&gt;_patch_id.zip</code> ke folder utama game.</p>
 
@@ -942,7 +1008,20 @@
                     <button id="btn-editor-reset-scope" type="button" class="btn btn-text-danger btn-compact">
                       Reset File
                     </button>
+                    <button
+                      id="btn-skipped-inspector"
+                      type="button"
+                      class="btn btn-soft btn-compact"
+                      aria-expanded="false"
+                    >
+                      Dilewati
+                    </button>
                   </div>
+                </div>
+
+                <div id="skipped-inspector-panel" class="editor-replace-panel skipped-inspector-panel hidden">
+                  <p id="skipped-inspector-summary" class="editor-replace-summary" role="status" aria-live="polite"></p>
+                  <ul id="skipped-inspector-list" class="editor-replace-samples"></ul>
                 </div>
 
                 <div

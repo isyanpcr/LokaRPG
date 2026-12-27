@@ -57,7 +57,7 @@ def _build_fake_installed_pkg(pkg_root: Path, assets: tuple[str, ...]) -> None:
 
 def test_verify_dist_assets_dist_mode_accepts_complete_and_rejects_missing(tmp_path: Path) -> None:
     mod = _load_verify_script()
-    assert len(mod.REQUIRED_ASSETS) == 20
+    assert len(mod.REQUIRED_ASSETS) == 21
 
     good_dir = tmp_path / "good"
     _build_fake_dist(good_dir, mod.REQUIRED_ASSETS)

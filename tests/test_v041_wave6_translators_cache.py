@@ -367,7 +367,15 @@ def test_jp7_cache_migrates_source_lang_isolates_tm_and_keeps_query_plans(tmp_pa
     assert "SCAN translations" not in p_batch
     assert "SCAN translations" not in p_human
     assert "USE TEMP B-TREE" not in p_human
-    assert "USING COVERING INDEX" in p_non or "SCAN translations" not in p_non
+    indexes = {
+        row[0]
+        for row in cache._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index';"
+        ).fetchall()
+    }
+    assert "idx_translations_non_human" not in indexes
+    assert "idx_translations_human_edits" in indexes
+    assert p_non  # Table scan expected after Wave 7 dropped redundant idx_translations_non_human.
     cache.close()
 
 

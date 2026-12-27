@@ -4140,7 +4140,23 @@ def test_filter_batch_glossary_and_effective_terms_645_equivalence_and_speed() -
         if not spans:
             return {}
         haystack = "\n".join(spans)
-        return {term: entry for term, entry, pat in compiled if pat.search(haystack) is not None}
+        raw_hits = [
+            (term, entry, pat) for term, entry, pat in compiled if pat.search(haystack) is not None
+        ]
+        # Span-consuming longest-match-first matches Wave 6 _GlossaryIndex.match_keys.
+        consumed: list[tuple[int, int]] = []
+        kept_terms: set[str] = set()
+        for term, _entry, pat in sorted(raw_hits, key=lambda x: (-len(x[0].strip()), x[0])):
+            has_unconsumed = False
+            for m in pat.finditer(haystack):
+                s, e = m.start(), m.end()
+                if any(cs <= s and e <= ce for cs, ce in consumed):
+                    continue
+                consumed.append((s, e))
+                has_unconsumed = True
+            if has_unconsumed:
+                kept_terms.add(term)
+        return {term: entry for term, entry, _pat in raw_hits if term in kept_terms}
 
     def brute_effective_terms(
         item: TranslationItem,

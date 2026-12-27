@@ -848,7 +848,7 @@ def test_schema_v2_migration_preserves_legacy_v0_data(tmp_path: Path) -> None:
 
     with TranslationCache(db_path) as cache:
         pragmas = cache.get_pragmas()
-        assert pragmas["user_version"] == 2
+        assert pragmas["user_version"] == 3
         preserved = cache.get_translation("k-legacy")
         assert preserved is not None
         assert preserved.translated_text == "Halo"
@@ -878,7 +878,7 @@ def test_unit_repairs_crud_batch_and_cascade_delete(tmp_path: Path) -> None:
 
     db_path = tmp_path / "repairs.db"
     with TranslationCache(db_path) as cache:
-        assert cache.get_pragmas()["user_version"] == 2
+        assert cache.get_pragmas()["user_version"] == 3
         cache.create_job(
             job_id="job-rep-1",
             project_root=tmp_path / "game",

@@ -3045,6 +3045,13 @@ class PostEditor:
         )
 
         sorted_terms = _sorted_non_stat_terms(protected_terms)
+        allowlist_terms: list[str] = ["ngechat", "vibesnya", "lho"]
+        if style_profile is not None:
+            for aw in getattr(style_profile, "slang_allowlist", ()) or ():
+                if isinstance(aw, str) and aw.strip():
+                    allowlist_terms.append(aw.strip())
+        if allowlist_terms:
+            sorted_terms = _sorted_non_stat_terms((*sorted_terms, *allowlist_terms))
         out: list[str] = []
         work_text = strip_unexpected_zero_width_chars(text, source_text)
         if source_text is not None:

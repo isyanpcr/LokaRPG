@@ -883,6 +883,16 @@ CasualnessTier = Literal[
     "tier_2_santai_natural",
     "tier_3_sangat_gaul",
 ]
+SfxMode = Literal["localize", "keep", "hybrid"]
+VoiceArchetype = Literal[
+    "neutral",
+    "noble_formal",
+    "casual_buddy",
+    "rough_tsundere",
+    "elder_archaic",
+    "shy_polite",
+    "cold_stoic",
+]
 
 
 class CostEstimate(BaseModel):
@@ -929,6 +939,7 @@ class PronounRule(BaseModel):
     tone: str = ""
     casualness_tier: CasualnessTier = "tier_2_santai_natural"
     emotional_style_shifts: str = ""
+    voice_archetype: VoiceArchetype | None = None
     addressee_overrides: dict[str, DirectedPronounRule] = Field(default_factory=dict)
 
     @field_validator("casualness_tier", mode="before")
@@ -1187,6 +1198,7 @@ def sanitize_style_profile(profile: GameStyleProfile) -> GameStyleProfile:
             tone=sanitize_profile_text(rule.tone, max_len=80),
             casualness_tier=rule.casualness_tier,
             emotional_style_shifts=sanitize_profile_text(rule.emotional_style_shifts, max_len=240),
+            voice_archetype=rule.voice_archetype,
             addressee_overrides=clean_overrides,
         )
 
@@ -1202,6 +1214,13 @@ def sanitize_style_profile(profile: GameStyleProfile) -> GameStyleProfile:
             }
         )
 
+    clean_formal_speakers = tuple(
+        s for sp in profile.formal_speakers if (s := sanitize_profile_text(sp, max_len=80))
+    )
+    clean_slang_allowlist = tuple(
+        s for w in profile.slang_allowlist if (s := sanitize_profile_text(w, max_len=64))
+    )
+
     return GameStyleProfile(
         version=profile.version,
         game_title=clean_title,
@@ -1211,6 +1230,9 @@ def sanitize_style_profile(profile: GameStyleProfile) -> GameStyleProfile:
         pronoun_matrix=clean_pronouns,
         glossary=clean_glossary,
         prompt_avoid_words=clean_avoid,
+        formal_speakers=clean_formal_speakers,
+        sfx_mode=profile.sfx_mode,
+        slang_allowlist=clean_slang_allowlist,
     )
 
 
@@ -1227,6 +1249,19 @@ class GameStyleProfile(BaseModel):
     pronoun_matrix: dict[str, PronounRule] = Field(default_factory=dict)
     glossary: dict[str, GlossaryTerm] = Field(default_factory=dict)
     prompt_avoid_words: tuple[str, ...] = ()
+    formal_speakers: tuple[str, ...] = ()
+    sfx_mode: SfxMode = "localize"
+    slang_allowlist: tuple[str, ...] = ()
+
+    @field_validator("sfx_mode", mode="before")
+    @classmethod
+    def _coerce_null_sfx_mode(cls, value: Any) -> Any:
+        return "localize" if value is None else value
+
+    @field_validator("formal_speakers", "slang_allowlist", mode="before")
+    @classmethod
+    def _coerce_null_tuples(cls, value: Any) -> Any:
+        return () if value is None else value
 
     @field_validator("default_casualness_tier", mode="before")
     @classmethod
@@ -1550,6 +1585,8 @@ QAFlagCode = Literal[
     "qa_stiff_dialogue_formal_words_warning",
     "qa_cek_kata_warning",
     "qa_narrator_slang_warning",
+    "qa_voice_archetype_drift_warning",
+    "qa_hapax_typo_warning",
 ]
 
 QASeverity = Literal["high", "medium", "low"]
@@ -1969,6 +2006,35 @@ class EditorUnitsResponse(BaseModel):
     qa_high_count: int = 0
     qa_medium_count: int = 0
     qa_low_count: int = 0
+
+
+class SkippedUnitItem(BaseModel):
+    """Read-only skipped/protected/unsupported unit entry for the Skipped Inspector."""
+
+    model_config = ConfigDict(frozen=True)
+
+    unit_id: str
+    file_name: str = ""
+    location: str = ""
+    speaker: str = ""
+    bucket: str = ""
+    source_text: str = ""
+    reason: str = ""
+
+
+class SkippedUnitsResponse(BaseModel):
+    """Paginated Skipped Inspector payload for read-only inspection in the Web Editor."""
+
+    model_config = ConfigDict(frozen=True)
+
+    job_id: str
+    items: tuple[SkippedUnitItem, ...] = ()
+    total: int = 0
+    limit: int = 100
+    offset: int = 0
+    mz_plugin_commands_skipped: int = 0
+    commands_skipped_asset_bound: int = 0
+    reasons: dict[str, int] = Field(default_factory=dict)
 
 
 class EditorUnitMutationResponse(BaseModel):

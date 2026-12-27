@@ -634,6 +634,7 @@ def _parse_pronoun_rule(
                     tone=str(item.get("tone") or ""),
                 )
 
+    raw_archetype = _normalize_voice_archetype(raw.get("voice_archetype"))
     return PronounRule(
         self_pronoun=str(raw.get("self_pronoun") or "aku"),
         other_pronoun=str(raw.get("other_pronoun") or "kamu"),
@@ -643,8 +644,33 @@ def _parse_pronoun_rule(
             default=default_tier,
         ),
         emotional_style_shifts=str(raw.get("emotional_style_shifts") or "").strip(),
+        voice_archetype=raw_archetype,
         addressee_overrides=overrides,
     )
+
+
+_VALID_VOICE_ARCHETYPES: frozenset[str] = frozenset(
+    {
+        "neutral",
+        "noble_formal",
+        "casual_buddy",
+        "rough_tsundere",
+        "elder_archaic",
+        "shy_polite",
+        "cold_stoic",
+    }
+)
+_VALID_SFX_MODES: frozenset[str] = frozenset({"localize", "keep", "hybrid"})
+
+
+def _normalize_voice_archetype(val: Any) -> Any:
+    cleaned = str(val or "").strip().lower()
+    return cleaned if cleaned in _VALID_VOICE_ARCHETYPES else None
+
+
+def _normalize_sfx_mode(val: Any) -> Any:
+    cleaned = str(val or "").strip().lower()
+    return cleaned if cleaned in _VALID_SFX_MODES else "localize"
 
 
 def _normalize_mode(val: Any) -> GlossaryMode:
@@ -974,6 +1000,14 @@ def _parse_profiler_response(
                         )
                         existing_lower.add(term.lower())
 
+    raw_formal_sp = data.get("formal_speakers")
+    formal_speakers = (
+        tuple(str(s).strip() for s in raw_formal_sp if isinstance(s, str) and s.strip())
+        if isinstance(raw_formal_sp, list)
+        else ()
+    )
+    sfx_mode = _normalize_sfx_mode(data.get("sfx_mode"))
+
     return sanitize_style_profile(
         GameStyleProfile(
             version=1,
@@ -983,6 +1017,8 @@ def _parse_profiler_response(
             genre_guard=genre_guard,
             pronoun_matrix=pronoun_matrix,
             glossary=glossary,
+            formal_speakers=formal_speakers,
+            sfx_mode=sfx_mode,
         )
     )
 

@@ -42,6 +42,7 @@ from lokarpg._paths import (
     WEB_TEMPLATES_DIR,
     _sanitize_patch_stem,
 )
+from lokarpg.cli_ui import _EXTRA_FLAG_LABELS, QA_FLAG_LABELS
 from lokarpg.core.builder import OutputBuildError
 from lokarpg.core.custom_rules import (
     STARTER_GLOSSARY_YAML,
@@ -76,11 +77,14 @@ from lokarpg.core.models import (
     OllamaStatusResponse,
     ProjectInspectionError,
     PronounRule,
+    SfxMode,
+    SkippedUnitsResponse,
     TranslationMode,
     UnitBucket,
     WebJobSummary,
     WebScanSummary,
 )
+from lokarpg.core.qa import _NON_CORE_FLAG_SEVERITY, QA_FLAG_SEVERITY
 from lokarpg.l10n.en_id.postedit import RegisterKind
 from lokarpg.translators.ai_client import (
     AIRefusalError,
@@ -547,6 +551,7 @@ class _GlossarySerializeMeta(BaseModel):
         default=None,
         max_length=500,
     )
+    sfx_mode: SfxMode | None = None
 
 
 class _GlossarySerializeBody(BaseModel):
@@ -1080,6 +1085,15 @@ def create_app(
     async def list_ai_providers() -> dict[str, Any]:
         return get_provider_catalog_payload()
 
+    @app.get("/api/meta")
+    async def get_app_meta() -> dict[str, Any]:
+        return {
+            "qa_flags": dict(QA_FLAG_SEVERITY),
+            "non_core_flags": dict(_NON_CORE_FLAG_SEVERITY),
+            "labels": dict(QA_FLAG_LABELS),
+            "extra_labels": dict(_EXTRA_FLAG_LABELS),
+        }
+
     @app.post("/api/providers/models")
     async def list_provider_models(body: _ProviderModelsBody) -> dict[str, Any]:
         if body.provider != "openai_compat":
@@ -1527,6 +1541,7 @@ def create_app(
                 "default_casualness_tier": profile.default_casualness_tier,
                 "genre_guard": profile.genre_guard,
                 "prompt_avoid_words": list(profile.prompt_avoid_words),
+                "sfx_mode": profile.sfx_mode,
             }
 
         has_comments = _has_yaml_comments(body.profile_yaml) or _has_yaml_comments(
@@ -1736,6 +1751,13 @@ def create_app(
                 if meta_in is not None and meta_in.prompt_avoid_words is not None
                 else (base_profile.prompt_avoid_words if base_profile is not None else ())
             )
+            sfx_mode: SfxMode = (
+                meta_in.sfx_mode
+                if meta_in is not None and meta_in.sfx_mode is not None
+                else (base_profile.sfx_mode if base_profile is not None else "localize")
+            )
+            formal_speakers = base_profile.formal_speakers if base_profile is not None else ()
+            slang_allowlist = base_profile.slang_allowlist if base_profile is not None else ()
 
             new_profile = GameStyleProfile(
                 version=version,
@@ -1746,6 +1768,9 @@ def create_app(
                 pronoun_matrix=new_matrix,
                 glossary=new_glossary,
                 prompt_avoid_words=prompt_avoid_words,
+                formal_speakers=formal_speakers,
+                sfx_mode=sfx_mode,
+                slang_allowlist=slang_allowlist,
             )
 
             if (
@@ -1753,6 +1778,9 @@ def create_app(
                 and new_profile.glossary_hash() == base_profile.glossary_hash()
                 and new_profile.pronoun_matrix_hash() == base_profile.pronoun_matrix_hash()
                 and new_profile.style_guide_hash() == base_profile.style_guide_hash()
+                and new_profile.sfx_mode == base_profile.sfx_mode
+                and new_profile.formal_speakers == base_profile.formal_speakers
+                and new_profile.slang_allowlist == base_profile.slang_allowlist
             ):
                 return JSONResponse(
                     {
@@ -2132,6 +2160,22 @@ def create_app(
             status=status,
             flag=flag,
             q=q,
+            limit=limit,
+            offset=offset,
+        )
+
+    @app.get("/api/jobs/{job_id}/skipped", response_model=SkippedUnitsResponse)
+    async def list_job_skipped_units(
+        job_id: str,
+        file: str | None = None,
+        reason: str | None = None,
+        limit: Annotated[int, Query(ge=1, le=500)] = 100,
+        offset: Annotated[int, Query(ge=0)] = 0,
+    ) -> SkippedUnitsResponse:
+        return await manager.list_skipped_units(
+            job_id,
+            file=file,
+            reason=reason,
             limit=limit,
             offset=offset,
         )

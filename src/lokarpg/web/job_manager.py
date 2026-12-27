@@ -89,6 +89,8 @@ from lokarpg.core.models import (
     PhaseStepId,
     PhaseStepStatus,
     ProjectProfile,
+    SkippedUnitItem,
+    SkippedUnitsResponse,
     SystemTranslationReport,
     TextUnit,
     TimingBreakdown,
@@ -5993,54 +5995,89 @@ class JobManager:
                     ),
                 )
 
-            q_norm = q.strip().casefold() if q and q.strip() else ""
-            filtered: list[dict[str, Any]] = []
-            for row in rows:
-                u = row["unit"]
-                if file and u.file_name != file:
-                    continue
-                if flag == "__any__":
-                    if not row["qa_flags"]:
-                        continue
-                elif flag == "__none__":
-                    if row["qa_flags"]:
-                        continue
-                elif flag == "__high__":
-                    if not row["qa_flags"] or classify_qa_flags_severity(row["qa_flags"]) != "high":
-                        continue
-                elif flag == "__medium__":
-                    if (
-                        not row["qa_flags"]
-                        or classify_qa_flags_severity(row["qa_flags"]) != "medium"
-                    ):
-                        continue
-                elif flag == "__low__":
-                    if not row["qa_flags"] or classify_qa_flags_severity(row["qa_flags"]) != "low":
-                        continue
-                elif flag and flag not in row["qa_flags"]:
-                    continue
-                if status != "all":
-                    if status == "edited" and not row["is_edited"]:
-                        continue
-                    if status == "flagged" and not row["qa_flags"]:
-                        continue
-                    if status == "quarantined" and not row["is_quarantined"]:
-                        continue
-                    if status == "translated" and (
-                        row["is_quarantined"] or not row["translated_text"]
-                    ):
-                        continue
-                    if status == "unchanged" and row["status"] != "unchanged":
-                        continue
-                if q_norm:
-                    hay = (
-                        f"{u.source_text}\n{row['translated_text']}\n{u.speaker}\n{u.location}"
-                    ).casefold()
-                    if q_norm not in hay:
-                        continue
-                filtered.append(row)
+            use_sql_page = status != "unchanged" and flag not in (
+                "__high__",
+                "__medium__",
+                "__low__",
+            )
+            sql_page_res: tuple[list[dict[str, Any]], int] | None = None
+            if use_sql_page and ws.db_path.is_file():
+                try:
+                    with self._open_workspace_cache(ws) as cache:
+                        sql_page_res = cache.query_editor_units_page(
+                            job_id,
+                            file=file,
+                            status=status,
+                            flag=flag,
+                            q=q,
+                            limit=limit,
+                            offset=offset,
+                        )
+                except Exception:  # noqa: BLE001
+                    sql_page_res = None
 
-            page_rows = filtered[offset : offset + limit]
+            if sql_page_res is not None:
+                sql_rows, sql_total = sql_page_res
+                rows_by_id = {r["unit"].unit_id: r for r in rows}
+                page_rows = [
+                    rows_by_id[sr["unit_id"]] for sr in sql_rows if sr["unit_id"] in rows_by_id
+                ]
+                total_filtered = sql_total
+            else:
+                q_norm = q.strip().casefold() if q and q.strip() else ""
+                filtered: list[dict[str, Any]] = []
+                for row in rows:
+                    u = row["unit"]
+                    if file and u.file_name != file:
+                        continue
+                    if flag == "__any__":
+                        if not row["qa_flags"]:
+                            continue
+                    elif flag == "__none__":
+                        if row["qa_flags"]:
+                            continue
+                    elif flag == "__high__":
+                        if (
+                            not row["qa_flags"]
+                            or classify_qa_flags_severity(row["qa_flags"]) != "high"
+                        ):
+                            continue
+                    elif flag == "__medium__":
+                        if (
+                            not row["qa_flags"]
+                            or classify_qa_flags_severity(row["qa_flags"]) != "medium"
+                        ):
+                            continue
+                    elif flag == "__low__":
+                        if (
+                            not row["qa_flags"]
+                            or classify_qa_flags_severity(row["qa_flags"]) != "low"
+                        ):
+                            continue
+                    elif flag and flag not in row["qa_flags"]:
+                        continue
+                    if status != "all":
+                        if status == "edited" and not row["is_edited"]:
+                            continue
+                        if status == "flagged" and not row["qa_flags"]:
+                            continue
+                        if status == "quarantined" and not row["is_quarantined"]:
+                            continue
+                        if status == "translated" and (
+                            row["is_quarantined"] or not row["translated_text"]
+                        ):
+                            continue
+                        if status == "unchanged" and row["status"] != "unchanged":
+                            continue
+                    if q_norm:
+                        hay = (
+                            f"{u.source_text}\n{row['translated_text']}\n{u.speaker}\n{u.location}"
+                        ).casefold()
+                        if q_norm not in hay:
+                            continue
+                    filtered.append(row)
+                page_rows = filtered[offset : offset + limit]
+                total_filtered = len(filtered)
             unit_items = tuple(
                 self._to_editor_unit_item(
                     row,
@@ -6066,7 +6103,7 @@ class JobManager:
             return EditorUnitsResponse(
                 job_id=job_id,
                 units=unit_items,
-                total_filtered=len(filtered),
+                total_filtered=total_filtered,
                 limit=limit,
                 offset=offset,
                 files=file_summaries,
@@ -6079,6 +6116,71 @@ class JobManager:
 
         async with job.artifact_lock:
             return await _run_in_daemon_thread(_list_sync)
+
+    async def list_skipped_units(
+        self,
+        job_id: str,
+        *,
+        file: str | None = None,
+        reason: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> SkippedUnitsResponse:
+        """Return read-only skipped, protected_logic, and unsupported units with reasons."""
+        job = self._require_editable_job(job_id)
+        ws = job.workspace
+        eff_limit = max(1, min(500, int(limit)))
+        eff_offset = max(0, int(offset))
+
+        def _skipped_sync() -> SkippedUnitsResponse:
+            items_all: list[SkippedUnitItem] = []
+            reasons: dict[str, int] = {}
+            with self._open_workspace_cache(ws) as cache:
+                prog_map = cache.get_unit_progress_map(job_id)
+            for u in ws.parsed.units:
+                prog = prog_map.get(u.unit_id)
+                u_reason = ""
+                if u.unsupported:
+                    u_reason = u.unsupported_reason or "unsupported"
+                elif u.protected_logic:
+                    u_reason = "protected_logic"
+                elif prog is not None and prog.status == "skipped":
+                    u_reason = "skipped_by_pipeline"
+                else:
+                    continue
+                if file and u.file_name != file:
+                    continue
+                reasons[u_reason] = reasons.get(u_reason, 0) + 1
+                if reason and u_reason != reason:
+                    continue
+                items_all.append(
+                    SkippedUnitItem(
+                        unit_id=u.unit_id,
+                        file_name=u.file_name,
+                        location=u.location,
+                        speaker=u.speaker,
+                        bucket=u.bucket,
+                        source_text=u.source_text,
+                        reason=u_reason,
+                    )
+                )
+            total = len(items_all)
+            page = tuple(items_all[eff_offset : eff_offset + eff_limit])
+            return SkippedUnitsResponse(
+                job_id=job_id,
+                items=page,
+                total=total,
+                limit=eff_limit,
+                offset=eff_offset,
+                mz_plugin_commands_skipped=ws.parsed.logic_scan.mz_plugin_command_count,
+                commands_skipped_asset_bound=int(
+                    getattr(ws.parsed.logic_scan, "commands_skipped_asset_bound", 0)
+                ),
+                reasons=reasons,
+            )
+
+        async with job.artifact_lock:
+            return await _run_in_daemon_thread(_skipped_sync)
 
     @asynccontextmanager
     async def _acquire_db_artifact_locks(self, db_path: Path) -> AsyncIterator[list[_ManagedJob]]:
