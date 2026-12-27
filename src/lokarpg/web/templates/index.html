@@ -1114,6 +1114,32 @@
       </div>
     </main>
 
+    <div id="wysiwyg-preview-backdrop" class="confirm-modal-backdrop hidden" aria-hidden="true"></div>
+    <div
+      id="wysiwyg-preview-modal"
+      class="confirm-modal wysiwyg-modal hidden"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="wysiwyg-preview-title"
+      tabindex="-1"
+    >
+      <div class="confirm-modal-card wysiwyg-modal-card">
+        <div class="band-head">
+          <h2 id="wysiwyg-preview-title" class="confirm-modal-title">Pratinjau Kotak Dialog (WYSIWYG)</h2>
+          <button id="btn-wysiwyg-close" type="button" class="btn-icon" aria-label="Tutup pratinjau">&times;</button>
+        </div>
+        <p id="wysiwyg-preview-subtitle" class="hint"></p>
+        <div class="wysiwyg-canvas-wrap">
+          <canvas id="wysiwyg-preview-canvas" class="wysiwyg-canvas" width="816" height="220"></canvas>
+        </div>
+        <div id="wysiwyg-preview-metrics" class="wysiwyg-metrics" role="status" aria-live="polite"></div>
+        <div class="confirm-modal-actions">
+          <button id="btn-export-proof-card" type="button" class="btn btn-primary">Simpan Proof Card (.png)</button>
+          <button id="btn-wysiwyg-dismiss" type="button" class="btn btn-soft">Tutup</button>
+        </div>
+      </div>
+    </div>
+
     <div id="glossary-drawer-backdrop" class="drawer-backdrop hidden" aria-hidden="true"></div>
     <aside
       id="glossary-drawer"

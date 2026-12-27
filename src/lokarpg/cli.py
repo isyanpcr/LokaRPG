@@ -919,6 +919,7 @@ async def _run_translate_async_impl(
                     billing_tier=billing_tier,
                     temperature=eff_temp_value,
                     extra_params=eff_extra_params,
+                    use_batch_api=bool(getattr(args, "batch_api", False)),
                 )
                 from lokarpg.core.models import MAX_FALLBACK_CHAIN
 
@@ -2651,6 +2652,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Kunci jumlah slot 401/405 asli agar save file tengah-event tetap aman",
+    )
+    tr_adv.add_argument(
+        "--batch-api",
+        action="store_true",
+        default=False,
+        help="Gunakan Native Batch API Gemini/OpenAI (diskon 50%%, asinkron dengan resume state)",
     )
     _add_global_flags(tr_adv, suppress_defaults=True)
 

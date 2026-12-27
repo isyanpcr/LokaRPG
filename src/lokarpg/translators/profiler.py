@@ -459,123 +459,179 @@ def _pick_informative_speaker_units(
     return picked
 
 
+_FORMAL_EN_RE = re.compile(
+    r"\b(?:sir|madam|lord|lady|majesty|highness|please|thank you|forgive|honor|honour|shall)\b",
+    re.IGNORECASE,
+)
+_SLANG_EN_RE = re.compile(
+    r"\b(?:dude|bro|gonna|wanna|kinda|yeah|yep|nope|hey|yo|ain't|c'mon|nah|heck)\b",
+    re.IGNORECASE,
+)
+_FORMAL_JA_RE = re.compile(r"(?:です|ます|ございます|殿|様|陛下|恐れ入ります|ください)")
+_SLANG_JA_RE = re.compile(r"(?:だぜ|だろ|じゃねぇ|マジ|ヤバい|おい|なぁ|ってば|っす)")
+_ENTITY_CAP_RE = re.compile(r"(?<!^)\b[A-Z][a-z]{2,}\b")
+
+
+def _extract_set_cover_features(
+    unit: TextUnit,
+    *,
+    arc_label: str,
+    source_lang: str,
+) -> frozenset[str]:
+    text = unit.source_text.strip()
+    feats: set[str] = {
+        f"file:{unit.file_name}",
+        f"arc:{arc_label}",
+        f"bucket:{unit.bucket}",
+    }
+    sp = unit.speaker.strip()
+    if sp:
+        feats.add(f"speaker:{sp}")
+    if source_lang == "ja":
+        if _PROFILER_JA_PRONOUN_RE.search(text):
+            feats.add("lang:pronoun")
+        if _FORMAL_JA_RE.search(text):
+            feats.add("lang:formal")
+        if _SLANG_JA_RE.search(text):
+            feats.add("lang:slang")
+    else:
+        if _PROFILER_PRONOUN_RE.search(text):
+            feats.add("lang:pronoun")
+        if _FORMAL_EN_RE.search(text):
+            feats.add("lang:formal")
+        if _SLANG_EN_RE.search(text):
+            feats.add("lang:slang")
+        if _ENTITY_CAP_RE.search(text):
+            feats.add("lang:entity_cap")
+    return frozenset(feats)
+
+
 def build_profiler_sample(
     parsed: ParsedProject,
-    max_samples: int = 36,
+    max_samples: int = 128,
     *,
     source_lang: str = "en",
 ) -> list[TextUnit]:
-    """Build a deterministic two-phase stratified sample across speakers and game arcs."""
+    """Build a deterministic deduplicated greedy set-cover sample (default 128 units)."""
     if max_samples <= 0:
         return []
 
-    eligible = [
-        u
-        for u in parsed.units
-        if u.bucket == "DIALOGUE"
+    primary_buckets = frozenset({"DIALOGUE", "CHOICE", "SCROLL", "UI_MENU", "BATTLE_LOG"})
+    raw_eligible = [
+        (idx, u)
+        for idx, u in enumerate(parsed.units)
+        if u.bucket in primary_buckets
         and not u.protected_logic
         and not u.unsupported
         and not normalize_for_translation(
             u.source_text, bucket=u.bucket, source_lang=source_lang
         ).skip_translation
     ]
-    if len(eligible) <= max_samples:
-        return eligible
+    if not raw_eligible:
+        return []
 
-    picked_ids: set[str] = set()
+    # Deduplicate identical normalized source texts (prefer DIALOGUE, then longer text).
+    dedup_map: dict[str, tuple[int, TextUnit]] = {}
+    for idx, unit in raw_eligible:
+        norm_key = " ".join(unit.source_text.lower().split())
+        if not norm_key:
+            continue
+        prev = dedup_map.get(norm_key)
+        if prev is None:
+            dedup_map[norm_key] = (idx, unit)
+            continue
+        _, prev_u = prev
+        cur_rank = (1 if unit.bucket == "DIALOGUE" else 0, len(unit.source_text.strip()))
+        prev_rank = (1 if prev_u.bucket == "DIALOGUE" else 0, len(prev_u.source_text.strip()))
+        if cur_rank > prev_rank:
+            dedup_map[norm_key] = (idx, unit)
+
+    candidates = sorted(dedup_map.values(), key=lambda pair: pair[0])
+    if len(candidates) <= max_samples:
+        return [u for _, u in candidates]
+
+    map_names = sorted({u.file_name for _, u in candidates if _MAP_NUM_RE.fullmatch(u.file_name)})
+    map_arc: dict[str, str] = {}
+    if len(map_names) == 1:
+        map_arc[map_names[0]] = "early"
+    elif len(map_names) == 2:
+        map_arc[map_names[0]] = "early"
+        map_arc[map_names[1]] = "late"
+    elif len(map_names) >= 3:
+        m = len(map_names)
+        cut1 = m // 3
+        cut2 = (2 * m) // 3
+        for pos, fname in enumerate(map_names):
+            map_arc[fname] = "early" if pos < cut1 else ("mid" if pos < cut2 else "late")
+
+    feature_sets: list[frozenset[str]] = []
+    for _idx, unit in candidates:
+        if unit.file_name in map_arc:
+            arc = map_arc[unit.file_name]
+        elif unit.file_name == "CommonEvents.json":
+            arc = "common"
+        elif unit.file_name == "Troops.json":
+            arc = "troop"
+        else:
+            arc = "db"
+        feature_sets.append(
+            _extract_set_cover_features(unit, arc_label=arc, source_lang=source_lang)
+        )
+
+    covered: set[str] = set()
+    used_indices: set[int] = set()
     chosen: list[TextUnit] = []
+    min_len = 8 if source_lang == "ja" else 20
 
-    # Phase A: Speaker-stratified quota (up to half of max_samples) for recurring non-NARRATOR
-    # speakers.
+    # Phase A seed: up to 2 informative units per recurring non-NARRATOR speaker
+    # (capped at max_samples // 2) so recurring character voices always get depth.
     if max_samples >= 4:
         speaker_budget = max_samples // 2
-        by_speaker: dict[str, list[TextUnit]] = {}
-        for unit in eligible:
-            if unit.speaker.strip().upper() != "NARRATOR":
-                by_speaker.setdefault(unit.speaker, []).append(unit)
+        by_speaker: dict[str, list[tuple[int, TextUnit]]] = {}
+        for pos, (_orig_idx, unit) in enumerate(candidates):
+            if unit.bucket == "DIALOGUE" and unit.speaker.strip().upper() != "NARRATOR":
+                by_speaker.setdefault(unit.speaker, []).append((pos, unit))
         recurring = sorted(
-            ((sp, units) for sp, units in by_speaker.items() if len(units) >= 2),
+            ((sp, pairs) for sp, pairs in by_speaker.items() if len(pairs) >= 2),
             key=lambda kv: (-len(kv[1]), kv[0]),
         )
         max_speakers = max(1, speaker_budget // 2)
-        for _sp, sp_units in recurring[:max_speakers]:
+        pos_by_id = {u.unit_id: p for p, (_oi, u) in enumerate(candidates)}
+        for _sp, pairs in recurring[:max_speakers]:
             if len(chosen) >= speaker_budget:
                 break
             quota = min(2, speaker_budget - len(chosen))
-            for unit in _pick_informative_speaker_units(sp_units, quota, source_lang=source_lang):
-                if unit.unit_id not in picked_ids:
-                    picked_ids.add(unit.unit_id)
+            for unit in _pick_informative_speaker_units(
+                [u for _, u in pairs], quota, source_lang=source_lang
+            ):
+                p = pos_by_id.get(unit.unit_id)
+                if p is not None and p not in used_indices:
+                    used_indices.add(p)
+                    covered.update(feature_sets[p])
                     chosen.append(unit)
 
-    # Phase B: Arc/file-stratified fill over remaining slots (at least 50% of max_samples).
-    pool = [u for u in eligible if u.unit_id not in picked_ids]
-    remaining_budget = max_samples - len(chosen)
-    if remaining_budget <= 0 or not pool:
-        return chosen[:max_samples]
-
-    by_map: dict[str, list[TextUnit]] = {}
-    common_units: list[TextUnit] = []
-    troop_units: list[TextUnit] = []
-
-    for unit in pool:
-        if _MAP_NUM_RE.fullmatch(unit.file_name):
-            by_map.setdefault(unit.file_name, []).append(unit)
-        elif unit.file_name == "CommonEvents.json":
-            common_units.append(unit)
-        else:
-            troop_units.append(unit)
-
-    sorted_maps = sorted(by_map.keys())
-    early_units: list[TextUnit] = []
-    mid_units: list[TextUnit] = []
-    late_units: list[TextUnit] = []
-
-    if len(sorted_maps) == 1:
-        only_units = by_map[sorted_maps[0]]
-        third = max(1, len(only_units) // 3)
-        early_units = only_units[:third]
-        mid_units = only_units[third : 2 * third]
-        late_units = only_units[2 * third :]
-    elif len(sorted_maps) == 2:
-        early_units = by_map[sorted_maps[0]]
-        late_units = by_map[sorted_maps[1]]
-    elif len(sorted_maps) >= 3:
-        m = len(sorted_maps)
-        cut1 = m // 3
-        cut2 = (2 * m) // 3
-        for fname in sorted_maps[:cut1]:
-            early_units.extend(by_map[fname])
-        for fname in sorted_maps[cut1:cut2]:
-            mid_units.extend(by_map[fname])
-        for fname in sorted_maps[cut2:]:
-            late_units.extend(by_map[fname])
-
-    strata: list[list[TextUnit]] = [
-        s for s in (early_units, mid_units, late_units, common_units) if s
-    ]
-    if not strata and troop_units:
-        strata = [troop_units]
-    if not strata:
-        return (chosen + pool)[:max_samples]
-
-    per_stratum = max(1, remaining_budget // len(strata))
-    for stratum in strata:
-        if len(chosen) >= max_samples:
+    while len(chosen) < max_samples:
+        best_pos = -1
+        best_key: tuple[int, int, int, int, int] = (-1, -1, -1, -1, 0)
+        for pos, (orig_idx, unit) in enumerate(candidates):
+            if pos in used_indices:
+                continue
+            feats = feature_sets[pos]
+            gain = len(feats - covered)
+            is_dialogue = 1 if unit.bucket == "DIALOGUE" else 0
+            text_len = len(unit.source_text.strip())
+            is_informative = 1 if text_len >= min_len else 0
+            cand_key = (gain, is_dialogue, is_informative, text_len, -orig_idx)
+            if cand_key > best_key:
+                best_key = cand_key
+                best_pos = pos
+        if best_pos < 0:
             break
-        for unit in _pick_diverse_units(stratum, per_stratum):
-            if unit.unit_id not in picked_ids:
-                picked_ids.add(unit.unit_id)
-                chosen.append(unit)
-                if len(chosen) >= max_samples:
-                    break
+        used_indices.add(best_pos)
+        covered.update(feature_sets[best_pos])
+        chosen.append(candidates[best_pos][1])
 
-    if len(chosen) < max_samples:
-        remaining = [u for u in pool if u.unit_id not in picked_ids]
-        for unit in _pick_diverse_units(remaining, max_samples - len(chosen)):
-            picked_ids.add(unit.unit_id)
-            chosen.append(unit)
-
-    return chosen[:max_samples]
+    return chosen
 
 
 def collect_speaker_roster(parsed: ParsedProject) -> dict[str, int]:
@@ -1195,7 +1251,7 @@ class GameStyleProfiler:
         self,
         parsed: ParsedProject,
         *,
-        max_samples: int = 36,
+        max_samples: int = 128,
     ) -> GameStyleProfile:
         """Analyze stratified dialogue samples and DB terms to build a GameStyleProfile."""
         if self.config.provider == "ollama" and is_translategemma(self.config.model_id):

@@ -21,6 +21,7 @@ class EngineSpec:
     default_data_prefix: str
     encrypted_img_exts: tuple[str, ...]
     supports_101_speaker_name: bool
+    default_line_height: int = 36
 
 
 ENGINE_SPECS: dict[EngineType, EngineSpec] = {
@@ -34,6 +35,7 @@ ENGINE_SPECS: dict[EngineType, EngineSpec] = {
         default_data_prefix="www/data",
         encrypted_img_exts=(".rpgmvp",),
         supports_101_speaker_name=False,
+        default_line_height=36,
     ),
     "mz": EngineSpec(
         engine="mz",
@@ -45,6 +47,7 @@ ENGINE_SPECS: dict[EngineType, EngineSpec] = {
         default_data_prefix="data",
         encrypted_img_exts=(".png_",),
         supports_101_speaker_name=True,
+        default_line_height=36,
     ),
 }
 

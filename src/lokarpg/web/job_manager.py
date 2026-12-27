@@ -24,6 +24,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from queue import SimpleQueue
 from typing import Any, Literal
+from urllib.parse import quote
 
 import httpx
 
@@ -111,6 +112,12 @@ from lokarpg.core.models import (
 from lokarpg.core.precedence import (
     build_unit_manual_keys,
     resolve_effective_translation,
+)
+from lokarpg.core.preview_assets import (
+    build_preview_layout,
+    extract_window_palette,
+    load_face_portrait_png,
+    read_system_preview_meta,
 )
 from lokarpg.core.qa import (
     _QAContext,
@@ -6181,6 +6188,139 @@ class JobManager:
 
         async with job.artifact_lock:
             return await _run_in_daemon_thread(_skipped_sync)
+
+    @staticmethod
+    def _build_dialogue_block_map(parsed: ParsedProject) -> dict[str, Any]:
+        block_map: dict[str, Any] = {}
+        for blk in parsed.dialogue_blocks:
+            for uid in blk.unit_ids:
+                block_map[uid] = blk
+            if blk.speaker_name_unit_id:
+                block_map[blk.speaker_name_unit_id] = blk
+        return block_map
+
+    async def get_unit_preview(
+        self,
+        job_id: str,
+        unit_id: str,
+        *,
+        draft_text: str | None = None,
+    ) -> dict[str, Any]:
+        """Build WYSIWYG textbox layout, Window.png palette, and face metadata for one unit."""
+        job = self._require_editable_job(job_id)
+        ws = job.workspace
+
+        def _preview_sync() -> dict[str, Any]:
+            unit = next((u for u in ws.parsed.units if u.unit_id == unit_id), None)
+            if unit is None:
+                raise KeyError(f"Unknown unit_id: {unit_id}")
+            block_map = self._build_dialogue_block_map(ws.parsed)
+            blk = block_map.get(unit_id)
+
+            face_name = ""
+            face_index = 0
+            window_bg = 0
+            window_pos = 2
+            speaker_name = unit.speaker if unit.speaker != "NARRATOR" else ""
+            max_lines = 4
+            if blk is not None:
+                params = blk.header_parameters
+                if len(params) > 0 and isinstance(params[0], str):
+                    face_name = params[0].strip()
+                if len(params) > 1 and type(params[1]) is int and 0 <= params[1] <= 7:
+                    face_index = params[1]
+                if len(params) > 2 and type(params[2]) is int:
+                    window_bg = params[2]
+                if len(params) > 3 and type(params[3]) is int:
+                    window_pos = params[3]
+                if len(params) > 4 and isinstance(params[4], str) and params[4].strip():
+                    speaker_name = params[4].strip()
+                if blk.layout_rows is not None and blk.layout_rows > 0:
+                    max_lines = int(blk.layout_rows)
+
+            has_face = bool(face_name)
+            if draft_text is not None:
+                active_text = draft_text
+            else:
+                with self._open_workspace_cache(ws) as cache:
+                    prog_map = cache.get_unit_progress_map(job_id)
+                    prog = prog_map.get(unit_id)
+                    entry = cache.get_translation(prog.cache_key) if prog is not None else None
+                active_text = (
+                    entry.translated_text
+                    if entry is not None and entry.translated_text
+                    else unit.source_text
+                )
+
+            sys_meta = read_system_preview_meta(ws.project_root)
+            enc_key = sys_meta.get("encryption_key", "")
+            palette = extract_window_palette(ws.project_root, encryption_key=enc_key)
+            layout_cfg = resolve_layout_config(
+                ws.profile,
+                layout_profile=getattr(job, "layout_profile", "default"),
+                save_safe=bool(getattr(job, "save_safe", False)),
+            )
+            measurer = TextWidthMeasurer(ws.profile, config=layout_cfg)
+            layout = build_preview_layout(
+                active_text,
+                layout_cfg,
+                measurer,
+                has_face=has_face,
+                palette=palette,
+                max_lines=max_lines,
+            )
+            face_url = (
+                f"/api/jobs/{quote(job_id, safe='')}/assets/face"
+                f"?name={quote(face_name, safe='')}&index={face_index}"
+                if has_face
+                else None
+            )
+            return {
+                "job_id": job_id,
+                "unit_id": unit_id,
+                "file_name": unit.file_name,
+                "location": unit.location,
+                "game_title": ws.profile.game_title or sys_meta.get("game_title", ""),
+                "engine": ws.profile.engine,
+                "engine_display_name": ws.profile.engine_display_name,
+                "speaker": speaker_name,
+                "source_text": unit.source_text,
+                "preview_text": active_text,
+                "has_face": has_face,
+                "face_name": face_name,
+                "face_index": face_index,
+                "face_url": face_url,
+                "window_background": window_bg,
+                "window_position": window_pos,
+                "palette": palette,
+                "layout": layout,
+            }
+
+        async with job.artifact_lock:
+            return await _run_in_daemon_thread(_preview_sync)
+
+    async def get_face_asset_png(
+        self,
+        job_id: str,
+        face_name: str,
+        face_index: int,
+    ) -> bytes | None:
+        """Return decrypted, cropped 144x144 PNG bytes for one face portrait in the job project."""
+        job = self._require_editable_job(job_id)
+        ws = job.workspace
+
+        def _face_sync() -> bytes | None:
+            sys_meta = read_system_preview_meta(ws.project_root)
+            enc_key = sys_meta.get("encryption_key", "")
+            return load_face_portrait_png(
+                ws.project_root,
+                face_name,
+                face_index,
+                encryption_key=enc_key,
+            )
+
+        async with job.artifact_lock:
+            return await _run_in_daemon_thread(_face_sync)
 
     @asynccontextmanager
     async def _acquire_db_artifact_locks(self, db_path: Path) -> AsyncIterator[list[_ManagedJob]]:

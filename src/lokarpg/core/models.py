@@ -1498,6 +1498,7 @@ class LayoutConfig(BaseModel):
     safety_margin: float = 0.94
     default_rows: int = 4
     font_size: int = 28
+    line_height: int = 36
     face_indent: int = 168
     choice_max_width: float = 744.0
     yep_word_wrap: bool = False

@@ -3456,7 +3456,9 @@ textarea.editor-textarea {
 
   .btn,
   .btn-link,
-  .btn-compact {
+  .btn-compact,
+  .btn-preview-unit,
+  #btn-export-proof-card {
     min-height: 44px;
   }
 
@@ -3876,4 +3878,48 @@ body.modal-open {
 
 .skipped-inspector-item {
   overflow-wrap: anywhere;
+}
+
+.wysiwyg-modal-card {
+  width: min(100%, 860px);
+}
+
+.wysiwyg-canvas-wrap {
+  width: 100%;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+  background-color: var(--surface-subtle);
+  overflow: hidden;
+}
+
+.wysiwyg-canvas {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+.wysiwyg-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  font-size: 0.82rem;
+  color: var(--fg-muted);
+}
+
+.wysiwyg-metric-chip {
+  padding: 2px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background-color: var(--surface-subtle);
+  color: var(--fg-primary);
+}
+
+.wysiwyg-metric-chip.is-danger {
+  border-color: var(--danger-border);
+  background-color: var(--danger-bg);
+  color: var(--danger-fg);
+}
+
+.btn-preview-unit {
+  cursor: pointer;
 }

@@ -1054,6 +1054,23 @@
     stBadge.textContent = STATUS_LABELS[unit.status] || unit.status;
     metaRight.appendChild(stBadge);
 
+    if (unit.bucket === "DIALOGUE" || unit.bucket === "SCROLL") {
+      const prevBtn = document.createElement("button");
+      prevBtn.type = "button";
+      prevBtn.className = "editor-mini-badge btn-preview-unit";
+      prevBtn.textContent = "Pratinjau";
+      prevBtn.setAttribute("aria-label", `Pratinjau kotak dialog baris ${unit.index + 1}`);
+      prevBtn.addEventListener("click", (ev) => {
+        if (ev && typeof ev.stopPropagation === "function") {
+          ev.stopPropagation();
+        }
+        const activeTextarea = card.querySelector("textarea.editor-textarea");
+        const draft = activeTextarea ? activeTextarea.value : unit.translated_text;
+        openWysiwygPreview(unit, draft);
+      });
+      metaRight.appendChild(prevBtn);
+    }
+
     head.append(metaLeft, metaRight);
 
     const cols = document.createElement("div");
@@ -2473,6 +2490,343 @@
     }
   }
 
+  let lastPreviewData = null;
+  let lastPreviewFaceImg = null;
+  let previewRequestSeq = 0;
+
+  function drawTextboxScene(ctx, data, faceImg, originX, originY, boxW, boxH) {
+    const layout = (data && data.layout) || {};
+    const bgMode = Number(data && data.window_background);
+    const pad = Math.max(12, Math.min(28, Math.round(Number(layout.padding || 36) / 2)));
+    const lineH = Math.max(24, Number(layout.line_height || 36));
+    const hasFace = Boolean(data && data.has_face);
+    const faceIndent = hasFace ? Number(layout.face_indent || 168) : 0;
+
+    ctx.save();
+    ctx.translate(originX, originY);
+
+    if (bgMode === 1) {
+      const dimGrad = ctx.createLinearGradient(0, 0, 0, boxH);
+      dimGrad.addColorStop(0, "rgba(0, 0, 0, 0)");
+      dimGrad.addColorStop(0.18, "rgba(0, 0, 0, 0.62)");
+      dimGrad.addColorStop(0.82, "rgba(0, 0, 0, 0.62)");
+      dimGrad.addColorStop(1, "rgba(0, 0, 0, 0)");
+      ctx.fillStyle = dimGrad;
+      ctx.fillRect(0, 0, boxW, boxH);
+    } else if (bgMode !== 2) {
+      const grad = ctx.createLinearGradient(0, 0, 0, boxH);
+      grad.addColorStop(0, "rgba(28, 36, 62, 0.94)");
+      grad.addColorStop(1, "rgba(12, 16, 30, 0.96)");
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, boxW, boxH);
+      ctx.strokeStyle = "#e8eaed";
+      ctx.lineWidth = 3;
+      ctx.strokeRect(1.5, 1.5, boxW - 3, boxH - 3);
+      ctx.strokeStyle = "#5f749c";
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(5, 5, boxW - 10, boxH - 10);
+    } else {
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.3)";
+      ctx.setLineDash([6, 4]);
+      ctx.strokeRect(1, 1, boxW - 2, boxH - 2);
+      ctx.setLineDash([]);
+    }
+
+    if (hasFace) {
+      const fx = pad;
+      const fy = Math.max(8, Math.round((boxH - 144) / 2));
+      if (faceImg) {
+        ctx.drawImage(faceImg, fx, fy, 144, 144);
+      } else {
+        ctx.fillStyle = "rgba(255, 255, 255, 0.08)";
+        ctx.fillRect(fx, fy, 144, 144);
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.25)";
+        ctx.strokeRect(fx, fy, 144, 144);
+      }
+    }
+
+    const textStartX = pad + faceIndent;
+    const maxWidthPx = Number(layout.max_width_px || boxW - textStartX - pad);
+    const guideX = Math.min(boxW - 6, textStartX + maxWidthPx);
+    ctx.strokeStyle = "rgba(255, 196, 86, 0.45)";
+    ctx.setLineDash([4, 4]);
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(guideX, 8);
+    ctx.lineTo(guideX, boxH - 8);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    const lines = Array.isArray(layout.lines) ? layout.lines : [];
+    const maxLines = Number(layout.max_lines || 4);
+    ctx.textBaseline = "middle";
+
+    for (let r = 0; r < lines.length; r += 1) {
+      const row = lines[r];
+      const cy = pad + r * lineH + lineH * 0.5;
+      if (cy > boxH + lineH) {
+        break;
+      }
+      if (r >= maxLines) {
+        ctx.fillStyle = "rgba(220, 68, 68, 0.26)";
+        ctx.fillRect(textStartX - 4, cy - lineH * 0.45, boxW - textStartX - 4, lineH * 0.9);
+      }
+      let cx = textStartX;
+      const tokens = Array.isArray(row.tokens) ? row.tokens : [];
+      for (let t = 0; t < tokens.length; t += 1) {
+        const tok = tokens[t];
+        const fSize = Math.max(12, Number(tok.font_size || layout.font_size || 26));
+        if (tok.kind === "icon") {
+          ctx.fillStyle = "#3f5378";
+          ctx.fillRect(cx + 2, cy - 12, 26, 24);
+          ctx.strokeStyle = "#cbd5e1";
+          ctx.lineWidth = 1;
+          ctx.strokeRect(cx + 2, cy - 12, 26, 24);
+          ctx.fillStyle = "#f8fafc";
+          ctx.font = "600 10px sans-serif";
+          ctx.fillText(String(tok.text || "#"), cx + 5, cy);
+          cx += Number(tok.width_px || 34);
+        } else {
+          ctx.font = `${fSize}px "Plus Jakarta Sans", sans-serif`;
+          ctx.fillStyle = String(tok.color_hex || "#f8fafc");
+          const txt = String(tok.text || "");
+          ctx.fillText(txt, cx, cy);
+          cx += Number(tok.width_px || ctx.measureText(txt).width);
+        }
+      }
+      if (Number(row.overflow_px || 0) > 0) {
+        ctx.strokeStyle = "#ef4444";
+        ctx.lineWidth = 2;
+        ctx.strokeRect(guideX, cy - lineH * 0.4, Math.max(8, boxW - guideX - 4), lineH * 0.8);
+      }
+    }
+
+    ctx.restore();
+  }
+
+  function renderWysiwygCanvas(data, faceImg) {
+    const canvas = byId("wysiwyg-preview-canvas");
+    if (!canvas || typeof canvas.getContext !== "function") {
+      return;
+    }
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      return;
+    }
+    const layout = (data && data.layout) || {};
+    const boxW = Math.max(480, Number(layout.box_width || 816));
+    const hasSpeaker = Boolean(data && data.speaker);
+    const speakerOffset = hasSpeaker ? 40 : 0;
+    const rows = Math.max(4, Math.min(8, Number(layout.line_count || 4)));
+    const boxH = Math.max(180, rows * Number(layout.line_height || 36) + 36);
+    canvas.width = boxW;
+    canvas.height = boxH + speakerOffset;
+
+    ctx.fillStyle = "#182032";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    if (hasSpeaker) {
+      const spLabel = String(data.speaker);
+      ctx.font = '700 18px "Plus Jakarta Sans", sans-serif';
+      const sw = Math.min(boxW - 24, Math.max(120, Math.round(ctx.measureText(spLabel).width + 32)));
+      ctx.fillStyle = "#202b48";
+      ctx.fillRect(12, 6, sw, 32);
+      ctx.strokeStyle = "#e8eaed";
+      ctx.lineWidth = 2;
+      ctx.strokeRect(12, 6, sw, 32);
+      ctx.fillStyle = "#f8fafc";
+      ctx.textBaseline = "middle";
+      ctx.fillText(spLabel, 28, 22);
+    }
+
+    drawTextboxScene(ctx, data, faceImg, 0, speakerOffset, boxW, boxH);
+  }
+
+  function renderWysiwygMetrics(data) {
+    const el = byId("wysiwyg-preview-metrics");
+    if (!el || !data || !data.layout) {
+      return;
+    }
+    const layout = data.layout;
+    const chips = [
+      { text: `${layout.line_count}/${layout.max_lines} baris`, danger: Boolean(layout.overflow_row) },
+      {
+        text: `Lebar ${Math.round(layout.max_measured_px || 0)} / ${Math.round(layout.max_width_px || 0)} px`,
+        danger: Number(layout.overflow_px || 0) > 0,
+      },
+      { text: `Font ${layout.font_size}px · Line-height ${layout.line_height}px`, danger: false },
+    ];
+    if (Number(layout.overflow_px || 0) > 0) {
+      chips.push({ text: `Overflow +${Math.round(layout.overflow_px)} px`, danger: true });
+    }
+    if (layout.overflow_row) {
+      chips.push({ text: "Melebihi batas 4 baris dialog", danger: true });
+    }
+    el.replaceChildren(
+      ...chips.map((c) => {
+        const span = document.createElement("span");
+        span.className = c.danger ? "wysiwyg-metric-chip is-danger" : "wysiwyg-metric-chip";
+        span.textContent = c.text;
+        return span;
+      })
+    );
+  }
+
+  function loadFaceImage(faceUrl) {
+    return new Promise((resolve) => {
+      if (!faceUrl || typeof Image !== "function") {
+        resolve(null);
+        return;
+      }
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => resolve(null);
+      img.src = faceUrl;
+    });
+  }
+
+  function closeWysiwygPreview() {
+    const modal = byId("wysiwyg-preview-modal");
+    const backdrop = byId("wysiwyg-preview-backdrop");
+    if (modal) modal.classList.add("hidden");
+    if (backdrop) backdrop.classList.add("hidden");
+    if (document.body && document.body.classList) {
+      document.body.classList.remove("modal-open");
+    }
+  }
+
+  async function openWysiwygPreview(unit, draftText) {
+    const bridge = getBridge();
+    const jobId = editorState.jobId || (bridge && bridge.getJobId());
+    if (!bridge || !jobId || !unit) {
+      return;
+    }
+    const modal = byId("wysiwyg-preview-modal");
+    const backdrop = byId("wysiwyg-preview-backdrop");
+    const sub = byId("wysiwyg-preview-subtitle");
+    if (modal) modal.classList.remove("hidden");
+    if (backdrop) backdrop.classList.remove("hidden");
+    if (document.body && document.body.classList) {
+      document.body.classList.add("modal-open");
+    }
+    if (sub) {
+      sub.textContent = `${unit.file_name} · ${unit.location}`;
+    }
+    const seq = ++previewRequestSeq;
+    try {
+      const resp = await bridge.apiFetch(
+        `/api/jobs/${encodeURIComponent(jobId)}/units/${encodeURIComponent(unit.unit_id)}/preview`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text: String(draftText || "") }),
+        }
+      );
+      const data = await resp.json();
+      if (seq !== previewRequestSeq) {
+        return;
+      }
+      const faceImg = await loadFaceImage(data.face_url);
+      if (seq !== previewRequestSeq) {
+        return;
+      }
+      lastPreviewData = data;
+      lastPreviewFaceImg = faceImg;
+      renderWysiwygCanvas(data, faceImg);
+      renderWysiwygMetrics(data);
+    } catch (_err) {
+      if (sub) {
+        sub.textContent = "Gagal memuat pratinjau kotak dialog.";
+      }
+    }
+  }
+
+  function exportProofCardPng() {
+    if (!lastPreviewData || typeof document === "undefined") {
+      return;
+    }
+    const data = lastPreviewData;
+    const card = document.createElement("canvas");
+    card.width = 900;
+    card.height = 520;
+    const ctx = card.getContext("2d");
+    if (!ctx) {
+      return;
+    }
+
+    ctx.fillStyle = "#111622";
+    ctx.fillRect(0, 0, card.width, card.height);
+    ctx.strokeStyle = "#947451";
+    ctx.lineWidth = 3;
+    ctx.strokeRect(12, 12, card.width - 24, card.height - 24);
+
+    ctx.fillStyle = "#f1f5f9";
+    ctx.font = '700 24px "Fraunces", serif';
+    ctx.fillText("LokaRPG Proof Card", 36, 54);
+    ctx.fillStyle = "#cbd5e1";
+    ctx.font = '500 15px "Plus Jakarta Sans", sans-serif';
+    ctx.fillText(
+      `${data.game_title || "RPG Maker"} · ${data.engine_display_name || data.engine} · ${data.file_name} (${data.location})`,
+      36,
+      82
+    );
+
+    ctx.fillStyle = "#1c2438";
+    ctx.fillRect(36, 104, 828, 106);
+    ctx.strokeStyle = "#334155";
+    ctx.lineWidth = 1;
+    ctx.strokeRect(36, 104, 828, 106);
+    ctx.fillStyle = "#94a3b8";
+    ctx.font = '600 12px "Plus Jakarta Sans", sans-serif';
+    ctx.fillText("TEKS ASLI", 52, 126);
+    ctx.fillStyle = "#e2e8f0";
+    ctx.font = '400 16px "Plus Jakarta Sans", sans-serif';
+    const srcLines = String(data.source_text || "").split(/\r?\n/).slice(0, 3);
+    srcLines.forEach((ln, idx) => {
+      ctx.fillText(ln.slice(0, 92), 52, 152 + idx * 22);
+    });
+
+    drawTextboxScene(ctx, data, lastPreviewFaceImg, 42, 232, 816, 198);
+
+    const layout = data.layout || {};
+    const statusText =
+      layout.overflow_row || Number(layout.overflow_px || 0) > 0
+        ? `PERLU CEK · ${layout.line_count}/${layout.max_lines} baris · ${Math.round(layout.max_measured_px || 0)}/${Math.round(layout.max_width_px || 0)} px`
+        : `AMAN · ${layout.line_count}/${layout.max_lines} baris · ${Math.round(layout.max_measured_px || 0)}/${Math.round(layout.max_width_px || 0)} px`;
+    ctx.fillStyle = layout.overflow_row || Number(layout.overflow_px || 0) > 0 ? "#7f1d1d" : "#14532d";
+    ctx.fillRect(36, 448, 828, 42);
+    ctx.fillStyle = "#f8fafc";
+    ctx.font = '600 14px "Plus Jakarta Sans", sans-serif';
+    ctx.fillText(statusText, 52, 474);
+
+    const safeUnit = String(data.unit_id || "unit").replace(/[^a-zA-Z0-9_-]/g, "_");
+    const filename = `lokarpg-proof-${safeUnit}.png`;
+
+    const triggerDownload = (href, revoke) => {
+      const a = document.createElement("a");
+      a.href = href;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      if (revoke && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+        setTimeout(() => URL.revokeObjectURL(href), 1000);
+      }
+    };
+
+    if (typeof card.toBlob === "function" && typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+      card.toBlob((blob) => {
+        if (!blob) {
+          triggerDownload(card.toDataURL("image/png"), false);
+          return;
+        }
+        triggerDownload(URL.createObjectURL(blob), true);
+      }, "image/png");
+    } else if (typeof card.toDataURL === "function") {
+      triggerDownload(card.toDataURL("image/png"), false);
+    }
+  }
+
   if (typeof window !== "undefined") {
     window.LokaEditor = {
       hasUnsavedChanges,
@@ -2481,10 +2835,22 @@
       markArtifactsClean,
       closeForNavigation,
       confirmDiscardDraftIfNeeded,
+      openWysiwygPreview,
+      exportProofCardPng,
     };
   }
 
   if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
-    document.addEventListener("DOMContentLoaded", bindEvents);
+    document.addEventListener("DOMContentLoaded", () => {
+      bindEvents();
+      const closeBtn = byId("btn-wysiwyg-close");
+      const dismissBtn = byId("btn-wysiwyg-dismiss");
+      const backdrop = byId("wysiwyg-preview-backdrop");
+      const exportBtn = byId("btn-export-proof-card");
+      if (closeBtn) closeBtn.addEventListener("click", closeWysiwygPreview);
+      if (dismissBtn) dismissBtn.addEventListener("click", closeWysiwygPreview);
+      if (backdrop) backdrop.addEventListener("click", closeWysiwygPreview);
+      if (exportBtn) exportBtn.addEventListener("click", exportProofCardPng);
+    });
   }
 })();

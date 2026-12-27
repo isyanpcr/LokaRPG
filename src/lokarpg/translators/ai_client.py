@@ -1578,6 +1578,7 @@ class AIProviderConfig(BaseModel):
     rpm_limit: int | None = Field(default=None, ge=0)
     tpm_limit: int | None = Field(default=None, ge=0)
     extra_params: dict[str, Any] = Field(default_factory=dict)
+    use_batch_api: bool = False
 
     @field_validator("extra_params")
     @classmethod
@@ -2379,6 +2380,12 @@ def estimate_translation_cost(
     max_usd = (total_input_tokens / 1_000_000.0) * pricing.in_max_per_1m + (
         out_max / 1_000_000.0
     ) * pricing.out_max_per_1m
+    is_openai_default = provider == "openai_compat" and (
+        base_url is None or not base_url.strip() or "api.openai.com" in base_url.lower()
+    )
+    if is_batch and (provider == "gemini" or is_openai_default):
+        min_usd *= 0.5
+        max_usd *= 0.5
 
     eff_date = as_of if as_of is not None else datetime.now(UTC).date()
     pricing_note = ""

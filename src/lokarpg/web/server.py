@@ -611,6 +611,10 @@ class _EditorResetAllBody(BaseModel):
     file_name: str | None = Field(default=None, max_length=256)
 
 
+class _EditorUnitPreviewBody(BaseModel):
+    text: str | None = Field(default=None, max_length=65_536)
+
+
 def _enable_windows_dpi_awareness() -> None:
     """Enable per-monitor HiDPI awareness before opening Windows Tk dialogs."""
     if sys.platform != "win32":
@@ -2178,6 +2182,39 @@ def create_app(
             reason=reason,
             limit=limit,
             offset=offset,
+        )
+
+    @app.post("/api/jobs/{job_id}/units/{unit_id}/preview")
+    async def preview_job_editor_unit(
+        job_id: str,
+        unit_id: str,
+        body: Annotated[_EditorUnitPreviewBody | None, Body()] = None,
+    ) -> dict[str, Any]:
+        draft_text = body.text if body is not None else None
+        try:
+            return await manager.get_unit_preview(job_id, unit_id, draft_text=draft_text)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Unit tidak ditemukan.") from exc
+
+    @app.get("/api/jobs/{job_id}/assets/face")
+    async def get_job_face_asset(
+        job_id: str,
+        name: Annotated[str, Query(min_length=1, max_length=256)],
+        index: Annotated[int, Query(ge=0, le=7)] = 0,
+    ) -> Response:
+        try:
+            png_bytes = await manager.get_face_asset_png(job_id, name, index)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if png_bytes is None:
+            raise HTTPException(status_code=404, detail="Face portrait tidak ditemukan.")
+        return Response(
+            content=png_bytes,
+            media_type="image/png",
+            headers={
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": "private, max-age=300",
+            },
         )
 
     @app.post(

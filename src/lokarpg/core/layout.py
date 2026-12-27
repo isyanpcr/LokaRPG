@@ -46,6 +46,8 @@ _DEFAULT_CHOICE_MARGIN = 72
 _MIN_FONT_SIZE = 12
 _MAX_FONT_SIZE = 108
 _ICON_WIDTH_PX = 34.0
+FACE_WIDTH_PX = 144
+FACE_HEIGHT_PX = 144
 _WIDTH_EPSILON = 1e-6
 _MEASURE_CACHE_MAX_SIZE = 65536
 
@@ -508,6 +510,7 @@ def resolve_layout_config(
         safety_margin=safety_margin,
         default_rows=default_rows,
         font_size=font_size,
+        line_height=spec.default_line_height,
         face_indent=face_indent,
         choice_max_width=choice_max_width,
         yep_word_wrap=yep_word_wrap,

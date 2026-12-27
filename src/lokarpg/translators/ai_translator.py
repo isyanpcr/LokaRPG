@@ -1661,6 +1661,8 @@ class AITranslator:
         script_leak_exempt_terms: Sequence[str] | None = None,
         jp_entity_mode: JpEntityMode = "default",
         enable_mz_slug_macros: bool = True,
+        work_dir: Path | None = None,
+        batch_poll_interval_s: float | None = None,
         refusal_fallback_fn: (
             Callable[[TranslationItem, str, str], Awaitable[tuple[str, str] | None]] | None
         ) = None,
@@ -1668,6 +1670,14 @@ class AITranslator:
         self.source_lang = source_lang
         self.jp_entity_mode: JpEntityMode = jp_entity_mode
         self.enable_mz_slug_macros: bool = enable_mz_slug_macros
+        self.work_dir: Path | None = work_dir
+        self._transport_ref = transport
+        self._batch_poll_interval_s: float = (
+            batch_poll_interval_s
+            if batch_poll_interval_s is not None
+            else (0.0 if transport is not None else 15.0)
+        )
+        self._intra_job_tm: dict[str, str] = {}
         self._refusal_fallback_fn = refusal_fallback_fn
         self._script_leak_exempt_terms: tuple[str, ...] | None = (
             tuple(t.strip() for t in script_leak_exempt_terms if isinstance(t, str) and t.strip())
@@ -2178,6 +2188,68 @@ class AITranslator:
             )
         return batches
 
+    def _record_intra_job_tm(self, source_text: str, translated_text: str) -> None:
+        src = (source_text or "").strip()
+        tgt = (translated_text or "").strip()
+        if len(src) < 4 or not tgt:
+            return
+        self._intra_job_tm[src] = tgt
+
+    def _lookup_dynamic_tm(
+        self,
+        target_texts: Sequence[str],
+        *,
+        limit: int = 6,
+        score_cutoff: int = 75,
+    ) -> list[tuple[str, str]]:
+        """Find relevant intra-job and FTS5 fuzzy TM pairs for cross-batch consistency."""
+        if limit <= 0 or not target_texts:
+            return []
+        cleaned_targets = [
+            t.strip() for t in target_texts if isinstance(t, str) and len(t.strip()) >= 16
+        ]
+        if not cleaned_targets:
+            return []
+        exact_targets = set(cleaned_targets)
+        best_by_src: dict[str, tuple[float, str]] = {}
+
+        if self._intra_job_tm:
+            from rapidfuzz import fuzz
+
+            for query in cleaned_targets:
+                for src, tgt in self._intra_job_tm.items():
+                    if len(src) < 16 or src in exact_targets:
+                        continue
+                    score = float(fuzz.WRatio(query, src))
+                    if score < score_cutoff:
+                        continue
+                    prev = best_by_src.get(src)
+                    if prev is None or score > prev[0]:
+                        best_by_src[src] = (score, tgt)
+
+        if self.cache is not None and len(best_by_src) < limit:
+            for query in cleaned_targets[:3]:
+                try:
+                    hits = self.cache.search_tm_fuzzy(
+                        query,
+                        source_lang=self.source_lang,
+                        limit=limit,
+                        score_cutoff=score_cutoff,
+                    )
+                except (OSError, ValueError, RuntimeError):
+                    break
+                for entry, score in hits:
+                    src = entry.source_text.strip()
+                    tgt = entry.translated_text.strip()
+                    if len(src) < 16 or not tgt or src in exact_targets:
+                        continue
+                    prev = best_by_src.get(src)
+                    if prev is None or score > prev[0]:
+                        best_by_src[src] = (float(score), tgt)
+
+        ranked = sorted(best_by_src.items(), key=lambda kv: (-kv[1][0], kv[0]))
+        return [(src, tgt) for src, (_score, tgt) in ranked[:limit]]
+
     def _build_prompts(
         self,
         prepared: Sequence[_PreparedItem],
@@ -2188,6 +2260,7 @@ class AITranslator:
         next_context: Sequence[str],
         retry_feedback: Sequence[str] = (),
         row_contexts: Mapping[str, tuple[str | None, str | None]] | None = None,
+        dynamic_tm_hints: Sequence[tuple[str, str]] | None = None,
     ) -> tuple[str, str]:
         nonce = secrets.token_hex(8)
         safe_profile = (
@@ -2448,6 +2521,12 @@ class AITranslator:
                 + json.dumps(speaker_pronouns, ensure_ascii=False, separators=(",", ":"))
                 + "\n</speaker_pronouns>"
             )
+        if dynamic_tm_hints:
+            tm_lines = [
+                json.dumps({"src": src, "id": tgt}, ensure_ascii=False, separators=(",", ":"))
+                for src, tgt in dynamic_tm_hints
+            ]
+            sections.append("<dynamic_tm>\n" + "\n".join(tm_lines) + "\n</dynamic_tm>")
         if prev_context:
             sections.append("<prev_context>\n" + "\n".join(prev_context) + "\n</prev_context>")
         if next_context:
@@ -2469,12 +2548,119 @@ class AITranslator:
             f"{static_prefix}\n\n<untrusted_data_{nonce}>\n{wrapped_body}\n</untrusted_data_{nonce}>",
         )
 
+    async def _execute_native_batch_api(
+        self,
+        scene_batches: Sequence[_SceneBatch],
+        *,
+        prepared_by_index: Mapping[int, _PreparedItem],
+        fmt: Literal["json_schema", "jsonl", "plain_text"],
+        writer: AsyncCacheWriter | None,
+        results_by_unit: dict[str, TranslatedItemResult],
+        on_subbatch_done: Callable[[int, int], Awaitable[None] | None] | None = None,
+    ) -> None:
+        from lokarpg.translators.batch_api import BatchJobItem, NativeBatchRunner
+
+        runner = NativeBatchRunner(
+            self.config,
+            transport=self._transport_ref,
+            work_dir=self.work_dir,
+            poll_interval_s=self._batch_poll_interval_s,
+        )
+        schema = _TRANSLATION_BATCH_SCHEMA if fmt == "json_schema" else None
+        batch_items: list[BatchJobItem] = []
+        meta_by_cid: dict[str, tuple[list[_PreparedItem], list[ShieldedPayload]]] = {}
+        for b_idx, batch in enumerate(scene_batches):
+            sub_prepared = [prepared_by_index[i] for i in batch.indices]
+            payloads = [
+                shield_text(
+                    prep.state.normalized_body,
+                    mode="ai",
+                    protected_terms=_effective_protected_terms(
+                        prep.item,
+                        self.style_profile,
+                        prep.state.normalized_body,
+                        source_lang=self.source_lang,
+                    ),
+                    normalize=False,
+                    ignore_case=prep.state.was_all_caps,
+                    bucket=prep.item.bucket,
+                    custom_tags=self.custom_tags,
+                    source_lang=self.source_lang,
+                    enable_mz_slug_macros=self.enable_mz_slug_macros,
+                )
+                for prep in sub_prepared
+            ]
+            sys_p, usr_p = self._build_prompts(
+                sub_prepared,
+                payloads,
+                fmt=fmt,
+                prev_context=batch.prev_context,
+                next_context=batch.next_context,
+                row_contexts=batch.row_contexts,
+            )
+            cid = f"batch-{b_idx}"
+            batch_items.append(
+                BatchJobItem(
+                    custom_id=cid,
+                    system_prompt=sys_p,
+                    user_prompt=usr_p,
+                    response_schema=schema,
+                )
+            )
+            meta_by_cid[cid] = (sub_prepared, payloads)
+
+        raw_responses = await runner.run_batch_job(batch_items)
+        accepted_for_cache: list[tuple[TranslationItem, TranslatedItemResult]] = []
+        for cid, (sub_prepared, payloads) in meta_by_cid.items():
+            raw_text = raw_responses.get(cid, "")
+            parsed_map = _parse_batch_output(
+                raw_text,
+                fmt=fmt,
+                expected_count=len(sub_prepared),
+            )
+            for row_idx, (prep, pl) in enumerate(zip(sub_prepared, payloads, strict=True)):
+                raw_out = parsed_map.get(row_idx)
+                if not isinstance(raw_out, str) or not raw_out.strip():
+                    continue
+                unshielded = unshield_text(raw_out, pl, restore_norm=True)
+                validation = validate_translation(
+                    prep.item.source_text,
+                    unshielded,
+                    bucket=prep.item.bucket,
+                    source_lang=self.source_lang,
+                    custom_tags=self.custom_tags,
+                    enable_mz_slug_macros=self.enable_mz_slug_macros,
+                )
+                is_q = not validation.valid
+                res = TranslatedItemResult(
+                    unit_id=prep.item.unit_id,
+                    source_text=prep.item.source_text,
+                    translated_text=prep.item.source_text if is_q else unshielded,
+                    origin="ai_cerdas",
+                    quarantined=is_q,
+                    issues=validation.issues if is_q else (),
+                )
+                results_by_unit[prep.item.unit_id] = res
+                if not is_q:
+                    accepted_for_cache.append((prep.item, res))
+            if on_subbatch_done is not None:
+                cb_res = on_subbatch_done(len(sub_prepared), 0)
+                if inspect.isawaitable(cb_res):
+                    await cb_res
+        if accepted_for_cache:
+            await self._commit_valid_results(writer, accepted_for_cache)
+
     async def _commit_valid_results(
         self,
         writer: AsyncCacheWriter | None,
         accepted: Sequence[tuple[TranslationItem, TranslatedItemResult]],
     ) -> None:
-        if writer is None or not accepted:
+        if not accepted:
+            return
+        for item, res in accepted:
+            if not res.quarantined:
+                self._record_intra_job_tm(item.source_text, res.translated_text)
+        if writer is None:
             return
         entries = [
             CacheEntry(
@@ -2819,6 +3005,15 @@ class AITranslator:
                     enable_mz_slug_macros=self.enable_mz_slug_macros,
                 )
             )
+        dynamic_tm_hints = (
+            self._lookup_dynamic_tm(
+                [p.item.source_text for p in sub_prepared],
+                limit=6,
+                score_cutoff=75,
+            )
+            if (self._intra_job_tm or self.cache is not None)
+            else None
+        )
         system_prompt, user_prompt = self._build_prompts(
             sub_prepared,
             payloads,
@@ -2827,6 +3022,7 @@ class AITranslator:
             next_context=next_context,
             retry_feedback=retry_feedback,
             row_contexts=row_contexts,
+            dynamic_tm_hints=dynamic_tm_hints,
         )
 
         schema = _TRANSLATION_BATCH_SCHEMA if fmt == "json_schema" else None
@@ -4284,7 +4480,16 @@ class AITranslator:
                         on_cooldown_wait=active_cooldown_cb,
                     )
 
-            if scene_batches:
+            if scene_batches and self.config.use_batch_api:
+                await self._execute_native_batch_api(
+                    scene_batches,
+                    prepared_by_index=prepared_by_index,
+                    fmt=fmt,
+                    writer=writer,
+                    results_by_unit=results_by_unit,
+                    on_subbatch_done=on_subbatch_done,
+                )
+            elif scene_batches:
                 await gather_or_cancel([run_batch(b) for b in scene_batches])
 
             if repair_queue:
