@@ -200,9 +200,16 @@ def test_r9_p1_2_mcp_validate_project_dir_rejects_relative_ancestor_junction(
         except OSError as exc:
             pytest.skip(f"Symlink creation unavailable: {exc}")
 
-    monkeypatch.chdir(junc_outer)
+    if os.name == "nt":
+        monkeypatch.chdir(junc_outer)
+        target_arg = "nested_game"
+    else:
+        # POSIX chdir(2) dereferences symlinks immediately; anchor cwd at tmp_path
+        # so the relative path retains the symlinked ancestor segment.
+        monkeypatch.chdir(tmp_path)
+        target_arg = "junc_outer/nested_game"
     with pytest.raises(ValueError, match="(?i)symlink|reparse"):
-        _validate_project_dir("nested_game")
+        _validate_project_dir(target_arg)
 
 
 # ── [P1-3] parser.py inject_project validates 4 non-profile paths ───────────

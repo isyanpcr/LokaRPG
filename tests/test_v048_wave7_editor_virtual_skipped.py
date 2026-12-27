@@ -8,9 +8,11 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
+from urllib.parse import parse_qs
 
 import httpx
 import pytest
+from conftest import async_wait_until
 
 from lokarpg.core.cache import TranslationCache, build_cache_key, hash_source_text
 from lokarpg.core.models import CacheEntry, UnitProgressRecord
@@ -182,15 +184,23 @@ def test_w7_cache_query_editor_units_page_filters_and_search(tmp_path: Path) -> 
 
 def test_w7_skipped_inspector_endpoint(tmp_path: Path) -> None:
     game_root = _make_mz_game(tmp_path / "game")
-    jm = JobManager()
+
+    def free_handler(request: httpx.Request) -> httpx.Response:
+        queries = parse_qs(request.content.decode("utf-8"))["q"]
+        return httpx.Response(200, json=[f"ID: {q}" for q in queries])
+
+    jm = JobManager(transport=httpx.MockTransport(free_handler), keepalive_interval=0.05)
 
     async def run() -> dict[str, object]:
         app = create_app(port=18470, session_token="w7-tok", job_manager=jm)
         headers = {"X-Local-Token": "w7-tok"}
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app),
-            base_url="http://127.0.0.1:18470",
-        ) as client:
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://127.0.0.1:18470",
+            ) as client,
+        ):
             scan_resp = await client.post(
                 "/api/scan",
                 headers=headers,
@@ -205,16 +215,24 @@ def test_w7_skipped_inspector_endpoint(tmp_path: Path) -> None:
             )
             assert start_resp.status_code in (200, 201, 202)
             job_id = start_resp.json()["job_id"]
-            for _ in range(30):
+
+            async def _poll_completed() -> bool:
                 st = await client.get(f"/api/jobs/{job_id}", headers=headers)
-                if st.status_code == 200 and st.json().get("status") in (
-                    "completed",
-                    "failed",
-                    "cancelled",
-                    "paused",
-                ):
-                    break
-                await asyncio.sleep(0.05)
+                if st.status_code != 200:
+                    return False
+                status = st.json().get("status")
+                if status == "completed":
+                    return True
+                if status in ("failed", "cancelled", "paused"):
+                    raise AssertionError(f"Job ended unexpectedly: {st.json()}")
+                return False
+
+            await async_wait_until(
+                _poll_completed,
+                timeout=10.0,
+                interval=0.05,
+                message="Timed out waiting for job completion",
+            )
             resp = await client.get(f"/api/jobs/{job_id}/skipped", headers=headers)
             assert resp.status_code == 200
             return resp.json()

@@ -437,7 +437,8 @@ def test_w5a_case_insensitive_logic_shield_inject_and_mz_patch_zip(tmp_path: Pat
     }
     out_data = tmp_path / "out_data"
     inject_project(parsed, translations, output_data_dir=out_data, translate_system=True)
-    assert (out_data / "System.json").is_file()
+    assert (out_data / "System.JSON").is_file()
+    assert "System.JSON" in os.listdir(out_data)
 
     zip_path = tmp_path / "patch.zip"
     build_patch_zip(parsed, translations, zip_path, translate_system=True)

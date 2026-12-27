@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import re
 from pathlib import Path
+from urllib.parse import parse_qs
 
+import httpx
 import pytest
-from fastapi.testclient import TestClient
+from conftest import async_wait_until
 from PIL import Image
 
 from lokarpg.core.models import (
@@ -292,91 +295,114 @@ def test_preview_layout_pillow_metric_parity(tmp_path: Path) -> None:
 def test_preview_and_face_asset_endpoints(tmp_path: Path) -> None:
     game_root, _ = _make_minimal_mz_project(tmp_path / "game", encrypt=True)
     store = CredentialStore(environ={})
-    jm = JobManager(credential_store=store)
+
+    def free_handler(request: httpx.Request) -> httpx.Response:
+        queries = parse_qs(request.content.decode("utf-8"))["q"]
+        return httpx.Response(200, json=[f"ID: {q}" for q in queries])
+
+    jm = JobManager(
+        credential_store=store,
+        transport=httpx.MockTransport(free_handler),
+        keepalive_interval=0.05,
+    )
     app = create_app(port=18470, session_token="w9-tok", credential_store=store, job_manager=jm)
 
-    with TestClient(app, base_url="http://127.0.0.1:18470") as client:
-        scan_resp = client.post(
-            "/api/scan",
-            headers=HEADERS,
-            json={"project_path": str(game_root)},
-        )
-        assert scan_resp.status_code == 200
-        scan_id = scan_resp.json()["scan_id"]
+    async def run() -> None:
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://127.0.0.1:18470",
+            ) as client,
+        ):
+            scan_resp = await client.post(
+                "/api/scan",
+                headers=HEADERS,
+                json={"project_path": str(game_root)},
+            )
+            assert scan_resp.status_code == 200
+            scan_id = scan_resp.json()["scan_id"]
 
-        start_resp = client.post(
-            "/api/jobs",
-            headers=HEADERS,
-            json={"scan_id": scan_id, "mode": "free"},
-        )
-        assert start_resp.status_code in (200, 201, 202)
-        job_id = start_resp.json()["job_id"]
+            start_resp = await client.post(
+                "/api/jobs",
+                headers=HEADERS,
+                json={"scan_id": scan_id, "mode": "free"},
+            )
+            assert start_resp.status_code in (200, 201, 202)
+            job_id = start_resp.json()["job_id"]
 
-        import time
+            async def _poll_completed() -> bool:
+                st = await client.get(f"/api/jobs/{job_id}", headers=HEADERS)
+                if st.status_code != 200:
+                    return False
+                status = st.json().get("status")
+                if status == "completed":
+                    return True
+                if status in ("failed", "cancelled", "paused"):
+                    raise AssertionError(f"Job ended unexpectedly: {st.json()}")
+                return False
 
-        for _ in range(60):
-            st = client.get(f"/api/jobs/{job_id}", headers=HEADERS)
-            if st.status_code == 200 and st.json().get("status") in (
-                "completed",
-                "paused",
-                "cancelled",
-                "failed",
-            ):
-                break
-            time.sleep(0.05)
+            await async_wait_until(
+                _poll_completed,
+                timeout=10.0,
+                interval=0.05,
+                message="Timed out waiting for job completion",
+            )
 
-        units_resp = client.get(f"/api/jobs/{job_id}/units", headers=HEADERS)
-        assert units_resp.status_code == 200
-        items = units_resp.json()["units"]
-        dlg_unit = next(u for u in items if u["bucket"] == "DIALOGUE")
-        unit_id = dlg_unit["unit_id"]
+            units_resp = await client.get(f"/api/jobs/{job_id}/units", headers=HEADERS)
+            assert units_resp.status_code == 200
+            items = units_resp.json()["units"]
+            dlg_unit = next(u for u in items if u["bucket"] == "DIALOGUE")
+            unit_id = dlg_unit["unit_id"]
 
-        # Preview without body override.
-        p1 = client.post(f"/api/jobs/{job_id}/units/{unit_id}/preview", headers=HEADERS)
-        assert p1.status_code == 200
-        d1 = p1.json()
-        assert len(d1["palette"]) == 32
-        assert d1["has_face"] is True
-        assert d1["face_name"] == "Actor1"
-        assert d1["face_index"] == 2
-        assert d1["window_background"] == 1
-        assert d1["window_position"] == 2
-        assert d1["layout"]["max_width_px"] > 0
+            # Preview without body override.
+            p1 = await client.post(f"/api/jobs/{job_id}/units/{unit_id}/preview", headers=HEADERS)
+            assert p1.status_code == 200
+            d1 = p1.json()
+            assert len(d1["palette"]) == 32
+            assert d1["has_face"] is True
+            assert d1["face_name"] == "Actor1"
+            assert d1["face_index"] == 2
+            assert d1["window_background"] == 1
+            assert d1["window_position"] == 2
+            assert d1["layout"]["max_width_px"] > 0
 
-        # Preview with draft text override.
-        p2 = client.post(
-            f"/api/jobs/{job_id}/units/{unit_id}/preview",
-            headers=HEADERS,
-            json={"text": "B1\nB2\nB3\nB4\nB5"},
-        )
-        assert p2.status_code == 200
-        assert p2.json()["layout"]["overflow_row"] is True
+            # Preview with draft text override.
+            p2 = await client.post(
+                f"/api/jobs/{job_id}/units/{unit_id}/preview",
+                headers=HEADERS,
+                json={"text": "B1\nB2\nB3\nB4\nB5"},
+            )
+            assert p2.status_code == 200
+            assert p2.json()["layout"]["overflow_row"] is True
 
-        # Face PNG endpoint returns 144x144 image/png with nosniff.
-        face_resp = client.get(
-            f"/api/jobs/{job_id}/assets/face",
-            params={"name": "Actor1", "index": 2},
-            headers=HEADERS,
-        )
-        assert face_resp.status_code == 200
-        assert face_resp.headers["content-type"] == "image/png"
-        assert face_resp.headers.get("x-content-type-options") == "nosniff"
-        with Image.open(io.BytesIO(face_resp.content)) as im:
-            assert im.size == (144, 144)
+            # Face PNG endpoint returns 144x144 image/png with nosniff.
+            face_resp = await client.get(
+                f"/api/jobs/{job_id}/assets/face",
+                params={"name": "Actor1", "index": 2},
+                headers=HEADERS,
+            )
+            assert face_resp.status_code == 200
+            assert face_resp.headers["content-type"] == "image/png"
+            assert face_resp.headers.get("x-content-type-options") == "nosniff"
+            with Image.open(io.BytesIO(face_resp.content)) as im:
+                assert im.size == (144, 144)
 
-        # Reject traversal name and out-of-range index.
-        bad_name = client.get(
-            f"/api/jobs/{job_id}/assets/face",
-            params={"name": "../secret", "index": 0},
-            headers=HEADERS,
-        )
-        assert bad_name.status_code in (400, 422)
-        bad_idx = client.get(
-            f"/api/jobs/{job_id}/assets/face",
-            params={"name": "Actor1", "index": 8},
-            headers=HEADERS,
-        )
-        assert bad_idx.status_code in (400, 422)
+            # Reject traversal name and out-of-range index.
+            bad_name = await client.get(
+                f"/api/jobs/{job_id}/assets/face",
+                params={"name": "../secret", "index": 0},
+                headers=HEADERS,
+            )
+            assert bad_name.status_code in (400, 422)
+            bad_idx = await client.get(
+                f"/api/jobs/{job_id}/assets/face",
+                params={"name": "Actor1", "index": 8},
+                headers=HEADERS,
+            )
+            assert bad_idx.status_code in (400, 422)
+
+    asyncio.run(run())
 
 
 def test_wysiwyg_modal_proof_card_and_csp_zero_sinks() -> None:
