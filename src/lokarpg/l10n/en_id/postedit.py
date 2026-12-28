@@ -1531,10 +1531,26 @@ _VISIBLE_RUBY_OR_ICON_RE = re.compile(
     r"^(?:\\r[b]?\[|\uff3cr[b]?\[|\\(?:i|ii|iw|ia|is|it)\[)",
     re.IGNORECASE,
 )
-_HTML_TRAILING_TAG_RE = re.compile(
-    r"(?:<(?:br\s*/?|/[A-Za-z][A-Za-z0-9]*|[A-Za-z][A-Za-z0-9]*\s*/?)>|\s)+$",
+_SINGLE_HTML_TAG_RE = re.compile(
+    r"<(?:[A-Za-z][A-Za-z0-9]*\s*/?|/[A-Za-z][A-Za-z0-9]*)>",
     re.IGNORECASE,
 )
+
+
+def _find_trailing_html_tag_or_ws_start(text: str) -> int:
+    """Return start index of trailing HTML tags/whitespace, or len(text) if none."""
+    end = len(text)
+    while end > 0:
+        if text[end - 1].isspace():
+            end -= 1
+            continue
+        if text[end - 1] != ">":
+            break
+        lt = text.rfind("<", 0, end)
+        if lt < 0 or _SINGLE_HTML_TAG_RE.fullmatch(text[lt:end]) is None:
+            break
+        end = lt
+    return end
 
 
 def _is_nonprinting_trailing_control(tok: EscapeToken) -> bool:
@@ -1551,7 +1567,7 @@ def _rstrip_trailing_controls(text: str) -> str:
             tokens.pop()
             continue
         if tok.kind == "TEXT":
-            trimmed = _HTML_TRAILING_TAG_RE.sub("", tok.raw)
+            trimmed = tok.raw[: _find_trailing_html_tag_or_ws_start(tok.raw)]
             if not trimmed:
                 tokens.pop()
                 continue
@@ -1589,12 +1605,10 @@ def repair_unclosed_jp_quote(text: str, source_text: str) -> str:
             tokens.pop()
             continue
         if tok.kind == "TEXT":
-            m_tail = _HTML_TRAILING_TAG_RE.search(tok.raw)
-            if m_tail is not None:
-                trailing_parts.append(m_tail.group(0))
-                core_rstrip = tok.raw[: m_tail.start()]
-            else:
-                core_rstrip = tok.raw
+            tail_start = _find_trailing_html_tag_or_ws_start(tok.raw)
+            if tail_start < len(tok.raw):
+                trailing_parts.append(tok.raw[tail_start:])
+            core_rstrip = tok.raw[:tail_start]
             if not core_rstrip:
                 tokens.pop()
                 continue

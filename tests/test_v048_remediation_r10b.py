@@ -6,6 +6,7 @@ import asyncio
 import re
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 import pytest
@@ -257,7 +258,11 @@ def test_r10b_batch_api_base_url_whitespace_and_443_parity() -> None:
         "https://api.openai.com",
     ):
         assert supports_native_batch_api("openai_compat", ok_url) is True
-        assert _normalize_openai_batch_base_url(ok_url).startswith("https://api.openai.com")
+        parsed = urlsplit(_normalize_openai_batch_base_url(ok_url))
+        assert parsed.scheme == "https"
+        assert parsed.hostname == "api.openai.com"
+        assert parsed.port in (None, 443)
+        assert parsed.path == "/v1"
 
 
 def test_r10b_ai_client_reasoning_host_check_cost_and_refusal_usage() -> None:

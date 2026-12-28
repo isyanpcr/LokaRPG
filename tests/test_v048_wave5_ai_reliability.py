@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 import pytest
@@ -252,7 +253,7 @@ def test_w5_free_google_retries_transient_statuses_and_timeouts(status_code: int
     def handler(request: httpx.Request) -> httpx.Response:
         nonlocal attempts
         attempts += 1
-        if "clients5.google.com" in str(request.url) and attempts == 1:
+        if urlsplit(str(request.url)).hostname == "clients5.google.com" and attempts == 1:
             return httpx.Response(status_code, text="transient error")
         return httpx.Response(200, json=["Halo dunia"])
 
@@ -345,8 +346,8 @@ def test_w5_free_google_retries_timeout_and_non_json_falls_back_before_fail_fast
             return await tr._translate_texts(["From GTX"], fmt="text", stats={})
 
     assert asyncio.run(run_non_json()) == ["Dari GTX"]
-    assert "clients5.google.com" in seen_hosts
-    assert "translate.googleapis.com" in seen_hosts
+    assert any(host == "clients5.google.com" for host in seen_hosts)
+    assert any(host == "translate.googleapis.com" for host in seen_hosts)
 
     # 3. _get_gtx_singleton decoded is None must call _gtx_circuit_breaker.record_failure().
     def malformed_gtx(_request: httpx.Request) -> httpx.Response:

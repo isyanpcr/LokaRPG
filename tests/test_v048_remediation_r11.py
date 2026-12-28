@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import sys
 import time
 import zipfile
 from pathlib import Path
@@ -42,7 +43,11 @@ from lokarpg.core.shield import (
 )
 from lokarpg.core.validator import validate_translation
 from lokarpg.engines.rm_json.parser import inject_project
-from lokarpg.l10n.en_id.postedit import PostEditor
+from lokarpg.l10n.en_id.postedit import (
+    PostEditor,
+    _rstrip_trailing_controls,
+    repair_unclosed_jp_quote,
+)
 from lokarpg.translators.ai_client import (
     AIClient,
     AIProviderConfig,
@@ -767,3 +772,48 @@ def test_r11_p3_2_postedit_ep_sp_clitic_parity() -> None:
         assert ed_santai.postedit(f"{stat} saya penuh.") == f"{stat} ku penuh."
         assert ed_netral.postedit(f"{stat} Anda penuh.") == f"{stat} Anda penuh."
         assert ed_netral.postedit(f"{stat} saya penuh.") == f"{stat} saya penuh."
+
+
+# ── [CodeQL #67] postedit.py trailing HTML tag ReDoS regression ──────────────
+
+
+def test_r11_codeql_67_trailing_html_tag_redos_linear_and_semantics() -> None:
+    assert _rstrip_trailing_controls("「ハロー」<br> <br/><WordWrap> ") == "「ハロー」"
+    assert _rstrip_trailing_controls("「ハロー」<not a tag>") == "「ハロー」<not a tag>"
+    assert _rstrip_trailing_controls("「ハロー」</div >") == "「ハロー」</div >"
+    assert _rstrip_trailing_controls("「ハロー」</div />") == "「ハロー」</div />"
+    assert _rstrip_trailing_controls("「ハロー」</div> ") == "「ハロー」"
+    assert repair_unclosed_jp_quote('"Halo<br>', "「ハロー」") == '"Halo"<br>'
+    assert repair_unclosed_jp_quote('"Halo<br/>', "「ハロー」") == '"Halo"<br/>'
+    assert repair_unclosed_jp_quote('"Halo<WordWrap>', "「ハロー」") == '"Halo"<WordWrap>'
+    assert repair_unclosed_jp_quote('"Halo <not a tag>', "「ハロー」") == '"Halo <not a tag>"'
+
+    probe = (
+        "import json, time\n"
+        "from lokarpg.l10n.en_id.postedit import ("
+        "_rstrip_trailing_controls, repair_unclosed_jp_quote)\n"
+        "br_input = '<br>' * 1000 + '!'\n"
+        "ws_input = ' ' * 10000 + '!'\n"
+        "t0 = time.perf_counter()\n"
+        "assert _rstrip_trailing_controls(br_input) == br_input\n"
+        "assert repair_unclosed_jp_quote('\"' + br_input, '「あ」') == '\"' + br_input + '\"'\n"
+        "br_ms = (time.perf_counter() - t0) * 1000.0\n"
+        "t1 = time.perf_counter()\n"
+        "assert _rstrip_trailing_controls(ws_input) == ws_input\n"
+        "assert repair_unclosed_jp_quote('\"' + ws_input, '「あ」') == '\"' + ws_input + '\"'\n"
+        "ws_ms = (time.perf_counter() - t1) * 1000.0\n"
+        "print(json.dumps({'br_ms': br_ms, 'ws_ms': ws_ms}))\n"
+    )
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", probe],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=True,
+        )
+    except subprocess.TimeoutExpired as exc:
+        pytest.fail(f"ReDoS timeout (>2.0s) in trailing HTML tag stripping: {exc}")
+    timings = json.loads(proc.stdout.strip())
+    assert timings["br_ms"] < 200.0, f"br ReDoS too slow: {timings['br_ms']:.2f}ms"
+    assert timings["ws_ms"] < 200.0, f"ws ReDoS too slow: {timings['ws_ms']:.2f}ms"
