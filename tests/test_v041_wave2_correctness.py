@@ -344,6 +344,87 @@ def test_h11_async_cache_writer_drains_on_cancel(tmp_path: Path) -> None:
         assert len(saved) == 5
 
 
+def test_h11_async_cache_writer_drains_when_close_cancelled_after_start(tmp_path: Path) -> None:
+    with TranslationCache(tmp_path / "cache_mid_close.sqlite") as cache:
+        entries = [
+            CacheEntry(
+                cache_key=f"k-{i}",
+                source_hash=hash_source_text(f"src-{i}"),
+                context_bucket="DIALOGUE",
+                speaker_id="Hero",
+                mode="free",
+                provider="google",
+                model_id="gtx",
+                source_text=f"src-{i}",
+                translated_text=f"dst-{i}",
+                origin="draft_mt",
+            )
+            for i in range(5)
+        ]
+
+        async def _run() -> None:
+            writer = AsyncCacheWriter(cache, max_batch_size=1)
+            await writer.__aenter__()
+            for entry in entries:
+                writer._queue.put_nowait(("upsert_translations", [entry], False, None))
+            close_task = asyncio.create_task(writer.close())
+            await asyncio.sleep(0)
+            assert writer._closed is True
+            close_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await close_task
+
+        asyncio.run(_run())
+        saved = cache.get_translations_batch([f"k-{i}" for i in range(5)])
+        assert len(saved) == 5
+
+
+def test_h11_async_cache_writer_preserves_unstarted_executor_batch_on_cancel(
+    tmp_path: Path,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    with TranslationCache(tmp_path / "cache_unstarted.sqlite") as cache:
+        entries = [
+            CacheEntry(
+                cache_key=f"k-{i}",
+                source_hash=hash_source_text(f"src-{i}"),
+                context_bucket="DIALOGUE",
+                speaker_id="Hero",
+                mode="free",
+                provider="google",
+                model_id="gtx",
+                source_text=f"src-{i}",
+                translated_text=f"dst-{i}",
+                origin="draft_mt",
+            )
+            for i in range(5)
+        ]
+
+        async def _run() -> float:
+            executor = ThreadPoolExecutor(max_workers=1)
+            asyncio.get_running_loop().set_default_executor(executor)
+            # Occupy the lone worker briefly so the first queued batch stays pending in executor.
+            executor.submit(time.sleep, 0.1)
+            writer = AsyncCacheWriter(cache, max_batch_size=1)
+            await writer.__aenter__()
+            for entry in entries:
+                writer._queue.put_nowait(("upsert_translations", [entry], False, None))
+            t0 = time.monotonic()
+            close_task = asyncio.create_task(writer.close())
+            await asyncio.sleep(0)
+            close_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await close_task
+            return time.monotonic() - t0
+
+        elapsed = asyncio.run(_run())
+        saved = cache.get_translations_batch([f"k-{i}" for i in range(5)])
+        missing = sorted({f"k-{i}" for i in range(5)} - set(saved))
+        assert len(saved) == 5, f"Missing keys: {missing}"
+        assert elapsed < 2.0, f"Writer close stalled for {elapsed:.2f}s"
+
+
 # --- H12: apply_delta_patch BOM + O(1) speed, import_mtool_json rescue, external_l10n ---
 
 

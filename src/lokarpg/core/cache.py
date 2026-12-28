@@ -855,6 +855,7 @@ class AsyncCacheWriter:
         )
         self._task: asyncio.Task[None] | None = None
         self._active_batch: list[tuple[str, Any, bool, asyncio.Future[Any] | None]] | None = None
+        self._unstarted_batches: list[list[tuple[str, Any, bool, asyncio.Future[Any] | None]]] = []
         self._in_flight_done: threading.Event | None = None
         self._closed = False
 
@@ -869,6 +870,10 @@ class AsyncCacheWriter:
         self,
     ) -> list[tuple[str, Any, bool, asyncio.Future[Any] | None]]:
         pending: list[tuple[str, Any, bool, asyncio.Future[Any] | None]] = []
+        if self._unstarted_batches:
+            for batch in self._unstarted_batches:
+                pending.extend(batch)
+            self._unstarted_batches.clear()
         while True:
             try:
                 item = self._queue.get_nowait()
@@ -882,6 +887,12 @@ class AsyncCacheWriter:
         return (
             "_drain_pending_sync" in self.__dict__
             or type(self)._drain_pending_sync is not _BASE_DRAIN_PENDING_SYNC
+        )
+
+    def _is_wait_async_overridden(self) -> bool:
+        return (
+            "_wait_in_flight_executor_async" in self.__dict__
+            or type(self)._wait_in_flight_executor_async is not _BASE_WAIT_IN_FLIGHT_EXECUTOR_ASYNC
         )
 
     def _drain_pending_sync(self) -> None:
@@ -941,6 +952,7 @@ class AsyncCacheWriter:
             else:
                 await self._drain_pending_async()
             return
+        cancelled = False
         try:
             self._queue.put_nowait(None)
             try:
@@ -949,13 +961,17 @@ class AsyncCacheWriter:
                 task.cancel()
                 await asyncio.wait({task}, timeout=min(1.0, eff_timeout))
         except BaseException:
+            cancelled = True
             task.cancel()
             await asyncio.wait({task}, timeout=min(1.0, eff_timeout))
             raise
         finally:
             try:
-                await self._wait_in_flight_executor_async()
-                if self._is_drain_sync_overridden():
+                if cancelled and not self._is_wait_async_overridden():
+                    self._wait_in_flight_executor()
+                else:
+                    await self._wait_in_flight_executor_async()
+                if cancelled or self._is_drain_sync_overridden():
                     self._drain_pending_sync()
                 else:
                     await self._drain_pending_async()
@@ -1015,12 +1031,10 @@ class AsyncCacheWriter:
                     return
         except asyncio.CancelledError:
             if self._active_batch is not None:
-                _resolve_unfinished_futures(self._active_batch)
+                if not any(b is self._active_batch for b in self._unstarted_batches):
+                    _resolve_unfinished_futures(self._active_batch)
                 self._active_batch = None
-            if self._is_drain_sync_overridden():
-                self._drain_pending_sync()
-            else:
-                await self._drain_pending_async()
+            self._drain_pending_sync()
             raise
 
     async def _dispatch_batch(
@@ -1028,9 +1042,18 @@ class AsyncCacheWriter:
         batch: list[tuple[str, Any, bool, asyncio.Future[Any] | None]],
     ) -> None:
         done_ev = threading.Event()
+        state_lock = threading.Lock()
+        started = False
+        aborted = False
         self._in_flight_done = done_ev
 
         def _run_batch() -> list[Any]:
+            nonlocal started
+            with state_lock:
+                if aborted:
+                    done_ev.set()
+                    return []
+                started = True
             try:
                 return _execute_write_batch(self._cache, batch)
             finally:
@@ -1042,7 +1065,17 @@ class AsyncCacheWriter:
             _resolve_unfinished_futures(batch, exc)
         except BaseException as exc:
             if isinstance(exc, asyncio.CancelledError):
-                _resolve_unfinished_futures(batch)
+                with state_lock:
+                    unstarted = not started
+                    if unstarted:
+                        aborted = True
+                if unstarted:
+                    done_ev.set()
+                    if self._in_flight_done is done_ev:
+                        self._in_flight_done = None
+                    self._unstarted_batches.append(batch)
+                else:
+                    _resolve_unfinished_futures(batch)
             else:
                 _resolve_unfinished_futures(batch, exc)
             raise
@@ -1056,6 +1089,7 @@ class AsyncCacheWriter:
 
 
 _BASE_DRAIN_PENDING_SYNC = AsyncCacheWriter._drain_pending_sync
+_BASE_WAIT_IN_FLIGHT_EXECUTOR_ASYNC = AsyncCacheWriter._wait_in_flight_executor_async
 
 
 def _is_corrupt_sqlite_error(exc: sqlite3.DatabaseError) -> bool:
