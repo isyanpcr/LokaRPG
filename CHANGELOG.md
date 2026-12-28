@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.4.8](https://github.com/isyanpcr/LokaRPG/compare/v0.4.7...v0.4.8) (2026-12-28)
+
+
+### Features
+
+* complete v0.4.8 waves 1-5 (CI/supply-chain, security P0, JoiPlay/save-safe, runtime/mem, AI reliability) ([ec2e129](https://github.com/isyanpcr/LokaRPG/commit/ec2e129976a225fb234051350d293ac7d566dbdb))
+* complete v0.4.8 waves 11-12 (3-layer plugins.js, full DB/cross-ref lock, MCP v2, Gettext .po, QAReporter, LokaBench Lite) ([76baecd](https://github.com/isyanpcr/LokaRPG/commit/76baecde67cf1237e01af17a9d5c9cd776456f1f))
+* complete v0.4.8 waves 6-8 (deep ID L10n, SQLite FTS5/virtual editor, UX parity & mobile) ([bbc4f63](https://github.com/isyanpcr/LokaRPG/commit/bbc4f63e5b87c9606162da00614022504889bf4a))
+* complete v0.4.8 waves 9-10 (WYSIWYG simulator, proof card, set-cover profiler, batch API, dynamic TM) ([6150e6b](https://github.com/isyanpcr/LokaRPG/commit/6150e6b394877305b4bc0ebd26eb03aa74f9c7d2))
+* pembaruan v0.4.8 (Windows portable, UX 4 kartu, MCP v2, dan remediasi R1-R11) ([1d2bae1](https://github.com/isyanpcr/LokaRPG/commit/1d2bae154cd51a9f32a3253d84bb8f7530d1d02b))
+
+
+### Bug Fixes
+
+* **cache:** jaga batch executor yang belum jalan saat AsyncCacheWriter dibatalkan ([a0b874b](https://github.com/isyanpcr/LokaRPG/commit/a0b874ba35f9560d944cb7b9f67351ca9480714f))
+* **security:** tutup alert CodeQL ReDoS postedit dan sanitasi URL tes ([4cb3a6c](https://github.com/isyanpcr/LokaRPG/commit/4cb3a6c57fd9fd168af90b667c17061879cbd5ad))
+
 ## [0.4.7](https://github.com/isyanpcr/LokaRPG/compare/v0.4.6...v0.4.7) (2026-12-26)
 
 
