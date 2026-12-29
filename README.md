@@ -192,7 +192,8 @@ Rincian lengkap dan benchmark game nyata RPG Maker MZ (`Game-A`, `975` unit) ter
 - [x] **`v0.2`:** RPG Maker MV (`EN → ID`), Mode Gratis & AI, Web UI lokal, Layout 4 baris, QA.
 - [x] **`v0.3`:** RPG Maker MZ, Mode Hybrid, Ollama lokal, Pause/Resume, telemetry.
 - [x] **`v0.4.7`:** Chrome on-device, editor 2-panel + kontrol **Tolak Perbaikan AI**, `JP → ID` Hybrid/auto-repair terparalel, Hendrix CSV fallback `utf-8-sig`, shared transport & reservasi pacer, serta dukungan Python `3.14`.
-- [x] **`v0.4.8` (Saat ini):** Paket portabel Windows (`LokaRPG-windows-portable.zip` + `LokaRPG.cmd` auto-port `18470+`), **JoiPlay-Safe** & **Save-Safe**, Simulator **WYSIWYG**, server **MCP** read-only (`lokarpg[mcp]`), Gettext **`.po`** (`polib`), plugin **`LokaRPG_QAReporter.js`**, **LokaBench-ID Lite** (`chrF++`), serta penguatan keamanan/CI.
+- [x] **`v0.4.8`:** Paket portabel Windows (`LokaRPG-windows-portable.zip` + `LokaRPG.cmd` auto-port `18470+`), **JoiPlay-Safe** & **Save-Safe**, Simulator **WYSIWYG**, server **MCP** read-only (`lokarpg[mcp]`), Gettext **`.po`** (`polib`), plugin **`LokaRPG_QAReporter.js`**, **LokaBench-ID Lite** (`chrF++`), serta penguatan keamanan/CI.
+- [x] **`v0.4.9` (Saat ini):** Log Aktivitas Web UI real-time dengan redaksi path lokal, penjaga draf editor & sinkronisasi antar-tab, UX mode **Campuran Pintar**, Batch API v2 deterministik & `AsyncCacheWriter` tahan timeout, pengerasan parser JS/layout/QA `EN/JP → ID` linear `O(n)`, serta penguatan gerbang CI & packaging.
 - [ ] **`v0.5`:** Cakupan field `JP → ID` lanjutan serta `ZH → ID`.
 - [ ] **`v1.0`:** Lintas keluarga RPG Maker (`EN / JP / ZH → ID`).
 

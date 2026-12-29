@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.4.9](https://github.com/isyanpcr/LokaRPG/compare/v0.4.8...v0.4.9) (2026-12-29)
+
+
+### Features
+
+* **text,js,layout:** harden JS regex/comment/spread and template `${...}` 4096-boundary scanning in `shield.py` and `inspector.py` to linear `O(n)`, preserve `<WordWrap>` namebox/continuation across pages, and tighten fullwidth/RGBA color-tag parity
+* **batch,cache:** deterministic Batch API v2 (`batch_api.py`) and timeout/cancellation/exception-safe `AsyncCacheWriter` stale-dispatch abort and drain cleanup (`cache.py`)
+* **l10n,qa:** linear `O(n)` single-pass Indonesian clitic-chain convergence across `PostEditor` and AI cleanup (`HP nya/ku/mu`, `MPku/TPmu/EPmu/SPnya/EXPnya/NPCnya/KTPmu`, `di HP`, Roman `II..XX`), NFKC JP/halfwidth speaker script-leak parity, and strict YAML profile/custom-rules HTTP 400 validation
+* **web:** real-time Web UI Activity Log (`D-14`) with local/UNC/`file://` mixed-separator path redaction preserving JSON escapes, editor draft and dirty-artifact navigation guards, `"Campuran Pintar"` hybrid UX labeling, and `jobEpoch`/`resumeOpSeq` concurrency guards on 409 resync, resume, and cancel
+* **ci,packaging:** tighten Windows portable packaging/asset verification and CI release gating
+
 ## [0.4.8](https://github.com/isyanpcr/LokaRPG/compare/v0.4.7...v0.4.8) (2026-12-28)
 
 

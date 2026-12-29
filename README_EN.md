@@ -189,7 +189,8 @@ See [`benchmarks/REPORT.md`](https://github.com/isyanpcr/LokaRPG/blob/main/bench
 - [x] **`v0.2`:** RPG Maker MV (`EN → ID`), Free & AI modes, local Web UI, 4-line layout, QA.
 - [x] **`v0.3`:** RPG Maker MZ, Hybrid mode, local Ollama, Pause/Resume, telemetry.
 - [x] **`v0.4.7`:** Chrome on-device, 2-panel editor with reject-AI-repair, parallel `JP → ID` Hybrid/auto-repair, Hendrix CSV `utf-8-sig` fallback, Python `3.14`.
-- [x] **`v0.4.8` (Current):** Portable Windows ZIP (`LokaRPG-windows-portable.zip` + `LokaRPG.cmd` auto-port `18470+`), **JoiPlay-Safe** & **Save-Safe**, **WYSIWYG** simulator, read-only **MCP** server (`lokarpg[mcp]`), Gettext **`.po`** (`polib`), **`LokaRPG_QAReporter.js`**, **LokaBench-ID Lite** (`chrF++`), and security/CI hardening.
+- [x] **`v0.4.8`:** Portable Windows ZIP (`LokaRPG-windows-portable.zip` + `LokaRPG.cmd` auto-port `18470+`), **JoiPlay-Safe** & **Save-Safe**, **WYSIWYG** simulator, read-only **MCP** server (`lokarpg[mcp]`), Gettext **`.po`** (`polib`), **`LokaRPG_QAReporter.js`**, **LokaBench-ID Lite** (`chrF++`), and security/CI hardening.
+- [x] **`v0.4.9` (Current):** Real-time Web UI Activity Log with local-path redaction, editor draft/tab-sync & epoch concurrency guards, deterministic Batch API v2 & timeout-safe `AsyncCacheWriter`, linear `O(n)` JS/layout/QA `EN/JP → ID` hardening, and tighter CI/packaging gates.
 - [ ] **`v0.5`:** Expanded `JP → ID` coverage and `ZH → ID`.
 - [ ] **`v1.0`:** Cross-family RPG Maker (`EN / JP / ZH → ID`).
 
