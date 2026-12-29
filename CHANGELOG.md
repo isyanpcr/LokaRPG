@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.5.0](https://github.com/isyanpcr/LokaRPG/compare/v0.4.8...v0.5.0) (2026-12-29)
+
+
+### Features
+
+* harden text pipeline, deterministic Batch API v2, EN/JP QA, and Web UI activity log ([e4b0b1d](https://github.com/isyanpcr/LokaRPG/commit/e4b0b1d1c2defb9ec9a803213de559eb2ff7e3c9))
+
+
+### Bug Fixes
+
+* harden POSIX workspace lock traversal and stabilize cross-platform CI tests ([adf29e3](https://github.com/isyanpcr/LokaRPG/commit/adf29e387479b9b06ca199b6bb86658319696046))
+
 ## [0.4.9](https://github.com/isyanpcr/LokaRPG/compare/v0.4.8...v0.4.9) (2026-12-29)
 
 
