@@ -1,5 +1,7 @@
 # EN->ID Benchmark Report (`LokaRPG` v0.4.0)
 
+> **Snapshot Metadata (Scoring Policy v2.0.0):** `dataset_version`: `dataset_en_id_mv.json` | `scoring_policy_version`: `2.0.0` | `lingua_enabled`: `false` | `qa_mode`: `deterministic_no_lingua` | `baseline_prompt_policy`: `direct_unshielded_mt_no_postedit` | `layout_evaluation_scope`: `structured_pipelines_only` (baris `raw_google`/`raw_ai` `text-only` dilaporkan `N/A`).
+
 Laporan ini merangkum dua lapis evaluasi:
 1. **Real-Game Benchmark (Anonim, Cold Cache)** pada proyek **RPG Maker MZ** nyata (`Game-A`, teranonimkan penuh via [`benchmarks/collect_real_benchmark.py`](collect_real_benchmark.py)).
 2. **Reproducible Synthetic CI Harness** pada [`benchmarks/mv_bench_game/`](mv_bench_game/) (`80` baris kurasi, dapat dijalankan ulang 100% terbuka dan *offline*).
@@ -51,8 +53,8 @@ Bagian di bawah adalah benchmark sintetis terbuka (`80` baris kurasi + jebakan l
 | **`LokaRPG v0.4.0` (Mode Gratis)** | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **100.0%** | 75.28 | 4.62 / 5.0 (Gemini 4.71 \| Claude 4.53) | 3.82s | 0 |
 | **`LokaRPG v0.4.0` (Mode Hybrid)** | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **77.80** | **4.70 / 5.0** (Gemini 4.79 \| Claude 4.61) | 25.81s | 6 |
 | **`LokaRPG v0.4.0` (Mode AI Penuh)** | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **100.0%** | 74.87 | 4.43 / 5.0 (Gemini 4.52 \| Claude 4.33) | 36.24s | 8 |
-| Raw Gemini (tanpa Shield/Layout/QA) | 100.0% | N/A (`text-only`) | 100.0% | 27.5% | 93.8% | 75.79 | 4.67 / 5.0 (Gemini 4.77 \| Claude 4.57) | 8.40s | 2 |
-| Raw Google Translate (`clients5`) | 100.0% | N/A (`text-only`) | 100.0% | 30.0% | 97.5% | 68.45 | 4.45 / 5.0 (Gemini 4.54 \| Claude 4.35) | 2.47s | 0 |
+| Raw Gemini (tanpa Shield/Layout/QA) | 100.0% | N/A (`text-only`) | 100.0% | N/A (`text-only`) | 93.8% | 75.79 | 4.67 / 5.0 (Gemini 4.77 \| Claude 4.57) | 8.40s | 2 |
+| Raw Google Translate (`clients5`) | 100.0% | N/A (`text-only`) | 100.0% | N/A (`text-only`) | 97.5% | 68.45 | 4.45 / 5.0 (Gemini 4.54 \| Claude 4.35) | 2.47s | 0 |
 | [davide97l/rpgmaker-mv-translator](https://github.com/davide97l/rpgmaker-mv-translator) | 90.0% | 100.0% | 85.0% | 51.2% | 98.8% | 44.15 | - | 24.13s | N/A |
 | [huchukato/RPGM-Translator-Tool](https://github.com/huchukato/RPGM-Translator-Tool) | 96.2% | 98.6% | 88.8% | 30.0% | 97.5% | 70.76 | - | 45.61s | N/A |
 | [Lord0fTurk/RPGMLocalizer](https://github.com/Lord0fTurk/RPGMLocalizer) | 100.0% | 97.2% | 100.0% | 30.0% | 97.5% | 72.83 | - | 90.49s | N/A |

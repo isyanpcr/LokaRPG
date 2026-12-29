@@ -396,6 +396,8 @@ def _count_template_backrefs(parsed_template: Any) -> int:
 
 
 def _load_yaml_or_json_text(raw_text: str, *, label: str, is_json: bool = False) -> Any:
+    if not isinstance(raw_text, str):
+        raise TypeError(f"{label} must be a string, got {type(raw_text).__name__}")
     if len(raw_text.encode("utf-8")) > _MAX_RULES_FILE_BYTES:
         raise ValueError(f"{label} exceeds {_MAX_RULES_FILE_BYTES} byte limit")
     bom_stripped = raw_text.removeprefix("\ufeff")
@@ -415,7 +417,16 @@ def _load_yaml_or_json_text(raw_text: str, *, label: str, is_json: bool = False)
             return loaded
     try:
         loaded = yaml.load(bom_stripped, Loader=_NoAliasSafeLoader)
-    except (yaml.YAMLError, RecursionError) as exc:
+    except (
+        yaml.YAMLError,
+        RecursionError,
+        IndexError,
+        KeyError,
+        AttributeError,
+        ValueError,
+        TypeError,
+        OverflowError,
+    ) as exc:
         raise ValueError(f"Invalid YAML/JSON in {label}: {exc}") from exc
     assert_max_nesting_depth(loaded, max_depth=_MAX_RULES_NESTING_DEPTH, label=label)
     return loaded
@@ -757,6 +768,24 @@ def parse_custom_qa_rules_text(
                 )
             _validate_regex_safety(pat, label=f"'{entry_label}' in {label}")
             compiled = re.compile(pat)
+        raw_npb = entry.get("not_preceded_by")
+        if raw_npb is not None:
+            if not isinstance(raw_npb, str) or not raw_npb.strip():
+                raise ValueError(
+                    f"'{entry_label}' in {label} requires non-empty string 'not_preceded_by'"
+                )
+            regex_count += 1
+            if regex_count > _MAX_REGEX_RULES_PER_FILE:
+                raise ValueError(
+                    f"{label} exceeds maximum of {_MAX_REGEX_RULES_PER_FILE} regex rules"
+                )
+            _validate_regex_safety(raw_npb, label=f"'{entry_label}.not_preceded_by' in {label}")
+            try:
+                re.compile(raw_npb)
+            except re.error as exc:
+                raise ValueError(
+                    f"Invalid 'not_preceded_by' regex in '{entry_label}' in {label}: {exc}"
+                ) from exc
         raw_replace_group = entry.get("replace_group")
         if raw_replace_group is not None:
             if not isinstance(raw_replace_group, int) or isinstance(raw_replace_group, bool):
@@ -782,17 +811,12 @@ def parse_custom_qa_rules_text(
                 f"'{entry_label}' in {label} cannot use 'sentence_start_case' "
                 "with empty 'replacement'"
             )
-        if (
-            compiled is not None
-            and raw_replace_group is None
-            and not entry.get("preserve_initial_case")
-            and not entry.get("sentence_start_case")
-        ):
+        if compiled is not None:
             import re._parser as sre_parser
 
             try:
                 parsed_template = sre_parser.parse_template(rep, compiled)
-            except re.error as exc:
+            except (re.error, IndexError) as exc:
                 raise ValueError(
                     f"Invalid replacement template in '{entry_label}' in {label}: {exc}"
                 ) from exc

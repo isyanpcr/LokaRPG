@@ -400,7 +400,8 @@ interjections_and_honorifics:
   - pattern: "Hey"
     replacement: "Hei"
     preserve_initial_case: true
-  - pattern: '(?<!\boh[ \t])(?<!\boh,[ \t])(?<!\boh[ \t]my[ \t])(?<!\b(?:ice|old|sea|sky|sun|war)[ \t])(?<!\b(?:bone|dark|evil|fire|good|high|iron|lich|moon|time|true)[ \t])(?<!\b(?:beast|blood|chaos|death|demon|dread|false|grand|great|night|storm|under|young)[ \t])(?<!\b(?:dragon|fallen|forest|shadow)[ \t])(?<!\b(?:abyssal|ancient|crimson|thunder|vampire)[ \t])(?<![\w-])Lord(?![\w-])(?![ \t]+(?:of|the|in|and|to|for)\b)'
+  - pattern: '(?<![\w-])Lord(?![\w-])(?![ \t]+(?:of|the|in|and|to|for)\b)'
+    not_preceded_by: '\b(?:oh,?(?:[ \t]+my)?|ice|old|sea|sky|sun|war|bone|dark|evil|fire|good|high|iron|lich|moon|time|true|beast|blood|chaos|death|demon|dread|false|frost|grand|great|night|storm|under|young|dragon|fallen|forest|shadow|abyssal|ancient|crimson|thunder|vampire)[ \t]+$'
     replacement: "Tuan"
     regex: true
     preserve_initial_case: true
@@ -411,7 +412,7 @@ interjections_and_honorifics:
     replacement: "Nyonya"
     regex: true
     preserve_initial_case: true
-  - pattern: '(?<![\w-])Miss(?![ \t]+(?:Rate|Chance|Count|Penalty|Bonus|Effect|Ratio)\b)(?=[ \t]+[A-Z][a-z])'
+  - pattern: '(?<![\w-])Miss(?![ \t]+(?:Attack|Rate|Chance|Count|Penalty|Bonus|Effect|Ratio)\b)(?=[ \t]+[A-Z][a-z])'
     replacement: "Nona"
     regex: true
     case_sensitive: true

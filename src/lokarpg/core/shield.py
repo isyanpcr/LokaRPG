@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import html
 import re
+from bisect import bisect_left
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from functools import lru_cache
+from typing import Any
 
 from lokarpg.core.models import (
     DatabaseTerms,
@@ -740,6 +742,8 @@ _DUMMY_NAMES: tuple[str, ...] = (
     "Lina",
 )
 
+_JS_COND_STRONG_CORE_RE = re.compile(r"(?:\b[svap]\s*\[|\$game|\$data|\bthis\.|[=<>!&|\[\]\(\).])")
+_JS_COND_LITERAL_RE = re.compile(r"[ \t\r\n]*(?:true|false|\d+)[ \t\r\n]*")
 _JS_COND_STRONG_RE = re.compile(
     r"(?:\b[svap]\s*\[|\$game|\$data|\bthis\.|[=<>!&|\[\]\(\).]|^\s*(?:true|false|\d+)\s*$)"
 )
@@ -1192,7 +1196,9 @@ _BRACKET_PREFIX_RE = re.compile(
     r"\\(c|v|n|p|i|w|fs|px|py|mx|my|align|oc|ow|rc|pop|af|pf|ii|iw|ia|is|it|ni|nw|na|ns|nt|nc|ac|an|pc|pn|ta|set|str|ruby|rb|r)\[",
     re.IGNORECASE,
 )
-_BRACKET_HEX_ARG_RE = re.compile(r"#[0-9A-Fa-f]{3}(?:[0-9A-Fa-f]{3}(?:[0-9A-Fa-f]{2})?)?\]")
+_BRACKET_HEX_ARG_RE = re.compile(
+    r"#(?:[0-9A-Fa-f]{3}|[0-9A-Fa-f]{4}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})\]"
+)
 _BRACKET_RGBA_ARG_RE = re.compile(
     r"rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)\]",
     re.IGNORECASE,
@@ -1342,9 +1348,9 @@ _STANDALONE_NAMEBOX_RE = re.compile(
     re.IGNORECASE,
 )
 # Omit word-boundary lookbehind so glued_left JS-condition checks still run.
-_TOKEN_TRIGGER_RE = re.compile(r"[\\\uFF3C\uFFE5\u00A5<%\[\{\uFF5B\$]|if\(|en\(")
+_TOKEN_TRIGGER_RE = re.compile(r"[\\\uFF3C\uFFE5\u00A5<%\[\{\uFF5B\$\uFF04]|if\(|en\(")
 _JS_TEMPLATE_NUMERIC_RE = re.compile(r"^[+-]?\d+(?:[.,]\d+)?$")
-_JS_TEMPLATE_IDENT_RE = re.compile(r"[A-Za-z_$]")
+_JS_TEMPLATE_IDENT_RE = re.compile(r"(?:[^\W\d]|\$)")
 _LEADING_ORNAMENTS_RE = re.compile(
     r"^((?:\.{3,}+|\u30fb{3,}+|…|[~♪\uff0a])"
     r"(?:\s*+(?:\.{3,}+|\u30fb{3,}+|…|[~♪\uff0a]))*+\s*+)"
@@ -2571,56 +2577,189 @@ def _match_bracket_csv_num_arg_end(
         idx += 1
 
 
-def _match_js_template_expr(text: str, pos: int, *, max_len: int = 256) -> EscapeToken | None:
-    """Match balanced ${...} JS template expressions with quote- and template-aware scanning."""
+def _match_js_template_expr(
+    text: str,
+    pos: int,
+    *,
+    max_len: int = 4096,
+    dead_opens: set[int] | None = None,
+    base_pos: int = 0,
+    truncated: bool = False,
+    tail_text: str | None = None,
+    tail_base: int = 0,
+    allow_fw_close: bool = False,
+) -> EscapeToken | None:
+    """Match balanced ${...} JS template expressions with quote-, comment-, and regex-aware scan."""
     if not text.startswith("${", pos):
+        return None
+    if dead_opens is not None and (base_pos + pos) in dead_opens:
         return None
     n = len(text)
     limit = min(n, pos + max_len)
-    frames: list[str] = ["expr"]
+    frames: list[tuple[str, int]] = [("expr", pos)]
     quote: str | None = None
+    in_block_comment = False
+    eff_prev_idx: int | None = None
+    last_regex_end_idx = -1
+    hit_eol_or_eof = False
     scan = pos + 2
+
+    def _mark_dead_frames() -> None:
+        if dead_opens is None:
+            return
+        for f_kind, f_pos in frames:
+            if f_kind == "expr":
+                dead_opens.add(base_pos + f_pos)
+            elif f_kind == "brace" and f_pos > 0 and text[f_pos - 1] == "$":
+                dead_opens.add(base_pos + f_pos - 1)
+
+    def _mark_truncated_dead_frames() -> None:
+        if dead_opens is None:
+            return
+        open_entries: list[tuple[int, int]] = []
+        max_open = pos
+        braces_needed = 0
+        for f_kind, f_pos in reversed(frames):
+            if f_kind not in ("expr", "brace"):
+                continue
+            braces_needed += 1
+            if f_kind == "expr":
+                open_pos = f_pos
+            elif f_pos > 0 and text[f_pos - 1] == "$":
+                open_pos = f_pos - 1
+            else:
+                continue
+            max_open = max(max_open, open_pos)
+            open_entries.append((open_pos, braces_needed))
+        if not open_entries:
+            return
+        src = tail_text if tail_text is not None else text
+        src_n = len(src)
+        tail_pos = tail_base + limit
+        tail_end = min(src_n, tail_base + max_open + max_len)
+        nl_r = src.find("\r", tail_pos, tail_end)
+        nl_n = src.find("\n", tail_pos, tail_end)
+        if nl_r != -1:
+            tail_end = min(tail_end, nl_r)
+        if nl_n != -1:
+            tail_end = min(tail_end, nl_n)
+        rbrace_positions: list[int] = []
+        cur_rb = tail_pos
+        while len(rbrace_positions) < braces_needed and cur_rb < tail_end:
+            rb_a = src.find("}", cur_rb, tail_end)
+            rb_f = src.find("\uff5d", cur_rb, tail_end)
+            if rb_a != -1 and rb_f != -1:
+                nxt_rb = min(rb_a, rb_f)
+            else:
+                nxt_rb = rb_a if rb_a != -1 else rb_f
+            if nxt_rb == -1:
+                break
+            rbrace_positions.append(nxt_rb - tail_base)
+            cur_rb = nxt_rb + 1
+        rb_count = len(rbrace_positions)
+        for open_pos, need in open_entries:
+            if need > rb_count or rbrace_positions[need - 1] >= open_pos + max_len:
+                dead_opens.add(base_pos + open_pos)
+
     while scan < limit and frames:
         ch = text[scan]
         if ch in ("\r", "\n"):
-            return None
+            hit_eol_or_eof = True
+            break
+        if in_block_comment:
+            if ch == "*" and scan + 1 < limit and text[scan + 1] == "/":
+                in_block_comment = False
+                scan += 2
+                continue
+            scan += 1
+            continue
         if quote is not None:
             if ch == "\\":
                 if scan + 1 >= limit or text[scan + 1] in ("\r", "\n"):
+                    if (scan + 1 < limit and text[scan + 1] in ("\r", "\n")) or (
+                        not truncated and scan + 1 >= n
+                    ):
+                        _mark_dead_frames()
+                    elif truncated:
+                        _mark_truncated_dead_frames()
                     return None
                 scan += 2
                 continue
             if ch == quote:
                 quote = None
+                eff_prev_idx = scan
             scan += 1
             continue
-        top = frames[-1]
-        if top == "template":
+        top_kind = frames[-1][0]
+        if top_kind == "template":
             if ch == "\\":
                 if scan + 1 >= limit or text[scan + 1] in ("\r", "\n"):
+                    if (scan + 1 < limit and text[scan + 1] in ("\r", "\n")) or (
+                        not truncated and scan + 1 >= n
+                    ):
+                        _mark_dead_frames()
+                    elif truncated:
+                        _mark_truncated_dead_frames()
                     return None
                 scan += 2
                 continue
             if ch == "`":
                 frames.pop()
+                eff_prev_idx = scan
                 scan += 1
                 continue
             if ch == "$" and scan + 1 < limit and text[scan + 1] == "{":
-                frames.append("expr")
+                frames.append(("expr", scan))
+                eff_prev_idx = scan + 1
                 scan += 2
                 continue
             scan += 1
             continue
+        if ch == "/" and scan + 1 < limit:
+            nxt = text[scan + 1]
+            if nxt == "/":
+                _mark_dead_frames()
+                return None
+            if nxt == "*":
+                in_block_comment = True
+                scan += 2
+                continue
+        if ch == "/" and _is_regex_slash_start(
+            text,
+            pos + 2,
+            scan,
+            eff_prev_idx=eff_prev_idx,
+            prev_was_regex=(eff_prev_idx is not None and eff_prev_idx == last_regex_end_idx),
+        ):
+            reg_end = _scan_js_regex_end(text, scan, limit)
+            if reg_end is None:
+                if not truncated:
+                    _mark_dead_frames()
+                else:
+                    _mark_truncated_dead_frames()
+                return None
+            eff_prev_idx = reg_end - 1
+            last_regex_end_idx = reg_end - 1
+            scan = reg_end
+            continue
         if ch in ("'", '"'):
             quote = ch
         elif ch == "`":
-            frames.append("template")
+            frames.append(("template", scan))
         elif ch == "{":
-            frames.append("brace")
+            frames.append(("brace", scan))
+            eff_prev_idx = scan
         elif ch == "}":
             frames.pop()
+            eff_prev_idx = scan
+        elif not ch.isspace():
+            eff_prev_idx = scan
         scan += 1
-    if frames or quote is not None:
+    if frames or quote is not None or in_block_comment:
+        if hit_eol_or_eof or (not truncated and scan >= n and limit == n):
+            _mark_dead_frames()
+        elif truncated and scan == limit:
+            _mark_truncated_dead_frames()
         return None
     inner = text[pos + 2 : scan - 1].strip()
     if not inner or _JS_TEMPLATE_NUMERIC_RE.match(inner):
@@ -2629,6 +2768,121 @@ def _match_js_template_expr(text: str, pos: int, *, max_len: int = 256) -> Escap
         return None
     raw = text[pos:scan]
     return EscapeToken(kind="ESCAPE_CORE", raw=raw, code_key=raw.lower())
+
+
+def _find_line_end_cached(text: str, pos: int, close_cache: dict[str, int] | None) -> int:
+    if close_cache is not None:
+        cached_eol = close_cache.get("_eol", -1)
+        if close_cache.get("_eol_start", 0) <= pos <= cached_eol:
+            return cached_eol
+    n = len(text)
+    nl_r = text.find("\r", pos)
+    nl_n = text.find("\n", pos)
+    eol = n
+    if nl_r != -1:
+        eol = min(eol, nl_r)
+    if nl_n != -1:
+        eol = min(eol, nl_n)
+    if close_cache is not None:
+        close_cache["_eol_start"] = pos
+        close_cache["_eol"] = eol
+    return eol
+
+
+def _match_js_template_expr_anywidth(
+    text: str,
+    pos: int,
+    *,
+    close_cache: dict[str, int] | None = None,
+    dead_opens: set[int] | None = None,
+) -> EscapeToken | None:
+    """Match `${...}` or fullwidth/mixed `＄｛...｝` in O(n) amortized time."""
+    n = len(text)
+    if pos + 1 >= n:
+        return None
+    ch = text[pos]
+    nxt = text[pos + 1]
+    if ch not in ("$", "\uff04") or nxt not in ("{", "\uff5b"):
+        return None
+    if dead_opens is not None and pos in dead_opens:
+        return None
+    if close_cache is not None and pos < close_cache.get("${_no_close", -1):
+        return None
+
+    eol = _find_line_end_cached(text, pos, close_cache)
+    search_start = pos + 2
+    next_rbrace = -1
+    if close_cache is not None:
+        cached_rb = close_cache.get("${_next_rb", -2)
+        cached_rb_eol = close_cache.get("${_next_rb_eol", -1)
+        if cached_rb_eol == eol and (cached_rb == -1 or cached_rb >= search_start):
+            next_rbrace = cached_rb
+    if next_rbrace == -1 and (
+        close_cache is None
+        or close_cache.get("${_next_rb_eol", -1) != eol
+        or close_cache.get("${_next_rb", -2) != -1
+    ):
+        rb_ascii = text.find("}", search_start, eol)
+        rb_fw = text.find("\uff5d", search_start, eol)
+        if rb_ascii != -1 and rb_fw != -1:
+            next_rbrace = min(rb_ascii, rb_fw)
+        else:
+            next_rbrace = rb_ascii if rb_ascii != -1 else rb_fw
+        if close_cache is not None:
+            close_cache["${_next_rb"] = next_rbrace
+            close_cache["${_next_rb_eol"] = eol
+
+    if next_rbrace == -1:
+        if close_cache is not None:
+            close_cache["${_no_close"] = eol
+        return None
+    if next_rbrace >= pos + 4096:
+        return None
+
+    limit = min(eol, pos + 4096)
+    if ch == "$" and nxt == "{":
+        next_fw_rb = -2
+        if close_cache is not None:
+            cached_fw = close_cache.get("${_next_fw_rb", -2)
+            cached_fw_eol = close_cache.get("${_next_fw_rb_eol", -1)
+            if cached_fw_eol == eol and (cached_fw == -1 or cached_fw >= search_start):
+                next_fw_rb = cached_fw
+        if next_fw_rb == -2:
+            next_fw_rb = text.find("\uff5d", search_start, eol)
+            if close_cache is not None:
+                close_cache["${_next_fw_rb"] = next_fw_rb
+                close_cache["${_next_fw_rb_eol"] = eol
+        has_fw_rbrace = next_fw_rb != -1 and next_fw_rb < limit
+        tok = _match_js_template_expr(
+            text,
+            pos,
+            dead_opens=None if has_fw_rbrace else dead_opens,
+            truncated=(limit < eol),
+        )
+        if tok is not None:
+            return tok
+        # Fallback for mixed halfwidth opener `${` with fullwidth closer `｝` (or inner fullwidth).
+        if not has_fw_rbrace:
+            return None
+
+    norm_slice = text[pos:limit].translate(_FULLWIDTH_ESCAPE_TRANS)
+    norm_tok = _match_js_template_expr(
+        norm_slice,
+        0,
+        dead_opens=dead_opens,
+        base_pos=pos,
+        truncated=(limit < eol),
+        tail_text=text,
+        tail_base=pos,
+        allow_fw_close=True,
+    )
+    if norm_tok is None:
+        return None
+    return EscapeToken(
+        kind=norm_tok.kind,
+        raw=text[pos : pos + len(norm_tok.raw)],
+        code_key=norm_tok.code_key,
+    )
 
 
 def _match_yanfly_angle_end(text: str, pos: int) -> int | None:
@@ -2796,6 +3050,8 @@ def strip_ruby_tags(text: str, *, _depth: int = 0) -> str:
     out: list[str] = []
     pos = 0
     length = len(text)
+    close_cache: dict[str, int] = {}
+    dead_tpl_opens: set[int] = set()
     while pos < length:
         ch = text[pos]
         if ch in ("\\", "\uff3c", "\uffe5", "\u00a5"):
@@ -2809,15 +3065,38 @@ def strip_ruby_tags(text: str, *, _depth: int = 0) -> str:
                     out.append(strip_ruby_tags(fw_ruby_hit.group(1), _depth=_depth + 1))
                     pos = fw_ruby_hit.end()
                     continue
-            cand_text = (
-                text if ch == "\\" else f"\\{text[pos + 1 :].translate(_FULLWIDTH_ESCAPE_TRANS)}"
-            )
-            cand_pos = pos if ch == "\\" else 0
-            hit = _match_bracket_code(cand_text, cand_pos)
+            used_fw_fallback = False
+            if ch == "\\":
+                hit = _match_bracket_code(text, pos)
+                if (
+                    hit is None
+                    and pos + 1 < length
+                    and (not text[pos + 1].isascii() or text[pos + 1] in ("r", "R"))
+                ):
+                    slice_end = _find_fullwidth_escape_slice_end(
+                        text, pos, close_cache=close_cache, brackets_only=True
+                    )
+                    if slice_end != -1:
+                        cand_text = "\\" + text[pos + 1 : slice_end].translate(
+                            _FULLWIDTH_ESCAPE_TRANS
+                        )
+                        if cand_text != text[pos:slice_end]:
+                            hit = _match_bracket_code(cand_text, 0)
+                            used_fw_fallback = hit is not None
+            else:
+                slice_end = _find_fullwidth_escape_slice_end(
+                    text, pos, close_cache=close_cache, brackets_only=True
+                )
+                if slice_end == -1:
+                    out.append(ch)
+                    pos += 1
+                    continue
+                cand_text = "\\" + text[pos + 1 : slice_end].translate(_FULLWIDTH_ESCAPE_TRANS)
+                hit = _match_bracket_code(cand_text, 0)
             if hit is not None:
                 prefix, raw, end_pos = hit
                 actual_raw = text[pos : pos + len(raw)]
-                actual_end = pos + len(raw) if ch != "\\" else end_pos
+                actual_end = pos + len(raw) if (ch != "\\" or used_fw_fallback) else end_pos
                 if prefix in ("ruby", "rb", "r"):
                     bracket_idx = actual_raw.find("[")
                     if bracket_idx < 0:
@@ -2832,7 +3111,18 @@ def strip_ruby_tags(text: str, *, _depth: int = 0) -> str:
                 out.append(actual_raw)
                 pos = actual_end
                 continue
-        elif ch in ("{", "\uff5b"):
+        elif ch in ("$", "\uff04") and pos + 1 < length and text[pos + 1] in ("{", "\uff5b"):
+            tpl_tok = _match_js_template_expr_anywidth(
+                text,
+                pos,
+                close_cache=close_cache,
+                dead_opens=dead_tpl_opens,
+            )
+            if tpl_tok is not None:
+                out.append(tpl_tok.raw)
+                pos += len(tpl_tok.raw)
+                continue
+        elif ch in ("{", "\uff5b") and not (pos > 0 and text[pos - 1] in ("$", "\uff04")):
             mpp_hit = _MPP_RUBY_FW_RE.match(text, pos)
             if mpp_hit is not None:
                 out.append(strip_ruby_tags(mpp_hit.group(1), _depth=_depth + 1))
@@ -2873,12 +3163,76 @@ def _normalize_custom_tags(custom_tags: Iterable[str]) -> frozenset[str]:
 _FULLWIDTH_ESCAPE_TRANS = str.maketrans(
     "ＡＢＣＤＥＦＧＨＩＪＫＬＭＮＯＰＱＲＳＴＵＶＷＸＹＺ"
     "ａｂｃｄｅｆｇｈｉｊｋｌｍｎｏｐｑｒｓｔｕｖｗｘｙｚ"
-    "０１２３４５６７８９［］＜＞｛｝！．｜＾＄",
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789[]<>{}!.|^$",
+    "０１２３４５６７８９［］＜＞｛｝！．｜＾＄＃",
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789[]<>{}!.|^$#",
 )
 
 
-def _find_fullwidth_escape_slice_end(text: str, pos: int) -> int:
+_VALID_FW_ANGLE_PREFIXES: frozenset[str] = frozenset(_YANFLY_ANGLE_PREFIXES) | frozenset(
+    {"fontchange", "hexcolor", "centerpicture", "changeface", "picture"}
+)
+_VALID_FW_BRACE_PREFIXES: frozenset[str] = frozenset(
+    {"translate", "tl", "localize", "locale", "loc"}
+)
+
+
+def _find_cached_fw_closer(
+    text: str,
+    search_start: int,
+    eol: int,
+    *,
+    cache_key: str,
+    ascii_ch: str,
+    fw_ch: str,
+    close_cache: dict[str, int] | None,
+) -> int:
+    if close_cache is not None and close_cache.get(f"{cache_key}_eol", -1) == eol:
+        cached = close_cache.get(cache_key, -2)
+        if cached == -1 or cached >= search_start:
+            return cached
+    p_ascii = text.find(ascii_ch, search_start, eol)
+    p_fw = text.find(fw_ch, search_start, eol)
+    if p_ascii != -1 and p_fw != -1:
+        found = min(p_ascii, p_fw)
+    else:
+        found = p_ascii if p_ascii != -1 else p_fw
+    if close_cache is not None:
+        close_cache[f"{cache_key}_eol"] = eol
+        close_cache[cache_key] = found
+    return found
+
+
+def _find_cached_fw_double_gt(
+    text: str,
+    search_start: int,
+    eol: int,
+    close_cache: dict[str, int] | None,
+) -> int:
+    if close_cache is not None and close_cache.get("<<_eol", -1) == eol:
+        cached = close_cache.get("<<_next", -2)
+        if cached == -1 or cached >= search_start:
+            return cached
+    cur = search_start
+    found = -1
+    while cur + 1 < eol:
+        c = text[cur]
+        if c in (">", "\uff1e") and text[cur + 1] in (">", "\uff1e"):
+            found = cur
+            break
+        cur += 1
+    if close_cache is not None:
+        close_cache["<<_eol"] = eol
+        close_cache["<<_next"] = found
+    return found
+
+
+def _find_fullwidth_escape_slice_end(
+    text: str,
+    pos: int,
+    *,
+    close_cache: dict[str, int] | None = None,
+    brackets_only: bool = False,
+) -> int:
     """Bound fullwidth escape slicing so delimited codes >128 chars match in O(n) time."""
     n = len(text)
     scan = pos + 1
@@ -2889,54 +3243,84 @@ def _find_fullwidth_escape_slice_end(text: str, pos: int) -> int:
         scan += 1
     if scan < n and scan > pos + 1:
         opener = text[scan].translate(_FULLWIDTH_ESCAPE_TRANS)
+        if brackets_only and opener != "[":
+            return -1
         if opener == "[":
+            if close_cache is not None and scan < close_cache.get("[", -1):
+                return -1
             b_depth = 1
+            saw_close = False
             cur = scan + 1
             while cur < n and b_depth > 0:
                 c = text[cur].translate(_FULLWIDTH_ESCAPE_TRANS)
                 if c in ("\r", "\n"):
+                    if close_cache is not None and not saw_close:
+                        close_cache["["] = cur
                     return -1
                 if c == "[":
                     b_depth += 1
                     if b_depth > 9:
                         return -1
                 elif c == "]":
+                    saw_close = True
                     b_depth -= 1
                 cur += 1
-            return cur if b_depth == 0 else -1
+            if b_depth == 0:
+                return cur
+            if close_cache is not None and not saw_close:
+                close_cache["["] = n
+            return -1
         if opener == "<":
-            if scan + 1 < n and text[scan + 1].translate(_FULLWIDTH_ESCAPE_TRANS) == "<":
-                cur = scan + 2
-                while cur + 1 < n:
-                    c = text[cur]
-                    if c in ("\r", "\n"):
-                        return -1
-                    if (
-                        c.translate(_FULLWIDTH_ESCAPE_TRANS) == ">"
-                        and text[cur + 1].translate(_FULLWIDTH_ESCAPE_TRANS) == ">"
-                    ):
-                        return cur + 2
-                    cur += 1
+            prefix_norm = text[pos + 1 : scan].translate(_FULLWIDTH_ESCAPE_TRANS).lower()
+            if prefix_norm not in _VALID_FW_ANGLE_PREFIXES:
                 return -1
-            cur = scan + 1
-            while cur < n:
-                c = text[cur]
-                if c in ("\r", "\n"):
+            eol = _find_line_end_cached(text, scan, close_cache)
+            if scan + 1 < eol and text[scan + 1].translate(_FULLWIDTH_ESCAPE_TRANS) == "<":
+                if close_cache is not None and scan < close_cache.get("<<", -1):
                     return -1
-                if c.translate(_FULLWIDTH_ESCAPE_TRANS) == ">":
-                    return cur + 1
-                cur += 1
-            return -1
+                found = _find_cached_fw_double_gt(text, scan + 2, eol, close_cache)
+                if found == -1:
+                    if close_cache is not None:
+                        close_cache["<<"] = eol
+                    return -1
+                return found + 2
+            if close_cache is not None and scan < close_cache.get("<", -1):
+                return -1
+            found = _find_cached_fw_closer(
+                text,
+                scan + 1,
+                eol,
+                cache_key="<_next",
+                ascii_ch=">",
+                fw_ch="\uff1e",
+                close_cache=close_cache,
+            )
+            if found == -1:
+                if close_cache is not None:
+                    close_cache["<"] = eol
+                return -1
+            return found + 1
         if opener == "{":
-            cur = scan + 1
-            while cur < n:
-                c = text[cur]
-                if c in ("\r", "\n"):
-                    return -1
-                if c.translate(_FULLWIDTH_ESCAPE_TRANS) == "}":
-                    return cur + 1
-                cur += 1
-            return -1
+            prefix_norm = text[pos + 1 : scan].translate(_FULLWIDTH_ESCAPE_TRANS).lower()
+            if prefix_norm not in _VALID_FW_BRACE_PREFIXES:
+                return -1
+            if close_cache is not None and scan < close_cache.get("{", -1):
+                return -1
+            eol = _find_line_end_cached(text, scan, close_cache)
+            found = _find_cached_fw_closer(
+                text,
+                scan + 1,
+                eol,
+                cache_key="{_next",
+                ascii_ch="}",
+                fw_ch="\uff5d",
+                close_cache=close_cache,
+            )
+            if found == -1:
+                if close_cache is not None:
+                    close_cache["{"] = eol
+                return -1
+            return found + 1
     return min(n, pos + 128)
 
 
@@ -2946,10 +3330,17 @@ def _match_escape_at(
     *,
     custom_tag_set: frozenset[str] = frozenset(),
     enable_mz_slug_macros: bool = True,
+    close_cache: dict[str, int] | None = None,
+    dead_tpl_opens: set[int] | None = None,
 ) -> EscapeToken | None:
     ch = text[pos]
-    if ch == "$":
-        return _match_js_template_expr(text, pos)
+    if ch in ("$", "\uff04"):
+        return _match_js_template_expr_anywidth(
+            text,
+            pos,
+            close_cache=close_cache,
+            dead_opens=dead_tpl_opens,
+        )
     if ch in ("\uff3c", "\uffe5", "\u00a5"):
         if ch == "\u00a5" and (
             pos + 1 >= len(text) or text[pos + 1].isdigit() or text[pos + 1].isspace()
@@ -2963,7 +3354,7 @@ def _match_escape_at(
                 raw = text[pos : fw_ruby_hit.end()]
                 norm_key = fw_ruby_hit.group(0).translate(_FULLWIDTH_ESCAPE_TRANS).lower()
                 return EscapeToken(kind="ESCAPE_YANFLY", raw=raw, code_key=norm_key)
-        slice_end = _find_fullwidth_escape_slice_end(text, pos)
+        slice_end = _find_fullwidth_escape_slice_end(text, pos, close_cache=close_cache)
         if slice_end == -1:
             return None
         norm_slice = "\\" + text[pos + 1 : slice_end].translate(_FULLWIDTH_ESCAPE_TRANS)
@@ -3000,7 +3391,12 @@ def _match_escape_at(
             yanfly_hit = yanfly_re.match(text, pos)
             if yanfly_hit is not None:
                 raw = yanfly_hit.group(0)
-                return EscapeToken(kind="ESCAPE_YANFLY", raw=raw, code_key=raw.lower())
+                code_key = (
+                    raw.translate(_FULLWIDTH_ESCAPE_TRANS).lower()
+                    if raw[:9].lower() == "\\hexcolor"
+                    else raw.lower()
+                )
+                return EscapeToken(kind="ESCAPE_YANFLY", raw=raw, code_key=code_key)
 
         angle_end = _match_yanfly_angle_end(text, pos)
         if angle_end is not None:
@@ -3047,8 +3443,31 @@ def _match_escape_at(
                 return EscapeToken(kind="ESCAPE_WAIT_PAIR", raw=raw, code_key=raw)
             if nxt == "^":
                 return EscapeToken(kind="ESCAPE_CARET", raw=raw, code_key=raw)
+            if nxt in ("{", "\uff5b"):
+                fw_ruby_hit = _MPP_RUBY_FW_RE.match(text, pos + 1)
+                if fw_ruby_hit is not None:
+                    raw = text[pos : fw_ruby_hit.end()]
+                    norm_key = fw_ruby_hit.group(0).translate(_FULLWIDTH_ESCAPE_TRANS).lower()
+                    return EscapeToken(kind="ESCAPE_YANFLY", raw=raw, code_key=norm_key)
             if nxt in ("{", "}"):
                 return EscapeToken(kind="ESCAPE_SIZE", raw=raw, code_key=raw)
+            if not nxt.isascii() or nxt in ("r", "R", "c", "C", "o", "O", "h", "H"):
+                slice_end = _find_fullwidth_escape_slice_end(text, pos, close_cache=close_cache)
+                if slice_end != -1:
+                    norm_slice = "\\" + text[pos + 1 : slice_end].translate(_FULLWIDTH_ESCAPE_TRANS)
+                    if norm_slice != text[pos:slice_end]:
+                        norm_tok = _match_escape_at(
+                            norm_slice,
+                            0,
+                            custom_tag_set=custom_tag_set,
+                            enable_mz_slug_macros=enable_mz_slug_macros,
+                        )
+                        if norm_tok is not None:
+                            return EscapeToken(
+                                kind=norm_tok.kind,
+                                raw=text[pos : pos + len(norm_tok.raw)],
+                                code_key=norm_tok.code_key,
+                            )
         return None
 
     if ch == "<":
@@ -3122,52 +3541,530 @@ def _match_escape_at(
     return None
 
 
-def _skip_js_quote(text: str, pos: int) -> int:
+def _skip_js_quote(text: str, pos: int, *, _depth: int = 0) -> int:
     """Skip a JS quoted string literal starting at `pos`, returning index after closing quote."""
     quote = text[pos]
     pos += 1
     length = len(text)
     while pos < length:
-        if text[pos] == "\\":
+        ch = text[pos]
+        if ch == "\\":
+            pos += 3 if text.startswith("\r\n", pos + 1) else 2
+            continue
+        if quote in ("'", '"') and ch in ("\r", "\n"):
+            return pos
+        if quote == "`" and _depth < 8 and text.startswith("${", pos):
             pos += 2
-        elif text[pos] == quote:
+            brace_depth = 1
+            while pos < length and brace_depth > 0:
+                inner_ch = text[pos]
+                if inner_ch in ("'", '"', "`"):
+                    pos = _skip_js_quote(text, pos, _depth=_depth + 1)
+                    continue
+                if inner_ch == "{":
+                    brace_depth += 1
+                elif inner_ch == "}":
+                    brace_depth -= 1
+                pos += 1
+            continue
+        if ch == quote:
             return pos + 1
-        else:
-            pos += 1
+        pos += 1
     return length
+
+
+_JS_QUOTE_PREFIX_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "return",
+        "case",
+        "throw",
+        "typeof",
+        "void",
+        "delete",
+        "in",
+        "of",
+        "instanceof",
+        "new",
+        "else",
+        "yield",
+        "await",
+    }
+)
+
+
+def _record_dead_quote_range(
+    dead_quote_eol: dict[str, tuple[int, int]],
+    quote: str,
+    fail_start: int,
+    fail_end: int,
+) -> None:
+    prev = dead_quote_eol.get(quote)
+    if prev is not None and prev[1] == fail_end:
+        dead_quote_eol[quote] = (min(prev[0], fail_start), fail_end)
+    else:
+        dead_quote_eol[quote] = (fail_start, fail_end)
+
+
+def _skip_js_quote_closed(
+    text: str,
+    pos: int,
+    dead_quote_eol: dict[str, tuple[int, int]],
+    *,
+    dead_state: dict[str, int] | None = None,
+    dead_bt_starts: set[int] | None = None,
+    _depth: int = 0,
+) -> int | None:
+    """Skip a closed JS quoted string starting at `pos`, or return None if unclosed."""
+    del _depth
+    quote = text[pos]
+    dead_range = dead_quote_eol.get(quote)
+    if dead_range is not None and dead_range[0] <= pos < dead_range[1]:
+        return None
+    if quote == "`" and dead_bt_starts is not None and pos in dead_bt_starts:
+        return None
+    length = len(text)
+    if quote in ("'", '"'):
+        cur = pos + 1
+        while cur < length:
+            ch = text[cur]
+            if ch == "\\":
+                cur += 3 if text.startswith("\r\n", cur + 1) else 2
+                continue
+            if ch in ("\r", "\n"):
+                _record_dead_quote_range(dead_quote_eol, quote, pos, cur)
+                return None
+            if ch == quote:
+                return cur + 1
+            cur += 1
+        _record_dead_quote_range(dead_quote_eol, quote, pos, length)
+        return None
+
+    eff_dead_state = dead_state if dead_state is not None else {}
+    bt_stack: list[list[Any]] = [[pos, False]]
+    expr_stack: list[list[Any]] = []
+    cur = pos + 1
+    while bt_stack and cur < length:
+        if len(expr_stack) < len(bt_stack):
+            ch = text[cur]
+            if ch == "\\":
+                cur += 3 if text.startswith("\r\n", cur + 1) else 2
+                continue
+            if ch == "$" and cur + 1 < length and text[cur + 1] == "{":
+                bt_stack[-1][1] = True
+                expr_stack.append([cur + 2, None, -1, 1])
+                cur += 2
+                continue
+            if ch == "`":
+                bt_stack.pop()
+                cur += 1
+                if not bt_stack:
+                    return cur
+                expr_stack[-1][1] = cur - 1
+                continue
+            cur += 1
+            continue
+
+        es = expr_stack[-1]
+        inner_ch = text[cur]
+        if inner_ch in ("'", '"'):
+            q_dead = dead_quote_eol.get(inner_ch)
+            if q_dead is not None and q_dead[0] <= cur < q_dead[1]:
+                es[1] = cur
+                cur += 1
+                continue
+            q_scan = cur + 1
+            q_closed = -1
+            while q_scan < length:
+                qc = text[q_scan]
+                if qc == "\\":
+                    q_scan += 3 if text.startswith("\r\n", q_scan + 1) else 2
+                    continue
+                if qc in ("\r", "\n"):
+                    _record_dead_quote_range(dead_quote_eol, inner_ch, cur, q_scan)
+                    break
+                if qc == inner_ch:
+                    q_closed = q_scan + 1
+                    break
+                q_scan += 1
+            else:
+                _record_dead_quote_range(dead_quote_eol, inner_ch, cur, length)
+            if q_closed != -1:
+                es[1] = q_closed - 1
+                cur = q_closed
+                continue
+            es[1] = cur
+            cur += 1
+            continue
+        if inner_ch == "`":
+            bt_dead = dead_quote_eol.get("`")
+            if (bt_dead is not None and bt_dead[0] <= cur < bt_dead[1]) or (
+                dead_bt_starts is not None and cur in dead_bt_starts
+            ):
+                es[1] = cur
+                cur += 1
+                continue
+            bt_stack.append([cur, False])
+            cur += 1
+            continue
+        if inner_ch == "/":
+            skipped = _skip_js_comment_or_regex_in_paren(
+                text,
+                cur,
+                es[0],
+                length,
+                es[1],
+                eff_dead_state,
+                prev_was_regex=(es[1] is not None and es[1] == es[2]),
+            )
+            if skipped is not None:
+                cur, es[1], was_rx = skipped
+                if was_rx and es[1] is not None:
+                    es[2] = es[1]
+                continue
+        if inner_ch == "{":
+            es[3] += 1
+            es[1] = cur
+        elif inner_ch == "}":
+            es[3] -= 1
+            if es[3] == 0:
+                expr_stack.pop()
+                cur += 1
+                continue
+            es[1] = cur
+        elif not inner_ch.isspace():
+            es[1] = cur
+        cur += 1
+
+    if len(bt_stack) == 1 and not bt_stack[0][1]:
+        _record_dead_quote_range(dead_quote_eol, "`", pos, length)
+    elif dead_bt_starts is not None:
+        for bt_pos, _ in bt_stack:
+            dead_bt_starts.add(bt_pos)
+    return None
+
+
+def _is_word_internal_apostrophe(text: str, pos: int) -> bool:
+    """Return True for prose contractions (e.g. Don't, Player's), not JS string openers."""
+    if pos <= 0 or text[pos] != "'" or not text[pos - 1].isalnum():
+        return False
+    end = pos
+    start = end - 1
+    while start >= 0 and (text[start].isalnum() or text[start] in ("_", "$")):
+        start -= 1
+    if start >= 0 and text[start] == ".":
+        return False
+    return text[start + 1 : end] not in _JS_QUOTE_PREFIX_KEYWORDS
+
+
+def _skip_js_comment_or_regex_in_paren(
+    text: str,
+    scan: int,
+    start_floor: int,
+    length: int,
+    eff_prev_idx: int | None,
+    dead_state: dict[str, int],
+    *,
+    prev_was_regex: bool = False,
+) -> tuple[int, int | None, bool] | None:
+    """Skip JS `/*...*/`, `//...`, or `/.../` at `scan`; return `(next_pos, eff_prev, was_rx)`."""
+    if text[scan] != "/":
+        return None
+    if scan + 1 < length:
+        nxt = text[scan + 1]
+        if nxt == "*":
+            bc_dead_from = dead_state.get("block_comment", -1)
+            if bc_dead_from != -1 and scan >= bc_dead_from:
+                return None
+            end_c = text.find("*/", scan + 2)
+            if end_c == -1:
+                dead_state["block_comment"] = (
+                    scan if bc_dead_from == -1 else min(bc_dead_from, scan)
+                )
+                return None
+            return end_c + 2, eff_prev_idx, False
+        if nxt == "/":
+            nl_r = text.find("\r", scan + 2)
+            nl_n = text.find("\n", scan + 2)
+            end_l = length
+            if nl_r != -1:
+                end_l = min(end_l, nl_r)
+            if nl_n != -1:
+                end_l = min(end_l, nl_n)
+            return end_l, eff_prev_idx, False
+    if _is_regex_slash_start(
+        text,
+        start_floor,
+        scan,
+        eff_prev_idx=eff_prev_idx,
+        prev_was_regex=prev_was_regex,
+    ):
+        reg_end = _scan_js_regex_end(text, scan, length, dead_state=dead_state)
+        if reg_end is not None:
+            return reg_end, reg_end - 1, True
+    return None
+
+
+class _ChoiceDirectiveScanner:
+    """Linear-time, directive-local scanner for MPP_ChoiceEX `if(...)`/`en(...)`."""
+
+    __slots__ = (
+        "_dead_bt_starts",
+        "_dead_quote_eol",
+        "_dead_state",
+        "_glued_done",
+        "_glued_match",
+        "_length",
+        "_paren_map",
+        "_strong_done",
+        "_strong_match",
+        "_text",
+        "_unclosed",
+    )
+
+    def __init__(self, text: str) -> None:
+        self._text = text
+        self._length = len(text)
+        self._paren_map: dict[int, int] = {}
+        self._unclosed: set[int] = set()
+        self._dead_quote_eol: dict[str, tuple[int, int]] = {}
+        self._dead_bt_starts: set[int] = set()
+        self._dead_state: dict[str, int] = {}
+        self._glued_match: re.Match[str] | None = None
+        self._glued_done = False
+        self._strong_match: re.Match[str] | None = None
+        self._strong_done = False
+
+    def _find_close_end(self, open_pos: int) -> int | None:
+        cached = self._paren_map.get(open_pos)
+        if cached is not None:
+            return cached
+        if open_pos in self._unclosed:
+            return None
+        text = self._text
+        length = self._length
+        paren_map = self._paren_map
+        dead_q = self._dead_quote_eol
+        dead_bt = self._dead_bt_starts
+        dead_state = self._dead_state
+        paren_stack: list[int] = [open_pos]
+        eff_prev_idx: int | None = None
+        last_regex_end_idx = -1
+        scan = open_pos + 1
+        while scan < length and paren_stack:
+            ch = text[scan]
+            if ch in ("'", '"', "`"):
+                if _is_word_internal_apostrophe(text, scan):
+                    eff_prev_idx = scan
+                    scan += 1
+                    continue
+                q_end = _skip_js_quote_closed(
+                    text, scan, dead_q, dead_state=dead_state, dead_bt_starts=dead_bt
+                )
+                if q_end is not None:
+                    eff_prev_idx = q_end - 1
+                    scan = q_end
+                    continue
+                eff_prev_idx = scan
+                scan += 1
+                continue
+            if ch == "/":
+                skipped = _skip_js_comment_or_regex_in_paren(
+                    text,
+                    scan,
+                    open_pos + 1,
+                    length,
+                    eff_prev_idx,
+                    dead_state,
+                    prev_was_regex=(
+                        eff_prev_idx is not None and eff_prev_idx == last_regex_end_idx
+                    ),
+                )
+                if skipped is not None:
+                    scan, eff_prev_idx, was_rx = skipped
+                    if was_rx and eff_prev_idx is not None:
+                        last_regex_end_idx = eff_prev_idx
+                    continue
+            if ch == "(":
+                paren_stack.append(scan)
+                eff_prev_idx = scan
+            elif ch == ")":
+                paren_map[paren_stack.pop()] = scan + 1
+                eff_prev_idx = scan
+            elif not ch.isspace():
+                eff_prev_idx = scan
+            scan += 1
+        if paren_stack:
+            self._unclosed.update(paren_stack)
+        return paren_map.get(open_pos)
+
+    def _has_cond(self, inner_start: int, inner_end: int, *, glued_left: bool) -> bool:
+        if glued_left:
+            if self._glued_done:
+                return False
+            m = self._glued_match
+            if m is None or m.start() < inner_start:
+                m = _JS_COND_GLUED_RE.search(self._text, inner_start)
+                self._glued_match = m
+                if m is None:
+                    self._glued_done = True
+                    return False
+            return m.end() <= inner_end
+        if not self._strong_done:
+            m = self._strong_match
+            if m is None or m.start() < inner_start:
+                m = _JS_COND_STRONG_CORE_RE.search(self._text, inner_start)
+                self._strong_match = m
+                if m is None:
+                    self._strong_done = True
+            if m is not None and m.end() <= inner_end:
+                return True
+        return _JS_COND_LITERAL_RE.fullmatch(self._text, inner_start, inner_end) is not None
+
+    def match_at(self, pos: int) -> tuple[str, int] | None:
+        if not self._text.startswith(("if(", "en("), pos):
+            return None
+        end_pos = self._find_close_end(pos + 2)
+        if end_pos is None:
+            return None
+        glued_left = pos > 0 and self._text[pos - 1].isalnum()
+        if not self._has_cond(pos + 3, end_pos - 1, glued_left=glued_left):
+            return None
+        return self._text[pos:end_pos], end_pos
+
+
+def _build_js_paren_map(text: str) -> dict[int, int]:
+    """Precompute quote-, comment-, and regex-aware balanced `(` -> `)` end indices in O(n)."""
+    open_to_close: dict[int, int] = {}
+    paren_stack: list[int] = []
+    dead_q: dict[str, tuple[int, int]] = {}
+    dead_bt: set[int] = set()
+    dead_state: dict[str, int] = {}
+    eff_prev_idx: int | None = None
+    last_regex_end_idx = -1
+    scan = 0
+    length = len(text)
+    while scan < length:
+        ch = text[scan]
+        if ch in ("'", '"', "`"):
+            if _is_word_internal_apostrophe(text, scan):
+                eff_prev_idx = scan
+                scan += 1
+                continue
+            q_end = _skip_js_quote_closed(
+                text, scan, dead_q, dead_state=dead_state, dead_bt_starts=dead_bt
+            )
+            if q_end is not None:
+                eff_prev_idx = q_end - 1
+                scan = q_end
+                continue
+            eff_prev_idx = scan
+            scan += 1
+            continue
+        if ch == "/":
+            skipped = _skip_js_comment_or_regex_in_paren(
+                text,
+                scan,
+                0,
+                length,
+                eff_prev_idx,
+                dead_state,
+                prev_was_regex=(eff_prev_idx is not None and eff_prev_idx == last_regex_end_idx),
+            )
+            if skipped is not None:
+                scan, eff_prev_idx, was_rx = skipped
+                if was_rx and eff_prev_idx is not None:
+                    last_regex_end_idx = eff_prev_idx
+                continue
+        if ch == "(":
+            paren_stack.append(scan)
+            eff_prev_idx = scan
+        elif ch == ")" and paren_stack:
+            open_to_close[paren_stack.pop()] = scan + 1
+            eff_prev_idx = scan
+        elif not ch.isspace():
+            eff_prev_idx = scan
+        scan += 1
+    return open_to_close
 
 
 def _scan_balanced_paren(text: str, open_paren_pos: int) -> int | None:
     """Return exclusive end index after matching `)` for `(`, or None if unbalanced."""
     if open_paren_pos < 0 or open_paren_pos >= len(text) or text[open_paren_pos] != "(":
         return None
+    dead_q: dict[str, tuple[int, int]] = {}
+    dead_bt: set[int] = set()
+    dead_state: dict[str, int] = {}
+    eff_prev_idx: int | None = None
+    last_regex_end_idx = -1
     scan = open_paren_pos + 1
     depth = 1
     length = len(text)
     while scan < length and depth > 0:
         ch = text[scan]
         if ch in ("'", '"', "`"):
-            scan = _skip_js_quote(text, scan)
+            if _is_word_internal_apostrophe(text, scan):
+                eff_prev_idx = scan
+                scan += 1
+                continue
+            q_end = _skip_js_quote_closed(
+                text, scan, dead_q, dead_state=dead_state, dead_bt_starts=dead_bt
+            )
+            if q_end is not None:
+                eff_prev_idx = q_end - 1
+                scan = q_end
+                continue
+            eff_prev_idx = scan
+            scan += 1
             continue
+        if ch == "/":
+            skipped = _skip_js_comment_or_regex_in_paren(
+                text,
+                scan,
+                open_paren_pos + 1,
+                length,
+                eff_prev_idx,
+                dead_state,
+                prev_was_regex=(eff_prev_idx is not None and eff_prev_idx == last_regex_end_idx),
+            )
+            if skipped is not None:
+                scan, eff_prev_idx, was_rx = skipped
+                if was_rx and eff_prev_idx is not None:
+                    last_regex_end_idx = eff_prev_idx
+                continue
         if ch == "(":
             depth += 1
+            eff_prev_idx = scan
         elif ch == ")":
             depth -= 1
+            eff_prev_idx = scan
+        elif not ch.isspace():
+            eff_prev_idx = scan
         scan += 1
     return scan if depth == 0 else None
 
 
-def match_choice_directive_at(text: str, pos: int) -> tuple[str, int] | None:
+def match_choice_directive_at(
+    text: str,
+    pos: int,
+    *,
+    _end_pos: int | None = None,
+) -> tuple[str, int] | None:
     """Match a case-sensitive MPP_ChoiceEX `if(...)`/`en(...)` directive at `pos`."""
     if not text.startswith(("if(", "en("), pos):
         return None
-    end_pos = _scan_balanced_paren(text, pos + 2)
+    end_pos = _scan_balanced_paren(text, pos + 2) if _end_pos is None else _end_pos
     if end_pos is None:
         return None
-    inner = text[pos + 3 : end_pos - 1]
+    inner_start = pos + 3
+    inner_end = end_pos - 1
     glued_left = pos > 0 and text[pos - 1].isalnum()
-    cond_re = _JS_COND_GLUED_RE if glued_left else _JS_COND_STRONG_RE
-    if not cond_re.search(inner):
+    if glued_left:
+        if _JS_COND_GLUED_RE.search(text, inner_start, inner_end) is None:
+            return None
+    elif (
+        _JS_COND_STRONG_CORE_RE.search(text, inner_start, inner_end) is None
+        and _JS_COND_LITERAL_RE.fullmatch(text, inner_start, inner_end) is None
+    ):
         return None
     return text[pos:end_pos], end_pos
 
@@ -3185,6 +4082,9 @@ def _tokenize_mv_escapes_impl(
     pos = 0
     length = len(text)
     search_trigger = _TOKEN_TRIGGER_RE.search
+    choice_scanner: _ChoiceDirectiveScanner | None = None
+    close_cache: dict[str, int] = {}
+    dead_tpl_opens: set[int] = set()
 
     while pos < length:
         m = search_trigger(text, pos)
@@ -3197,12 +4097,14 @@ def _tokenize_mv_escapes_impl(
         if m_start > pos:
             text_buf.append(text[pos:m_start])
         ch = text[m_start]
-        if ch in ("\\", "\uff3c", "\uffe5", "\u00a5", "<", "%", "[", "{", "\uff5b", "$"):
+        if ch in ("\\", "\uff3c", "\uffe5", "\u00a5", "<", "%", "[", "{", "\uff5b", "$", "\uff04"):
             matched = _match_escape_at(
                 text,
                 m_start,
                 custom_tag_set=custom_tag_set,
                 enable_mz_slug_macros=enable_mz_slug_macros,
+                close_cache=close_cache,
+                dead_tpl_opens=dead_tpl_opens,
             )
             if matched is not None:
                 if text_buf:
@@ -3212,7 +4114,9 @@ def _tokenize_mv_escapes_impl(
                 pos = m_start + len(matched.raw)
                 continue
         else:
-            cond_hit = match_choice_directive_at(text, m_start)
+            if choice_scanner is None:
+                choice_scanner = _ChoiceDirectiveScanner(text)
+            cond_hit = choice_scanner.match_at(m_start)
             if cond_hit is not None:
                 raw, end_pos = cond_hit
                 if text_buf:
@@ -5015,6 +5919,38 @@ def _emit_free_dummy(
     out.append(dummy)
 
 
+def _build_term_replacement_cf_map(
+    replacements: Mapping[str, str] | None,
+) -> dict[str, str] | None:
+    if not replacements:
+        return None
+    cf_map: dict[str, str] = {}
+    for k, v in replacements.items():
+        cf_map.setdefault(k.casefold(), v)
+    return cf_map
+
+
+def _resolve_term_replacement(
+    term: str,
+    replacements: Mapping[str, str] | None,
+    cf_map: Mapping[str, str] | None = None,
+) -> str:
+    if not replacements:
+        return term
+    exact = replacements.get(term)
+    if exact is not None:
+        return exact
+    folded_key = term.casefold()
+    if cf_map is not None:
+        folded = cf_map.get(folded_key)
+        if folded is not None:
+            return folded
+    for k, v in replacements.items():
+        if k.casefold() == folded_key:
+            return v
+    return term
+
+
 def _mask_free_html(
     items: Sequence[tuple[bool, EscapeToken | str]],
     source_text: str,
@@ -5041,6 +5977,7 @@ def _mask_free_html(
     strip_trailing_space_indices: set[int] = set()
     allocator = _DummyNameAllocator(source_text)
     possessive_targets = _collect_trailing_possessive_targets(items)
+    repl_cf_map = _build_term_replacement_cf_map(term_replacements)
     out: list[str] = []
 
     def emit_void(idx: int, raw_val: str) -> None:
@@ -5064,7 +6001,7 @@ def _mask_free_html(
 
         if is_term:
             assert isinstance(payload, str)
-            resolved = term_replacements.get(payload, payload) if term_replacements else payload
+            resolved = _resolve_term_replacement(payload, term_replacements, repl_cf_map)
             dummy = allocator.alloc(
                 payload,
                 prefer_s_ending=payload in possessive_targets,
@@ -5207,6 +6144,55 @@ def _mask_free_plain(
     void_spacing: dict[str, tuple[bool, bool]] = {}
     used_tokens: set[str] = set()
     source_lower = source_text.lower()
+    repl_cf_map = _build_term_replacement_cf_map(term_replacements)
+    blocked_zxc_runs: set[str] = set()
+    zxc_pos = source_lower.find("zxc")
+    while zxc_pos != -1:
+        dig_start = zxc_pos + 3
+        dig_end = dig_start
+        while (
+            dig_end < len(source_lower)
+            and source_lower[dig_end].isascii()
+            and source_lower[dig_end].isdigit()
+        ):
+            dig_end += 1
+        if dig_end - dig_start >= 2:
+            blocked_zxc_runs.add(source_lower[dig_start:dig_end])
+        zxc_pos = source_lower.find("zxc", zxc_pos + 1)
+    blocked_zxc_digits = sorted(blocked_zxc_runs)
+
+    blocked_nums: set[str] = set()
+    num_sources = [source_text]
+    if term_replacements:
+        num_sources.extend(term_replacements.values())
+    for ns_text in num_sources:
+        idx_n = 0
+        ns_len = len(ns_text)
+        while idx_n < ns_len:
+            if ns_text[idx_n].isascii() and ns_text[idx_n].isdigit():
+                end_n = idx_n + 1
+                while end_n < ns_len and (
+                    (ns_text[end_n].isascii() and ns_text[end_n].isdigit())
+                    or (
+                        ns_text[end_n] == ","
+                        and end_n + 3 < ns_len
+                        and ns_text[end_n + 1 : end_n + 4].isascii()
+                        and ns_text[end_n + 1 : end_n + 4].isdigit()
+                    )
+                ):
+                    end_n += 1
+                digits = ns_text[idx_n:end_n].replace(",", "")
+                dlen = len(digits)
+                if dlen >= 4:
+                    blocked_nums.add(digits)
+                    max_w = min(dlen, 8)
+                    for win in range(4, max_w + 1):
+                        for start_w in range(dlen - win + 1):
+                            blocked_nums.add(digits[start_w : start_w + win])
+                idx_n = end_n
+                continue
+            idx_n += 1
+
     num_val = 7391
     opaque_idx = 0
     allocator = _DummyNameAllocator(source_text)
@@ -5216,15 +6202,20 @@ def _mask_free_plain(
     def next_opaque() -> str:
         nonlocal opaque_idx
         while True:
-            cand = f"ZXC{opaque_idx:02d}"
+            num_part = f"{opaque_idx:02d}"
+            cand = f"ZXC{num_part}"
             opaque_idx += 1
-            if cand.lower() not in source_lower and cand not in used_tokens:
+            b_idx = bisect_left(blocked_zxc_digits, num_part)
+            is_blocked = b_idx < len(blocked_zxc_digits) and blocked_zxc_digits[b_idx].startswith(
+                num_part
+            )
+            if not is_blocked and cand not in used_tokens:
                 used_tokens.add(cand)
                 return cand
 
     def next_sentinel_num() -> str:
         nonlocal num_val
-        while str(num_val) in source_text or str(num_val) in used_tokens:
+        while str(num_val) in blocked_nums or str(num_val) in used_tokens:
             num_val += 1
         cand = str(num_val)
         num_val += 1
@@ -5246,7 +6237,7 @@ def _mask_free_plain(
     for idx, (is_term, payload) in enumerate(items):
         if is_term:
             assert isinstance(payload, str)
-            resolved = term_replacements.get(payload, payload) if term_replacements else payload
+            resolved = _resolve_term_replacement(payload, term_replacements, repl_cf_map)
             dummy = allocator.alloc(
                 payload,
                 prefer_s_ending=payload in possessive_targets,
@@ -5338,6 +6329,7 @@ def _mask_ai(
     counters: dict[str, int] = {}
     source_lower = source_text.lower()
     taken_lower: set[str] = {f"<{m.group(1).lower()}>" for m in _AI_TAG_RE.finditer(source_text)}
+    repl_cf_map = _build_term_replacement_cf_map(term_replacements)
     term_idx = 0
     out: list[str] = []
 
@@ -5357,9 +6349,7 @@ def _mask_ai(
             assert isinstance(payload, str)
             tag = alloc_tag("T", term_idx)
             term_idx = counters["T"]
-            inline_map[tag] = (
-                term_replacements.get(payload, payload) if term_replacements else payload
-            )
+            inline_map[tag] = _resolve_term_replacement(payload, term_replacements, repl_cf_map)
             if void_spacing is not None and idx > 0 and _item_ends_with_space(items[idx - 1]):
                 # Record left space only so trailing clitics like <T0>nya remain attached.
                 void_spacing[tag] = (True, False)
@@ -5877,12 +6867,12 @@ def _restore_bold_tags_with_spacing(
             if m is None:
                 rebuilt.append(part)
                 continue
-            changed = True
             tag_id, inner = m.group(2), m.group(3)
             entry = pair_map.get(tag_id)
             if entry is None:
-                rebuilt.append(inner)
+                rebuilt.append(part)
                 continue
+            changed = True
             open_code, close_code, had_lead, had_trail = entry
             had_before, had_after = pair_outer_spacing.get(tag_id, (False, False))
             if not had_lead:
@@ -6188,20 +7178,21 @@ def _unescape_known_free_html_placeholders(
         m.group(1)
         for m in re.finditer(r"<x\s+id\s*=\s*['\"]?(\d+)['\"]?\s*/?>", body, re.IGNORECASE)
     }
-    # Track open counts per tag name so mismatched closers stay escaped.
-    unescaped_pair_counts: dict[str, int] = {"b": 0, "i": 0, "strong": 0}
+    # Track open tag stack so crossed closers stay escaped (strict LIFO nesting).
+    open_pair_stack: list[str] = []
+    pair_tag_names = frozenset(("b", "i", "strong"))
 
     def _replace(match: re.Match[str]) -> str:
         slash, tag, rest, tag_id = match.groups()
         tag_l = tag.lower()
-        if tag_l in unescaped_pair_counts:
+        if tag_l in pair_tag_names:
             if slash:
-                if unescaped_pair_counts[tag_l] > 0:
-                    unescaped_pair_counts[tag_l] -= 1
+                if open_pair_stack and open_pair_stack[-1] == tag_l:
+                    open_pair_stack.pop()
                     return f"</{tag}>"
                 return match.group(0)
             if tag_id and tag_id in known_pair_ids and tag_id not in present_open_pair_ids:
-                unescaped_pair_counts[tag_l] += 1
+                open_pair_stack.append(tag_l)
                 return f"<{tag}{html.unescape(rest)}>"
             return match.group(0)
         if tag_id and tag_id in known_inline_ids and tag_id not in present_x:
@@ -6468,7 +7459,6 @@ _EXEC_REGEX_PREFIX_KW = frozenset(
         "throw",
         "case",
         "in",
-        "of",
         "typeof",
         "void",
         "delete",
@@ -6536,8 +7526,8 @@ def _normalize_exec_scan_text(text: str) -> str:
 
 _EXEC_COND_HEADER_KW = frozenset({"if", "while", "for", "with"})
 _EXEC_REGEX_KW_LAST_CHARS = frozenset("netofsywde")
-_EXEC_REGEX_PREFIX_CHARS = frozenset("([{:,;!?&|~^+-*%<=>}")
-_EXEC_REGEX_FAST_CHECK = frozenset(" \t\r\n\v\f([{:,;!?&|~^+-*%<=>})netofsywde")
+_EXEC_REGEX_PREFIX_CHARS = frozenset("([{:,;!?&|~^+-*%<=>}/")
+_EXEC_REGEX_FAST_CHECK = frozenset(" \t\r\n\v\f([{:,;!?&|~^+-*%<=>}/)netofsywde")
 _EXEC_ANGLE_SHIFT_NEXT_CHARS = frozenset(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_$(\"'`+-!~=> \t\r\n\v\f"
 )
@@ -6550,10 +7540,170 @@ def _advance_eff_prev_idx(text: str, floor: int, end_pos: int, eff_prev_idx: int
     return k if k >= floor else eff_prev_idx
 
 
+def _is_member_access_dot(text: str, floor: int, dot_idx: int) -> bool:
+    """Return True when `text[dot_idx]` is a property-access `.` (not `...` spread)."""
+    if dot_idx < floor or text[dot_idx] != ".":
+        return False
+    return not (dot_idx - 2 >= floor and text[dot_idx - 1] == "." and text[dot_idx - 2] == ".")
+
+
+def _prev_js_line_start(text: str, floor: int, idx: int) -> int:
+    nl_n = text.rfind("\n", floor, idx + 1)
+    nl_r = text.rfind("\r", floor, idx + 1)
+    start = max(floor, nl_n + 1, nl_r + 1)
+    if not text.isascii():
+        nl_ls = text.rfind("\u2028", start, idx + 1)
+        nl_ps = text.rfind("\u2029", start, idx + 1)
+        start = max(start, nl_ls + 1, nl_ps + 1)
+    return start
+
+
+def _find_js_block_comment_open(text: str, floor: int, close_star_idx: int) -> int:
+    """Find the outermost `/*` matching `*/` at `close_star_idx` linearly."""
+    last_open = text.rfind("/*", floor, close_star_idx)
+    if last_open == -1:
+        return -1
+    prev_close = text.rfind("*/", floor, last_open)
+    if prev_close != -1:
+        if prev_close > floor and text[prev_close - 1] == "/":
+            prev_prev_close = text.rfind("*/", floor, prev_close - 1)
+            earlier_from = floor if prev_prev_close == -1 else prev_prev_close + 2
+            bound = (
+                prev_close - 1
+                if text.find("/*", earlier_from, prev_close - 1) == -1
+                else prev_close + 2
+            )
+        else:
+            bound = prev_close + 2
+    else:
+        bound = floor
+
+    search_pos = bound
+    while True:
+        cand = text.find("/*", search_pos, last_open)
+        if cand == -1:
+            return last_open
+        line_start = _prev_js_line_start(text, floor, cand)
+        q: str | None = None
+        in_lc = False
+        k = line_start
+        while k < cand:
+            c = text[k]
+            if q is not None:
+                if c == "\\" and k + 1 < cand:
+                    k += 2
+                    continue
+                if c == q:
+                    q = None
+                k += 1
+                continue
+            if c == "/" and k + 1 < cand and text[k + 1] == "/":
+                in_lc = True
+                break
+            if c in ("'", '"', "`"):
+                q = c
+            k += 1
+        if not in_lc and q is None:
+            return cand
+        if in_lc:
+            nl_n = text.find("\n", cand + 2, last_open)
+            nl_r = text.find("\r", cand + 2, last_open)
+            if nl_n != -1 and nl_r != -1:
+                search_pos = min(nl_n, nl_r) + 1
+            elif nl_n != -1 or nl_r != -1:
+                search_pos = (nl_n if nl_n != -1 else nl_r) + 1
+            else:
+                return last_open
+        else:
+            j = cand + 2
+            while j < last_open:
+                cj = text[j]
+                if cj in ("\n", "\r"):
+                    j += 1
+                    break
+                if cj == "\\" and j + 1 < last_open:
+                    j += 2
+                    continue
+                if cj == q:
+                    j += 1
+                    break
+                j += 1
+            search_pos = j
+
+
+def _strip_js_line_comment_on_line(text: str, floor: int, idx: int) -> int | None:
+    """If `idx` lies inside a trailing `// ...` comment on its line, return index before `//`."""
+    line_start = _prev_js_line_start(text, floor, idx)
+    line_end = idx + 1
+    if text.find("//", line_start, line_end) == -1:
+        return None
+    k = line_start
+    first_close = text.find("*/", line_start, line_end)
+    if first_close != -1:
+        open_before = _find_js_block_comment_open(text, floor, first_close)
+        if open_before != -1 and open_before < line_start:
+            k = first_close + 2
+    q: str | None = None
+    in_bc = False
+    while k < line_end:
+        c = text[k]
+        if in_bc:
+            if c == "*" and k + 1 < line_end and text[k + 1] == "/":
+                in_bc = False
+                k += 2
+                continue
+            k += 1
+            continue
+        if q is not None:
+            if c == "\\" and k + 1 < line_end:
+                k += 2
+                continue
+            if c == q:
+                q = None
+            k += 1
+            continue
+        if c == "/" and k + 1 < line_end:
+            nxt = text[k + 1]
+            if nxt == "/":
+                return k - 1
+            if nxt == "*":
+                in_bc = True
+                k += 2
+                continue
+        elif c in ("'", '"', "`"):
+            q = c
+        k += 1
+    return None
+
+
+def _skip_ws_and_block_comments_back(text: str, floor: int, idx: int) -> int:
+    while idx >= floor:
+        crossed_nl = False
+        while idx >= floor and text[idx].isspace():
+            if text[idx] in ("\n", "\r", "\u2028", "\u2029"):
+                crossed_nl = True
+            idx -= 1
+        if idx < floor:
+            break
+        if crossed_nl:
+            lc_before = _strip_js_line_comment_on_line(text, floor, idx)
+            if lc_before is not None:
+                idx = lc_before
+                continue
+        if idx - 1 >= floor and text[idx] == "/" and text[idx - 1] == "*":
+            open_c = _find_js_block_comment_open(text, floor, idx - 1)
+            if open_c == -1:
+                break
+            idx = open_c - 1
+            continue
+        break
+    return idx
+
+
 def _preceding_word_is_in(text: str, start: int, end_pos: int, words: frozenset[str]) -> bool:
     j = end_pos - 1
-    while j >= start and text[j].isspace():
-        j -= 1
+    if j >= start and (text[j] == "/" or text[j].isspace()):
+        j = _skip_ws_and_block_comments_back(text, start, j)
     if j < start:
         return False
     w_end = j + 1
@@ -6561,7 +7711,12 @@ def _preceding_word_is_in(text: str, start: int, end_pos: int, words: frozenset[
         j -= 1
     if j + 1 == w_end:
         return False
-    return text[j + 1 : w_end].lower() in words
+    if text[j + 1 : w_end] not in words:
+        return False
+    p = j
+    if p >= start and (text[p] == "/" or text[p].isspace()):
+        p = _skip_ws_and_block_comments_back(text, start, p)
+    return not _is_member_access_dot(text, start, p)
 
 
 def _is_regex_slash_start(
@@ -6571,16 +7726,24 @@ def _is_regex_slash_start(
     *,
     after_cond_paren: bool = False,
     eff_prev_idx: int | None = None,
+    prev_was_regex: bool = False,
 ) -> bool:
     if eff_prev_idx is not None:
         j = eff_prev_idx
     else:
         j = slash_idx - 1
-        while j >= start and text[j].isspace():
-            j -= 1
+        if j >= start and (text[j] == "/" or text[j].isspace()):
+            j = _skip_ws_and_block_comments_back(text, start, j)
     if j < start:
         return True
     prev_ch = text[j]
+    if prev_ch == "/":
+        return not prev_was_regex
+    if prev_ch in ("+", "-"):
+        k = j
+        while k >= start and text[k] == prev_ch:
+            k -= 1
+        return ((j - k) % 2) == 1
     if prev_ch in _EXEC_REGEX_PREFIX_CHARS:
         return True
     if prev_ch == ")":
@@ -6589,31 +7752,100 @@ def _is_regex_slash_start(
         end_w = j + 1
         while j >= start and (text[j].isalnum() or text[j] in ("_", "$")):
             j -= 1
-        return text[j + 1 : end_w].lower() in _EXEC_REGEX_PREFIX_KW
+        word_start = j + 1
+        if text[word_start:end_w] not in _EXEC_REGEX_PREFIX_KW:
+            return False
+        p = j
+        if p >= start and (text[p] == "/" or text[p].isspace()):
+            p = _skip_ws_and_block_comments_back(text, start, p)
+        return not _is_member_access_dot(text, start, p)
     return False
 
 
-def _scan_js_regex_end(text: str, slash_idx: int, n: int) -> int | None:
+def _scan_js_regex_end(
+    text: str,
+    slash_idx: int,
+    n: int,
+    *,
+    dead_state: dict[str, int] | None = None,
+) -> int | None:
     """Return index immediately after closing `/` (and flags), or None if unclosed on line."""
+    eol = n
+    if dead_state is not None:
+        c_start = dead_state.get("rx_line_start", -1)
+        c_eol = dead_state.get("rx_line_eol", -1)
+        if c_start <= slash_idx <= c_eol:
+            eol = c_eol
+        else:
+            nl_r = text.find("\r", slash_idx, n)
+            nl_n = text.find("\n", slash_idx, n)
+            eol = n
+            if nl_r != -1:
+                eol = min(eol, nl_r)
+            if nl_n != -1:
+                eol = min(eol, nl_n)
+            prev_r = text.rfind("\r", 0, slash_idx)
+            prev_n = text.rfind("\n", 0, slash_idx)
+            dead_state["rx_line_start"] = max(prev_r, prev_n) + 1
+            dead_state["rx_line_eol"] = eol
+        if dead_state.get("rx_no_slash_eol", -1) == eol and slash_idx + 1 >= dead_state.get(
+            "rx_no_slash_from", n
+        ):
+            return None
+    scan_limit = min(n, eol)
+    dead_lb_active = dead_state is not None and dead_state.get("rx_dead_lb_eol", -1) == eol
+    dead_lb_start = dead_state.get("rx_dead_lb_start", -1) if dead_lb_active else -1
+    dead_lb_end = dead_state.get("rx_dead_lb_end", -1) if dead_lb_active else -1
+
     j = slash_idx + 1
     in_class = False
-    while j < n:
+    first_lb = -1
+    last_rb = -1
+    last_slash = -1
+    while j < scan_limit:
         c = text[j]
         if c == "\n" or c == "\r":
-            return None
-        if c == "\\" and j + 1 < n:
+            break
+        if c == "\\" and j + 1 < scan_limit:
+            if text[j + 1] in ("\r", "\n"):
+                break
             j += 2
             continue
         if c == "[":
-            in_class = True
+            if not in_class:
+                if dead_lb_active and dead_lb_start <= j <= dead_lb_end:
+                    return None
+                if first_lb == -1:
+                    first_lb = j
+                in_class = True
         elif c == "]":
-            in_class = False
-        elif c == "/" and not in_class:
-            j += 1
-            while j < n and text[j].isalpha():
+            if in_class:
+                in_class = False
+                last_rb = j
+        elif c == "/":
+            last_slash = j
+            if not in_class:
                 j += 1
-            return j
+                while j < n and text[j].isalpha():
+                    j += 1
+                return j
         j += 1
+    if dead_state is not None:
+        if last_slash == -1:
+            if dead_state.get("rx_no_slash_eol", -1) == eol:
+                dead_state["rx_no_slash_from"] = min(dead_state["rx_no_slash_from"], slash_idx + 1)
+            else:
+                dead_state["rx_no_slash_eol"] = eol
+                dead_state["rx_no_slash_from"] = slash_idx + 1
+        elif first_lb != -1 and (in_class or last_rb > last_slash):
+            lb_end = scan_limit if in_class else last_slash
+            if dead_state.get("rx_dead_lb_eol", -1) == eol:
+                dead_state["rx_dead_lb_start"] = min(dead_state["rx_dead_lb_start"], first_lb)
+                dead_state["rx_dead_lb_end"] = max(dead_state["rx_dead_lb_end"], lb_end)
+            else:
+                dead_state["rx_dead_lb_eol"] = eol
+                dead_state["rx_dead_lb_start"] = first_lb
+                dead_state["rx_dead_lb_end"] = lb_end
     return None
 
 
@@ -6673,6 +7905,7 @@ def _scan_balanced_delim(text: str, start: int, open_ch: str, close_ch: str) -> 
     cond_paren_stack: list[bool] = []
     last_closed_cond_paren_end = -1
     eff_prev_idx = -1
+    last_regex_end_idx = -1
     prev_scan_floor = start
     match_iter = skip_re.finditer(text, start)
     for m in match_iter:
@@ -6738,10 +7971,12 @@ def _scan_balanced_delim(text: str, start: int, open_ch: str, close_ch: str) -> 
                         idx,
                         after_cond_paren=after_cond,
                         eff_prev_idx=eff_prev_idx,
+                        prev_was_regex=(eff_prev_idx == last_regex_end_idx),
                     ):
                         rx_end = _scan_js_regex_end(text, idx, n)
                         if rx_end is not None:
                             eff_prev_idx = rx_end - 1
+                            last_regex_end_idx = rx_end - 1
                             prev_scan_floor = rx_end
                             idx = rx_end
                             continue
@@ -6816,6 +8051,7 @@ def _scan_angle_delim(text: str, start: int, closer: str) -> int:
     cond_paren_stack: list[bool] = []
     last_closed_cond_paren_end = -1
     eff_prev_idx = -1
+    last_regex_end_idx = -1
     prev_scan_floor = start
     # Monotonic caches keep repeated lookaheads strictly O(n) on long inputs.
     next_close = -2
@@ -6882,10 +8118,12 @@ def _scan_angle_delim(text: str, start: int, closer: str) -> int:
                         idx,
                         after_cond_paren=after_cond,
                         eff_prev_idx=eff_prev_idx,
+                        prev_was_regex=(eff_prev_idx == last_regex_end_idx),
                     ):
                         rx_end = _scan_js_regex_end(text, idx, n)
                         if rx_end is not None:
                             eff_prev_idx = rx_end - 1
+                            last_regex_end_idx = rx_end - 1
                             prev_scan_floor = rx_end
                             idx = rx_end
                             continue

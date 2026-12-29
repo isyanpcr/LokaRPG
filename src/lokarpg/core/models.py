@@ -1380,8 +1380,19 @@ class GameStyleProfile(BaseModel):
         """Parse and validate a GameStyleProfile from YAML text."""
         try:
             loaded = yaml.load(raw_yaml, Loader=_NoAliasSafeLoader)
+        except yaml.YAMLError:
+            raise
         except RecursionError as exc:
             raise ValueError("Invalid GameStyleProfile YAML: nesting too deep") from exc
+        except (
+            KeyError,
+            AttributeError,
+            IndexError,
+            ValueError,
+            TypeError,
+            OverflowError,
+        ) as exc:
+            raise ValueError(f"Invalid GameStyleProfile YAML: {exc}") from exc
         assert_max_nesting_depth(
             loaded,
             max_depth=MAX_YAML_NESTING_DEPTH,
@@ -1472,12 +1483,17 @@ class GameStyleProfile(BaseModel):
 
     def style_guide_hash(self) -> str:
         """Deterministic SHA-256 digest of narrative tone/version settings."""
+        formal_speakers = tuple(self.formal_speakers)
+        slang_allowlist = tuple(self.slang_allowlist)
         snapshot = (
             self.version,
             self.game_title,
             self.genre_and_tone,
             self.default_casualness_tier,
             self.genre_guard,
+            formal_speakers,
+            self.sfx_mode,
+            slang_allowlist,
         )
 
         def _compute() -> str:
@@ -1490,6 +1506,12 @@ class GameStyleProfile(BaseModel):
                 payload["default_casualness_tier"] = self.default_casualness_tier
             if self.genre_guard:
                 payload["genre_guard"] = self.genre_guard
+            if formal_speakers:
+                payload["formal_speakers"] = list(formal_speakers)
+            if self.sfx_mode != "localize":
+                payload["sfx_mode"] = self.sfx_mode
+            if slang_allowlist:
+                payload["slang_allowlist"] = list(slang_allowlist)
             return canonical_json_sha256(payload)
 
         return _profile_cached_digest(self, "style_guide", snapshot, _compute)
@@ -1501,6 +1523,8 @@ class GameStyleProfile(BaseModel):
         )
         glossary_items = tuple(self.glossary.items())
         avoid_words = tuple(self.prompt_avoid_words)
+        formal_speakers = tuple(self.formal_speakers)
+        slang_allowlist = tuple(self.slang_allowlist)
         snapshot = (
             self.version,
             self.game_title,
@@ -1510,6 +1534,9 @@ class GameStyleProfile(BaseModel):
             pronoun_items,
             glossary_items,
             avoid_words,
+            formal_speakers,
+            self.sfx_mode,
+            slang_allowlist,
         )
 
         def _compute() -> str:
@@ -1524,6 +1551,12 @@ class GameStyleProfile(BaseModel):
             }
             if avoid_words:
                 data["prompt_avoid_words"] = list(avoid_words)
+            if formal_speakers:
+                data["formal_speakers"] = list(formal_speakers)
+            if self.sfx_mode != "localize":
+                data["sfx_mode"] = self.sfx_mode
+            if slang_allowlist:
+                data["slang_allowlist"] = list(slang_allowlist)
             return canonical_json_sha256(data)
 
         return _profile_cached_digest(self, "profile", snapshot, _compute)
@@ -1868,8 +1901,10 @@ class JobEventEntry(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
+    seq: int = 0
     offset_seconds: float
     level: Literal["info", "warn", "error"] = "info"
+    category: str = ""
     message: str
 
 
@@ -1917,6 +1952,7 @@ class JobSnapshot(BaseModel):
     eta_seconds: float | None = None
     phase_steps: list[PhaseStep] = Field(default_factory=list)
     timing_breakdown: TimingBreakdown = Field(default_factory=TimingBreakdown)
+    event_seq: int = 0
     recent_events: list[JobEventEntry] = Field(default_factory=list)
     external_localization_file: str | None = None
     detected_source_lang: str = "en"

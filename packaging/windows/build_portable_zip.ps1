@@ -37,6 +37,7 @@ $uvCache = Join-Path $uvRoot ".uv-cache"
 $uvPyDir = Join-Path $uvRoot ".uv-python"
 $savedUvCache = $env:UV_CACHE_DIR
 $savedUvPyDir = $env:UV_PYTHON_INSTALL_DIR
+$tmpZip = $null
 
 try {
     New-Item -ItemType Directory -Force -Path $stageRoot, $uvRoot, $uvCache, $uvPyDir | Out-Null
@@ -45,7 +46,13 @@ try {
     $env:UV_CACHE_DIR = $uvCache
     $env:UV_PYTHON_INSTALL_DIR = $uvPyDir
     uv python install $PythonVersion
+    if ($LASTEXITCODE -ne 0) {
+        throw "uv python install failed with exit code $LASTEXITCODE."
+    }
     $installedPy = (uv python find --managed-python $PythonVersion).Trim()
+    if ($LASTEXITCODE -ne 0 -or -not $installedPy) {
+        throw "uv python find failed with exit code $LASTEXITCODE."
+    }
     $installedPyRoot = Split-Path -Parent $installedPy
     Copy-Item -LiteralPath $installedPyRoot -Destination $pythonStage -Recurse -Force
 
@@ -54,8 +61,15 @@ try {
         throw "Portable python.exe missing after copying python-build-standalone runtime: $portablePyExe"
     }
 
-    uv pip install --python $portablePyExe --no-compile $resolvedWheel
-    $cliVersionRaw = (& $portablePyExe -m lokarpg.cli --version | Select-Object -First 1)
+    uv pip install --python $portablePyExe --break-system-packages --no-compile-bytecode $resolvedWheel
+    if ($LASTEXITCODE -ne 0) {
+        throw "uv pip install failed with exit code $LASTEXITCODE."
+    }
+    $cliVersionLines = @(& $portablePyExe -B -m lokarpg.cli --version)
+    if ($LASTEXITCODE -ne 0) {
+        throw "Portable CLI version smoke-test failed with exit code $LASTEXITCODE."
+    }
+    $cliVersionRaw = if ($cliVersionLines.Count -gt 0) { $cliVersionLines[0] } else { $null }
     $cliVersion = if ($cliVersionRaw) { $cliVersionRaw.ToString().Trim() } else { "lokarpg" }
     Write-Host "Verified portable CLI version: $cliVersion"
 
@@ -64,7 +78,10 @@ try {
     if (-not (Test-Path -LiteralPath $verifyScript)) {
         throw "Required verification script not found: $verifyScript"
     }
-    & $portablePyExe $verifyScript --installed
+    & $portablePyExe -B $verifyScript --installed
+    if ($LASTEXITCODE -ne 0) {
+        throw "verify_dist_assets.py failed with exit code $LASTEXITCODE."
+    }
 
     Copy-Item -LiteralPath $launcherSrc -Destination (Join-Path $stageRoot "LokaRPG.cmd") -Force
 
@@ -90,11 +107,40 @@ Keamanan & Privasi:
     $guidePath = Join-Path $stageRoot "CARA_PAKAI_PORTABLE.txt"
     [System.IO.File]::WriteAllText($guidePath, $guideText, [System.Text.UTF8Encoding]::new($false))
 
-    if (Test-Path -LiteralPath $outputFullPath) {
-        Remove-Item -LiteralPath $outputFullPath -Force
-    }
+    $zipTargetDir = if ($outputDir) { $outputDir } else { [System.IO.Path]::GetDirectoryName($outputFullPath) }
+    $tmpZip = Join-Path $zipTargetDir (".LokaRPG." + [Guid]::NewGuid().ToString("N") + ".tmp.zip")
     $itemsToZip = Get-ChildItem -LiteralPath $stageRoot -Force | Select-Object -ExpandProperty FullName
-    Compress-Archive -LiteralPath $itemsToZip -DestinationPath $outputFullPath -CompressionLevel Optimal
+    Compress-Archive -LiteralPath $itemsToZip -DestinationPath $tmpZip -CompressionLevel Optimal
+
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($tmpZip)
+    try {
+        $entryNames = @($zip.Entries | ForEach-Object { $_.FullName.Replace('\', '/').ToLowerInvariant() })
+    }
+    finally {
+        $zip.Dispose()
+    }
+    foreach ($requiredEntry in @("lokarpg.cmd", "cara_pakai_portable.txt", "python/python.exe")) {
+        if (-not ($entryNames -contains $requiredEntry)) {
+            throw "Portable ZIP validation failed: missing required entry '$requiredEntry'."
+        }
+    }
+    $hasPkgEntry = $false
+    foreach ($entryName in $entryNames) {
+        if ($entryName.StartsWith("python/lib/site-packages/lokarpg/")) {
+            $hasPkgEntry = $true
+            break
+        }
+    }
+    if (-not $hasPkgEntry) {
+        throw "Portable ZIP validation failed: missing 'python/lib/site-packages/lokarpg/' entries."
+    }
+
+    if (Test-Path -LiteralPath $outputFullPath) {
+        [System.IO.File]::Replace($tmpZip, $outputFullPath, $null)
+    } else {
+        [System.IO.File]::Move($tmpZip, $outputFullPath)
+    }
     Write-Host "Built portable Windows archive: $outputFullPath"
 }
 finally {
@@ -107,6 +153,9 @@ finally {
         Remove-Item Env:UV_PYTHON_INSTALL_DIR -ErrorAction SilentlyContinue
     } else {
         $env:UV_PYTHON_INSTALL_DIR = $savedUvPyDir
+    }
+    if ($tmpZip -and (Test-Path -LiteralPath $tmpZip)) {
+        Remove-Item -LiteralPath $tmpZip -Force -ErrorAction SilentlyContinue
     }
     if (Test-Path -LiteralPath $stageRoot) {
         Remove-Item -LiteralPath $stageRoot -Recurse -Force -ErrorAction SilentlyContinue

@@ -1966,7 +1966,10 @@ def create_app(
         )
 
     @app.get("/api/jobs/{job_id}/events")
-    async def stream_job_events(job_id: str) -> StreamingResponse:
+    async def stream_job_events(
+        job_id: str,
+        after_seq: int = Query(default=0, ge=0),
+    ) -> StreamingResponse:
         manager.get_snapshot(job_id)
         if shutdown_event.is_set() or manager.is_shutting_down:
 
@@ -1984,7 +1987,7 @@ def create_app(
             )
 
         # Reserve slot atomically before returning StreamingResponse so overflow yields HTTP 409.
-        sub_queue = manager.reserve_subscriber(job_id)
+        sub_queue = manager.reserve_subscriber(job_id, after_seq=after_seq)
         finalize_handle: weakref.finalize[Any, Any] | None = None
 
         def _release_once() -> None:
@@ -2003,7 +2006,7 @@ def create_app(
             try:
                 reserved_tok = _RESERVED_SUB_QUEUE.set(sub_queue)
                 try:
-                    sub_iter = manager.subscribe(job_id).__aiter__()
+                    sub_iter = manager.subscribe(job_id, after_seq=after_seq).__aiter__()
                     first_item = await sub_iter.__anext__()
                 except StopAsyncIteration:
                     return

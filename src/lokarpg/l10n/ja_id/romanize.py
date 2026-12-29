@@ -316,7 +316,7 @@ def romanize_kana(text: str) -> str | None:
 
 
 _FURIGANA_PATTERN_RE = re.compile(
-    r"([\u4e00-\u9faf\u3005\u30f6]{2,10})\s*"
+    r"([\u4e00-\u9faf\u3005\u30f6]{1,10})\s*"
     r"[\uff08(]([\u3041-\u3096\u30a1-\u30fa\u30fc\s\u3000]{2,20})[\uff09)]"
 )
 

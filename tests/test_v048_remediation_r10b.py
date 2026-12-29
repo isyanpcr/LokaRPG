@@ -24,7 +24,7 @@ from lokarpg.core.models import (
     ProjectProfile,
     TranslationItem,
 )
-from lokarpg.core.qa import _PRONOUN_KAMU_OR_MU_RE, _SINGLE_QUOTED_SPAN_RE, _detect_pronoun_mix
+from lokarpg.core.qa import _PRONOUN_KAMU_OR_MU_RE, _detect_pronoun_mix
 from lokarpg.core.shield import normalize_for_translation, shield_text
 from lokarpg.l10n.en_id.postedit import _fix_clitic_hyphens
 from lokarpg.translators.ai_client import (
@@ -373,24 +373,30 @@ def test_r10b_qa_spaced_mp_ep_sp_mu_detected(text: str) -> None:
 
 
 def test_r10b_qa_single_quoted_rock_n_roll() -> None:
-    stripped_outer = _SINGLE_QUOTED_SPAN_RE.sub(" ", "He likes 'Rock 'n' roll' and kamu.")
+    from lokarpg.core.qa import mask_single_quoted_spans
+
+    stripped_outer = mask_single_quoted_spans("He likes 'Rock 'n' roll' and kamu.")
     assert "'n'" not in stripped_outer
     assert "Rock" not in stripped_outer
     assert "roll" not in stripped_outer
     assert "kamu" in stripped_outer
 
-    stripped_unquoted = _SINGLE_QUOTED_SPAN_RE.sub(" ", "Rock 'n' roll 'gue' dan aku")
+    stripped_unquoted = mask_single_quoted_spans("Rock 'n' roll 'gue' dan aku")
     assert "Rock 'n' roll" in stripped_unquoted
     assert "gue" not in stripped_unquoted
     assert "aku" in stripped_unquoted
 
 
 def test_r10b_postedit_fix_clitic_hyphens_mp_ep_sp_idempotent() -> None:
-    for stat in ("HP", "MP", "EP", "SP"):
+    for clitic in ("ku", "mu", "nya"):
+        once_hp = _fix_clitic_hyphens(f"HP-{clitic}")
+        assert once_hp == f"HP {clitic}"
+        assert _fix_clitic_hyphens(once_hp) == once_hp
+    for stat in ("MP", "EP", "SP"):
         for clitic in ("ku", "mu", "nya"):
             once = _fix_clitic_hyphens(f"{stat}-{clitic}")
             twice = _fix_clitic_hyphens(once)
-            assert once == f"{stat} {clitic}"
+            assert once == f"{stat}{clitic}"
             assert twice == once
 
 

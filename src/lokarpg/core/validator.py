@@ -24,7 +24,6 @@ from lokarpg.core.shield import (
     _LEADING_ORNAMENTS_RE,
     _slice_tokens_range,
     extract_executable_syntax_tokens,
-    match_choice_directive_at,
     normalize_for_translation,
     strip_inline_speaker_for_check,
     strip_ruby_tags,
@@ -124,12 +123,22 @@ def find_tag_leak_issues(
     *,
     src_tokens: Sequence[EscapeToken] | None = None,
     dst_tokens: Sequence[EscapeToken] | None = None,
+    custom_tags: Sequence[str] = (),
+    enable_mz_slug_macros: bool = True,
 ) -> list[ValidationIssue]:
     """Detect leaked internal shield tags, face tags, or invented angle tags in TEXT tokens."""
     dst_lower = translated_text.lower()
     if "<" not in translated_text and "[face:" not in dst_lower and "zxc" not in dst_lower:
         return []
-    resolved_dst = dst_tokens if dst_tokens is not None else tokenize_mv_escapes(translated_text)
+    resolved_dst = (
+        dst_tokens
+        if dst_tokens is not None
+        else tokenize_mv_escapes(
+            translated_text,
+            custom_tags=custom_tags,
+            enable_mz_slug_macros=enable_mz_slug_macros,
+        )
+    )
     if not any(
         tok.kind == "TEXT"
         and ("<" in tok.raw or "[face:" in tok.raw.lower() or "zxc" in tok.raw.lower())
@@ -141,7 +150,15 @@ def find_tag_leak_issues(
     if not dst_internal and not dst_angle and not dst_face:
         return []
 
-    resolved_src = src_tokens if src_tokens is not None else tokenize_mv_escapes(source_text)
+    resolved_src = (
+        src_tokens
+        if src_tokens is not None
+        else tokenize_mv_escapes(
+            source_text,
+            custom_tags=custom_tags,
+            enable_mz_slug_macros=enable_mz_slug_macros,
+        )
+    )
     src_internal, src_angle, src_face = _extract_plain_tags(resolved_src)
 
     issues: list[ValidationIssue] = []
@@ -186,6 +203,8 @@ def _extract_unwrapped_body_plain(
     bucket: UnitBucket,
     expected_speaker_prefix: str = "",
     tokens: Sequence[EscapeToken] | None = None,
+    custom_tags: Sequence[str] = (),
+    enable_mz_slug_macros: bool = True,
 ) -> str:
     lead_ws = len(text) - len(text.lstrip())
     work = text.strip()
@@ -208,7 +227,13 @@ def _extract_unwrapped_body_plain(
                 tokens = None
             work = stripped
     resolved = (
-        _slice_tokens_range(tokens, start, end) if tokens is not None else tokenize_mv_escapes(work)
+        _slice_tokens_range(tokens, start, end)
+        if tokens is not None
+        else tokenize_mv_escapes(
+            work,
+            custom_tags=custom_tags,
+            enable_mz_slug_macros=enable_mz_slug_macros,
+        )
     )
     if resolved and resolved[-1].kind == "ESCAPE_CARET":
         trimmed = work[: -len(resolved[-1].raw)].rstrip()
@@ -224,7 +249,13 @@ def _extract_unwrapped_body_plain(
         end -= len(work) - len(stripped_trail)
         work = stripped_trail
     body_tokens = (
-        _slice_tokens_range(tokens, start, end) if tokens is not None else tokenize_mv_escapes(work)
+        _slice_tokens_range(tokens, start, end)
+        if tokens is not None
+        else tokenize_mv_escapes(
+            work,
+            custom_tags=custom_tags,
+            enable_mz_slug_macros=enable_mz_slug_macros,
+        )
     )
     return "".join(t.raw for t in body_tokens if t.kind == "TEXT")
 
@@ -240,17 +271,35 @@ def _is_layer1_token(tok: EscapeToken) -> bool:
 
 def _extract_choice_directives(text: str) -> Counter[str]:
     counts: Counter[str] = Counter()
-    pos = 0
+    if "if(" not in text and "en(" not in text:
+        return counts
+    from lokarpg.core.shield import _ChoiceDirectiveScanner
+
     length = len(text)
+    scanner = _ChoiceDirectiveScanner(text)
+    pos = 0
+    next_if = text.find("if(", 0)
+    next_en = text.find("en(", 0)
     while pos < length:
-        if text.startswith(("if(", "en("), pos):
-            hit = match_choice_directive_at(text, pos)
-            if hit is not None:
-                raw, end_pos = hit
-                counts[raw] += 1
-                pos = end_pos
-                continue
-        pos += 1
+        if next_if != -1 and next_if < pos:
+            next_if = text.find("if(", pos)
+        if next_en != -1 and next_en < pos:
+            next_en = text.find("en(", pos)
+        if next_if == -1 and next_en == -1:
+            break
+        if next_if == -1:
+            pos = next_en
+        elif next_en == -1:
+            pos = next_if
+        else:
+            pos = min(next_en, next_if)
+        hit = scanner.match_at(pos)
+        if hit is not None:
+            raw, end_pos = hit
+            counts[raw] += 1
+            pos = end_pos
+            continue
+        pos += 3
     return counts
 
 
@@ -358,7 +407,7 @@ def _is_visible_token_for_pause(tok: EscapeToken) -> bool:
     if tok.kind in ("ESCAPE_PRINTF", "ESCAPE_NESTED", "ESCAPE_LITERAL"):
         return True
     if tok.kind == "ESCAPE_CORE":
-        return not tok.code_key.startswith("\\i[")
+        return not tok.code_key.startswith(("\\i[", "\\ii[", "\\iw[", "\\ia[", "\\is[", "\\it["))
     return False
 
 
@@ -367,6 +416,8 @@ def _classify_pause_zones(
     *,
     bucket: UnitBucket = "DIALOGUE",
     tokens: Sequence[EscapeToken] | None = None,
+    custom_tags: Sequence[str] = (),
+    enable_mz_slug_macros: bool = True,
 ) -> Counter[str]:
     lead_ws = len(text) - len(text.lstrip())
     work = text[lead_ws:]
@@ -391,15 +442,25 @@ def _classify_pause_zones(
     resolved = (
         _slice_tokens_range(tokens, start, len(text))
         if tokens is not None
-        else tokenize_mv_escapes(work)
+        else tokenize_mv_escapes(
+            work,
+            custom_tags=custom_tags,
+            enable_mz_slug_macros=enable_mz_slug_macros,
+        )
     )
-    visible = [_is_visible_token_for_pause(tok) for tok in resolved]
+    first_vis = len(resolved)
+    last_vis = -1
+    for idx, tok in enumerate(resolved):
+        if _is_visible_token_for_pause(tok):
+            if first_vis == len(resolved):
+                first_vis = idx
+            last_vis = idx
     zones: Counter[str] = Counter()
     for idx, tok in enumerate(resolved):
         if tok.kind != "ESCAPE_YANFLY" or tok.code_key not in _PAUSE_CODE_KEYS:
             continue
-        has_before = any(visible[:idx])
-        has_after = any(visible[idx + 1 :])
+        has_before = first_vis < idx
+        has_after = last_vis > idx
         if not has_before:
             zones["LEADING"] += 1
         elif not has_after:
@@ -451,7 +512,18 @@ def validate_translation(
         ruby_stripped_source: str | None = None
         stripped_tokens: Sequence[EscapeToken] | None = None
         src_lower = source_text.lower()
-        if "\\r" in src_lower or "\uff3cr" in src_lower:
+        if (
+            "\\r" in src_lower
+            or "\\\uff52" in src_lower
+            or "\uff3cr" in src_lower
+            or "\uff3c\uff52" in src_lower
+            or "\uffe5r" in src_lower
+            or "\uffe5\uff52" in src_lower
+            or "\u00a5r" in src_lower
+            or "\u00a5\uff52" in src_lower
+            or "{" in source_text
+            or "\uff5b" in source_text
+        ):
             candidate_stripped = strip_ruby_tags(source_text)
             if candidate_stripped != source_text:
                 cand_tokens = tokenize_mv_escapes(
@@ -542,7 +614,7 @@ def validate_translation(
         )
 
     if bucket == "CHOICE":
-        src_conds = _extract_choice_directives(source_text)
+        src_conds = _extract_choice_directives(ruby_stripped_source)
         dst_conds = _extract_choice_directives(translated_text)
         if src_conds != dst_conds:
             issues.append(
@@ -562,6 +634,8 @@ def validate_translation(
             translated_text,
             src_tokens=src_tokens,
             dst_tokens=dst_tokens,
+            custom_tags=custom_tags,
+            enable_mz_slug_macros=enable_mz_slug_macros,
         )
     )
 
@@ -692,11 +766,15 @@ def validate_translation(
         ruby_stripped_source,
         bucket=bucket,
         tokens=src_tokens,
+        custom_tags=custom_tags,
+        enable_mz_slug_macros=enable_mz_slug_macros,
     )
     dst_pause_zones = _classify_pause_zones(
         translated_text,
         bucket=bucket,
         tokens=dst_tokens,
+        custom_tags=custom_tags,
+        enable_mz_slug_macros=enable_mz_slug_macros,
     )
     if dst_pause_zones["LEADING"] > src_pause_zones["LEADING"]:
         issues.append(
@@ -729,6 +807,8 @@ def validate_translation(
         source_text,
         bucket=bucket,
         source_lang=effective_lang,
+        custom_tags=custom_tags,
+        enable_mz_slug_macros=enable_mz_slug_macros,
         _precomputed_tokens=src_tokens,
     )
     if not src_state.skip_translation:
@@ -757,6 +837,8 @@ def validate_translation(
                 bucket=bucket,
                 expected_speaker_prefix=src_state.leading_speaker_prefix,
                 tokens=dst_tokens,
+                custom_tags=custom_tags,
+                enable_mz_slug_macros=enable_mz_slug_macros,
             )
             if not _VAL_ALNUM_RE.search(dst_body_plain) and not (
                 effective_lang == "ja" and has_translatable_script(dst_body_plain, "ja")

@@ -344,6 +344,8 @@ def _score_dataset_outputs(
     extract_item_pages: Any,
     logic_pct: float | None,
     logic_notes: list[str],
+    force_no_lingua: bool = True,
+    layout_applicable: bool = True,
 ) -> tuple[dict[str, Any], dict[str, str]]:
     """Shared scorer measuring coverage, escape safety, Pillow 4-line layout, QA, and chrF."""
     profile = inspect_project(orig_game_dir)
@@ -398,7 +400,9 @@ def _score_dataset_outputs(
             location=uid,
             choice_prefix=choice_prefix,
         )
-        qa_codes = {iss.code for iss in check_unit_qa(unit, vis_out, force_no_lingua=True)}
+        qa_codes = {
+            iss.code for iss in check_unit_qa(unit, vis_out, force_no_lingua=force_no_lingua)
+        }
         if not (qa_codes & {"qa_forbidden_word", "qa_forbidden_format"}):
             forbidden_free += 1
 
@@ -408,7 +412,7 @@ def _score_dataset_outputs(
         "coverage_pct": round((translated_count / total) * 100.0, 1),
         "logic_safety_pct": logic_pct,
         "escape_preservation_pct": round((escape_ok / total) * 100.0, 1),
-        "layout_safety_pct": round((layout_ok / total) * 100.0, 1),
+        "layout_safety_pct": (round((layout_ok / total) * 100.0, 1) if layout_applicable else None),
         "forbidden_free_pct": round((forbidden_free / total) * 100.0, 1),
         "chrf": round(sum(chrf_scores) / total, 2),
         "logic_notes": logic_notes[:5],
@@ -420,8 +424,10 @@ def evaluate_text_outputs(
     orig_game_dir: Path,
     outputs_map: dict[str, str],
     dataset: Sequence[dict[str, Any]],
+    *,
+    force_no_lingua: bool = True,
 ) -> tuple[dict[str, Any], dict[str, str]]:
-    """Score string-only MT outputs (such as Raw Google Translate) on identical items/layout."""
+    """Score string-only MT outputs (such as Raw Google Translate) on identical items."""
 
     def _extract_plain(
         row: dict[str, Any],
@@ -437,6 +443,8 @@ def evaluate_text_outputs(
         extract_item_pages=_extract_plain,
         logic_pct=None,
         logic_notes=[],
+        force_no_lingua=force_no_lingua,
+        layout_applicable=False,
     )
 
 
@@ -444,6 +452,8 @@ def evaluate_game_folder(
     orig_game_dir: Path,
     patched_game_dir: Path,
     dataset: Sequence[dict[str, Any]],
+    *,
+    force_no_lingua: bool = True,
 ) -> tuple[dict[str, Any], dict[str, str]]:
     """Objectively score a tool's patched RPG Maker MV data directory against 80 lines + logic."""
     orig_data = orig_game_dir / "www" / "data"
@@ -512,6 +522,7 @@ def evaluate_game_folder(
         extract_item_pages=_extract_folder,
         logic_pct=logic_pct,
         logic_notes=logic_notes,
+        force_no_lingua=force_no_lingua,
     )
 
 
@@ -1146,10 +1157,15 @@ def _format_real_tools_report_md(
             else "N/A (text-only)"
         )
         note = t["error"] or "Ran cleanly headlessly"
+        layout_cell = (
+            f"{m['layout_safety_pct']:.1f}%"
+            if m["layout_safety_pct"] is not None
+            else "N/A (text-only)"
+        )
         lines.append(
             f"| {repo_cell} | `{sha_disp}` | {m['coverage_pct']:.1f}% | "
             f"{logic_cell} | {m['escape_preservation_pct']:.1f}% | "
-            f"{m['layout_safety_pct']:.1f}% | {m['forbidden_free_pct']:.1f}% | "
+            f"{layout_cell} | {m['forbidden_free_pct']:.1f}% | "
             f"{m['chrf']:.2f} | {note} |"
         )
 
@@ -1213,8 +1229,10 @@ def run_real_tools_benchmark(
     offline: bool = False,
     output_dir: Path | None = None,
     export_judge_pack: bool = False,
+    no_lingua: bool | None = None,
 ) -> dict[str, Any]:
     """Run LokaRPG v0.2.1 vs cloned GitHub RPG Maker MV translators on mv_bench_game."""
+    eff_no_lingua = True if (offline or no_lingua is None) else bool(no_lingua)
     dataset = json.loads(dataset_path.read_text(encoding="utf-8"))
     tmp_root = Path(tempfile.mkdtemp(prefix="lokarpg_bench_"))
     tools_results: list[dict[str, Any]] = []
@@ -1225,7 +1243,9 @@ def run_real_tools_benchmark(
         loka_game = tmp_root / "game_lokarpg"
         shutil.copytree(mv_bench_game, loka_game)
         loka_elapsed = asyncio.run(_run_lokarpg_on_game(loka_game, offline=offline))
-        loka_metrics, loka_outs = evaluate_game_folder(mv_bench_game, loka_game, dataset)
+        loka_metrics, loka_outs = evaluate_game_folder(
+            mv_bench_game, loka_game, dataset, force_no_lingua=eff_no_lingua
+        )
         tool_outputs["lokarpg"] = loka_outs
         tools_results.append(
             {
@@ -1248,7 +1268,9 @@ def run_real_tools_benchmark(
                 offline=offline,
             )
         )
-        raw_metrics, raw_eval_outs = evaluate_text_outputs(mv_bench_game, raw_outs, dataset)
+        raw_metrics, raw_eval_outs = evaluate_text_outputs(
+            mv_bench_game, raw_outs, dataset, force_no_lingua=eff_no_lingua
+        )
         tool_outputs["raw_google"] = raw_eval_outs
         tools_results.append(
             {
@@ -1266,7 +1288,9 @@ def run_real_tools_benchmark(
         if offline:
             base_game = tmp_root / "game_unsafe_baseline"
             _create_offline_unsafe_baseline_copy(mv_bench_game, base_game)
-            base_metrics, base_outs = evaluate_game_folder(mv_bench_game, base_game, dataset)
+            base_metrics, base_outs = evaluate_game_folder(
+                mv_bench_game, base_game, dataset, force_no_lingua=eff_no_lingua
+            )
             tool_outputs["unsafe_baseline"] = base_outs
             tools_results.append(
                 {
@@ -1327,7 +1351,9 @@ def run_real_tools_benchmark(
                     )
                 metrics = None
                 if run_res["status"] == "ok":
-                    metrics, ext_outs = evaluate_game_folder(mv_bench_game, work_game, dataset)
+                    metrics, ext_outs = evaluate_game_folder(
+                        mv_bench_game, work_game, dataset, force_no_lingua=eff_no_lingua
+                    )
                     tool_outputs[key] = ext_outs
                 tools_results.append(
                     {
@@ -1359,6 +1385,12 @@ def run_real_tools_benchmark(
 
     payload = {
         "version": "0.2.1",
+        "scoring_policy_version": "2.0.0",
+        "dataset_version": dataset_path.name,
+        "lingua_enabled": not eff_no_lingua,
+        "qa_mode": "deterministic_no_lingua" if eff_no_lingua else "full_with_lingua",
+        "layout_evaluation_scope": "structured_pipelines_only",
+        "baseline_prompt_policy": "direct_unshielded_mt_no_postedit",
         "generated_utc": datetime.now(UTC).isoformat(timespec="seconds"),
         "mode": "offline" if offline else "live",
         "total_items": len(dataset),
@@ -1376,6 +1408,8 @@ def run_real_tools_benchmark(
             dataset=dataset,
             tool_outputs=tool_outputs,
             output_dir=target_dir,
+            dataset_version=dataset_path.name,
+            no_lingua=eff_no_lingua,
         )
     decoded_judge_md = ""
     scores_path = target_dir / "blind_judge_scores.json"
@@ -1686,6 +1720,7 @@ async def _run_raw_ai_v030_mode(
     api_key: SecretStr | None,
     offline: bool,
     batch_size: int = 40,
+    force_no_lingua: bool = True,
 ) -> tuple[float, dict[str, Any], dict[str, Any], dict[str, str]]:
     """Run direct unshielded LLM calls in 1-2 simple batches without LokaRPG pipelines."""
     t0 = time.perf_counter()
@@ -1741,7 +1776,9 @@ async def _run_raw_ai_v030_mode(
     for row in dataset:
         outputs_map.setdefault(str(row["id"]), str(row["source_en"]))
 
-    metrics, eval_outs = evaluate_text_outputs(mv_bench_game, outputs_map, dataset)
+    metrics, eval_outs = evaluate_text_outputs(
+        mv_bench_game, outputs_map, dataset, force_no_lingua=force_no_lingua
+    )
     elapsed = max(1e-6, time.perf_counter() - t0)
     run_stats: dict[str, Any] = {
         "mode": "raw_ai",
@@ -1777,6 +1814,10 @@ def _load_stored_competitor_rows(results_path: Path) -> list[dict[str, Any]]:
         copied["name"] = "Raw Google Translate (`clients5`, baseline tersimpan)"
         copied["stored_baseline"] = True
         copied["ai_requests"] = 0
+        if isinstance(copied.get("metrics"), dict):
+            copied_metrics = dict(copied["metrics"])
+            copied_metrics["layout_safety_pct"] = None
+            copied["metrics"] = copied_metrics
         rows.append(copied)
     for key in ("huchukato", "lordofturk", "davide97l"):
         if key in by_key:
@@ -1811,9 +1852,14 @@ def _format_v030_summary_table(tools: Sequence[dict[str, Any]]) -> list[str]:
         req_cell = str(req_val) if req_val is not None else "N/A"
         elapsed_val = entry.get("elapsed_sec")
         time_cell = f"{elapsed_val:.2f}s" if isinstance(elapsed_val, (int, float)) else "N/A"
+        layout_cell = (
+            f"{m['layout_safety_pct']:.1f}%"
+            if m["layout_safety_pct"] is not None
+            else "N/A (`text-only`)"
+        )
         lines.append(
             f"| {name} | {m['coverage_pct']:.1f}% | {logic_cell} | "
-            f"{m['escape_preservation_pct']:.1f}% | {m['layout_safety_pct']:.1f}% | "
+            f"{m['escape_preservation_pct']:.1f}% | {layout_cell} | "
             f"{m['forbidden_free_pct']:.1f}% | {m['chrf']:.2f} | {time_cell} | {req_cell} |"
         )
     return lines
@@ -1886,8 +1932,10 @@ def run_v030_benchmark(
     include_competitors: bool = False,
     seed: int = 42,
     judge_count: int = 30,
+    no_lingua: bool | None = None,
 ) -> dict[str, Any]:
     """Run LokaRPG v0.3.0 modes in isolation and export a 30-item blind judge pack."""
+    eff_no_lingua = True if (offline or no_lingua is None) else bool(no_lingua)
     eff_model = model_id or DEFAULT_MODEL_BY_PROVIDER[provider]
     needs_ai = any(m in ("hybrid", "ai", "raw_ai") for m in modes)
     api_key: SecretStr | None = None
@@ -1922,6 +1970,7 @@ def run_v030_benchmark(
                         model_id=eff_model,
                         api_key=api_key,
                         offline=offline,
+                        force_no_lingua=eff_no_lingua,
                     )
                 )
                 tool_outputs[key_id] = outs
@@ -1958,7 +2007,9 @@ def run_v030_benchmark(
                     offline=offline,
                 )
             )
-            metrics, outs = evaluate_game_folder(mv_bench_game, work_game, dataset)
+            metrics, outs = evaluate_game_folder(
+                mv_bench_game, work_game, dataset, force_no_lingua=eff_no_lingua
+            )
             tool_outputs[key_id] = outs
             tools_results.append(
                 {
@@ -1983,7 +2034,9 @@ def run_v030_benchmark(
                     offline=offline,
                 )
             )
-            raw_metrics, raw_eval_outs = evaluate_text_outputs(mv_bench_game, raw_outs, dataset)
+            raw_metrics, raw_eval_outs = evaluate_text_outputs(
+                mv_bench_game, raw_outs, dataset, force_no_lingua=eff_no_lingua
+            )
             tool_outputs["raw_google"] = raw_eval_outs
             tools_results.append(
                 {
@@ -2044,7 +2097,9 @@ def run_v030_benchmark(
                         )
                     metrics = None
                     if run_res["status"] == "ok":
-                        metrics, _ = evaluate_game_folder(mv_bench_game, work_game, dataset)
+                        metrics, _ = evaluate_game_folder(
+                            mv_bench_game, work_game, dataset, force_no_lingua=eff_no_lingua
+                        )
                     tools_results.append(
                         {
                             "key": key,
@@ -2067,7 +2122,9 @@ def run_v030_benchmark(
                         offline=True,
                     )
                 )
-                _, raw_eval_outs = evaluate_text_outputs(mv_bench_game, raw_outs, dataset)
+                _, raw_eval_outs = evaluate_text_outputs(
+                    mv_bench_game, raw_outs, dataset, force_no_lingua=eff_no_lingua
+                )
                 tool_outputs["raw_google"] = raw_eval_outs
             else:
                 raw_baseline, baseline_ids = load_raw_google_baseline_from_pack()
@@ -2086,6 +2143,8 @@ def run_v030_benchmark(
         count=judge_count,
         pinned_ids=pinned_ids,
         pack_filename="blind_judge_30.md",
+        dataset_version=dataset_path.name,
+        no_lingua=eff_no_lingua,
     )
 
     rows_by_id = {row["id"]: row for row in dataset}
@@ -2108,6 +2167,12 @@ def run_v030_benchmark(
     judge_key_path = target_dir / "blind_judge_key.json"
     payload = {
         "version": _LOKARPG_VERSION,
+        "scoring_policy_version": "2.0.0",
+        "dataset_version": dataset_path.name,
+        "lingua_enabled": not eff_no_lingua,
+        "qa_mode": "deterministic_no_lingua" if eff_no_lingua else "full_with_lingua",
+        "layout_evaluation_scope": "structured_pipelines_only",
+        "baseline_prompt_policy": "direct_unshielded_json_batch_no_postedit",
         "generated_utc": datetime.now(UTC).isoformat(timespec="seconds"),
         "mode": "offline" if offline else "live",
         "provider": provider,
@@ -2176,6 +2241,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--offline", action="store_true", help="Run deterministic CI mode.")
     parser.add_argument(
+        "--no-lingua",
+        action="store_true",
+        help="Disable lingua language detection for deterministic QA scoring.",
+    )
+    parser.add_argument(
         "--export-judge-pack",
         action="store_true",
         help="Legacy flag: export blind_judge_pack.md in legacy --offline mode.",
@@ -2199,6 +2269,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             offline=True,
             output_dir=out_dir,
             export_judge_pack=args.export_judge_pack,
+            no_lingua=True,
         )
         print((out_dir / "REPORT.md").read_text(encoding="utf-8"))
         return 0
@@ -2218,6 +2289,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             include_competitors=args.include_competitors,
             seed=args.seed,
             judge_count=args.judge_count,
+            no_lingua=bool(args.offline or args.no_lingua),
         )
     except (MissingBenchmarkAPIKeyError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)

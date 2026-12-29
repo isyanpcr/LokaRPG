@@ -319,19 +319,25 @@ def _all_dummy_names_preserved(
 
 
 def _capitalize_jp_speaker_label(text: str) -> str:
-    """Capitalize the first ASCII letter in plain text of a localized JP speaker box."""
+    """Capitalize the first ASCII letter in plain text on each line of a JP speaker box."""
     parts: list[str] = []
     done = False
     for tok in tokenize_mv_escapes(text):
-        if not done and tok.kind == "TEXT":
-            raw = tok.raw
-            for idx, ch in enumerate(raw):
-                if ch.isalpha():
-                    if ch.islower():
-                        raw = f"{raw[:idx]}{ch.upper()}{raw[idx + 1 :]}"
-                    done = True
-                    break
-            parts.append(raw)
+        if tok.kind == "TEXT":
+            segs = tok.raw.split("\n")
+            out_segs: list[str] = []
+            for seg_idx, seg in enumerate(segs):
+                if seg_idx > 0:
+                    done = False
+                if not done:
+                    for idx, ch in enumerate(seg):
+                        if ch.isalpha():
+                            if ch.islower():
+                                seg = f"{seg[:idx]}{ch.upper()}{seg[idx + 1 :]}"
+                            done = True
+                            break
+                out_segs.append(seg)
+            parts.append("\n".join(out_segs))
         else:
             parts.append(tok.raw)
     return "".join(parts)
@@ -1103,9 +1109,14 @@ def _decode_clients5_payload(
 def _decode_gtx_payload(data: Any, *, unescape: bool) -> str | None:
     if not isinstance(data, list) or not data or not isinstance(data[0], list):
         return None
-    segments = [
-        seg[0] for seg in data[0] if isinstance(seg, list) and seg and isinstance(seg[0], str)
-    ]
+    segments: list[str] = []
+    for seg in data[0]:
+        if not isinstance(seg, list) or not seg:
+            continue
+        if isinstance(seg[0], str):
+            segments.append(seg[0])
+        elif seg[0] is None and len(seg) >= 2 and isinstance(seg[1], str) and seg[1].strip():
+            return None
     if not segments:
         return None
     joined = "".join(segments)
@@ -1469,11 +1480,18 @@ class BaseFreeTranslator:
         item: TranslationItem,
         body: str,
         state: NormalizationState,
+        *,
+        apply_postedit: bool = True,
     ) -> str:
+        postedit_fn = (
+            (lambda b, cur=item, st=state: self._finalize_candidate(cur, b, state=st))
+            if apply_postedit
+            else None
+        )
         restored = restore_normalization(
             body,
             state,
-            postedit_fn=lambda b, cur=item, st=state: self._finalize_candidate(cur, b, state=st),
+            postedit_fn=postedit_fn,
             preserve_leading_space=needs_ja_mv_battle_leading_space(
                 item.source_text,
                 bucket=item.bucket,
@@ -1655,6 +1673,8 @@ class BaseFreeTranslator:
         item: TranslationItem,
         state: NormalizationState,
         stats: dict[str, int],
+        *,
+        apply_postedit: bool = True,
     ) -> tuple[TranslatedItemResult | None, tuple[ValidationIssue, ...]]:
         """Translate only unprotected alphabetic TEXT spans between escapes and DB terms."""
         reassembled_body, body_issues = await self._translate_tier3_body(
@@ -1670,7 +1690,12 @@ class BaseFreeTranslator:
         if reassembled_body is None:
             return None, body_issues
 
-        final_text = self._restore_and_finalize(item, reassembled_body, state)
+        final_text = self._restore_and_finalize(
+            item,
+            reassembled_body,
+            state,
+            apply_postedit=apply_postedit,
+        )
         validation = validate_translation(
             item.source_text,
             final_text,
@@ -1764,7 +1789,12 @@ class BaseFreeTranslator:
                     raw_mt, unshielded, sub_state, source_lang=self.source_lang
                 ):
                     sub_item = rep.model_copy(update={"source_text": raw_line})
-                    sub_cand = self._restore_and_finalize(sub_item, unshielded, sub_state)
+                    sub_cand = self._restore_and_finalize(
+                        sub_item,
+                        unshielded,
+                        sub_state,
+                        apply_postedit=False,
+                    )
                     if validate_translation(
                         raw_line,
                         sub_cand,
@@ -1809,7 +1839,12 @@ class BaseFreeTranslator:
                         raw_mt, unshielded, sub_state, source_lang=self.source_lang
                     ):
                         sub_item = rep.model_copy(update={"source_text": raw_line})
-                        sub_cand = self._restore_and_finalize(sub_item, unshielded, sub_state)
+                        sub_cand = self._restore_and_finalize(
+                            sub_item,
+                            unshielded,
+                            sub_state,
+                            apply_postedit=False,
+                        )
                         if validate_translation(
                             raw_line,
                             sub_cand,
@@ -1839,7 +1874,12 @@ class BaseFreeTranslator:
                 speaker_style=rep.speaker_style,
                 protected_terms=rep.protected_terms,
             )
-            tier3_res, _ = await self._try_tier3_per_segment(sub_item, sub_state, stats)
+            tier3_res, _ = await self._try_tier3_per_segment(
+                sub_item,
+                sub_state,
+                stats,
+                apply_postedit=False,
+            )
             if tier3_res is not None:
                 rebuilt_lines[(g_idx, l_idx)] = tier3_res.translated_text
 

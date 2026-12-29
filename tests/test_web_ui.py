@@ -307,7 +307,7 @@ def test_web_ui_hybrid_mode_presets_cancel_and_cross_mode_resume() -> None:
     for preset_id, title, desc in (
         ("free", "Gratis", "Google atau Chrome lokal"),
         ("local", "Lokal Offline", "Ollama di PC sendiri"),
-        ("value", "Campuran (Hybrid)", "Cerita AI · Menu gratis"),
+        ("value", "Campuran Pintar", "Cerita AI · Menu gratis"),
         ("quality", "AI Penuh", "Semua teks pakai AI"),
     ):
         assert f'data-preset="{preset_id}"' in preset_html

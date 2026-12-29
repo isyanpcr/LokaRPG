@@ -24,6 +24,7 @@ from benchmarks.run_benchmark import (
     _run_lokarpg,
     _run_raw_google,
 )
+from lokarpg import __version__ as _LOKARPG_VERSION
 
 DEFAULT_DATASET_PATH = BENCHMARK_DIR / "dataset_en_id_mv.json"
 
@@ -49,10 +50,10 @@ _SYSTEM_LABELS: tuple[str, ...] = (
 )
 
 _TOOL_DISPLAY_NAMES: dict[str, str] = {
-    "lokarpg": "LokaRPG v0.2.1 (Mode Gratis)",
-    "lokarpg_v030_free": "LokaRPG v0.3.0 (Mode Gratis)",
-    "lokarpg_v030_hybrid": "LokaRPG v0.3.0 (Mode Hybrid)",
-    "lokarpg_v030_ai": "LokaRPG v0.3.0 (Mode AI Penuh)",
+    "lokarpg": f"LokaRPG v{_LOKARPG_VERSION} (Mode Gratis)",
+    "lokarpg_v030_free": f"LokaRPG v{_LOKARPG_VERSION} (Mode Gratis)",
+    "lokarpg_v030_hybrid": f"LokaRPG v{_LOKARPG_VERSION} (Mode Hybrid)",
+    "lokarpg_v030_ai": f"LokaRPG v{_LOKARPG_VERSION} (Mode AI Penuh)",
     "raw_ai": "Raw Gemini (tanpa LokaRPG)",
     "raw_google": "Raw Google Translate (clients5)",
     "davide97l": "davide97l/rpgmaker-mv-translator",
@@ -180,6 +181,8 @@ def build_blind_judge_pack(
     count: int = 30,
     pinned_ids: Sequence[str] | None = None,
     system_labels: Sequence[str] = _SYSTEM_LABELS,
+    dataset_version: str = DEFAULT_DATASET_PATH.name,
+    no_lingua: bool = True,
 ) -> tuple[str, dict[str, Any]]:
     """Build anonymized Markdown prompt/items pack and its reverse decoding key."""
     chosen = select_diverse_judge_items(
@@ -315,6 +318,10 @@ def build_blind_judge_pack(
         )
 
     key_payload: dict[str, Any] = {
+        "scoring_policy_version": "2.0.0",
+        "dataset_version": dataset_version,
+        "lingua_enabled": not no_lingua,
+        "qa_mode": "deterministic_no_lingua" if no_lingua else "full_with_lingua",
         "seed": seed,
         "total_items": len(key_items),
         "tool_names": {
@@ -336,6 +343,8 @@ def export_blind_judge_pack(
     pinned_ids: Sequence[str] | None = None,
     pack_filename: str = "blind_judge_pack.md",
     system_labels: Sequence[str] = _SYSTEM_LABELS,
+    dataset_version: str = DEFAULT_DATASET_PATH.name,
+    no_lingua: bool = True,
 ) -> tuple[str, dict[str, Any]]:
     """Write blind judge Markdown pack and blind_judge_key.json into output_dir."""
     pack_md, key_payload = build_blind_judge_pack(
@@ -345,6 +354,8 @@ def export_blind_judge_pack(
         count=count,
         pinned_ids=pinned_ids,
         system_labels=system_labels,
+        dataset_version=dataset_version,
+        no_lingua=no_lingua,
     )
     output_dir.mkdir(parents=True, exist_ok=True)
     (output_dir / pack_filename).write_text(pack_md, encoding="utf-8")
@@ -501,7 +512,7 @@ async def _run_standalone(dataset_path: Path, *, offline: bool) -> dict[str, dic
     parsed = _build_benchmark_project(dataset)
     transport = _create_offline_transport() if offline else None
     raw_outs, _ = await _run_raw_google(dataset, transport=transport, offline=offline)
-    loka_outs, _, _, _ = await _run_lokarpg(dataset, parsed, transport=transport)
+    loka_outs, _, _, _ = await _run_lokarpg(dataset, parsed, transport=transport, offline=offline)
     return {"raw_google": raw_outs, "lokarpg": loka_outs}
 
 
@@ -512,6 +523,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--offline",
         action="store_true",
         help="Use deterministic offline MT stubs.",
+    )
+    parser.add_argument(
+        "--no-lingua",
+        action="store_true",
+        help="Disable lingua language detection for deterministic QA metadata.",
     )
     parser.add_argument("--dataset", type=Path, default=DEFAULT_DATASET_PATH)
     parser.add_argument("--output-dir", type=Path, default=BENCHMARK_DIR)
@@ -543,6 +559,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         output_dir=args.output_dir,
         seed=args.seed,
         count=args.count,
+        dataset_version=args.dataset.name,
+        no_lingua=bool(args.offline or args.no_lingua),
     )
     print(f"Exported {key_data['total_items']} anonymized judge items to {args.output_dir}")
     return 0

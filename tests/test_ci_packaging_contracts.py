@@ -306,7 +306,12 @@ def test_publish_and_release_please_pep740_contracts() -> None:
     assert "scripts/verify_dist_assets.py --installed" in win_runs
 
     pypi_job = jobs["pypi-publish"]
-    assert set(pypi_job["needs"]) == {"pre-publish-gate", "build", "windows-wheel-smoke"}
+    assert set(pypi_job["needs"]) == {
+        "pre-publish-gate",
+        "build",
+        "windows-wheel-smoke",
+        "windows-portable-build",
+    }
     pypi_if = str(pypi_job.get("if", ""))
     assert "github.event_name == 'release' && !github.event.release.prerelease" in pypi_if
     assert "startsWith(github.ref, 'refs/tags/v')" in pypi_if
@@ -417,6 +422,7 @@ def test_wave1_v048_timeout_permissions_pillow_sbom_and_supply_chain_workflows()
         "pre-publish-gate",
         "build",
         "windows-wheel-smoke",
+        "windows-portable-build",
     }
 
     # 5. codeql.yml and scorecard.yml exist, valid YAML, pinned SHA-40, least privilege.

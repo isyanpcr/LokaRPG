@@ -17,6 +17,7 @@ from lokarpg.core.layout import (
     FACE_WIDTH_PX,
     TextWidthMeasurer,
     _step_font_size,
+    extract_mpp_ruby_base,
 )
 from lokarpg.core.models import LayoutConfig
 from lokarpg.core.shield import _split_ruby_top_level, tokenize_mv_escapes
@@ -82,6 +83,15 @@ DEFAULT_MV_PALETTE: tuple[str, ...] = (
 )
 
 _COLOR_CODE_RE = re.compile(r"^\\c\[(\d+)\]$", re.IGNORECASE)
+_HEX_OR_RGB_COLOR_RE = re.compile(
+    r"^\\c\[(#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})"
+    r"|rgba?\([^\]\r\n]+\))\]$",
+    re.IGNORECASE,
+)
+_HEXCOLOR_ANGLE_RE = re.compile(
+    r"^\\hexcolor<\s*(#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8}))\s*>$",
+    re.IGNORECASE,
+)
 _ICON_CODE_RE = re.compile(r"^\\(?:i|ii|iw|ia|is|it)\[(\d+)\]$", re.IGNORECASE)
 
 
@@ -308,6 +318,7 @@ def build_preview_layout(
     box_base = int(layout_cfg.font_size)
     active_size = box_base
     active_color_idx = 0
+    active_color_hex_override: str | None = None
 
     raw_lines = (text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
     lines_out: list[dict[str, Any]] = []
@@ -341,14 +352,14 @@ def build_preview_layout(
                     "kind": "text",
                     "text": piece,
                     "color_index": active_color_idx,
-                    "color_hex": eff_palette[active_color_idx],
+                    "color_hex": active_color_hex_override or eff_palette[active_color_idx],
                     "font_size": active_size,
                     "width_px": round(w, 2),
                 }
             )
 
         def _emit_tokens(toks: Sequence[Any], out_tokens: list[dict[str, Any]]) -> None:
-            nonlocal active_color_idx, active_size, line_width
+            nonlocal active_color_idx, active_color_hex_override, active_size, line_width
             for tok in toks:
                 if tok.kind == "TEXT":
                     _append_text(tok.raw, out_tokens)
@@ -358,10 +369,28 @@ def build_preview_layout(
                     continue
 
                 lower = tok.code_key
+                norm_lower = lower.replace("\uff03", "#")
                 color_match = _COLOR_CODE_RE.fullmatch(lower)
                 if color_match is not None:
                     idx = int(color_match.group(1))
                     active_color_idx = idx if 0 <= idx < len(eff_palette) else 0
+                    active_color_hex_override = None
+                    continue
+                hex_rgb_match = _HEX_OR_RGB_COLOR_RE.fullmatch(
+                    tok.raw
+                ) or _HEX_OR_RGB_COLOR_RE.fullmatch(norm_lower)
+                if hex_rgb_match is not None:
+                    active_color_hex_override = hex_rgb_match.group(1).strip()
+                    continue
+                hex_angle_match = _HEXCOLOR_ANGLE_RE.fullmatch(
+                    tok.raw
+                ) or _HEXCOLOR_ANGLE_RE.fullmatch(norm_lower)
+                if hex_angle_match is not None:
+                    active_color_hex_override = hex_angle_match.group(1).strip()
+                    continue
+                if lower in ("\\resetcolor", "\\c"):
+                    active_color_idx = 0
+                    active_color_hex_override = None
                     continue
 
                 icon_match = _ICON_CODE_RE.fullmatch(lower)
@@ -373,19 +402,25 @@ def build_preview_layout(
                             "text": f"#{icon_match.group(1)}",
                             "icon_index": int(icon_match.group(1)),
                             "color_index": active_color_idx,
-                            "color_hex": eff_palette[active_color_idx],
+                            "color_hex": (
+                                active_color_hex_override or eff_palette[active_color_idx]
+                            ),
                             "font_size": active_size,
                             "width_px": round(_ICON_WIDTH_PX, 2),
                         }
                     )
                     continue
 
+                if lower == "\\fr":
+                    active_size = box_base
+                    active_color_idx = 0
+                    active_color_hex_override = None
+                    continue
+                if lower == "\\resetfont":
+                    active_size = box_base
+                    continue
                 next_size = _step_font_size(tok, active_size, box_base)
-                if (
-                    next_size != active_size
-                    or tok.kind == "ESCAPE_SIZE"
-                    or lower in ("\\fr", "\\resetfont")
-                ):
+                if next_size != active_size or tok.kind == "ESCAPE_SIZE":
                     active_size = next_size
                     continue
                 if lower.startswith("\\fs["):
@@ -421,7 +456,7 @@ def build_preview_layout(
                             out_tokens,
                         )
                 elif lower.startswith("{") and lower.endswith("}") and "|" in lower:
-                    base_text, _, _ = tok.raw[1:-1].partition("|")
+                    base_text = extract_mpp_ruby_base(tok)
                     if base_text:
                         _emit_tokens(
                             tokenize_mv_escapes(

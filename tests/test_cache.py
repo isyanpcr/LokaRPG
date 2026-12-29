@@ -689,44 +689,73 @@ def test_quarantine_corrupt_db_retries_and_handles_sidecars(tmp_path: Path) -> N
     ):
         _quarantine_corrupt_db(db_locked)
 
-    # Sidecar rename failure falls back to unlink so stale WAL/SHM is removed.
+    # Quarantine moves DB + -wal/-shm/-journal together on success.
+    db_all = tmp_path / "all.db"
+    wal_all = tmp_path / "all.db-wal"
+    shm_all = tmp_path / "all.db-shm"
+    jrn_all = tmp_path / "all.db-journal"
+    db_all.write_bytes(b"corrupt")
+    wal_all.write_bytes(b"stale-wal")
+    shm_all.write_bytes(b"stale-shm")
+    jrn_all.write_bytes(b"stale-journal")
+    moved_all = _quarantine_corrupt_db(db_all)
+    assert not db_all.exists()
+    assert not wal_all.exists()
+    assert not shm_all.exists()
+    assert not jrn_all.exists()
+    assert moved_all.with_name(f"{moved_all.name}-journal").read_bytes() == b"stale-journal"
+
+    # Sidecar rename failure rolls back DB and already-moved sidecars without unlinking.
     db_wal = tmp_path / "wal.db"
     wal_file = tmp_path / "wal.db-wal"
     shm_file = tmp_path / "wal.db-shm"
+    jrn_file = tmp_path / "wal.db-journal"
     db_wal.write_bytes(b"corrupt")
     wal_file.write_bytes(b"stale-wal")
     shm_file.write_bytes(b"stale-shm")
+    jrn_file.write_bytes(b"stale-journal")
 
     def fail_sidecar_replace(self: Path, target: Path) -> Path:
-        if self.name.endswith(("-wal", "-shm")):
+        if self.name.endswith(("-wal", "-shm", "-journal")):
             raise PermissionError("sidecar locked")
         return real_replace(self, target)
 
     with (
         patch.object(Path, "replace", fail_sidecar_replace),
         patch("lokarpg.core.cache.time.sleep"),
+        pytest.raises(PermissionError, match="Cannot quarantine SQLite sidecar"),
     ):
         _quarantine_corrupt_db(db_wal)
-    assert not wal_file.exists()
-    assert not shm_file.exists()
+    assert db_wal.read_bytes() == b"corrupt"
+    assert wal_file.read_bytes() == b"stale-wal"
+    assert shm_file.read_bytes() == b"stale-shm"
+    assert jrn_file.read_bytes() == b"stale-journal"
+    assert not tmp_path.joinpath("wal.db.corrupt").exists()
 
-    # Sidecar rename + unlink failure raises descriptive PermissionError.
-    db_wal_fail = tmp_path / "wal_fail.db"
-    wal_fail = tmp_path / "wal_fail.db-wal"
-    db_wal_fail.write_bytes(b"corrupt")
-    wal_fail.write_bytes(b"stale-wal")
+    # Rollback preserves all files even if -shm fails after DB and -wal were moved.
+    db_rb = tmp_path / "wal_rb.db"
+    wal_rb = tmp_path / "wal_rb.db-wal"
+    shm_rb = tmp_path / "wal_rb.db-shm"
+    db_rb.write_bytes(b"corrupt-rb")
+    wal_rb.write_bytes(b"wal-rb")
+    shm_rb.write_bytes(b"shm-rb")
 
-    def fail_sidecar_unlink(self: Path, missing_ok: bool = False) -> None:
-        if self == wal_fail:
-            raise PermissionError("cannot unlink")
+    def fail_shm_only(self: Path, target: Path) -> Path:
+        if self == shm_rb:
+            raise PermissionError("shm locked")
+        return real_replace(self, target)
 
     with (
-        patch.object(Path, "replace", fail_sidecar_replace),
-        patch.object(Path, "unlink", fail_sidecar_unlink),
+        patch.object(Path, "replace", fail_shm_only),
         patch("lokarpg.core.cache.time.sleep"),
-        pytest.raises(PermissionError, match="Cannot quarantine or remove SQLite sidecar"),
+        pytest.raises(PermissionError, match="Cannot quarantine SQLite sidecar"),
     ):
-        _quarantine_corrupt_db(db_wal_fail)
+        _quarantine_corrupt_db(db_rb)
+    assert db_rb.read_bytes() == b"corrupt-rb"
+    assert wal_rb.read_bytes() == b"wal-rb"
+    assert shm_rb.read_bytes() == b"shm-rb"
+    assert not tmp_path.joinpath("wal_rb.db.corrupt").exists()
+    assert not tmp_path.joinpath("wal_rb.db.corrupt-wal").exists()
 
 
 def test_assert_no_secrets_socks_fragment_encoding_and_kv() -> None:

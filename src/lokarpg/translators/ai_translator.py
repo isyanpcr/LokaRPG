@@ -73,6 +73,7 @@ from lokarpg.core.qa import (
 from lokarpg.core.script_detect import _JP_SCRIPT_RE
 from lokarpg.core.shield import (
     _AI_TAG_RE,
+    _TOKEN_TRIGGER_RE,
     STAT_ACRONYMS,
     collect_actor_shield_terms,
     collect_safe_speaker_names,
@@ -93,19 +94,16 @@ from lokarpg.core.shield import (
 )
 from lokarpg.core.validator import validate_translation
 from lokarpg.l10n.en_id.postedit import (
+    _CLITIC_EXEMPT_ACRONYMS,
     DEFAULT_AMBIGUOUS_DEITY_NYA_STEMS,
     DEFAULT_DEITY_NYA_WHITELIST,
+    PostEditor,
     _apply_compiled_rules,
     _capitalize_leading_prose_body,
     _cleanup_punctuation,
     _compile_rule,
-    _fix_clitic_hyphens,
-    _fix_clitic_typos,
-    _fix_double_nya,
-    _fix_duplicate_clitics,
     _fix_duplicate_negations,
-    _fix_misused_deity_nya,
-    _normalize_hp_clitic_spacing,
+    _normalize_hp_clitic_spacing,  # noqa: F401
     _resolve_narrator_tier,
     _source_body_starts_upper,
     add_space_before_dialogue_quote,
@@ -114,9 +112,11 @@ from lokarpg.l10n.en_id.postedit import (
     collapse_duplicate_furigana_parens,
     fix_medal_medan_in_text,
     has_deity_context_in_text,
+    normalize_clitic_chains_in_span,
     normalize_jp_ellipsis_runs_preserving_urls,
     normalize_jp_punctuation_preserving_urls,
     repair_unclosed_jp_quote,
+    resolve_effective_register,
     restore_trailing_cutoff_dash,
     strip_comma_before_ellipsis,
     strip_dash_before_ellipsis,
@@ -154,6 +154,7 @@ from lokarpg.translators.base import (
 from lokarpg.translators.free_google import ShortPhraseDict, _is_nonverbal_onomatopoeia
 
 _BR_TAG_RE = re.compile(r"<BR>", re.IGNORECASE)
+_JSONL_NL_SENTINEL = "<LOKA_NL>"
 _WORD_TOKEN_RE = re.compile(r"\w+")
 _RE_I_UNICODE_QUIRK_CHARS = frozenset("\u0130\u0131\u017f\u212aßẞςσµμ")
 _RE_I_FOLD_MAP = str.maketrans(
@@ -447,6 +448,38 @@ class _RepairCandidate:
 
 
 _T_PLACEHOLDER_TAG_RE = re.compile(r"^<T\d+>$", re.IGNORECASE)
+
+
+def _apply_ai_clitic_cleanups(
+    text: str,
+    *,
+    protected_values: tuple[str, ...],
+    has_deity_ctx: bool,
+) -> str:
+    """Run post-unshield AI clitic cleanups only on TEXT spans outside escapes & <Tn> terms."""
+    if not text:
+        return text
+
+    def _clean_span(span: str) -> str:
+        out = normalize_clitic_chains_in_span(
+            span,
+            deity_nya_whitelist=DEFAULT_DEITY_NYA_WHITELIST,
+            ambiguous_deity_nya_stems=DEFAULT_AMBIGUOUS_DEITY_NYA_STEMS,
+            has_deity_context=has_deity_ctx,
+        )
+        return _fix_duplicate_negations(out)
+
+    if not protected_values and _TOKEN_TRIGGER_RE.search(text) is None:
+        return _clean_span(text)
+
+    parts: list[str] = []
+    for is_term, segment in split_text_with_terms(tokenize_mv_escapes(text), protected_values):
+        if is_term:
+            assert isinstance(segment, str)
+            parts.append(segment)
+        else:
+            parts.append(_clean_span(segment.raw) if segment.kind == "TEXT" else segment.raw)
+    return "".join(parts)
 
 
 def _find_missing_protected_t_tags(
@@ -1725,6 +1758,7 @@ class AITranslator:
         jp_entity_mode: JpEntityMode = "default",
         enable_mz_slug_macros: bool = True,
         work_dir: Path | None = None,
+        job_id: str | None = None,
         batch_poll_interval_s: float | None = None,
         refusal_fallback_fn: (
             Callable[[TranslationItem, str, str], Awaitable[tuple[str, str] | None]] | None
@@ -1734,6 +1768,7 @@ class AITranslator:
         self.jp_entity_mode: JpEntityMode = jp_entity_mode
         self.enable_mz_slug_macros: bool = enable_mz_slug_macros
         self.work_dir: Path | None = work_dir
+        self.job_id: str | None = job_id
         self._transport_ref = transport
         self._batch_poll_interval_s: float = (
             batch_poll_interval_s
@@ -1796,6 +1831,7 @@ class AITranslator:
             None
         )
         self._profile_hashes_for: GameStyleProfile | None = None
+        self._fallback_post_editor: PostEditor | None = None
         self._profile_glossary_len: int = -1
         self._profile_pronoun_len: int = -1
         self._profile_hashes: tuple[str, str, str] = ("none", "none", "none")
@@ -2306,7 +2342,7 @@ class AITranslator:
                     hits = self.cache.search_tm_fuzzy(
                         query,
                         source_lang=self.source_lang,
-                        limit=limit,
+                        limit=limit * 3,
                         score_cutoff=score_cutoff,
                     )
                 except (OSError, ValueError, RuntimeError):
@@ -2337,8 +2373,9 @@ class AITranslator:
         retry_feedback: Sequence[str] = (),
         row_contexts: Mapping[str, tuple[str | None, str | None]] | None = None,
         dynamic_tm_hints: Sequence[tuple[str, str]] | None = None,
+        nonce: str | None = None,
     ) -> tuple[str, str]:
-        nonce = secrets.token_hex(8)
+        nonce = nonce if nonce is not None else secrets.token_hex(8)
         safe_profile = (
             sanitize_style_profile(self.style_profile) if self.style_profile is not None else None
         )
@@ -2482,7 +2519,7 @@ class AITranslator:
         else:
             fmt_instr = (
                 'Return ONLY JSON Lines, one object per line: {"id": <int>, "text": "<str>"}. '
-                "Do NOT insert <BR> unless <BR> appears in that item's input text."
+                "Preserve <BR>/<LOKA_NL> line breaks ONLY if present in that item's input."
             )
 
         if self.source_lang == "ja":
@@ -2519,7 +2556,10 @@ class AITranslator:
                 has_narrator_unit = True
             text_for_llm = payload.masked_text
             if fmt == "jsonl":
-                text_for_llm = text_for_llm.replace("\r\n", "<BR>").replace("\n", "<BR>")
+                nl_token = (
+                    _JSONL_NL_SENTINEL if _BR_TAG_RE.search(text_for_llm) is not None else "<BR>"
+                )
+                text_for_llm = text_for_llm.replace("\r\n", nl_token).replace("\n", nl_token)
             row: dict[str, Any] = {
                 "id": local_id,
                 "speaker": _neutralize_untrusted_text(prep.item.speaker, nonce),
@@ -2638,53 +2678,76 @@ class AITranslator:
             f"{static_prefix}\n\n<untrusted_data_{nonce}>\n{wrapped_body}\n</untrusted_data_{nonce}>",
         )
 
+    def _get_fallback_post_editor(self) -> PostEditor:
+        if self._fallback_post_editor is None:
+            extra_repl = (
+                self.custom_qa_rules.replacements if self.custom_qa_rules is not None else ()
+            )
+            self._fallback_post_editor = PostEditor(
+                source_lang=self.source_lang,
+                default_register=self.register,
+                extra_replacements=extra_repl,
+            )
+        return self._fallback_post_editor
+
+    def _postprocess_refusal_fallback(
+        self,
+        prep: _PreparedItem,
+        pl: ShieldedPayload,
+        raw_fb_text: str,
+        eff_terms: tuple[str, ...],
+    ) -> TranslatedItemResult | None:
+        fb_unshielded = unshield_text(raw_fb_text, pl, restore_norm=False)
+        fb_post = self._get_fallback_post_editor().postedit(
+            fb_unshielded,
+            bucket=prep.item.bucket,
+            speaker=prep.item.speaker,
+            speaker_style=prep.item.speaker_style,
+            protected_terms=eff_terms,
+            source_text=prep.item.source_text,
+            style_profile=self.style_profile,
+            source_lang=self.source_lang,
+            custom_tags=self.custom_tags,
+            enable_mz_slug_macros=self.enable_mz_slug_macros,
+        )
+        fb_restored = restore_normalization(
+            fb_post,
+            prep.state,
+            preserve_leading_space=needs_ja_mv_battle_leading_space(
+                prep.item.source_text,
+                bucket=prep.item.bucket,
+                source_lang=self.source_lang,
+            ),
+        )
+        fb_val = validate_translation(
+            prep.item.source_text,
+            fb_restored,
+            bucket=prep.item.bucket,
+            source_lang=self.source_lang,
+            custom_tags=self.custom_tags,
+            enable_mz_slug_macros=self.enable_mz_slug_macros,
+        )
+        if fb_val.valid and detect_textual_refusal(fb_restored) is None:
+            return TranslatedItemResult(
+                unit_id=prep.item.unit_id,
+                source_text=prep.item.source_text,
+                translated_text=fb_restored,
+                origin="ai_cerdas",
+                qa_flags=("refusal_cascade_fallback",),
+            )
+        return None
+
     def _resolve_candidate_register(
         self,
         item: Any,
     ) -> Literal["santai", "netral", "formal"] | None:
-        from lokarpg.core.qa import (
-            _JP_FORMAL_SPEAKERS,
-            _JP_FORMAL_SUFFIXES,
-            _load_postedit_qa_meta,
+        return resolve_effective_register(
+            speaker=(getattr(item, "speaker", None) or "").strip(),
+            speaker_style=getattr(item, "speaker_style", None),
+            bucket=getattr(item, "bucket", "DIALOGUE"),
+            style_profile=self.style_profile,
+            default_register=self.register,
         )
-
-        cand_style = (getattr(item, "speaker_style", None) or "").strip().lower()
-        if cand_style in ("santai", "netral", "formal"):
-            return cand_style  # type: ignore[return-value]
-        if self.register in ("santai", "netral", "formal"):
-            return self.register
-        sp_name = (getattr(item, "speaker", None) or "").strip()
-        sp_lower = sp_name.lower()
-        if self.style_profile is not None:
-            p_rule = self.style_profile.resolve_speaker_rule(sp_name)
-            profile_formal = {
-                s.strip().lower() for s in self.style_profile.formal_speakers if s.strip()
-            }
-            if (
-                p_rule is not None and p_rule.voice_archetype in ("noble_formal", "elder_archaic")
-            ) or (sp_lower in profile_formal or sp_name in self.style_profile.formal_speakers):
-                return "formal"
-        if sp_name:
-            if sp_name in _JP_FORMAL_SPEAKERS or sp_name.endswith(_JP_FORMAL_SUFFIXES):
-                return "formal"
-            _, formal_faces, _, _ = _load_postedit_qa_meta()
-            if sp_lower.startswith("face:"):
-                raw_face = sp_lower[5:]
-                base_face = raw_face.rsplit("_", 1)[0]
-                if raw_face in formal_faces or base_face in formal_faces:
-                    return "formal"
-        if self.style_profile is not None:
-            p_rule = self.style_profile.resolve_speaker_rule(sp_name)
-            tier = (
-                p_rule.casualness_tier
-                if p_rule is not None
-                else self.style_profile.default_casualness_tier
-            )
-            if tier == "tier_1_sopan_santai":
-                return "netral"
-            if tier in ("tier_2_santai_natural", "tier_3_sangat_gaul"):
-                return "santai"
-        return None
 
     def _restore_speaker_role_text(
         self,
@@ -2712,30 +2775,17 @@ class AITranslator:
         fmt: Literal["json_schema", "jsonl", "plain_text"],
     ) -> tuple[str | None, str, bool, str | None, str, tuple[ValidationIssue, ...]]:
         """Decode, check soft refusal, apply ID post-edits, restore norms, and validate."""
-        has_encoded_nl = (
-            fmt == "jsonl"
-            and ("\n" in payload.masked_text or "\r" in payload.masked_text)
-            and _BR_TAG_RE.search(payload.masked_text) is None
-        )
-        decoded = _BR_TAG_RE.sub("\n", raw_cand) if has_encoded_nl else raw_cand
+        if fmt == "jsonl" and ("\n" in payload.masked_text or "\r" in payload.masked_text):
+            if _BR_TAG_RE.search(payload.masked_text) is not None:
+                decoded = raw_cand.replace(_JSONL_NL_SENTINEL, "\n")
+            else:
+                decoded = _BR_TAG_RE.sub("\n", raw_cand)
+        else:
+            decoded = raw_cand
         soft_refusal = detect_textual_refusal(decoded)
         if soft_refusal is not None:
             return (None, "", True, soft_refusal, decoded[:200], ())
 
-        deity_ctx_preview = unshield_text(decoded, payload, restore_norm=False)
-        has_deity_ctx = has_deity_context_in_text(deity_ctx_preview)
-        decoded = _fix_duplicate_clitics(decoded)
-        decoded = _fix_clitic_typos(decoded)
-        decoded = _fix_misused_deity_nya(
-            decoded,
-            DEFAULT_DEITY_NYA_WHITELIST,
-            ambiguous_stems=DEFAULT_AMBIGUOUS_DEITY_NYA_STEMS,
-            has_deity_context=has_deity_ctx,
-        )
-        decoded = _fix_clitic_hyphens(decoded)
-        decoded = _normalize_hp_clitic_spacing(decoded)
-        decoded = _fix_double_nya(decoded)
-        decoded = _fix_duplicate_negations(decoded)
         unshielded = unshield_text(decoded, payload, restore_norm=False)
         unshielded = strip_unexpected_zero_width_chars(unshielded, prep.item.source_text)
         unshielded = strip_leaked_face_tags(unshielded, prep.item.source_text)
@@ -2759,6 +2809,24 @@ class AITranslator:
                     ),
                 ),
             )
+        has_deity_ctx = has_deity_context_in_text(unshielded)
+        non_stat_t_values = tuple(
+            sorted(
+                {
+                    val
+                    for tag, val in payload.inline_map.items()
+                    if _T_PLACEHOLDER_TAG_RE.match(tag)
+                    and val.strip()
+                    and val.strip().upper() not in _CLITIC_EXEMPT_ACRONYMS
+                },
+                key=lambda s: (-len(s), s),
+            )
+        )
+        unshielded = _apply_ai_clitic_cleanups(
+            unshielded,
+            protected_values=non_stat_t_values,
+            has_deity_ctx=has_deity_ctx,
+        )
         # Unified order: unshield -> punct_norm -> id_post_edit -> restore -> validate -> qa.
         if self.source_lang == "ja":
             unshielded = _normalize_jp_ellipsis_runs(unshielded, eff_terms)
@@ -2904,7 +2972,11 @@ class AITranslator:
         cancel_event: asyncio.Event | None = None,
         on_cooldown_wait: Callable[[float, int, int, str], Awaitable[None] | None] | None = None,
     ) -> None:
-        from lokarpg.translators.batch_api import BatchJobItem, NativeBatchRunner
+        from lokarpg.translators.batch_api import (
+            BatchJobItem,
+            NativeBatchRunner,
+            deterministic_batch_custom_id,
+        )
 
         active_cancel_event = cancel_event if cancel_event is not None else self._cancel_event
         _ = on_cooldown_wait if on_cooldown_wait is not None else self._on_cooldown_wait
@@ -2915,10 +2987,12 @@ class AITranslator:
             self.config,
             transport=self._transport_ref,
             work_dir=self.work_dir,
+            job_id=self.job_id,
             poll_interval_s=self._batch_poll_interval_s,
         )
         schema = _TRANSLATION_BATCH_SCHEMA if fmt == "json_schema" else None
         batch_items: list[BatchJobItem] = []
+        custom_id_units: dict[str, list[str]] = {}
         meta_by_cid: dict[
             str, tuple[list[_PreparedItem], list[ShieldedPayload], list[tuple[str, ...]]]
         ] = {}
@@ -2967,22 +3041,45 @@ class AITranslator:
                         enable_mz_slug_macros=self.enable_mz_slug_macros,
                     )
                 )
-            has_long_tm_target = any(len(p.item.source_text.strip()) >= 16 for p in sub_prepared)
-            if has_long_tm_target and self.cache is not None:
-                dynamic_tm_hints = await asyncio.to_thread(
-                    self._lookup_dynamic_tm,
-                    [p.item.source_text for p in sub_prepared],
-                    limit=6,
-                    score_cutoff=75,
-                )
-            elif has_long_tm_target and self._intra_job_tm:
-                dynamic_tm_hints = self._lookup_dynamic_tm(
-                    [p.item.source_text for p in sub_prepared],
-                    limit=6,
-                    score_cutoff=75,
-                )
-            else:
-                dynamic_tm_hints = None
+            # Keep Native Batch API prompts & hashes strictly deterministic across
+            # resumes even if hybrid free-lane commits mutate TM cache.
+            dynamic_tm_hints = None
+            unit_ids = [p.item.unit_id for p in sub_prepared]
+            det_payload = {
+                "job_id": self.job_id or "",
+                "model_id": self.config.model_id,
+                "fmt": fmt,
+                "unit_ids": unit_ids,
+                "items": [
+                    [
+                        p.item.unit_id,
+                        pl.masked_text,
+                        sorted(pl.inline_map.items()),
+                        list(eff),
+                    ]
+                    for p, pl, eff in zip(sub_prepared, payloads, eff_terms_list, strict=True)
+                ],
+                "prev_context": list(batch.prev_context),
+                "next_context": list(batch.next_context),
+                "row_contexts": (
+                    {k: list(v) for k, v in sorted(batch.row_contexts.items())}
+                    if batch.row_contexts
+                    else {}
+                ),
+                "style_profile": (
+                    self.style_profile.model_dump(mode="json")
+                    if self.style_profile is not None
+                    else None
+                ),
+            }
+            det_nonce = hashlib.sha256(
+                json.dumps(
+                    det_payload,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            ).hexdigest()[:16]
             sys_p, usr_p = self._build_prompts(
                 sub_prepared,
                 payloads,
@@ -2991,8 +3088,15 @@ class AITranslator:
                 next_context=batch.next_context,
                 row_contexts=batch.row_contexts,
                 dynamic_tm_hints=dynamic_tm_hints,
+                nonce=det_nonce,
             )
-            cid = f"batch-{b_idx}"
+            if self.job_id is not None:
+                fp_raw = f"{self.config.model_id}\n{sys_p}\n{usr_p}".encode()
+                fp = hashlib.sha256(fp_raw).hexdigest()[:16]
+                cid = deterministic_batch_custom_id(self.job_id, unit_ids, fp)
+            else:
+                cid = f"batch-{b_idx}"
+            custom_id_units[cid] = unit_ids
             batch_items.append(
                 BatchJobItem(
                     custom_id=cid,
@@ -3005,7 +3109,11 @@ class AITranslator:
 
         if active_cancel_event is not None and active_cancel_event.is_set():
             raise asyncio.CancelledError()
-        raw_responses = await runner.run_batch_job(batch_items, cancel_event=active_cancel_event)
+        raw_responses = await runner.run_batch_job(
+            batch_items,
+            cancel_event=active_cancel_event,
+            custom_id_units=custom_id_units,
+        )
         batch_refusals = getattr(runner, "last_batch_refusals", {}) or {}
         batch_truncated = getattr(runner, "last_batch_truncated", {}) or {}
         batch_usage = getattr(runner, "last_batch_usage", None)
@@ -3043,46 +3151,7 @@ class AITranslator:
                 return None
             if detect_textual_refusal(raw_fb_text) is not None:
                 return None
-            from lokarpg.l10n.en_id.postedit import PostEditor
-
-            fb_unshielded = unshield_text(raw_fb_text, pl, restore_norm=False)
-            fb_post = PostEditor(source_lang=self.source_lang).postedit(
-                fb_unshielded,
-                bucket=prep.item.bucket,
-                speaker=prep.item.speaker,
-                protected_terms=eff_terms,
-                source_text=prep.item.source_text,
-                style_profile=self.style_profile,
-                source_lang=self.source_lang,
-                custom_tags=self.custom_tags,
-                enable_mz_slug_macros=self.enable_mz_slug_macros,
-            )
-            fb_restored = restore_normalization(
-                fb_post,
-                prep.state,
-                preserve_leading_space=needs_ja_mv_battle_leading_space(
-                    prep.item.source_text,
-                    bucket=prep.item.bucket,
-                    source_lang=self.source_lang,
-                ),
-            )
-            fb_val = validate_translation(
-                prep.item.source_text,
-                fb_restored,
-                bucket=prep.item.bucket,
-                source_lang=self.source_lang,
-                custom_tags=self.custom_tags,
-                enable_mz_slug_macros=self.enable_mz_slug_macros,
-            )
-            if fb_val.valid and detect_textual_refusal(fb_restored) is None:
-                return TranslatedItemResult(
-                    unit_id=prep.item.unit_id,
-                    source_text=prep.item.source_text,
-                    translated_text=fb_restored,
-                    origin="ai_cerdas",
-                    qa_flags=("refusal_cascade_fallback",),
-                )
-            return None
+            return self._postprocess_refusal_fallback(prep, pl, raw_fb_text, eff_terms)
 
         for cid, (sub_prepared, payloads, eff_terms_list) in meta_by_cid.items():
             accepted_in_subbatch = 0
@@ -3217,6 +3286,8 @@ class AITranslator:
                     prep.item.source_text,
                     candidate,
                     source_lang=self.source_lang,
+                    bucket=prep.item.bucket,
+                    location=prep.item.event_id,
                 )
                 is_dangling_bl = (
                     self.source_lang == "ja"
@@ -4057,6 +4128,8 @@ class AITranslator:
                 prep.item.source_text,
                 candidate,
                 source_lang=self.source_lang,
+                bucket=prep.item.bucket,
+                location=prep.item.event_id,
             )
             is_dangling_battle_log = (
                 self.source_lang == "ja"
@@ -4558,45 +4631,10 @@ class AITranslator:
                     and raw_fb_text.strip()
                     and detect_textual_refusal(raw_fb_text) is None
                 ):
-                    from lokarpg.l10n.en_id.postedit import PostEditor
-
-                    fb_unshielded = unshield_text(raw_fb_text, fb_payload, restore_norm=False)
-                    fb_post = PostEditor(source_lang=self.source_lang).postedit(
-                        fb_unshielded,
-                        bucket=prep.item.bucket,
-                        speaker=prep.item.speaker,
-                        protected_terms=eff_terms_list[0],
-                        source_text=prep.item.source_text,
-                        style_profile=self.style_profile,
-                        source_lang=self.source_lang,
-                        custom_tags=self.custom_tags,
-                        enable_mz_slug_macros=self.enable_mz_slug_macros,
+                    accepted_fb = self._postprocess_refusal_fallback(
+                        prep, fb_payload, raw_fb_text, eff_terms_list[0]
                     )
-                    fb_restored = restore_normalization(
-                        fb_post,
-                        prep.state,
-                        preserve_leading_space=needs_ja_mv_battle_leading_space(
-                            prep.item.source_text,
-                            bucket=prep.item.bucket,
-                            source_lang=self.source_lang,
-                        ),
-                    )
-                    fb_val = validate_translation(
-                        prep.item.source_text,
-                        fb_restored,
-                        bucket=prep.item.bucket,
-                        source_lang=self.source_lang,
-                        custom_tags=self.custom_tags,
-                        enable_mz_slug_macros=self.enable_mz_slug_macros,
-                    )
-                    if fb_val.valid and detect_textual_refusal(fb_restored) is None:
-                        accepted_fb = TranslatedItemResult(
-                            unit_id=prep.item.unit_id,
-                            source_text=prep.item.source_text,
-                            translated_text=fb_restored,
-                            origin="ai_cerdas",
-                            qa_flags=("refusal_cascade_fallback",),
-                        )
+                    if accepted_fb is not None:
                         results_by_unit[prep.item.unit_id] = accepted_fb
                         await self._commit_valid_results(writer, [(prep.item, accepted_fb)])
                         return

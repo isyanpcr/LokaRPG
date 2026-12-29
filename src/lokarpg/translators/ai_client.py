@@ -1790,6 +1790,7 @@ class AIProviderConfig(BaseModel):
             "timeout_seconds": self.resolved_timeout(),
             "output_format": self.output_format,
             "auth_configured": bool(self.resolved_api_keys()),
+            "use_batch_api": bool(self.use_batch_api),
             "extra_params": safe_extra,
         }
 
@@ -3417,9 +3418,6 @@ class AIClient:
             )
         raw_content = message.get("content")
         text = _extract_message_content_text(raw_content)
-        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
-        in_toks = _safe_token_int(usage.get("prompt_tokens"))
-        out_toks = _safe_token_int(usage.get("completion_tokens"))
         is_truncated = (
             finish_reason == "length"
             or data.get("stop_reason") == "max_tokens"

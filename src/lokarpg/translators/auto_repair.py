@@ -242,6 +242,8 @@ def evaluate_monotonic_gate(
     refused: bool,
     max_yellow_increase: int = 2,
     source_lang: str = "en",
+    bucket: str | None = None,
+    location: str | None = None,
 ) -> tuple[bool, str]:
     """Accept a repair only if RED drops to 0 with zero new RED, valid escapes, and <=+2 YELLOW."""
     del original_text
@@ -249,7 +251,13 @@ def evaluate_monotonic_gate(
         return False, "refusal_or_meta_talk"
     if not validation.valid:
         return False, "placeholder_mismatch"
-    if is_truncated_translation(source_text, candidate_text, source_lang=source_lang):
+    if is_truncated_translation(
+        source_text,
+        candidate_text,
+        source_lang=source_lang,
+        bucket=bucket,
+        location=location,
+    ):
         return False, "truncated_translation"
     src_len = len(source_text.strip())
     cand_len = len(candidate_text.strip())
@@ -535,6 +543,8 @@ async def run_auto_repair_pass(
                 refused=False,
                 max_yellow_increase=cfg.max_yellow_increase,
                 source_lang=source_lang,
+                bucket=cand.unit.bucket,
+                location=cand.unit.location,
             )
             rec = UnitRepairRecord(
                 job_id=job_id,

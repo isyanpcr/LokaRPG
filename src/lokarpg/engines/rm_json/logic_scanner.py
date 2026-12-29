@@ -19,12 +19,36 @@ from lokarpg.engines.rm_json.inspector import (
     _can_start_js_regex,
     _check_json_nesting_depth,
     _ensure_within_base,
+    _find_js_line_end,
+    _is_preceded_by_cond_kw,
     _is_reparse_or_symlink,
     _skip_js_regex,
+    _skip_js_string,
     find_child_ci,
     iter_json_files_ci,
     read_mv_json,
 )
+
+
+def _safe_row_id(raw_id: Any, fallback_idx: int) -> int | str:
+    """Return a hashable row/entity ID, falling back to `fallback_idx` for list/dict/bool/None."""
+    if isinstance(raw_id, bool) or not isinstance(raw_id, (int, str)):
+        return fallback_idx
+    return raw_id
+
+
+def dedup_entity_key(row_id: int | str, idx: int, seen: set[int | str]) -> str:
+    """Produce a collision-free unique string key while recording emitted keys in `seen`."""
+    base = str(row_id)
+    key = base if base not in seen else f"{base}_i{idx}"
+    if key in seen:
+        suffix = 2
+        while f"{key}_d{suffix}" in seen:
+            suffix += 1
+        key = f"{key}_d{suffix}"
+    seen.add(key)
+    return key
+
 
 MAX_PLUGIN_JS_BYTES = 10 * 1024 * 1024
 _MAX_JS_TEMPLATE_DEPTH = 32
@@ -343,6 +367,12 @@ def _decode_js_string(raw: str) -> str:
         ch = raw[idx]
         if ch == "\\" and idx + 1 < length:
             nxt = raw[idx + 1]
+            if nxt == "\r" and idx + 2 < length and raw[idx + 2] == "\n":
+                idx += 3
+                continue
+            if nxt in ("\n", "\r", "\u2028", "\u2029"):
+                idx += 2
+                continue
             if nxt in escape_map:
                 out.append(escape_map[nxt])
                 idx += 2
@@ -383,83 +413,168 @@ def _decode_js_string(raw: str) -> str:
     return "".join(out)
 
 
-def extract_js_string_literals(code: str, *, _depth: int = 0) -> list[str]:
+def extract_js_string_literals(
+    code: str,
+    *,
+    _depth: int = 0,
+    _start: int = 0,
+    _end: int | None = None,
+    _dead_bt_starts: set[int] | None = None,
+) -> list[str]:
     """Extract string literals from JS snippets while ignoring comments and regex literals."""
     if _depth >= _MAX_JS_TEMPLATE_DEPTH:
         return []
     literals: list[str] = []
-    pos = 0
-    length = len(code)
+    pos = _start
+    length = len(code) if _end is None else min(_end, len(code))
+    dead_quote_eol: dict[str, int] = {}
+    dead_bt = _dead_bt_starts if _dead_bt_starts is not None else set()
+    cond_paren_stack: list[bool] = []
+    last_closed_cond_paren_end = -1
+    eff_prev_idx = -1
+    last_regex_end_idx = -1
 
     while pos < length:
         if code.startswith("//", pos):
-            nl = code.find("\n", pos + 2)
-            pos = length if nl == -1 else nl + 1
+            nl = _find_js_line_end(code, pos + 2)
+            if nl >= length:
+                pos = length
+            elif code.startswith("\r\n", nl):
+                pos = min(length, nl + 2)
+            else:
+                pos = nl + 1
             continue
         if code.startswith("/*", pos):
-            end = code.find("*/", pos + 2)
+            end = code.find("*/", pos + 2, length)
             pos = length if end == -1 else end + 2
             continue
-        if code[pos] == "/" and _can_start_js_regex(code, pos):
-            pos = _skip_js_regex(code, pos)
+        if code[pos] == "/" and _can_start_js_regex(
+            code,
+            pos,
+            after_cond_paren=(eff_prev_idx >= 0 and eff_prev_idx == last_closed_cond_paren_end),
+            eff_prev_idx=eff_prev_idx,
+            prev_was_regex=(eff_prev_idx >= 0 and eff_prev_idx == last_regex_end_idx),
+        ):
+            end_pos = _skip_js_regex(code, pos)
+            eff_prev_idx = end_pos - 1
+            last_regex_end_idx = end_pos - 1
+            pos = end_pos
             continue
 
         quote = code[pos]
         if quote not in ("'", '"', "`"):
+            if quote == "(":
+                cond_paren_stack.append(_is_preceded_by_cond_kw(code, pos, eff_prev_idx))
+            elif quote == ")" and cond_paren_stack and cond_paren_stack.pop():
+                last_closed_cond_paren_end = pos
+            if not quote.isspace():
+                eff_prev_idx = pos
             pos += 1
             continue
 
         # Treat word-internal apostrophes (e.g. Player's, can't) as prose, not JS quotes.
         if (
             quote == "'"
-            and pos > 0
+            and pos > _start
             and code[pos - 1].isalnum()
             and not _is_js_quote_prefix_keyword(code, pos)
         ):
+            eff_prev_idx = pos
+            pos += 1
+            continue
+
+        if pos < dead_quote_eol.get(quote, -1):
+            eff_prev_idx = pos
             pos += 1
             continue
 
         pos += 1
         start = pos
         closed = False
+        saw_template_expr = False
         while pos < length:
             ch = code[pos]
             if ch == "\\":
-                pos += 2
+                pos += 3 if code.startswith("\r\n", pos + 1) else 2
                 continue
-            if ch == "\n" and quote in ("'", '"'):
+            if ch in ("\n", "\r", "\u2028", "\u2029") and quote in ("'", '"'):
                 break
             if quote == "`" and code.startswith("${", pos):
+                saw_template_expr = True
                 segment = _decode_js_string(code[start:pos])
                 if segment:
                     literals.append(segment)
                 expr_start = pos + 2
                 depth = 1
                 pos = expr_start
+                inner_cond_stack: list[bool] = []
+                inner_last_cond_end = -1
+                inner_eff_prev = -1
+                inner_last_rx_end = -1
                 while pos < length and depth > 0:
                     if code.startswith("//", pos):
-                        nl = code.find("\n", pos + 2)
-                        pos = length if nl == -1 else nl + 1
+                        nl = _find_js_line_end(code, pos + 2)
+                        if nl >= length:
+                            pos = length
+                        elif code.startswith("\r\n", nl):
+                            pos = min(length, nl + 2)
+                        else:
+                            pos = nl + 1
                         continue
                     if code.startswith("/*", pos):
-                        end = code.find("*/", pos + 2)
+                        end = code.find("*/", pos + 2, length)
                         pos = length if end == -1 else end + 2
                         continue
-                    if code[pos] == "/" and _can_start_js_regex(code, pos):
-                        pos = _skip_js_regex(code, pos)
+                    if code[pos] == "/" and _can_start_js_regex(
+                        code,
+                        pos,
+                        after_cond_paren=(
+                            inner_eff_prev >= 0 and inner_eff_prev == inner_last_cond_end
+                        ),
+                        eff_prev_idx=inner_eff_prev,
+                        prev_was_regex=(
+                            inner_eff_prev >= 0 and inner_eff_prev == inner_last_rx_end
+                        ),
+                    ):
+                        end_pos = _skip_js_regex(code, pos)
+                        inner_eff_prev = end_pos - 1
+                        inner_last_rx_end = end_pos - 1
+                        pos = end_pos
                         continue
-                    if code[pos] == "{":
+                    ich = code[pos]
+                    if ich == "{":
                         depth += 1
-                    elif code[pos] == "}":
+                        inner_eff_prev = pos
+                    elif ich == "}":
                         depth -= 1
+                        inner_eff_prev = pos
                         if depth == 0:
                             break
-                    elif code[pos] in ("'", '"', "`"):
+                    elif ich in ("'", '"', "`"):
                         # Consume nested quotes so braces inside strings don't skew depth.
-                        pos = _find_quote_end(code, pos)
+                        end_pos = min(length, _find_quote_end(code, pos, dead_bt_starts=dead_bt))
+                        inner_eff_prev = end_pos - 1
+                        pos = end_pos
                         continue
+                    else:
+                        if ich == "(":
+                            inner_cond_stack.append(
+                                _is_preceded_by_cond_kw(code, pos, inner_eff_prev)
+                            )
+                        elif ich == ")" and inner_cond_stack and inner_cond_stack.pop():
+                            inner_last_cond_end = pos
+                        if not ich.isspace():
+                            inner_eff_prev = pos
                     pos += 1
-                literals.extend(extract_js_string_literals(code[expr_start:pos], _depth=_depth + 1))
+                literals.extend(
+                    extract_js_string_literals(
+                        code,
+                        _depth=_depth + 1,
+                        _start=expr_start,
+                        _end=pos,
+                        _dead_bt_starts=dead_bt,
+                    )
+                )
                 pos += 1
                 start = pos
                 continue
@@ -467,6 +582,7 @@ def extract_js_string_literals(code: str, *, _depth: int = 0) -> list[str]:
                 val = _decode_js_string(code[start:pos])
                 if val:
                     literals.append(val)
+                eff_prev_idx = pos
                 pos += 1
                 closed = True
                 break
@@ -474,25 +590,21 @@ def extract_js_string_literals(code: str, *, _depth: int = 0) -> list[str]:
 
         if not closed:
             # Unclosed '...' or "..." (e.g. stray apostrophe) must not swallow subsequent text.
+            if quote in ("'", '"') or not saw_template_expr:
+                dead_quote_eol[quote] = pos
+            eff_prev_idx = start - 1
             pos = start
 
     return literals
 
 
-def _find_quote_end(code: str, quote_pos: int) -> int:
-    quote = code[quote_pos]
-    pos = quote_pos + 1
-    length = len(code)
-    while pos < length:
-        if code[pos] == "\\":
-            pos += 2
-        elif code[pos] == "\n" and quote in ("'", '"'):
-            return pos
-        elif code[pos] == quote:
-            return pos + 1
-        else:
-            pos += 1
-    return length
+def _find_quote_end(
+    code: str,
+    quote_pos: int,
+    *,
+    dead_bt_starts: set[int] | None = None,
+) -> int:
+    return _skip_js_string(code, quote_pos, dead_bt_starts=dead_bt_starts)
 
 
 def _record_literal(
@@ -526,26 +638,46 @@ def _strip_js_comments(code: str) -> str:
     out: list[str] = []
     pos = 0
     length = len(code)
+    cond_paren_stack: list[bool] = []
+    last_closed_cond_paren_end = -1
+    eff_prev_idx = -1
+    last_regex_end_idx = -1
+    dead_bt_starts: set[int] = set()
     while pos < length:
         if code.startswith("//", pos):
-            nl = code.find("\n", pos + 2)
-            pos = length if nl == -1 else nl
+            nl = _find_js_line_end(code, pos + 2)
+            pos = min(length, nl)
             continue
         if code.startswith("/*", pos):
             end = code.find("*/", pos + 2)
             pos = length if end == -1 else end + 2
             continue
-        if code[pos] == "/" and _can_start_js_regex(code, pos):
+        if code[pos] == "/" and _can_start_js_regex(
+            code,
+            pos,
+            after_cond_paren=(eff_prev_idx >= 0 and eff_prev_idx == last_closed_cond_paren_end),
+            eff_prev_idx=eff_prev_idx,
+            prev_was_regex=(eff_prev_idx >= 0 and eff_prev_idx == last_regex_end_idx),
+        ):
             end_pos = _skip_js_regex(code, pos)
             out.append(code[pos:end_pos])
+            eff_prev_idx = end_pos - 1
+            last_regex_end_idx = end_pos - 1
             pos = end_pos
             continue
         ch = code[pos]
         if ch in ("'", '"', "`"):
-            end_pos = _find_quote_end(code, pos)
+            end_pos = _find_quote_end(code, pos, dead_bt_starts=dead_bt_starts)
             out.append(code[pos:end_pos])
+            eff_prev_idx = end_pos - 1
             pos = end_pos
             continue
+        if ch == "(":
+            cond_paren_stack.append(_is_preceded_by_cond_kw(code, pos, eff_prev_idx))
+        elif ch == ")" and cond_paren_stack and cond_paren_stack.pop():
+            last_closed_cond_paren_end = pos
+        if not ch.isspace():
+            eff_prev_idx = pos
         out.append(ch)
         pos += 1
     return "".join(out)
@@ -897,12 +1029,14 @@ def _scan_map_file(
         return
 
     map_stem = map_path.stem
+    seen_ev_ids: set[int | str] = set()
     for ev_idx, event in enumerate(events):
         if not isinstance(event, dict):
             continue
-        ev_id = event.get("id", ev_idx)
+        ev_id = _safe_row_id(event.get("id"), ev_idx)
+        ev_key = dedup_entity_key(ev_id, ev_idx, seen_ev_ids)
         _scan_note_text(
-            event.get("note"), map_path.name, f"events[{ev_id}].note", protected, hits, counts
+            event.get("note"), map_path.name, f"events[{ev_key}].note", protected, hits, counts
         )
         pages = event.get("pages")
         if not isinstance(pages, list):
@@ -912,8 +1046,8 @@ def _scan_map_file(
                 _scan_command_list(
                     page["list"],
                     map_path.name,
-                    f"events[{ev_id}].pages[{page_idx}]",
-                    f"{map_stem}:ev{ev_id}:p{page_idx}",
+                    f"events[{ev_key}].pages[{page_idx}]",
+                    f"{map_stem}:ev{ev_key}:p{page_idx}",
                     protected,
                     hits,
                     counts,
@@ -983,14 +1117,16 @@ def scan_project_logic(
         if common_path.is_file():
             common_events = _read_cached_json(common_path, json_cache, read_fn)
             if isinstance(common_events, list):
+                seen_ce_ids: set[int | str] = set()
                 for idx, entry in enumerate(common_events):
                     if isinstance(entry, dict) and isinstance(entry.get("list"), list):
-                        ce_id = entry.get("id", idx)
+                        ce_id = _safe_row_id(entry.get("id"), idx)
+                        ce_key = dedup_entity_key(ce_id, idx, seen_ce_ids)
                         _scan_command_list(
                             entry["list"],
                             "CommonEvents.json",
-                            f"commonEvents[{ce_id}]",
-                            f"CommonEvents:ce{ce_id}",
+                            f"commonEvents[{ce_key}]",
+                            f"CommonEvents:ce{ce_key}",
                             protected,
                             hits,
                             counts,
@@ -1007,17 +1143,19 @@ def scan_project_logic(
         if troops_path.is_file():
             troops = _read_cached_json(troops_path, json_cache, read_fn)
             if isinstance(troops, list):
+                seen_tr_ids: set[int | str] = set()
                 for idx, troop in enumerate(troops):
                     if not isinstance(troop, dict) or not isinstance(troop.get("pages"), list):
                         continue
-                    troop_id = troop.get("id", idx)
+                    troop_id = _safe_row_id(troop.get("id"), idx)
+                    troop_key = dedup_entity_key(troop_id, idx, seen_tr_ids)
                     for page_idx, page in enumerate(troop["pages"]):
                         if isinstance(page, dict) and isinstance(page.get("list"), list):
                             _scan_command_list(
                                 page["list"],
                                 "Troops.json",
-                                f"troops[{troop_id}].pages[{page_idx}]",
-                                f"Troops:tr{troop_id}:p{page_idx}",
+                                f"troops[{troop_key}].pages[{page_idx}]",
+                                f"Troops:tr{troop_key}:p{page_idx}",
                                 protected,
                                 hits,
                                 counts,
@@ -1045,7 +1183,7 @@ def scan_project_logic(
             continue
         for idx, row in enumerate(rows):
             if isinstance(row, dict):
-                row_id = row.get("id", idx)
+                row_id = _safe_row_id(row.get("id"), idx)
                 _scan_note_text(
                     row.get("note"),
                     table_path.name,

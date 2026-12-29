@@ -30,13 +30,11 @@ from lokarpg.core.models import (
 )
 from lokarpg.core.script_detect import _JP_SCRIPT_RE, has_translatable_script
 from lokarpg.core.shield import (
-    _JS_COND_STRONG_RE,
     _SPEAKER_TAG_RE,
     _STANDALONE_NAMEBOX_RE,
-    _scan_balanced_paren,
+    _ChoiceDirectiveScanner,
     _skip_js_quote,
     extract_inline_speaker_prefix,
-    match_choice_directive_at,
     strip_ruby_tags,
     tokenize_mv_escapes,
 )
@@ -55,7 +53,42 @@ from lokarpg.engines.rm_json.inspector import (
     read_mv_json,
     write_mv_json,
 )
-from lokarpg.engines.rm_json.logic_scanner import scan_project_logic
+from lokarpg.engines.rm_json.logic_scanner import (
+    _safe_row_id,
+    dedup_entity_key,
+    scan_project_logic,
+)
+
+
+def _is_block_index_sensitive(block_id: str, index_sensitive: frozenset[str]) -> bool:
+    """Return True if a dialogue/scroll block belongs to an index-sensitive scene key."""
+    if not index_sensitive:
+        return False
+    return block_id.rsplit(":cmd", 1)[0] in index_sensitive
+
+
+def _is_jp_actor_placeholder(
+    val: Any,
+    source_lang: str,
+    *,
+    custom_tags: Sequence[str] = (),
+    enable_mz_slug_macros: bool = True,
+) -> bool:
+    """Return True for JP Actors.json name/nickname placeholders (`未使用`, `*_N`)."""
+    if not isinstance(val, str) or not val.strip():
+        return False
+    if source_lang not in ("ja", "auto"):
+        return False
+    if source_lang == "auto" and not _JP_SCRIPT_RE.search(val):
+        return False
+    plain_stripped = _clean_jp_label_plain(
+        val,
+        custom_tags=custom_tags,
+        enable_mz_slug_macros=enable_mz_slug_macros,
+    )
+    plain_norm = plain_stripped.translate(_FULLWIDTH_DIGIT_TRANS)
+    return plain_stripped == "未使用" or re.search(r"_\d+$", plain_norm) is not None
+
 
 DEFAULT_SYSTEM_DICT_PATH = EN_ID_DATA_DIR / "system_messages_id.json"
 
@@ -131,7 +164,7 @@ _MZ_357_LOC_RE = re.compile(
 )
 _JP_ACTOR_FIELDS: tuple[str, ...] = ("name", "nickname")
 _PURE_ACTOR_REF_RE = re.compile(r"^\s*(?:\\[nN]\[\d+\]\s*)+$")
-_FULLWIDTH_DIGIT_TRANS = str.maketrans("０１２３４５６７８９", "0123456789")
+_FULLWIDTH_DIGIT_TRANS = str.maketrans("０１２３４５６７８９＿", "0123456789_")
 _JP_CODE_LABEL_RE = re.compile(r"^(?=.*[A-Z])(?=.*\d)[A-Z0-9_]+$")
 _INLINE_PLUGIN_TAG_RE = re.compile(r"<[^>\r\n]+>")
 _ACTOR_LOCATION_RE = re.compile(r"^Actors\[(\d+)\]\.(name|nickname)$")
@@ -146,6 +179,7 @@ def parse_mpp_choice_affixes(raw_choice: str) -> tuple[str, str, str, bool]:
     """Separate leading chained and trailing/glued MPP_ChoiceEX `if(...)`/`en(...)` affixes."""
     pos = 0
     length = len(raw_choice)
+    scanner = _ChoiceDirectiveScanner(raw_choice)
 
     while pos < length:
         ws_pos = pos
@@ -155,10 +189,14 @@ def parse_mpp_choice_affixes(raw_choice: str) -> tuple[str, str, str, bool]:
         if not raw_choice.startswith(("if(", "en("), ws_pos):
             break
 
-        end_pos = _scan_balanced_paren(raw_choice, ws_pos + 2)
-        if end_pos is None:
-            return "", raw_choice, "", False
-        pos = end_pos
+        lead_hit = scanner.match_at(ws_pos)
+        if lead_hit is None:
+            if scanner._find_close_end(ws_pos + 2) is None and scanner._has_cond(
+                ws_pos + 3, length, glued_left=False
+            ):
+                return "", raw_choice, "", False
+            break
+        pos = lead_hit[1]
 
     prefix = raw_choice[:pos]
     remainder = raw_choice[pos:]
@@ -166,41 +204,42 @@ def parse_mpp_choice_affixes(raw_choice: str) -> tuple[str, str, str, bool]:
 
     scan = 0
     while scan < rem_len:
-        if not remainder.startswith(("if(", "en("), scan):
+        abs_scan = pos + scan
+        if not raw_choice.startswith(("if(", "en("), abs_scan):
             scan += 1
             continue
 
-        hit = match_choice_directive_at(remainder, scan)
+        hit = scanner.match_at(abs_scan)
         if hit is None:
-            if _scan_balanced_paren(remainder, scan + 2) is None and _JS_COND_STRONG_RE.search(
-                remainder[scan + 3 :]
+            if scanner._find_close_end(abs_scan + 2) is None and scanner._has_cond(
+                abs_scan + 3, length, glued_left=False
             ):
                 return "", raw_choice, "", False
             scan += 1
             continue
 
-        _, cur = hit
+        cur_abs = hit[1]
         while True:
-            ws = cur
-            while ws < rem_len and remainder[ws].isspace():
-                ws += 1
-            if ws == rem_len:
+            ws_abs = cur_abs
+            while ws_abs < length and raw_choice[ws_abs].isspace():
+                ws_abs += 1
+            if ws_abs == length:
                 suffix_start = scan
                 while suffix_start > 0 and remainder[suffix_start - 1].isspace():
                     suffix_start -= 1
                 return prefix, remainder[:suffix_start], remainder[suffix_start:], True
-            if remainder.startswith(("if(", "en("), ws):
-                nxt = match_choice_directive_at(remainder, ws)
+            if raw_choice.startswith(("if(", "en("), ws_abs):
+                nxt = scanner.match_at(ws_abs)
                 if nxt is not None:
-                    cur = nxt[1]
+                    cur_abs = nxt[1]
                     continue
-                if _scan_balanced_paren(remainder, ws + 2) is None and _JS_COND_STRONG_RE.search(
-                    remainder[ws + 3 :]
+                if scanner._find_close_end(ws_abs + 2) is None and scanner._has_cond(
+                    ws_abs + 3, length, glued_left=False
                 ):
                     return "", raw_choice, "", False
             break
 
-        scan = cur
+        scan = cur_abs - pos
 
     return prefix, remainder, "", True
 
@@ -360,6 +399,23 @@ def _is_pure_actor_ref(text: str) -> bool:
     return bool(_PURE_ACTOR_REF_RE.fullmatch(stripped))
 
 
+def _clean_jp_label_plain(
+    raw_text: str,
+    *,
+    custom_tags: Iterable[str] = (),
+    enable_mz_slug_macros: bool = True,
+) -> str:
+    return _INLINE_PLUGIN_TAG_RE.sub(
+        "",
+        _canonicalize_mz_speaker_name(
+            raw_text,
+            {},
+            custom_tags=custom_tags,
+            enable_mz_slug_macros=enable_mz_slug_macros,
+        ),
+    ).strip()
+
+
 def _is_extractable_jp_label(
     raw_text: Any,
     source_lang: str,
@@ -374,15 +430,11 @@ def _is_extractable_jp_label(
         or _is_pure_actor_ref(raw_text)
     ):
         return False, ""
-    plain = _INLINE_PLUGIN_TAG_RE.sub(
-        "",
-        _canonicalize_mz_speaker_name(
-            raw_text,
-            {},
-            custom_tags=custom_tags,
-            enable_mz_slug_macros=enable_mz_slug_macros,
-        ),
-    ).strip()
+    plain = _clean_jp_label_plain(
+        raw_text,
+        custom_tags=custom_tags,
+        enable_mz_slug_macros=enable_mz_slug_macros,
+    )
     if not plain:
         return False, ""
     if _JP_CODE_LABEL_RE.fullmatch(plain.translate(_FULLWIDTH_DIGIT_TRANS)):
@@ -1320,19 +1372,29 @@ def _extract_full_db_display_units(
         if not isinstance(rows, list):
             continue
         stem = Path(file_name).stem
-        seen_row_ids: set[Any] = set()
+        enable_mz_slug = profile.engine != "mv"
+        seen_row_ids: set[int | str] = set()
         for row_index, row in enumerate(rows):
             if not isinstance(row, dict):
                 continue
-            raw_id = row.get("id")
-            row_id = raw_id if raw_id is not None else row_index
-            row_key = f"{row_id}_i{row_index}" if row_id in seen_row_ids else row_id
-            seen_row_ids.add(row_id)
+            row_id = _safe_row_id(row.get("id"), row_index)
+            row_key = dedup_entity_key(row_id, row_index, seen_row_ids)
             row_lock_reason = row_locks.get(f"{file_name}:{row_id}")
 
             for field in fields:
                 val = row.get(field)
                 if not isinstance(val, str) or not val.strip():
+                    continue
+                if (
+                    file_name == "Actors.json"
+                    and field in ("name", "nickname")
+                    and _is_jp_actor_placeholder(
+                        val,
+                        source_lang,
+                        custom_tags=profile.plugins.custom_text_macros,
+                        enable_mz_slug_macros=enable_mz_slug,
+                    )
+                ):
                     continue
                 unit_id = f"{stem}:{row_key}:{field}"
                 if unit_id in existing_ids:
@@ -1410,14 +1472,12 @@ def _extract_database_messages(
         if not isinstance(rows, list):
             continue
         stem = Path(file_name).stem
-        seen_row_ids: set[Any] = set()
+        seen_row_ids: set[int | str] = set()
         for row_index, row in enumerate(rows):
             if not isinstance(row, dict):
                 continue
-            raw_id = row.get("id")
-            row_id = raw_id if raw_id is not None else row_index
-            row_key = f"{row_id}_i{row_index}" if row_id in seen_row_ids else row_id
-            seen_row_ids.add(row_id)
+            row_id = _safe_row_id(row.get("id"), row_index)
+            row_key = dedup_entity_key(row_id, row_index, seen_row_ids)
             for field in fields:
                 val = row.get(field)
                 if not isinstance(val, str) or not val.strip():
@@ -1473,14 +1533,12 @@ def _extract_jp_actor_units(
     if not isinstance(rows, list):
         return
     enable_mz_slug = profile.engine != "mv"
-    seen_row_ids: set[Any] = set()
+    seen_row_ids: set[int | str] = set()
     for row_index, row in enumerate(rows):
         if not isinstance(row, dict):
             continue
-        raw_id = row.get("id")
-        row_id = raw_id if raw_id is not None else row_index
-        row_key = f"{row_id}_i{row_index}" if row_id in seen_row_ids else row_id
-        seen_row_ids.add(row_id)
+        row_id = _safe_row_id(row.get("id"), row_index)
+        row_key = dedup_entity_key(row_id, row_index, seen_row_ids)
         for field in _JP_ACTOR_FIELDS:
             val = row.get(field)
             extractable, plain = _is_extractable_jp_label(
@@ -1491,8 +1549,12 @@ def _extract_jp_actor_units(
             )
             if not extractable:
                 continue
-            plain_stripped = plain.strip()
-            if plain_stripped == "未使用" or re.search(r"_\d+$", plain_stripped) is not None:
+            if _is_jp_actor_placeholder(
+                val,
+                source_lang,
+                custom_tags=profile.plugins.custom_text_macros,
+                enable_mz_slug_macros=enable_mz_slug,
+            ):
                 continue
             lock_reason: str | None = None
             if field == "name":
@@ -1619,13 +1681,12 @@ def extract_project(
         events = map_data.get("events")
         if not isinstance(events, list):
             continue
-        seen_ev_ids: set[Any] = set()
+        seen_ev_ids: set[int | str] = set()
         for ev_idx, event in enumerate(events):
             if not isinstance(event, dict):
                 continue
-            ev_id = event.get("id", ev_idx)
-            ev_key = f"{ev_id}_i{ev_idx}" if ev_id in seen_ev_ids else ev_id
-            seen_ev_ids.add(ev_id)
+            ev_id = _safe_row_id(event.get("id"), ev_idx)
+            ev_key = dedup_entity_key(ev_id, ev_idx, seen_ev_ids)
             pages = event.get("pages")
             if not isinstance(pages, list):
                 continue
@@ -1656,13 +1717,12 @@ def extract_project(
     if common_path is not None and common_path.is_file():
         common_events = load_json(common_path)
         if isinstance(common_events, list):
-            seen_ce_ids: set[Any] = set()
+            seen_ce_ids: set[int | str] = set()
             for ce_idx, entry in enumerate(common_events):
                 if not isinstance(entry, dict) or not isinstance(entry.get("list"), list):
                     continue
-                ce_id = entry.get("id", ce_idx)
-                ce_key = f"{ce_id}_i{ce_idx}" if ce_id in seen_ce_ids else ce_id
-                seen_ce_ids.add(ce_id)
+                ce_id = _safe_row_id(entry.get("id"), ce_idx)
+                ce_key = dedup_entity_key(ce_id, ce_idx, seen_ce_ids)
                 loc = CommandLocation(
                     file_name="CommonEvents.json",
                     container_kind="common_event",
@@ -1686,13 +1746,12 @@ def extract_project(
     if troops_path is not None and troops_path.is_file():
         troops = load_json(troops_path)
         if isinstance(troops, list):
-            seen_tr_ids: set[Any] = set()
+            seen_tr_ids: set[int | str] = set()
             for tr_idx, troop in enumerate(troops):
                 if not isinstance(troop, dict) or not isinstance(troop.get("pages"), list):
                     continue
-                tr_id = troop.get("id", tr_idx)
-                tr_key = f"{tr_id}_i{tr_idx}" if tr_id in seen_tr_ids else tr_id
-                seen_tr_ids.add(tr_id)
+                tr_id = _safe_row_id(troop.get("id"), tr_idx)
+                tr_key = dedup_entity_key(tr_id, tr_idx, seen_tr_ids)
                 for page_idx, page in enumerate(troop["pages"]):
                     if not isinstance(page, dict) or not isinstance(page.get("list"), list):
                         continue
@@ -2319,6 +2378,12 @@ def inject_project(
             and 0 <= row_index < len(data)
             and isinstance(data[row_index], dict)
             and isinstance(data[row_index].get(field_name), str)
+            and not _is_jp_actor_placeholder(
+                data[row_index].get(field_name),
+                source_lang,
+                custom_tags=custom_tags,
+                enable_mz_slug_macros=enable_mz_slug,
+            )
         ):
             data[row_index][field_name] = cand
             dirty_files.add("Actors.json")
@@ -2429,9 +2494,12 @@ def inject_project(
                 speaker_translation = cand_speaker
 
         has_speaker_edit = speaker_translation is not None
+        block_save_safe = save_safe or _is_block_index_sensitive(
+            block.block_id, parsed.logic_scan.index_sensitive_locations
+        )
         raw_pages = (
             [list(page) for page in paginated_blocks[block.block_id] if page]
-            if not save_safe
+            if not block_save_safe
             and has_eligible
             and paginated_blocks is not None
             and isinstance(block, DialogueBlock)
@@ -2525,7 +2593,7 @@ def inject_project(
                     candidate_lines.extend(valid_seg_translations[seg.unit_id])
                 else:
                     candidate_lines.extend(seg.original_lines)
-            if save_safe:
+            if block_save_safe:
                 orig_slot_count = block.line_end_index - block.line_start_index
                 candidate_lines = _fit_lines_to_slot_count(candidate_lines, orig_slot_count)
             for text_line in candidate_lines:

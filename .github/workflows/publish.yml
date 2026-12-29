@@ -92,6 +92,22 @@ jobs:
           # Ignore CVE-2026-137940 until Pillow (>=13.1.0) ships a fix (review-by: 2027-02-01); LokaRPG does not use PIL.ImageMath on TIFF.
           pip-audit --progress-spinner off --ignore-vuln CVE-2026-137940 -r /tmp/wheel-reqs.txt
           cyclonedx-py requirements /tmp/wheel-reqs.txt --spec-version 1.6 --output-format JSON --output-file sbom.cdx.json --output-reproducible
+      - name: Inject deterministic CycloneDX SBOM serialNumber
+        run: |
+          python - <<'PY'
+          import hashlib, json, pathlib, uuid
+          sbom_path = pathlib.Path("sbom.cdx.json")
+          doc = json.loads(sbom_path.read_text(encoding="utf-8"))
+          doc.pop("serialNumber", None)
+          canonical = json.dumps(doc, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+          digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+          ns = uuid.uuid5(uuid.NAMESPACE_URL, "https://github.com/isyanpcr/LokaRPG/sbom")
+          doc["serialNumber"] = f"urn:uuid:{uuid.uuid5(ns, digest)}"
+          sbom_path.write_text(
+              json.dumps(doc, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
+              encoding="utf-8",
+          )
+          PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: dist
@@ -159,16 +175,16 @@ jobs:
           & "$env:TEMP\wheel-smoke\Scripts\lokarpg.exe" --version
           & "$env:TEMP\wheel-smoke\Scripts\python.exe" scripts/verify_dist_assets.py --installed
 
-  windows-portable-release:
-    name: Build Windows portable ZIP and publish release assets
+  windows-portable-build:
+    name: Build and audit Windows portable ZIP
     needs: [pre-publish-gate, build]
-    if: github.event_name == 'release' && !github.event.release.prerelease && startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      (github.event_name == 'release' && !github.event.release.prerelease && startsWith(github.ref, 'refs/tags/v')) ||
+      (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-'))
     runs-on: windows-latest
     timeout-minutes: 20
     permissions:
-      contents: write
-    env:
-      HAS_BUTLER_API_KEY: ${{ secrets.BUTLER_API_KEY != '' }}
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -207,6 +223,27 @@ jobs:
           # review-by: 2027-02-01 (Pillow CVE-2026-137940 wait upstream >=13.1.0)
           pip-audit --progress-spinner off --ignore-vuln CVE-2026-137940 -r $reqFile
           Remove-Item -Recurse -Force $auditStage, $reqFile -ErrorAction SilentlyContinue
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: portable-windows
+          path: dist-portable/LokaRPG-windows-portable.zip
+          retention-days: 14
+
+  windows-portable-release:
+    name: Publish Windows portable ZIP release assets
+    needs: [windows-portable-build]
+    if: github.event_name == 'release' && !github.event.release.prerelease && startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      HAS_BUTLER_API_KEY: ${{ secrets.BUTLER_API_KEY != '' }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: portable-windows
+          path: dist-portable/
       - name: Attach portable Windows ZIP to GitHub Release
         uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
@@ -236,7 +273,7 @@ jobs:
 
   pypi-publish:
     name: Upload release to PyPI
-    needs: [pre-publish-gate, build, windows-wheel-smoke]
+    needs: [pre-publish-gate, build, windows-wheel-smoke, windows-portable-build]
     if: >-
       (github.event_name == 'release' && !github.event.release.prerelease && startsWith(github.ref, 'refs/tags/v')) ||
       (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-'))

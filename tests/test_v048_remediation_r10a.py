@@ -203,7 +203,7 @@ def _make_job_pair(
 def test_r10a_p1_1_publish_portable_audit_excludes_lokarpg_and_pip(tmp_path: Path) -> None:
     pub_text = PUBLISH_YML.read_text(encoding="utf-8")
     pub = yaml.safe_load(pub_text)
-    portable_steps = pub["jobs"]["windows-portable-release"]["steps"]
+    portable_steps = pub["jobs"]["windows-portable-build"]["steps"]
     audit_step = next(s for s in portable_steps if "pip-audit" in str(s.get("run", "")))
     run_script = str(audit_step["run"])
 

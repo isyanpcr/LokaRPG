@@ -627,6 +627,29 @@ def _has_blocking_visumz_layout_control(text: str) -> bool:
     return False
 
 
+def extract_mpp_ruby_base(tok: EscapeToken) -> str | None:
+    """Extract base text from an MPP `{base|yomi}` / `｛base｜yomi｝` token preserving case."""
+    raw = tok.raw
+    if len(raw) < 4:
+        return None
+    if raw[0] in ("\\", "\uff3c", "\uffe5", "\u00a5"):
+        raw = raw[1:]
+    if len(raw) < 4 or raw[0] not in ("{", "\uff5b") or raw[-1] not in ("}", "\uff5d"):
+        return None
+    inner = raw[1:-1]
+    pipe_idx = inner.find("|")
+    fw_pipe_idx = inner.find("\uff5c")
+    if pipe_idx < 0:
+        sep_idx = fw_pipe_idx
+    elif fw_pipe_idx < 0:
+        sep_idx = pipe_idx
+    else:
+        sep_idx = min(pipe_idx, fw_pipe_idx)
+    if sep_idx <= 0 or sep_idx >= len(inner) - 1:
+        return None
+    return inner[:sep_idx]
+
+
 def _clamp_font_size(size: int) -> int:
     return max(_MIN_FONT_SIZE, min(_MAX_FONT_SIZE, size))
 
@@ -865,7 +888,7 @@ class TextWidthMeasurer:
                     )
                     total += base_w
             elif lower.startswith("{") and lower.endswith("}") and "|" in lower:
-                base_text, _, _ = lower[1:-1].partition("|")
+                base_text = extract_mpp_ruby_base(tok)
                 if base_text:
                     base_w, active_size = self.measure_tokens(
                         tokenize_mv_escapes(
@@ -1025,9 +1048,14 @@ def _split_plain_oversized_word(
         else:
             atoms = [(tok.raw, tok)]
         for atom_raw, atom_tok in atoms:
-            cand_toks = [*buf_toks, atom_tok]
-            cand_width, _ = measurer.measure_tokens(cand_toks, base_font_size=line_size)
             atom_width = _tok_width(atom_tok)
+            if buf and buf_has_visible and atom_width > 0:
+                cand_toks = [*buf_toks, atom_tok]
+                cand_width, _ = measurer.measure_tokens(cand_toks, base_font_size=line_size)
+            elif buf and buf_has_visible:
+                cand_width = 0.0
+            else:
+                cand_width = atom_width
             if buf and buf_has_visible and cand_width > max_width:
                 carry_raw: list[str] = []
                 carry_toks: list[EscapeToken] = []
@@ -1147,6 +1175,8 @@ def _knuth_plass_wrap_lines(
     seps: list[tuple[str, list[EscapeToken]]] = []
     pending_sep_raw = ""
     pending_sep_toks: list[EscapeToken] = []
+    line_size = _clamp_font_size(initial_font_size)
+    size_changed_from_base = line_size != base_size
     for is_ws, chunk, chunk_toks in clusters:
         if is_ws:
             if words:
@@ -1162,6 +1192,11 @@ def _knuth_plass_wrap_lines(
         if any(
             t.kind == "ESCAPE_SIZE"
             or (t.kind == "ESCAPE_YANFLY" and t.code_key.startswith("\\fs["))
+            or (
+                size_changed_from_base
+                and t.kind == "ESCAPE_YANFLY"
+                and t.code_key in ("\\fr", "\\resetfont")
+            )
             for t in chunk_toks
         ):
             return None
@@ -1174,9 +1209,8 @@ def _knuth_plass_wrap_lines(
         pending_sep_toks = []
 
     n = len(words)
-    if n < 2:
+    if n < 2 or n > 120:
         return None
-    line_size = _clamp_font_size(initial_font_size)
     word_widths: list[float] = []
     for _, w_toks in words:
         w, _ = measurer.measure_tokens(w_toks, base_font_size=line_size)
@@ -1205,7 +1239,11 @@ def _knuth_plass_wrap_lines(
             if j > i and width > max_width:
                 break
             # Measure exact tokens so kerning/font shaping stays faithful to TextWidthMeasurer.
-            exact_w, _ = measurer.measure_tokens(cand_toks, base_font_size=line_size)
+            exact_w = (
+                word_widths[i]
+                if j == i
+                else measurer.measure_tokens(cand_toks, base_font_size=line_size)[0]
+            )
             if j > i and exact_w > max_width:
                 break
             is_last = j == n - 1
@@ -1514,6 +1552,32 @@ def _strip_trailing_line_break_sep(text: str) -> str:
     return _TRAILING_BR_SEP_RE.sub("", text)
 
 
+def _is_cjk_or_fullwidth(ch: str) -> bool:
+    code = ord(ch)
+    return (
+        0x3000 <= code <= 0x30FF
+        or 0x3400 <= code <= 0x9FFF
+        or 0xF900 <= code <= 0xFAFF
+        or 0xFF00 <= code <= 0xFFEF
+    )
+
+
+def _visible_edge_char(text: str, *, from_end: bool) -> str:
+    """Return the first or last non-escape visible character in `text`, or ''."""
+    if not text:
+        return ""
+    if "\\" not in text and "<" not in text and "[" not in text:
+        return text[-1] if from_end else text[0]
+    tokens = tokenize_mv_escapes(text)
+    seq = reversed(tokens) if from_end else tokens
+    for tok in seq:
+        if tok.kind == "TEXT" and tok.raw:
+            return tok.raw[-1] if from_end else tok.raw[0]
+        if tok.kind == "ESCAPE_LITERAL":
+            return "\\"
+    return ""
+
+
 def _join_wordwrap_page_rows(rows: Sequence[str], *, prepend_wordwrap: bool) -> str:
     """Reassemble simulated visual rows belonging to the same paragraph onto one 401 line."""
     parts: list[str] = []
@@ -1521,7 +1585,21 @@ def _join_wordwrap_page_rows(rows: Sequence[str], *, prepend_wordwrap: bool) -> 
         if idx == 0 or _TRAILING_BR_SEP_RE.search(parts[-1]) is not None:
             parts.append(row)
         elif row:
-            parts.append(f" {row}")
+            prev = parts[-1]
+            if not prev:
+                parts.append(row)
+                continue
+            prev_ch = _visible_edge_char(prev, from_end=True) or prev[-1]
+            row_ch = _visible_edge_char(row, from_end=False) or row[0]
+            if (
+                prev[-1].isspace()
+                or row[0].isspace()
+                or _is_cjk_or_fullwidth(prev_ch)
+                or _is_cjk_or_fullwidth(row_ch)
+            ):
+                parts.append(row)
+            else:
+                parts.append(f" {row}")
     joined = _strip_trailing_line_break_sep("".join(parts))
     if prepend_wordwrap and "<wordwrap>" not in joined.lower():
         joined = f"<WordWrap>{joined}"
@@ -1544,7 +1622,8 @@ def _extract_leading_namebox(lines: Sequence[str]) -> str:
                     tokens[0].kind == "ESCAPE_YANFLY"
                     and (
                         tokens[0].code_key.startswith("\\hexcolor<")
-                        or tokens[0].code_key in ("<left>", "<center>", "<right>")
+                        or tokens[0].code_key
+                        in ("<left>", "<center>", "<right>", "<wordwrap>", "<nowordwrap>")
                     )
                 )
             ):
@@ -1628,18 +1707,20 @@ def _build_wordwrap_raw_pages(
     """Pack Path A lines into pages respecting visual row count after `\\n`, `<br>`, soft-wrap."""
     tags = measurer._custom_tags if custom_tags is None else custom_tags
     expanded_lines: list[str] = []
-    para_streams: list[tuple[bool, list[str], bool]] = []
+    para_streams: list[tuple[bool, list[str], bool, bool]] = []
     cur_size = measurer.config.font_size
     for line in lines:
-        sub_lines = line.split("\n")
-        line_lower = line.lower()
+        norm_line = line.replace("\r\n", "\n").replace("\r", "\n")
+        sub_lines = norm_line.split("\n")
+        line_lower = norm_line.lower()
         line_has_ww = "<wordwrap>" in line_lower and "<nowordwrap>" not in line_lower
         for sub_line in sub_lines:
             expanded_lines.append(sub_line)
             if sub_line == "":
-                para_streams.append((False, [""], False))
+                para_streams.append((False, [""], False, False))
                 continue
             is_nb = _STANDALONE_NAMEBOX_RE.match(sub_line) is not None
+            is_inline_nb = (not is_nb) and bool(_extract_leading_namebox((sub_line,)))
             has_ww = line_has_ww and "<nowordwrap>" not in sub_line.lower()
             vis_rows, cur_size = _simulate_wordwrap_visual_lines(
                 sub_line,
@@ -1648,9 +1729,9 @@ def _build_wordwrap_raw_pages(
                 font_size=cur_size,
                 custom_tags=tags,
             )
-            para_streams.append((has_ww, vis_rows, is_nb))
+            para_streams.append((has_ww, vis_rows, is_nb, is_inline_nb))
 
-    total_vis = sum(len(rows) for _, rows, _ in para_streams)
+    total_vis = sum(len(rows) for _, rows, _, _ in para_streams)
     if total_vis <= max_rows:
         return [expanded_lines]
 
@@ -1659,14 +1740,20 @@ def _build_wordwrap_raw_pages(
     cur_vis = 0
     has_active_namebox = False
     cur_page_has_namebox = False
+    cur_page_needs_standalone_carry = False
 
     def current_limit() -> int:
-        if track_standalone_namebox and has_active_namebox and pages and not cur_page_has_namebox:
+        if (
+            track_standalone_namebox
+            and pages
+            and not cur_page_has_namebox
+            and (has_active_namebox or cur_page_needs_standalone_carry)
+        ):
             return max(1, max_rows - 1)
         return max_rows
 
     def flush_page() -> None:
-        nonlocal cur_vis, cur_page_has_namebox
+        nonlocal cur_vis, cur_page_has_namebox, cur_page_needs_standalone_carry
         while cur_page and cur_page[-1] == "":
             cur_page.pop()
         if cur_page:
@@ -1674,8 +1761,9 @@ def _build_wordwrap_raw_pages(
             cur_page.clear()
         cur_vis = 0
         cur_page_has_namebox = False
+        cur_page_needs_standalone_carry = False
 
-    for has_ww, rows, is_nb in para_streams:
+    for has_ww, rows, is_nb, is_inline_nb in para_streams:
         if rows == [""]:
             limit = current_limit()
             if (cur_page or not pages) and cur_vis < limit:
@@ -1698,6 +1786,13 @@ def _build_wordwrap_raw_pages(
                 flush_page()
             continue
 
+        if track_standalone_namebox and is_inline_nb:
+            if has_active_namebox and pages and not cur_page_has_namebox and cur_page:
+                cur_page_needs_standalone_carry = True
+            has_active_namebox = False
+        elif track_standalone_namebox and has_active_namebox and pages and not cur_page_has_namebox:
+            cur_page_needs_standalone_carry = True
+
         offset = 0
         while offset < len(rows):
             limit = current_limit()
@@ -1708,7 +1803,7 @@ def _build_wordwrap_raw_pages(
                 avail = limit
             take = min(avail, len(rows) - offset)
             chunk = rows[offset : offset + take]
-            prepend_ww = has_ww and offset > 0
+            prepend_ww = has_ww and (offset > 0 or bool(pages))
             cur_page.append(_join_wordwrap_page_rows(chunk, prepend_wordwrap=prepend_ww))
             cur_vis += len(chunk)
             offset += take
@@ -1736,46 +1831,41 @@ def paginate_dialogue_lines(
     if not allow_pagination:
         return (tuple(lines),)
 
-    standalone_namebox = (
-        lines[0] if lines and _STANDALONE_NAMEBOX_RE.match(lines[0]) is not None else ""
-    )
-    leading_namebox = "" if standalone_namebox else _extract_leading_namebox(lines)
     stripped_lines, had_caret = _strip_caret_tokens(lines)
+    if stripped_lines and ("\n" in stripped_lines[0] or "\r" in stripped_lines[0]):
+        first_norm = stripped_lines[0].replace("\r\n", "\n").replace("\r", "\n")
+        first_sub, first_rest = first_norm.split("\n", 1)
+        if _STANDALONE_NAMEBOX_RE.match(first_sub) is not None:
+            stripped_lines = [first_sub, first_rest, *stripped_lines[1:]]
+
+    standalone_namebox = (
+        stripped_lines[0]
+        if stripped_lines and _STANDALONE_NAMEBOX_RE.match(stripped_lines[0]) is not None
+        else ""
+    )
+    leading_namebox = "" if standalone_namebox else _extract_leading_namebox(stripped_lines)
 
     if word_wrap_mode and measurer is not None and max_width is not None:
-        if standalone_namebox:
-            content_lines = stripped_lines[1:]
-            if not content_lines:
-                raw_pages = [list(stripped_lines)]
-            else:
-                raw_pages = _build_wordwrap_raw_pages(
-                    content_lines,
-                    max_rows=max(1, max_rows - 1),
-                    max_width=max_width,
-                    measurer=measurer,
-                    track_standalone_namebox=True,
-                )
-                if raw_pages:
-                    raw_pages[0] = [standalone_namebox, *raw_pages[0]]
-        else:
-            raw_pages = _build_wordwrap_raw_pages(
-                stripped_lines,
-                max_rows=max_rows,
-                max_width=max_width,
-                measurer=measurer,
-                track_standalone_namebox=True,
-            )
+        raw_pages = _build_wordwrap_raw_pages(
+            stripped_lines,
+            max_rows=max_rows,
+            max_width=max_width,
+            measurer=measurer,
+            track_standalone_namebox=True,
+        )
     else:
-        if any("\n" in line for line in lines):
+        if any("\n" in line or "\r" in line for line in lines):
             expanded_raw: list[str] = []
             for line in lines:
-                expanded_raw.extend(line.split("\n"))
+                expanded_raw.extend(line.replace("\r\n", "\n").replace("\r", "\n").split("\n"))
             lines = expanded_raw
-            standalone_namebox = (
-                lines[0] if lines and _STANDALONE_NAMEBOX_RE.match(lines[0]) is not None else ""
-            )
-            leading_namebox = "" if standalone_namebox else _extract_leading_namebox(lines)
             stripped_lines, had_caret = _strip_caret_tokens(lines)
+            standalone_namebox = (
+                stripped_lines[0]
+                if stripped_lines and _STANDALONE_NAMEBOX_RE.match(stripped_lines[0]) is not None
+                else ""
+            )
+            leading_namebox = "" if standalone_namebox else _extract_leading_namebox(stripped_lines)
         if len(lines) <= max_rows:
             return (tuple(lines),)
         raw_pages = []
@@ -1783,17 +1873,31 @@ def paginate_dialogue_lines(
         content_lines = stripped_lines[1:] if standalone_namebox else stripped_lines
         has_active_namebox = bool(standalone_namebox)
         cur_page_has_namebox = bool(standalone_namebox)
+        cur_page_needs_standalone_carry = False
         if standalone_namebox:
             cur_page.append(standalone_namebox)
         for line in content_lines:
             if line == "" and not cur_page and raw_pages:
                 continue
+            is_standalone = _STANDALONE_NAMEBOX_RE.match(line) is not None
+            is_inline = (not is_standalone) and bool(_extract_leading_namebox((line,)))
+            if is_inline:
+                if has_active_namebox and raw_pages and not cur_page_has_namebox and cur_page:
+                    cur_page_needs_standalone_carry = True
+                has_active_namebox = False
+            elif (
+                not is_standalone and has_active_namebox and raw_pages and not cur_page_has_namebox
+            ):
+                cur_page_needs_standalone_carry = True
             page_limit = (
                 max(1, max_rows - 1)
-                if (has_active_namebox and raw_pages and not cur_page_has_namebox)
+                if (
+                    raw_pages
+                    and not cur_page_has_namebox
+                    and (has_active_namebox or cur_page_needs_standalone_carry)
+                )
                 else max_rows
             )
-            is_standalone = _STANDALONE_NAMEBOX_RE.match(line) is not None
             if is_standalone and cur_page and len(cur_page) >= page_limit - 1:
                 while len(cur_page) > 1 and cur_page[-1] == "":
                     cur_page.pop()
@@ -1802,6 +1906,7 @@ def paginate_dialogue_lines(
                 cur_page = [line]
                 has_active_namebox = True
                 cur_page_has_namebox = True
+                cur_page_needs_standalone_carry = False
                 continue
             if is_standalone:
                 if not cur_page:
@@ -1817,6 +1922,7 @@ def paginate_dialogue_lines(
                     raw_pages.append(cur_page)
                 cur_page = []
                 cur_page_has_namebox = False
+                cur_page_needs_standalone_carry = False
         while len(cur_page) > 1 and cur_page[-1] == "":
             cur_page.pop()
         if cur_page == [""] and raw_pages:
@@ -1846,36 +1952,49 @@ def paginate_dialogue_lines(
     final_pages: list[tuple[str, ...]] = []
 
     active_standalone_namebox = standalone_namebox
+    active_leading_namebox = leading_namebox
     pending_pages: list[list[str]] = [list(p) for p in raw_pages]
     page_idx = 0
     while page_idx < len(pending_pages):
         page_lines = pending_pages[page_idx]
+        if not page_lines:
+            page_idx += 1
+            continue
         work_lines = list(page_lines)
         content_idx = 0
         if page_idx > 0:
-            if (
-                active_standalone_namebox
-                and _STANDALONE_NAMEBOX_RE.match(work_lines[0]) is None
-                and _LEADING_NAMEBOX_RE.match(work_lines[0]) is None
-            ):
+            starts_with_standalone = _STANDALONE_NAMEBOX_RE.match(work_lines[0]) is not None
+            starts_with_inline = (not starts_with_standalone) and bool(
+                _extract_leading_namebox((work_lines[0],))
+            )
+            if active_standalone_namebox and not starts_with_standalone and not starts_with_inline:
                 if len(work_lines) >= max_rows:
                     keep = max(1, max_rows - 1)
-                    pending_pages.insert(page_idx + 1, page_lines[keep:])
-                    page_lines = page_lines[:keep]
-                    work_lines = list(page_lines)
+                    if len(page_lines) > keep:
+                        pending_pages.insert(page_idx + 1, page_lines[keep:])
+                        page_lines = page_lines[:keep]
+                        work_lines = list(page_lines)
                 work_lines.insert(0, active_standalone_namebox)
                 content_idx = 1 if len(work_lines) > 1 else 0
-            elif _STANDALONE_NAMEBOX_RE.match(work_lines[0]) is not None and len(work_lines) > 1:
+            elif starts_with_standalone and len(work_lines) > 1:
                 content_idx = 1
             style_carry = _format_style_carry(active_color, size_steps, explicit_fs)
             ww_prefix = ""
             if work_lines[content_idx].lower().startswith("<wordwrap>"):
                 ww_prefix = work_lines[content_idx][:10]
                 work_lines[content_idx] = work_lines[content_idx][10:]
-            if leading_namebox or style_carry:
+            carry_nb = (
+                ""
+                if (
+                    starts_with_standalone
+                    or bool(_extract_leading_namebox((work_lines[content_idx],)))
+                )
+                else active_leading_namebox
+            )
+            if carry_nb or style_carry:
                 work_lines[content_idx] = _prepend_carry_to_line(
                     work_lines[content_idx],
-                    leading_namebox,
+                    carry_nb,
                     style_carry,
                 )
             if (
@@ -1889,8 +2008,12 @@ def paginate_dialogue_lines(
         for raw_line in page_lines:
             if _STANDALONE_NAMEBOX_RE.match(raw_line) is not None:
                 active_standalone_namebox = raw_line
-            elif _LEADING_NAMEBOX_RE.match(raw_line) is not None:
-                active_standalone_namebox = ""
+                active_leading_namebox = ""
+            else:
+                inline_nb = _extract_leading_namebox((raw_line,))
+                if inline_nb:
+                    active_standalone_namebox = ""
+                    active_leading_namebox = inline_nb
 
         is_last_page = page_idx == len(pending_pages) - 1
         if not is_last_page:

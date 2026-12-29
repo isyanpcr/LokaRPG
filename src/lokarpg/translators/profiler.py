@@ -889,18 +889,21 @@ def _parse_profiler_response(
                     ja_actor_defaults_cf[key_cf] = latin
                     db_actors_compact_cf.setdefault(_compact_jp_name(key).casefold(), key)
         for nick in ja_actor_nicknames:
+            expanded_nick = expand_jp_actor_name_entries(nick)
+            romanized_entries = {
+                key: latin for key, latin in expanded_nick.items() if latin is not None
+            }
+            if not romanized_entries:
+                continue
             nick_cf = nick.casefold()
             raw_db_actors_cf.add(nick_cf)
             db_actors_compact_cf.setdefault(_compact_jp_name(nick).casefold(), nick)
-            if romanize_katakana(nick) is not None:
-                for key, latin in expand_jp_actor_name_entries(nick).items():
-                    if latin is None:
-                        continue
-                    key_cf = key.casefold()
-                    if key_cf not in ja_actor_defaults_cf:
-                        ja_actor_defaults[key] = latin
-                        ja_actor_defaults_cf[key_cf] = latin
-                        db_actors_compact_cf.setdefault(_compact_jp_name(key).casefold(), key)
+            for key, latin in romanized_entries.items():
+                key_cf = key.casefold()
+                if key_cf not in ja_actor_defaults_cf:
+                    ja_actor_defaults[key] = latin
+                    ja_actor_defaults_cf[key_cf] = latin
+                    db_actors_compact_cf.setdefault(_compact_jp_name(key).casefold(), key)
     db_actors_cf = raw_db_actors_cf | set(ja_actor_defaults_cf)
     db_terms_cf = {
         t.strip().casefold()
@@ -1013,11 +1016,9 @@ def _parse_profiler_response(
     existing_lower = {k.lower() for k in glossary}
     if source_lang == "ja":
         existing_compact_cf = {_compact_jp_name(k).casefold() for k in glossary}
-        furigana_allowed_cf = (
-            db_actors_cf
-            | {u.speaker.strip().casefold() for u in parsed.units if u.speaker.strip()}
-            | {npc.strip().casefold() for npc in collect_safe_ja_speaker_names(parsed, min_count=1)}
-        )
+        furigana_allowed_cf = db_actors_cf | {
+            npc.strip().casefold() for npc in collect_safe_ja_speaker_names(parsed, min_count=1)
+        }
         furigana_allowed_compact_cf = {_compact_jp_name(x).casefold() for x in furigana_allowed_cf}
         furigana_map = extract_furigana_readings(u.source_text for u in parsed.units)
         for kanji, latin in furigana_map.items():
@@ -1051,9 +1052,20 @@ def _parse_profiler_response(
             )
             existing_lower.add(kanji.lower())
             existing_compact_cf.add(kanji_compact_cf)
+        raw_db_actor_expanded_compact_cf: set[str] = set()
+        for raw_actor in raw_db_actors:
+            cleaned_actor = raw_actor.strip()
+            if cleaned_actor:
+                raw_db_actor_expanded_compact_cf.add(_compact_jp_name(cleaned_actor).casefold())
+            for expanded_key in expand_jp_actor_name_entries(raw_actor):
+                raw_db_actor_expanded_compact_cf.add(_compact_jp_name(expanded_key).casefold())
         for key, latin in ja_actor_defaults.items():
             key_compact_cf = _compact_jp_name(key).casefold()
-            if key.lower() not in existing_lower and key_compact_cf not in existing_compact_cf:
+            if (
+                key.lower() not in existing_lower
+                and key_compact_cf not in existing_compact_cf
+                and (key_compact_cf in raw_db_actor_expanded_compact_cf or latin is not None)
+            ):
                 glossary[key] = _default_ja_actor_term(key, latin)
                 existing_lower.add(key.lower())
                 existing_compact_cf.add(key_compact_cf)

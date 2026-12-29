@@ -9,6 +9,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import threading
 import time
 import urllib.parse
@@ -18,7 +19,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Self
+from typing import Any, Literal, Self
 
 from pydantic import SecretStr
 
@@ -34,6 +35,8 @@ from lokarpg.core.models import (
 )
 
 SCHEMA_USER_VERSION: int = 3
+_JOB_LOCK_OFFSET: int = 0x40000000
+_CORRUPT_SIDECAR_SUFFIXES: tuple[str, ...] = ("-wal", "-shm", "-journal")
 _SQLITE_MAX_PARAMS = 500
 _SQLITE_SNAPSHOT_CHUNK_SIZE = 499
 _REPAIR_BATCH_CHUNK_SIZE = 400
@@ -392,10 +395,14 @@ def is_pid_alive(pid: int) -> bool:
     return True
 
 
+def _is_hardlinked_stat(st: os.stat_result) -> bool:
+    return stat.S_ISREG(st.st_mode) and getattr(st, "st_nlink", 1) > 1
+
+
 def _read_lock_metadata(lock_path: Path) -> dict[str, Any] | None:
     try:
         raw = lock_path.read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None
     try:
         data = json.loads(raw)
@@ -422,8 +429,226 @@ def _has_live_job_lock(
     return is_pid_alive(pid)
 
 
+def _verify_windows_lock_handle(
+    kernel32: Any,
+    handle: Any,
+    lock_path: Path,
+    project_root: Path | None,
+) -> None:
+    """Reject Windows reparse points and handles resolved outside `project_root`."""
+    from ctypes import wintypes
+
+    from lokarpg.web.security import InputValidationError
+
+    file_attribute_reparse_point = 0x400
+
+    class _FileTime(ctypes.Structure):
+        _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+    class _ByHandleFileInformation(ctypes.Structure):
+        _fields_ = [
+            ("dwFileAttributes", wintypes.DWORD),
+            ("ftCreationTime", _FileTime),
+            ("ftLastAccessTime", _FileTime),
+            ("ftLastWriteTime", _FileTime),
+            ("dwVolumeSerialNumber", wintypes.DWORD),
+            ("nFileSizeHigh", wintypes.DWORD),
+            ("nFileSizeLow", wintypes.DWORD),
+            ("nNumberOfLinks", wintypes.DWORD),
+            ("nFileIndexHigh", wintypes.DWORD),
+            ("nFileIndexLow", wintypes.DWORD),
+        ]
+
+    kernel32.GetFileInformationByHandle.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(_ByHandleFileInformation),
+    ]
+    kernel32.GetFileInformationByHandle.restype = wintypes.BOOL
+    info = _ByHandleFileInformation()
+    if kernel32.GetFileInformationByHandle(handle, ctypes.byref(info)) and (
+        info.dwFileAttributes & file_attribute_reparse_point
+    ):
+        raise InputValidationError(
+            f"File .job.lock tidak aman (reparse point/symlink): {lock_path}"
+        )
+
+    if project_root is None:
+        return
+
+    kernel32.GetFinalPathNameByHandleW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+    ]
+    kernel32.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+    buf_len = 512
+    buf = ctypes.create_unicode_buffer(buf_len)
+    needed = int(kernel32.GetFinalPathNameByHandleW(handle, buf, buf_len, 0))
+    if needed >= buf_len:
+        buf = ctypes.create_unicode_buffer(needed + 2)
+        needed = int(kernel32.GetFinalPathNameByHandleW(handle, buf, needed + 2, 0))
+    if needed <= 0:
+        err = ctypes.get_last_error()
+        raise OSError(0, ctypes.FormatError(err), str(lock_path), err)
+
+    final_raw = buf.value
+    if final_raw.startswith("\\\\?\\UNC\\"):
+        final_norm = "\\\\" + final_raw[8:]
+    elif final_raw.startswith("\\\\?\\"):
+        final_norm = final_raw[4:]
+    else:
+        final_norm = final_raw
+
+    resolved_root = os.path.normcase(os.path.abspath(str(project_root.resolve())))
+    resolved_final = os.path.normcase(os.path.abspath(final_norm))
+    try:
+        common = os.path.commonpath([resolved_root, resolved_final])
+    except ValueError:
+        common = ""
+    if common != resolved_root:
+        raise InputValidationError(
+            f"File .job.lock keluar dari root proyek melalui junction/symlink: {lock_path}"
+        )
+
+
+def _open_job_lock_fd(
+    lock_path: Path,
+    *,
+    project_root: Path | None = None,
+) -> tuple[int, bool]:
+    """Open `.job.lock` with non-inheritable OS handle and return `(fd, created_new)`."""
+    if os.name == "nt":
+        import msvcrt
+        from ctypes import wintypes
+
+        generic_read = 0x80000000
+        generic_write = 0x40000000
+        file_share_read = 0x00000001
+        file_share_write = 0x00000002
+        open_always = 4
+        file_attribute_normal = 0x80
+        file_flag_open_reparse_point = 0x00200000
+        error_already_exists = 183
+        invalid_handle_value = ctypes.c_void_p(-1).value
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateFileW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.HANDLE,
+        ]
+        kernel32.CreateFileW.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        # Omit FILE_SHARE_DELETE so unlink/replace cannot drop a live held lock.
+        handle = kernel32.CreateFileW(
+            str(lock_path),
+            generic_read | generic_write,
+            file_share_read | file_share_write,
+            None,
+            open_always,
+            file_attribute_normal | file_flag_open_reparse_point,
+            None,
+        )
+        if not handle or handle == invalid_handle_value:
+            err = ctypes.get_last_error()
+            raise OSError(0, ctypes.FormatError(err), str(lock_path), err)
+        created_new = ctypes.get_last_error() != error_already_exists
+        try:
+            _verify_windows_lock_handle(kernel32, handle, lock_path, project_root)
+            fd = msvcrt.open_osfhandle(int(handle), os.O_RDWR)
+        except BaseException:
+            kernel32.CloseHandle(handle)
+            raise
+        try:
+            os.set_inheritable(fd, False)
+        except BaseException:
+            with suppress(OSError):
+                os.close(fd)
+            raise
+        return fd, created_new
+
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_RDWR | nofollow, 0o600)
+        created_new = True
+    except FileExistsError:
+        fd = os.open(str(lock_path), os.O_RDWR | nofollow)
+        created_new = False
+    try:
+        os.set_inheritable(fd, False)
+    except BaseException:
+        with suppress(OSError):
+            os.close(fd)
+        raise
+    return fd, created_new
+
+
+def _try_lock_fd(fd: int) -> bool:
+    """Attempt a non-blocking exclusive OS lock without extending file size."""
+    if os.name == "nt":
+        import msvcrt
+
+        os.lseek(fd, _JOB_LOCK_OFFSET, os.SEEK_SET)
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except OSError:
+            return False
+        return True
+
+    import errno
+    import fcntl
+
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        if exc.errno in (errno.EACCES, errno.EAGAIN):
+            return False
+        raise
+    return True
+
+
+def _unlock_and_close_fd(fd: int, *, locked: bool) -> None:
+    """Release OS lock if held and close the underlying descriptor safely."""
+    try:
+        if locked:
+            if os.name == "nt":
+                import msvcrt
+
+                with suppress(OSError):
+                    os.lseek(fd, _JOB_LOCK_OFFSET, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                with suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        with suppress(OSError):
+            os.close(fd)
+
+
+def _write_lock_payload_fd(fd: int, payload: bytes) -> None:
+    """Rewrite `.job.lock` metadata in-place at offset 0 so st_size == len(payload)."""
+    os.lseek(fd, 0, os.SEEK_SET)
+    os.ftruncate(fd, 0)
+    view = memoryview(payload)
+    written = 0
+    while written < len(payload):
+        step = os.write(fd, view[written:])
+        if step <= 0:
+            raise OSError("Short write updating .job.lock")
+        written += step
+
+
 class WorkspaceJobLock:
-    """Windows-safe advisory `.job.lock` file guarding a game workspace."""
+    """Cross-process OS-locked advisory `.job.lock` file guarding a game workspace."""
 
     def __init__(
         self,
@@ -445,10 +670,39 @@ class WorkspaceJobLock:
         assert_safe_workspace_path(self.lock_path, self.project_root, label=".job.lock")
         self.source = source
         self._token = uuid.uuid4().hex
+        self._fd: int | None = None
+        self._os_locked = False
         self._acquired = False
 
+    def _wait_for_fresh_empty_metadata(self) -> dict[str, Any] | None:
+        meta = _read_lock_metadata(self.lock_path)
+        if meta is not None:
+            return meta
+        for _ in range(5):
+            try:
+                stat = self.lock_path.stat()
+            except OSError:
+                return None
+            age = max(0.0, time.time() - stat.st_mtime)
+            if stat.st_size > 0 or age >= 2.0:
+                break
+            time.sleep(0.05)
+            meta = _read_lock_metadata(self.lock_path)
+            if meta is not None:
+                return meta
+        return None
+
+    def _raise_lock_conflict(self, meta: dict[str, Any] | None, *, fallback_msg: str) -> None:
+        holder_pid = meta.get("pid") if meta else None
+        if isinstance(holder_pid, int) and not isinstance(holder_pid, bool):
+            holder_src = meta.get("source", "lain") if meta else "lain"
+            raise JobLockConflictError(
+                f"Proyek sedang dikunci oleh proses {holder_src} aktif (PID {holder_pid})."
+            ) from None
+        raise JobLockConflictError(fallback_msg) from None
+
     def acquire(self) -> Self:
-        from lokarpg.web.security import assert_safe_workspace_path
+        from lokarpg.web.security import InputValidationError, assert_safe_workspace_path
 
         assert_safe_workspace_path(self.lock_path, self.project_root, label=".job.lock")
         self.work_dir.mkdir(parents=True, exist_ok=True)
@@ -461,75 +715,168 @@ class WorkspaceJobLock:
             },
             ensure_ascii=False,
         ).encode("utf-8")
-        for attempt in range(3):
+        for _attempt in range(3):
+            assert_safe_workspace_path(self.lock_path, self.project_root, label=".job.lock")
             try:
-                fd = os.open(
-                    str(self.lock_path),
-                    os.O_CREAT | os.O_EXCL | os.O_WRONLY,
-                )
-            except FileExistsError:
-                meta = _read_lock_metadata(self.lock_path)
-                if meta is None:
-                    # Wait briefly in case another process just created an empty lock file.
-                    for _ in range(5):
-                        try:
-                            stat = self.lock_path.stat()
-                        except OSError:
-                            break
-                        age = max(0.0, time.time() - stat.st_mtime)
-                        if age >= 2.0:
-                            break
-                        time.sleep(0.05)
-                        meta = _read_lock_metadata(self.lock_path)
-                        if meta is not None:
-                            break
-                        if stat.st_size > 0:
-                            break
-                holder_pid = meta.get("pid") if meta else None
-                if (
-                    isinstance(holder_pid, int)
-                    and not isinstance(holder_pid, bool)
-                    and is_pid_alive(holder_pid)
-                ):
-                    holder_src = meta.get("source", "lain") if meta else "lain"
+                pre_stat = os.lstat(self.lock_path)
+            except FileNotFoundError:
+                pass
+            else:
+                if stat.S_ISLNK(pre_stat.st_mode):
+                    raise InputValidationError(
+                        f"File .job.lock tidak aman (symlink): {self.lock_path}"
+                    )
+                if _is_hardlinked_stat(pre_stat):
                     raise JobLockConflictError(
-                        f"Proyek sedang dikunci oleh proses {holder_src} aktif (PID {holder_pid})."
-                    ) from None
-                if meta is None:
-                    try:
-                        stat = self.lock_path.stat()
-                        if stat.st_size == 0 and max(0.0, time.time() - stat.st_mtime) < 2.0:
-                            raise JobLockConflictError(
-                                "Proyek sedang dikunci oleh proses lain yang sedang dimulai."
-                            ) from None
-                    except OSError:
-                        pass
-                with suppress(OSError):
-                    self.lock_path.unlink(missing_ok=True)
-                if attempt == 2:
-                    raise JobLockConflictError("Gagal mengambil alih .job.lock stale.") from None
-                continue
+                        f"File .job.lock tidak aman (hard link, st_nlink={pre_stat.st_nlink})."
+                    )
             try:
-                with os.fdopen(fd, "wb") as handle:
-                    handle.write(payload)
-                    handle.flush()
+                fd, created_new = _open_job_lock_fd(self.lock_path, project_root=self.project_root)
+            except FileNotFoundError:
+                continue
+            locked = False
+            is_hardlink = False
+            try:
+                locked = _try_lock_fd(fd)
+                if not locked:
+                    meta = self._wait_for_fresh_empty_metadata()
+                    self._raise_lock_conflict(
+                        meta,
+                        fallback_msg="Proyek sedang dikunci oleh proses lain yang aktif.",
+                    )
+                fd_stat = os.fstat(fd)
+                if _is_hardlinked_stat(fd_stat):
+                    is_hardlink = True
+                    raise JobLockConflictError(
+                        f"File .job.lock tidak aman (hard link, st_nlink={fd_stat.st_nlink})."
+                    )
+                if os.name != "nt":
+                    try:
+                        path_stat = os.lstat(self.lock_path)
+                    except FileNotFoundError:
+                        _unlock_and_close_fd(fd, locked=True)
+                        fd = -1
+                        continue
+                    if stat.S_ISLNK(path_stat.st_mode):
+                        is_hardlink = True
+                        raise InputValidationError(
+                            f"File .job.lock tidak aman (symlink): {self.lock_path}"
+                        )
+                    if _is_hardlinked_stat(path_stat):
+                        is_hardlink = True
+                        raise JobLockConflictError(
+                            f"File .job.lock tidak aman (hard link, st_nlink={path_stat.st_nlink})."
+                        )
+                    if (fd_stat.st_ino, fd_stat.st_dev) != (path_stat.st_ino, path_stat.st_dev):
+                        _unlock_and_close_fd(fd, locked=True)
+                        fd = -1
+                        continue
+                if not created_new:
+                    meta = self._wait_for_fresh_empty_metadata()
+                    holder_pid = meta.get("pid") if meta else None
+                    if (
+                        isinstance(holder_pid, int)
+                        and not isinstance(holder_pid, bool)
+                        and is_pid_alive(holder_pid)
+                    ):
+                        self._raise_lock_conflict(
+                            meta,
+                            fallback_msg="Proyek sedang dikunci oleh proses lain yang aktif.",
+                        )
+                    if meta is None:
+                        try:
+                            stat_info = self.lock_path.stat()
+                            if (
+                                stat_info.st_size == 0
+                                and max(0.0, time.time() - stat_info.st_mtime) < 2.0
+                            ):
+                                raise JobLockConflictError(
+                                    "Proyek sedang dikunci oleh proses lain yang sedang dimulai."
+                                ) from None
+                        except OSError:
+                            pass
+                _write_lock_payload_fd(fd, payload)
+                self._fd = fd
+                self._os_locked = True
+                self._acquired = True
+                return self
             except BaseException:
-                with suppress(OSError):
-                    self.lock_path.unlink(missing_ok=True)
+                if fd >= 0:
+                    can_unlink = created_new and not is_hardlink and (os.name == "nt" or locked)
+                    if can_unlink:
+                        try:
+                            if _is_hardlinked_stat(os.fstat(fd)):
+                                can_unlink = False
+                        except OSError:
+                            can_unlink = False
+                    if can_unlink:
+                        try:
+                            if _is_hardlinked_stat(os.lstat(self.lock_path)):
+                                can_unlink = False
+                        except OSError:
+                            can_unlink = False
+                    if os.name == "nt":
+                        _unlock_and_close_fd(fd, locked=locked)
+                        if can_unlink:
+                            try:
+                                if not _is_hardlinked_stat(os.lstat(self.lock_path)):
+                                    self.lock_path.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                    else:
+                        if can_unlink:
+                            with suppress(OSError):
+                                self.lock_path.unlink(missing_ok=True)
+                        _unlock_and_close_fd(fd, locked=locked)
                 raise
-            self._acquired = True
-            return self
         raise JobLockConflictError("Gagal membuat .job.lock.")
 
     def release(self) -> None:
         if not self._acquired:
             return
         self._acquired = False
-        meta = _read_lock_metadata(self.lock_path)
-        if meta is None or meta.get("token") != self._token:
-            return
-        with suppress(OSError):
-            self.lock_path.unlink(missing_ok=True)
+        fd = self._fd
+        locked = self._os_locked
+        self._fd = None
+        self._os_locked = False
+        fd_closed = False
+        should_unlink = False
+        try:
+            from lokarpg.web.security import InputValidationError, assert_safe_workspace_path
+
+            path_safe = True
+            try:
+                assert_safe_workspace_path(self.lock_path, self.project_root, label=".job.lock")
+            except (InputValidationError, OSError, ValueError):
+                path_safe = False
+            meta = _read_lock_metadata(self.lock_path) if path_safe else None
+            is_hardlink = False
+            if fd is not None:
+                with suppress(OSError):
+                    is_hardlink = _is_hardlinked_stat(os.fstat(fd))
+            if not is_hardlink:
+                with suppress(OSError):
+                    is_hardlink = _is_hardlinked_stat(os.lstat(self.lock_path))
+            should_unlink = (
+                path_safe
+                and meta is not None
+                and meta.get("token") == self._token
+                and not is_hardlink
+            )
+            if os.name == "nt":
+                if fd is not None:
+                    fd_closed = True
+                    _unlock_and_close_fd(fd, locked=locked)
+                if should_unlink:
+                    with suppress(OSError):
+                        self.lock_path.unlink(missing_ok=True)
+            else:
+                if should_unlink:
+                    with suppress(OSError):
+                        self.lock_path.unlink(missing_ok=True)
+        finally:
+            if fd is not None and not fd_closed:
+                _unlock_and_close_fd(fd, locked=locked)
 
     def __enter__(self) -> Self:
         return self.acquire()
@@ -785,6 +1132,13 @@ def _dedup_translation_batch(
     return list(deduped.values())
 
 
+class _StaleDispatchAbortedError(RuntimeError):
+    """Raised under TranslationCache._lock when an expired/aborted batch attempts late commit."""
+
+
+_ACTIVE_DISPATCH_TLS = threading.local()
+
+
 def _execute_write_batch(
     cache: TranslationCache,
     batch: list[tuple[str, Any, bool, asyncio.Future[Any] | None]],
@@ -820,7 +1174,10 @@ def _execute_write_batch(
                 cache._update_job_status_in_tx(conn, job_id, status)
             idx += 1
 
-    cache._run_write_tx(run_ops)
+    try:
+        cache._run_write_tx(run_ops)
+    except _StaleDispatchAbortedError:
+        return [None] * len(batch)
     return results
 
 
@@ -837,6 +1194,44 @@ def _resolve_unfinished_futures(
             fut.cancel()
 
 
+def _drain_items_sync(
+    cache: TranslationCache,
+    pending: Sequence[tuple[str, Any, bool, asyncio.Future[Any] | None]],
+) -> None:
+    if not pending:
+        return
+    if cache._closed:
+        _resolve_unfinished_futures(pending, RuntimeError("TranslationCache is closed"))
+        return
+    try:
+        results = _execute_write_batch(cache, list(pending))
+    except BaseException as exc:
+        _resolve_unfinished_futures(pending, exc)
+        raise
+    for idx, (_, _, _, fut) in enumerate(pending):
+        if fut is not None and not fut.done():
+            fut.set_result(results[idx])
+
+
+class _ActiveDispatch:
+    """Tracks an in-flight batch execution across asyncio task and worker thread."""
+
+    __slots__ = ("aborted", "batch", "done_ev", "expired", "lock", "started")
+
+    def __init__(
+        self,
+        batch: list[tuple[str, Any, bool, asyncio.Future[Any] | None]],
+        done_ev: threading.Event,
+        lock: threading.Lock,
+    ) -> None:
+        self.batch = batch
+        self.done_ev = done_ev
+        self.lock = lock
+        self.started = False
+        self.aborted = False
+        self.expired = False
+
+
 class AsyncCacheWriter:
     """Single-writer asyncio.Queue coordinator preventing SQLite lock contention."""
 
@@ -850,13 +1245,19 @@ class AsyncCacheWriter:
         self._cache = cache
         self._max_batch_size = max(1, max_batch_size)
         self._close_timeout = max(0.01, float(close_timeout))
+        self._effective_wait_timeout = self._close_timeout
         self._queue: asyncio.Queue[tuple[str, Any, bool, asyncio.Future[Any] | None] | None] = (
             asyncio.Queue()
         )
         self._task: asyncio.Task[None] | None = None
         self._active_batch: list[tuple[str, Any, bool, asyncio.Future[Any] | None]] | None = None
+        self._active_dispatch: _ActiveDispatch | None = None
         self._unstarted_batches: list[list[tuple[str, Any, bool, asyncio.Future[Any] | None]]] = []
         self._in_flight_done: threading.Event | None = None
+        self._close_state: Literal["open", "closing", "closed"] = "open"
+        self._close_owns_drain = False
+        self._drain_completed = False
+        self._close_done_event: asyncio.Event | None = None
         self._closed = False
 
     async def __aenter__(self) -> Self:
@@ -897,19 +1298,31 @@ class AsyncCacheWriter:
 
     def _drain_pending_sync(self) -> None:
         pending = self._pop_pending_items()
-        if not pending:
+        _drain_items_sync(self._cache, pending)
+
+    def _reclaim_unstarted_active_batch(self) -> None:
+        dispatch = self._active_dispatch
+        if dispatch is not None:
+            with dispatch.lock:
+                if not dispatch.started:
+                    dispatch.aborted = True
+                    unstarted = True
+                else:
+                    unstarted = False
+            if unstarted:
+                dispatch.done_ev.set()
+                if self._in_flight_done is dispatch.done_ev:
+                    self._in_flight_done = None
+                if not any(b is dispatch.batch for b in self._unstarted_batches):
+                    self._unstarted_batches.insert(0, dispatch.batch)
+                if self._active_batch is dispatch.batch:
+                    self._active_batch = None
+                self._active_dispatch = None
             return
-        if self._cache._closed:
-            _resolve_unfinished_futures(pending, RuntimeError("TranslationCache is closed"))
-            return
-        try:
-            results = _execute_write_batch(self._cache, pending)
-        except BaseException as exc:
-            _resolve_unfinished_futures(pending, exc)
-            raise
-        for idx, (_, _, _, fut) in enumerate(pending):
-            if fut is not None and not fut.done():
-                fut.set_result(results[idx])
+        if self._active_batch is not None:
+            if not any(b is self._active_batch for b in self._unstarted_batches):
+                self._unstarted_batches.insert(0, self._active_batch)
+            self._active_batch = None
 
     async def _drain_pending_async(self) -> None:
         pending = self._pop_pending_items()
@@ -918,65 +1331,232 @@ class AsyncCacheWriter:
         if self._cache._closed:
             _resolve_unfinished_futures(pending, RuntimeError("TranslationCache is closed"))
             return
+        drain_done = threading.Event()
+        state_lock = threading.Lock()
+        drain_dispatch = _ActiveDispatch(pending, drain_done, state_lock)
+        drain_results: list[Any] | None = None
+        drain_exc: BaseException | None = None
+        self._in_flight_done = drain_done
+
+        def _run_drain() -> list[Any]:
+            nonlocal drain_results, drain_exc
+            with state_lock:
+                if drain_dispatch.aborted or drain_dispatch.expired:
+                    drain_done.set()
+                    return []
+                drain_dispatch.started = True
+            prev_dispatch = getattr(_ACTIVE_DISPATCH_TLS, "current", None)
+            _ACTIVE_DISPATCH_TLS.current = drain_dispatch
+            try:
+                res = _execute_write_batch(self._cache, pending)
+                drain_results = res
+                return res
+            except BaseException as exc:
+                drain_exc = exc
+                raise
+            finally:
+                _ACTIVE_DISPATCH_TLS.current = prev_dispatch
+                drain_done.set()
+
         try:
-            results = await asyncio.to_thread(_execute_write_batch, self._cache, pending)
+            results = await asyncio.wait_for(
+                asyncio.to_thread(_run_drain),
+                timeout=self._effective_wait_timeout,
+            )
+        except TimeoutError:
+            with state_lock:
+                drain_dispatch.expired = True
+                if not drain_dispatch.started:
+                    drain_dispatch.aborted = True
+                    drain_done.set()
+            _resolve_unfinished_futures(
+                pending,
+                TimeoutError(
+                    "In-flight AsyncCacheWriter batch did not finish before close timeout"
+                ),
+            )
+            return
         except BaseException as exc:
             if isinstance(exc, asyncio.CancelledError):
-                _resolve_unfinished_futures(pending)
+                with state_lock:
+                    unstarted = not drain_dispatch.started
+                    if unstarted:
+                        drain_dispatch.aborted = True
+                if unstarted:
+                    drain_done.set()
+                    _drain_items_sync(self._cache, pending)
+                else:
+                    settled = drain_done.wait(timeout=self._effective_wait_timeout)
+                    if not settled:
+                        with state_lock:
+                            drain_dispatch.expired = True
+                        _resolve_unfinished_futures(
+                            pending,
+                            TimeoutError(
+                                "In-flight AsyncCacheWriter batch did not finish before "
+                                "close timeout"
+                            ),
+                        )
+                    elif drain_exc is not None:
+                        _resolve_unfinished_futures(pending, drain_exc)
+                    elif drain_results is not None:
+                        for idx, (_, _, _, fut) in enumerate(pending):
+                            if fut is not None and not fut.done():
+                                fut.set_result(drain_results[idx])
+                    else:
+                        _resolve_unfinished_futures(pending)
             else:
+                with state_lock:
+                    unstarted = not drain_dispatch.started
+                    if unstarted:
+                        drain_dispatch.aborted = True
+                if unstarted:
+                    drain_done.set()
                 _resolve_unfinished_futures(pending, exc)
             raise
+        finally:
+            if drain_done.is_set() and self._in_flight_done is drain_done:
+                self._in_flight_done = None
         for idx, (_, _, _, fut) in enumerate(pending):
             if fut is not None and not fut.done():
                 fut.set_result(results[idx])
 
-    def _wait_in_flight_executor(self) -> None:
+    def _wait_in_flight_executor(self) -> bool:
         ev = self._in_flight_done
-        if ev is not None and not ev.is_set():
-            ev.wait(timeout=5.0)
+        if ev is None or ev.is_set():
+            return True
+        return bool(ev.wait(timeout=self._effective_wait_timeout))
 
-    async def _wait_in_flight_executor_async(self) -> None:
+    async def _wait_in_flight_executor_async(self) -> bool:
         ev = self._in_flight_done
-        if ev is not None and not ev.is_set():
-            await asyncio.to_thread(ev.wait, 5.0)
+        if ev is None or ev.is_set():
+            return True
+        deadline = time.monotonic() + self._effective_wait_timeout
+        while not ev.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            await asyncio.sleep(min(0.005, remaining))
+        return True
+
+    def _in_flight_settled(self, waited: object) -> bool:
+        if waited is False:
+            return False
+        ev = self._in_flight_done
+        return ev is None or ev.is_set()
+
+    def _expire_in_flight_dispatch(self) -> None:
+        dispatch = self._active_dispatch
+        if dispatch is not None:
+            with dispatch.lock:
+                dispatch.expired = True
+
+    def _fail_pending_on_timeout(self) -> None:
+        pending = self._pop_pending_items()
+        if pending:
+            _resolve_unfinished_futures(
+                pending,
+                TimeoutError(
+                    "In-flight AsyncCacheWriter batch did not finish before close timeout"
+                ),
+            )
 
     async def close(self, *, timeout: float | None = None) -> None:
-        if self._closed:
+        if self._close_state == "closed":
             return
+        if self._close_state == "closing":
+            done_ev = self._close_done_event
+            if done_ev is not None:
+                await done_ev.wait()
+            return
+        self._close_state = "closing"
         self._closed = True
+        self._close_owns_drain = True
+        done_ev = asyncio.Event()
+        self._close_done_event = done_ev
         eff_timeout = self._close_timeout if timeout is None else max(0.01, float(timeout))
+        self._effective_wait_timeout = eff_timeout
         task = self._task
         if task is None:
-            if self._is_drain_sync_overridden():
-                self._drain_pending_sync()
-            else:
-                await self._drain_pending_async()
+            try:
+                if not self._drain_completed:
+                    if self._is_drain_sync_overridden():
+                        self._drain_pending_sync()
+                    else:
+                        await self._drain_pending_async()
+                    self._drain_completed = True
+            finally:
+                self._close_state = "closed"
+                done_ev.set()
             return
         cancelled = False
         try:
-            self._queue.put_nowait(None)
+            if not task.done():
+                self._queue.put_nowait(None)
+                done, pending = await asyncio.wait({task}, timeout=eff_timeout)
+                if pending:
+                    task.cancel()
+                    try:
+                        await asyncio.wait({task}, timeout=min(1.0, eff_timeout))
+                    except asyncio.CancelledError:
+                        cancelled = True
+                        raise
+                elif task in done and not task.cancelled():
+                    task_exc = task.exception()
+                    if task_exc is not None:
+                        raise task_exc
+            elif not task.cancelled():
+                task_exc = task.exception()
+                if task_exc is not None:
+                    raise task_exc
+        except asyncio.CancelledError:
+            cancelled = True
+            task.cancel()
             try:
-                await asyncio.wait_for(asyncio.shield(task), timeout=eff_timeout)
-            except TimeoutError:
-                task.cancel()
                 await asyncio.wait({task}, timeout=min(1.0, eff_timeout))
+            except asyncio.CancelledError:
+                pass
+            raise
         except BaseException:
             cancelled = True
             task.cancel()
-            await asyncio.wait({task}, timeout=min(1.0, eff_timeout))
             raise
         finally:
             try:
+                self._reclaim_unstarted_active_batch()
+                waited: object = True
                 if cancelled and not self._is_wait_async_overridden():
-                    self._wait_in_flight_executor()
+                    waited = self._wait_in_flight_executor()
                 else:
-                    await self._wait_in_flight_executor_async()
-                if cancelled or self._is_drain_sync_overridden():
-                    self._drain_pending_sync()
-                else:
-                    await self._drain_pending_async()
+                    try:
+                        waited = await self._wait_in_flight_executor_async()
+                    except asyncio.CancelledError:
+                        cancelled = True
+                        self._reclaim_unstarted_active_batch()
+                        waited = self._wait_in_flight_executor()
+                        if not self._drain_completed:
+                            if self._in_flight_settled(waited):
+                                self._drain_pending_sync()
+                            else:
+                                self._expire_in_flight_dispatch()
+                                self._fail_pending_on_timeout()
+                            self._drain_completed = True
+                        raise
+                if not self._drain_completed:
+                    self._reclaim_unstarted_active_batch()
+                    if self._in_flight_settled(waited):
+                        if cancelled or self._is_drain_sync_overridden():
+                            self._drain_pending_sync()
+                        else:
+                            await self._drain_pending_async()
+                    else:
+                        self._expire_in_flight_dispatch()
+                        self._fail_pending_on_timeout()
+                    self._drain_completed = True
             finally:
                 self._task = None
+                self._close_state = "closed"
+                done_ev.set()
 
     async def _submit(self, op: str, payload: Any, flag: bool = False) -> Any:
         if self._closed or self._task is None or self._task.done():
@@ -1030,11 +1610,19 @@ class AsyncCacheWriter:
                 if stop_after:
                     return
         except asyncio.CancelledError:
+            self._reclaim_unstarted_active_batch()
             if self._active_batch is not None:
                 if not any(b is self._active_batch for b in self._unstarted_batches):
                     _resolve_unfinished_futures(self._active_batch)
                 self._active_batch = None
-            self._drain_pending_sync()
+            if not self._close_owns_drain:
+                waited = self._wait_in_flight_executor()
+                if self._in_flight_settled(waited):
+                    self._drain_pending_sync()
+                else:
+                    self._expire_in_flight_dispatch()
+                    self._fail_pending_on_timeout()
+                self._drain_completed = True
             raise
 
     async def _dispatch_batch(
@@ -1043,40 +1631,61 @@ class AsyncCacheWriter:
     ) -> None:
         done_ev = threading.Event()
         state_lock = threading.Lock()
-        started = False
-        aborted = False
+        dispatch = _ActiveDispatch(batch, done_ev, state_lock)
         self._in_flight_done = done_ev
+        self._active_dispatch = dispatch
 
         def _run_batch() -> list[Any]:
-            nonlocal started
             with state_lock:
-                if aborted:
+                if dispatch.aborted or dispatch.expired:
                     done_ev.set()
                     return []
-                started = True
+                dispatch.started = True
+            prev_dispatch = getattr(_ACTIVE_DISPATCH_TLS, "current", None)
+            _ACTIVE_DISPATCH_TLS.current = dispatch
             try:
                 return _execute_write_batch(self._cache, batch)
             finally:
+                _ACTIVE_DISPATCH_TLS.current = prev_dispatch
                 done_ev.set()
 
         try:
             results = await asyncio.to_thread(_run_batch)
         except (sqlite3.Error, OSError, ValueError, TypeError, RuntimeError) as exc:
+            with state_lock:
+                unstarted = not dispatch.started
+                if unstarted:
+                    dispatch.aborted = True
+            if unstarted:
+                done_ev.set()
+                if self._active_batch is batch:
+                    self._active_batch = None
             _resolve_unfinished_futures(batch, exc)
         except BaseException as exc:
             if isinstance(exc, asyncio.CancelledError):
                 with state_lock:
-                    unstarted = not started
+                    unstarted = not dispatch.started
                     if unstarted:
-                        aborted = True
+                        dispatch.aborted = True
                 if unstarted:
                     done_ev.set()
                     if self._in_flight_done is done_ev:
                         self._in_flight_done = None
-                    self._unstarted_batches.append(batch)
+                    if not any(b is batch for b in self._unstarted_batches):
+                        self._unstarted_batches.insert(0, batch)
+                    if self._active_dispatch is dispatch:
+                        self._active_dispatch = None
                 else:
                     _resolve_unfinished_futures(batch)
             else:
+                with state_lock:
+                    unstarted = not dispatch.started
+                    if unstarted:
+                        dispatch.aborted = True
+                if unstarted:
+                    done_ev.set()
+                    if self._active_batch is batch:
+                        self._active_batch = None
                 _resolve_unfinished_futures(batch, exc)
             raise
         else:
@@ -1084,8 +1693,11 @@ class AsyncCacheWriter:
                 if fut is not None and not fut.done():
                     fut.set_result(results[idx])
         finally:
-            if done_ev.is_set() and self._in_flight_done is done_ev:
-                self._in_flight_done = None
+            if done_ev.is_set():
+                if self._in_flight_done is done_ev:
+                    self._in_flight_done = None
+                if self._active_dispatch is dispatch:
+                    self._active_dispatch = None
 
 
 _BASE_DRAIN_PENDING_SYNC = AsyncCacheWriter._drain_pending_sync
@@ -1123,18 +1735,28 @@ def _replace_with_retry(src: Path, dst: Path, *, attempts: int = 3) -> None:
 
 
 def _quarantine_corrupt_db(db_path: Path) -> Path:
+    def _has_target_collision(candidate: Path) -> bool:
+        if candidate.exists():
+            return True
+        return any(
+            candidate.with_name(f"{candidate.name}{suffix}").exists()
+            for suffix in _CORRUPT_SIDECAR_SUFFIXES
+        )
+
     target = db_path.with_name(f"{db_path.name}.corrupt")
     counter = 1
-    while target.exists():
+    while _has_target_collision(target):
         target = db_path.with_name(f"{db_path.name}.corrupt.{counter}")
         counter += 1
+    moved: list[tuple[Path, Path]] = []
     try:
         _replace_with_retry(db_path, target)
     except PermissionError as exc:
         raise PermissionError(
             f"Cannot quarantine corrupt SQLite database '{db_path}' to '{target}': {exc}"
         ) from exc
-    for suffix in ("-wal", "-shm"):
+    moved.append((db_path, target))
+    for suffix in _CORRUPT_SIDECAR_SUFFIXES:
         sidecar = db_path.with_name(f"{db_path.name}{suffix}")
         if not sidecar.exists():
             continue
@@ -1142,13 +1764,22 @@ def _quarantine_corrupt_db(db_path: Path) -> Path:
         try:
             _replace_with_retry(sidecar, sidecar_target)
         except OSError as replace_exc:
-            # Remove sidecar if rename failed so stale WAL/SHM is never left with a fresh DB.
-            try:
-                sidecar.unlink(missing_ok=True)
-            except OSError as unlink_exc:
-                raise PermissionError(
-                    f"Cannot quarantine or remove SQLite sidecar '{sidecar}': {unlink_exc}"
-                ) from replace_exc
+            rollback_errors: list[str] = []
+            for orig_src, orig_dst in reversed(moved):
+                try:
+                    _replace_with_retry(orig_dst, orig_src)
+                except OSError as rb_exc:
+                    rollback_errors.append(f"{orig_dst}->{orig_src}: {rb_exc}")
+            rb_note = (
+                f"; rollback errors: {', '.join(rollback_errors)}"
+                if rollback_errors
+                else f"; rolled back {len(moved)} file(s)"
+            )
+            raise PermissionError(
+                f"Cannot quarantine SQLite sidecar '{sidecar}' to '{sidecar_target}'"
+                f"{rb_note}: {replace_exc}"
+            ) from replace_exc
+        moved.append((sidecar, sidecar_target))
     return target
 
 
@@ -1308,10 +1939,21 @@ class TranslationCache:
 
     def _run_write_tx(self, fn: Callable[[sqlite3.Connection], Any]) -> Any:
         with self._lock:
+            dispatch = getattr(_ACTIVE_DISPATCH_TLS, "current", None)
+
+            def _ensure_dispatch_active() -> None:
+                if dispatch is not None:
+                    with dispatch.lock:
+                        if dispatch.aborted or dispatch.expired:
+                            raise _StaleDispatchAbortedError()
+
+            _ensure_dispatch_active()
             self._ensure_open_locked()
             self._conn.execute("BEGIN IMMEDIATE;")
             try:
+                _ensure_dispatch_active()
                 result = fn(self._conn)
+                _ensure_dispatch_active()
                 self._conn.execute("COMMIT;")
             except BaseException:
                 if self._conn.in_transaction:
@@ -1699,11 +2341,11 @@ class TranslationCache:
             params.append(flag_like)
 
         q_clean = (q or "").strip()
+        fts_query_param: str | None = None
         if q_clean:
             if len(q_clean) >= 3:
                 join_fts = True
-                where.append("translations_fts MATCH ?")
-                params.append(self._fts5_trigram_phrase(q_clean))
+                fts_query_param = self._fts5_trigram_phrase(q_clean)
             else:
                 q_like = f"%{self._escape_like_pattern(q_clean)}%"
                 where.append(
@@ -1712,24 +2354,32 @@ class TranslationCache:
                 )
                 params.extend([q_like, q_like, q_like, q_like])
 
-        fts_join_sql = "JOIN translations_fts f ON f.rowid = t.rowid" if join_fts else ""
+        fts_cte_sql = (
+            "WITH fts_hits AS MATERIALIZED ("
+            "SELECT rowid FROM translations_fts WHERE translations_fts MATCH ?"
+            ") "
+            if join_fts
+            else ""
+        )
+        fts_join_sql = "JOIN fts_hits f ON f.rowid = t.rowid" if join_fts else ""
+        query_params = [fts_query_param, *params] if fts_query_param is not None else params
         where_sql = " AND ".join(where)
         with self._lock:
             self._ensure_open_locked()
             total = int(
                 self._conn.execute(
                     f"""
-                    SELECT COUNT(*) FROM job_unit_progress p
+                    {fts_cte_sql}SELECT COUNT(*) FROM job_unit_progress p
                     JOIN translations t ON t.cache_key = p.cache_key
                     {fts_join_sql}
                     WHERE {where_sql};
                     """,
-                    params,
+                    query_params,
                 ).fetchone()[0]
             )
             rows = self._conn.execute(
                 f"""
-                SELECT
+                {fts_cte_sql}SELECT
                     p.unit_id, p.file_name, p.cache_key, p.status AS prog_status,
                     t.source_text, t.translated_text, t.origin, t.qa_flags,
                     t.speaker_id, t.context_bucket, t.provider, t.model_id, t.source_lang
@@ -1740,7 +2390,7 @@ class TranslationCache:
                 ORDER BY p.rowid ASC
                 LIMIT ? OFFSET ?;
                 """,
-                [*params, eff_limit, eff_offset],
+                [*query_params, eff_limit, eff_offset],
             ).fetchall()
         return [dict(r) for r in rows], total
 

@@ -476,11 +476,11 @@ async def test_job_manager_pause_excludes_paused_seconds_and_caps_events(
         assert final.status == "completed"
         assert final.paused_seconds >= 0.05
 
-        for idx in range(40):
+        for idx in range(170):
             manager._append_job_event(job, f"Event #{idx}")
         updated = manager.get_snapshot(snap.job_id)
-        assert len(updated.recent_events) == 30
-        assert updated.recent_events[-1].message == "Event #39"
+        assert len(updated.recent_events) == 150
+        assert updated.recent_events[-1].message == "Event #169"
     finally:
         release_gate.set()
         await manager.shutdown()

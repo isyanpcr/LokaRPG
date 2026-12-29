@@ -468,14 +468,19 @@ async def gather_or_cancel(coros: Sequence[Coroutine[Any, Any, _T]]) -> list[_T]
     try:
         return list(await asyncio.gather(*tasks))
     finally:
-        pending = [task for task in tasks if not task.done()]
-        for task in pending:
-            task.cancel()
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
-        for task in tasks:
-            if task.done() and not task.cancelled():
-                task.exception()
+        try:
+            for task in tasks:
+                if task.done() and not task.cancelled():
+                    task.exception()
+            pending = [task for task in tasks if not task.done()]
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+        finally:
+            for task in tasks:
+                if task.done() and not task.cancelled():
+                    task.exception()
 
 
 class TranslatorBackend(Protocol):

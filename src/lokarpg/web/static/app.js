@@ -234,6 +234,7 @@
     sseReconnectTimer: null,
     sseFallbackPollTimer: null,
     sseRetries: 0,
+    jobEpoch: 0,
     isScanning: false,
     isHydrating: true,
     isImportingXlsx: false,
@@ -258,6 +259,10 @@
     lastJobSnap: null,
     lastJobRequestBody: null,
     pendingBroadcastJobId: null,
+    eventsLogJobId: null,
+    eventsLog: [],
+    lastEventSeq: 0,
+    eventFilter: "all",
     hybridRegister: "",
     providerParams: {},
     providerBaseUrls: {},
@@ -284,6 +289,7 @@
   let modelsAbort = null;
   let chromeSupportSeq = 0;
   let attachJobSeq = 0;
+  let resumeOpSeq = 0;
   const customRulesSeq = { glossary: 0, qa_rules: 0 };
   const customRulesAbort = { glossary: null, qa_rules: null };
   const pendingTelemetry = { live: null, result: null };
@@ -365,6 +371,247 @@
     return `${stepPrefix}${verb} ${elapsedStr} (${activeCount}/${totalSteps} tahap)`;
   }
 
+  const renderedEventState = {
+    live: { jobId: null, filter: "all", lastSeq: -1, count: 0, empty: false },
+    result: { jobId: null, filter: "all", lastSeq: -1, count: 0, empty: false },
+  };
+
+  function isTerminalJobStatus(status) {
+    return status === "completed" || status === "cancelled" || status === "failed";
+  }
+
+  function resetEventsLog(nextJobId = null) {
+    state.eventsLogJobId = nextJobId;
+    state.eventsLog = [];
+    state.lastEventSeq = 0;
+    ["live", "result"].forEach((prefix) => {
+      renderedEventState[prefix] = {
+        jobId: nextJobId,
+        filter: state.eventFilter || "all",
+        lastSeq: -1,
+        count: 0,
+        empty: false,
+      };
+    });
+    const resEventsEl =
+      typeof document !== "undefined" && typeof document.getElementById === "function"
+        ? document.getElementById("result-events-list")
+        : null;
+    if (resEventsEl) {
+      renderEventsIncremental("result", resEventsEl, []);
+    }
+  }
+
+  function mergeJobEvents(snap) {
+    if (!snap) {
+      resetEventsLog(null);
+      return [];
+    }
+    const snapJobId = snap.job_id || state.jobId || null;
+    if (snapJobId !== state.eventsLogJobId) {
+      resetEventsLog(snapJobId);
+    }
+    const incoming = Array.isArray(snap.recent_events) ? snap.recent_events : [];
+    const hasSeqs = incoming.some((ev) => ev && typeof ev.seq === "number" && ev.seq > 0);
+    if (hasSeqs) {
+      const seen = new Set(
+        state.eventsLog.filter((e) => e && typeof e.seq === "number" && e.seq > 0).map((e) => e.seq)
+      );
+      incoming.forEach((ev) => {
+        if (!ev) return;
+        const seq = typeof ev.seq === "number" ? ev.seq : 0;
+        if (seq > 0) {
+          if (!seen.has(seq)) {
+            seen.add(seq);
+            state.eventsLog.push(ev);
+          }
+          if (seq > state.lastEventSeq) {
+            state.lastEventSeq = seq;
+          }
+        }
+      });
+      state.eventsLog.sort((a, b) => (a.seq || 0) - (b.seq || 0));
+      if (state.eventsLog.length > 150) {
+        state.eventsLog = state.eventsLog.slice(-150);
+      }
+    } else if (incoming.length > 0) {
+      state.eventsLog = incoming.slice(-150);
+    }
+    return state.eventsLog;
+  }
+
+  function getFilteredEvents() {
+    const filter = state.eventFilter || "all";
+    if (filter === "warn_error") {
+      return state.eventsLog.filter((ev) => {
+        const lvl = (ev && ev.level) || "info";
+        return lvl === "warn" || lvl === "error";
+      });
+    }
+    return state.eventsLog;
+  }
+
+  function buildEventListItem(ev) {
+    const level = (ev && ev.level) || "info";
+    const li = document.createElement("li");
+    li.className = `telemetry-event event-level-${level}`;
+    if (ev && typeof ev.seq === "number" && ev.seq > 0) {
+      li.dataset.seq = String(ev.seq);
+    }
+    const timeCode = document.createElement("code");
+    timeCode.className = "event-time tabular";
+    timeCode.textContent = formatOffsetTimestamp(ev && ev.offset_seconds);
+
+    const msg = document.createElement("span");
+    msg.className = "event-msg";
+    msg.textContent = (ev && ev.message) || "";
+
+    li.append(timeCode, msg);
+    return li;
+  }
+
+  function renderEventsIncremental(prefix, eventsEl, filtered) {
+    const filter = state.eventFilter || "all";
+    const curJobId = state.eventsLogJobId;
+    const prev = renderedEventState[prefix];
+    const hasSeqs = filtered.some((ev) => ev && typeof ev.seq === "number" && ev.seq > 0);
+
+    if (filtered.length === 0) {
+      if (prev.empty && prev.jobId === curJobId && prev.filter === filter) {
+        return;
+      }
+      const emptyLi = document.createElement("li");
+      emptyLi.className = "telemetry-event telemetry-event-empty";
+      emptyLi.textContent =
+        filter === "warn_error"
+          ? "Belum ada peringatan atau error."
+          : "Belum ada aktivitas tercatat.";
+      eventsEl.replaceChildren(emptyLi);
+      renderedEventState[prefix] = { jobId: curJobId, filter, lastSeq: -1, count: 0, empty: true };
+      return;
+    }
+
+    const canAppend =
+      hasSeqs &&
+      !prev.empty &&
+      prev.jobId === curJobId &&
+      prev.filter === filter &&
+      prev.lastSeq >= 0 &&
+      typeof eventsEl.appendChild === "function" &&
+      filtered.length >= prev.count &&
+      filtered.length <= 150 &&
+      prev.count > 0;
+
+    if (canAppend) {
+      const minSeq =
+        filtered.length > 0 && typeof filtered[0].seq === "number" ? filtered[0].seq : 0;
+      while (eventsEl.firstChild) {
+        const rawFirstSeq =
+          eventsEl.firstChild.dataset && eventsEl.firstChild.dataset.seq;
+        const firstSeq = rawFirstSeq !== undefined ? Number(rawFirstSeq) : NaN;
+        if (!Number.isFinite(firstSeq) || (minSeq > 0 && firstSeq < minSeq)) {
+          eventsEl.removeChild(eventsEl.firstChild);
+        } else {
+          break;
+        }
+      }
+      const toAppend = filtered.filter(
+        (ev) => ev && typeof ev.seq === "number" && ev.seq > prev.lastSeq
+      );
+      toAppend.forEach((ev) => eventsEl.appendChild(buildEventListItem(ev)));
+      while (eventsEl.children && eventsEl.children.length > 150 && eventsEl.firstChild) {
+        eventsEl.removeChild(eventsEl.firstChild);
+      }
+      if (!eventsEl.children || eventsEl.children.length === filtered.length) {
+        const maxSeq = filtered[filtered.length - 1].seq || prev.lastSeq;
+        renderedEventState[prefix] = {
+          jobId: curJobId,
+          filter,
+          lastSeq: maxSeq,
+          count: filtered.length,
+          empty: false,
+        };
+        return;
+      }
+    }
+
+    const evNodes = filtered.map(buildEventListItem);
+    eventsEl.replaceChildren(...evNodes);
+    const maxSeq =
+      hasSeqs && typeof filtered[filtered.length - 1].seq === "number"
+        ? filtered[filtered.length - 1].seq
+        : -1;
+    renderedEventState[prefix] = {
+      jobId: curJobId,
+      filter,
+      lastSeq: maxSeq,
+      count: filtered.length,
+      empty: false,
+    };
+  }
+
+  function applyEventFilter(nextFilter) {
+    state.eventFilter = nextFilter === "warn_error" ? "warn_error" : "all";
+    document.querySelectorAll("[data-event-filter]").forEach((btn) => {
+      btn.setAttribute("aria-pressed", btn.dataset.eventFilter === state.eventFilter ? "true" : "false");
+    });
+    ["live", "result"].forEach((prefix) => {
+      const eventsEl = byId(`${prefix}-events-list`);
+      if (eventsEl) {
+        renderEventsIncremental(prefix, eventsEl, getFilteredEvents());
+      }
+    });
+  }
+
+  async function copyEventsLog(triggerBtn) {
+    const filtered = getFilteredEvents();
+    const lines = filtered.map((ev) => {
+      const ts = formatOffsetTimestamp(ev && ev.offset_seconds);
+      const lvl = String((ev && ev.level) || "info").toUpperCase();
+      return `[${ts}] [${lvl}] ${(ev && ev.message) || ""}`;
+    });
+    const emptyCopyText =
+      state.eventFilter === "warn_error"
+        ? "Belum ada peringatan atau error."
+        : "Belum ada aktivitas tercatat.";
+    const text = lines.length > 0 ? lines.join("\n") : emptyCopyText;
+    let copied = false;
+    if (
+      typeof navigator !== "undefined" &&
+      navigator.clipboard &&
+      typeof navigator.clipboard.writeText === "function"
+    ) {
+      try {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      } catch (_err) {
+        copied = false;
+      }
+    }
+    if (!copied && typeof document.createElement === "function" && document.body) {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.className = "sr-only";
+      ta.setAttribute("readonly", "readonly");
+      document.body.appendChild(ta);
+      if (typeof ta.select === "function") ta.select();
+      try {
+        copied = typeof document.execCommand === "function" && document.execCommand("copy");
+      } catch (_err) {
+        copied = false;
+      }
+      document.body.removeChild(ta);
+    }
+    if (triggerBtn) {
+      const prev = triggerBtn.dataset.origLabel || triggerBtn.textContent || "Salin Log";
+      triggerBtn.dataset.origLabel = prev;
+      triggerBtn.textContent = copied ? "Disalin!" : "Gagal Salin";
+      setTimeout(() => {
+        triggerBtn.textContent = prev;
+      }, 1500);
+    }
+  }
+
   function renderTelemetryPanel(prefix, snap, elapsedOverride) {
     const summaryEl = byId(`${prefix}-telemetry-summary`);
     const timelineEl = byId(`${prefix}-timeline-list`);
@@ -384,15 +631,22 @@
     const disc = byId(`${prefix}-telemetry-disclosure`);
     const isCollapsed = Boolean(disc && !disc.open);
     const prevPending = pendingTelemetry[prefix];
+    const eventsSig = snap
+      ? [snap.event_seq || 0, Array.isArray(snap.recent_events) ? snap.recent_events.length : 0]
+      : [0, 0];
     const renderSig = isCollapsed
       ? JSON.stringify([
           snap && snap.mode,
           snap && snap.free_engine,
           snap && snap.phase_steps,
           snap && snap.timing_breakdown,
-          snap && snap.recent_events,
+          eventsSig,
+          state.eventFilter,
         ])
       : "";
+    if (snap) {
+      mergeJobEvents(snap);
+    }
     if (isCollapsed && prevPending && prevPending.sig === renderSig) {
       return;
     }
@@ -509,31 +763,8 @@
           : "—";
     }
 
-    const events = snap && Array.isArray(snap.recent_events) ? snap.recent_events : [];
-    if (events.length === 0) {
-      const emptyLi = document.createElement("li");
-      emptyLi.className = "telemetry-event telemetry-event-empty";
-      emptyLi.textContent = "Belum ada aktivitas tercatat.";
-      eventsEl.replaceChildren(emptyLi);
-    } else {
-      const evNodes = events.map((ev) => {
-        const level = (ev && ev.level) || "info";
-        const li = document.createElement("li");
-        li.className = `telemetry-event event-level-${level}`;
-
-        const timeCode = document.createElement("code");
-        timeCode.className = "event-time tabular";
-        timeCode.textContent = formatOffsetTimestamp(ev && ev.offset_seconds);
-
-        const msg = document.createElement("span");
-        msg.className = "event-msg";
-        msg.textContent = (ev && ev.message) || "";
-
-        li.append(timeCode, msg);
-        return li;
-      });
-      eventsEl.replaceChildren(...evNodes);
-    }
+    const filteredEvents = snap ? getFilteredEvents() : [];
+    renderEventsIncremental(prefix, eventsEl, filteredEvents);
   }
 
   function updateLiveDurationDisplay() {
@@ -681,11 +912,13 @@
   function resetJobProgressUi() {
     stopJobTicker();
     state.lastJobSnap = null;
+    resetEventsLog(null);
     state.jobElapsedBase = 0;
     state.jobElapsedAnchorMs = 0;
     state.jobEtaBase = null;
     state.isCancellingJob = false;
     state.isPausingJob = false;
+    resumeOpSeq += 1;
     state.isResumingJob = false;
     state.resumePausedJobId = null;
 
@@ -847,7 +1080,12 @@
         : "Model belum diunduh di Ollama lokal. Jalankan perintah: ollama pull <nama-model>";
     }
 
-    const isTimeout = lower.includes("timed out") || lower.includes("timeout");
+    const isTimeout =
+      lower.includes("timed out") ||
+      lower.includes("timeout") ||
+      lower.includes("waktu permintaan habis") ||
+      lower.includes("waktu koneksi habis") ||
+      lower.includes("waktu habis");
     if (isOllamaContext && isTimeout) {
       return "Ollama lokal tidak merespons (timeout). Pastikan aplikasi Ollama berjalan atau pilih model lebih ringan; jika belum terpasang, unduh di ollama.com/download.";
     }
@@ -856,6 +1094,8 @@
       lower.includes("ai transport error") ||
       lower.includes("connecterror") ||
       lower.includes("connection refused") ||
+      lower.includes("koneksi ditolak") ||
+      lower.includes("koneksi terputus") ||
       lower.includes("all connection attempts failed") ||
       lower.includes("networkerror");
     if (isOllamaContext && isTransportConnect) {
@@ -1324,7 +1564,14 @@
   }
 
   async function apiFetch(url, options = {}) {
+    const reqEpoch =
+      typeof options.reqEpoch === "number" ? options.reqEpoch : state.jobEpoch;
+    const reqJobId = Object.prototype.hasOwnProperty.call(options, "reqJobId")
+      ? options.reqJobId
+      : state.jobId;
     const opts = Object.assign({}, options);
+    delete opts.reqEpoch;
+    delete opts.reqJobId;
     opts.headers = apiHeaders(options.headers || {});
     let resp;
     try {
@@ -1357,9 +1604,13 @@
       } catch (_err) {
         // Keep status message if response is non-JSON.
       }
+      const isStaleForResync =
+        reqEpoch !== state.jobEpoch ||
+        (reqJobId !== undefined && reqJobId !== null && state.jobId !== reqJobId);
       if (
         resp.status === 409 &&
         code !== "replace_preview_stale" &&
+        !isStaleForResync &&
         typeof activeResyncHandler === "function"
       ) {
         await activeResyncHandler();
@@ -1633,6 +1884,32 @@
     }
   }
 
+  function readEditorTextareaDraft() {
+    if (
+      typeof window !== "undefined" &&
+      window.LokaEditor &&
+      typeof window.LokaEditor.getTextareaDraftText === "function"
+    ) {
+      return window.LokaEditor.getTextareaDraftText();
+    }
+    const ta =
+      (typeof document !== "undefined" &&
+        typeof document.querySelector === "function" &&
+        document.querySelector("textarea.editor-textarea")) ||
+      byId("editor-textarea");
+    return ta && typeof ta.value === "string" ? ta.value : null;
+  }
+
+  function clearEditorArtifactsDirty() {
+    if (
+      typeof window !== "undefined" &&
+      window.LokaEditor &&
+      typeof window.LokaEditor.markArtifactsClean === "function"
+    ) {
+      window.LokaEditor.markArtifactsClean();
+    }
+  }
+
   function renderScanSummary(summary, options = {}) {
     const opts = options || {};
     if (!opts.preserveJob) {
@@ -1642,9 +1919,11 @@
         state.sseController.abort();
         state.sseController = null;
       }
+      state.jobEpoch += 1;
       state.jobId = null;
       state.jobStatus = null;
       state.maxStep = 2;
+      clearEditorArtifactsDirty();
       resetJobProgressUi();
     }
     const isDifferentScan = Boolean(state.scanId && summary.scan_id !== state.scanId);
@@ -2961,7 +3240,35 @@
     });
   }
 
-  function applyJobSnapshot(snap) {
+  function applyJobSnapshot(snap, options = {}) {
+    if (!snap || (state.jobId && snap.job_id && snap.job_id !== state.jobId)) {
+      return false;
+    }
+    const allowReopen = Boolean(options && options.allowReopen);
+    const existingSnap = state.lastJobSnap;
+    if (!allowReopen && existingSnap && existingSnap.job_id && existingSnap.job_id === snap.job_id) {
+      const prevTerminal = isTerminalJobStatus(existingSnap.status);
+      const nextTerminal = isTerminalJobStatus(snap.status);
+      if (prevTerminal && !nextTerminal) {
+        return false;
+      }
+      if (!nextTerminal) {
+        const prevSeq =
+          typeof existingSnap.event_seq === "number" ? existingSnap.event_seq : -1;
+        const nextSeq = typeof snap.event_seq === "number" ? snap.event_seq : -1;
+        if (prevSeq >= 0 && nextSeq >= 0) {
+          if (nextSeq < prevSeq) {
+            return false;
+          }
+          if (
+            nextSeq === prevSeq &&
+            (snap.completed_units || 0) < (existingSnap.completed_units || 0)
+          ) {
+            return false;
+          }
+        }
+      }
+    }
     state.jobStatus = snap.status;
     const total = snap.total_units || 0;
     const done = snap.completed_units || 0;
@@ -3156,6 +3463,7 @@
     }
     applyUiLockState();
     updateActiveConfigBar(state.currentStep, snap);
+    return true;
   }
 
   const QA_FLAG_LABELS = {
@@ -3738,18 +4046,22 @@
       if (state.jobId !== jobId || state.sseController) {
         return;
       }
+      const reqEpoch = state.jobEpoch;
       try {
         const resp = await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}`);
         const snap = await resp.json();
-        if (state.jobId !== jobId) {
+        if (
+          reqEpoch !== state.jobEpoch ||
+          state.jobId !== jobId ||
+          state.sseController ||
+          isTerminalJobStatus(state.jobStatus)
+        ) {
           return;
         }
-        applyJobSnapshot(snap);
-        if (
-          snap.status === "completed" ||
-          snap.status === "cancelled" ||
-          snap.status === "failed"
-        ) {
+        if (applyJobSnapshot(snap) === false) {
+          return;
+        }
+        if (isTerminalJobStatus(snap.status)) {
           clearSseFallbackPollTimer();
           return;
         }
@@ -3876,7 +4188,14 @@
     };
 
     try {
-      const resp = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/events`, {
+      const afterSeq =
+        options &&
+        options.isRetry &&
+        state.eventsLogJobId === jobId &&
+        state.lastEventSeq > 0
+          ? `?after_seq=${encodeURIComponent(String(state.lastEventSeq))}`
+          : "";
+      const resp = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/events${afterSeq}`, {
         headers: apiHeaders(),
         signal: ctrl.signal,
       });
@@ -4394,7 +4713,8 @@
     state.lastJobRequestBody = JSON.parse(JSON.stringify(body));
     state.isCancellingJob = false;
     state.isPausingJob = false;
-    state.isResumingJob = false;
+    resumeOpSeq += 1;
+    setResumeBusy(false);
     state.resumePausedJobId = null;
 
     let snap;
@@ -4416,6 +4736,8 @@
       }
       throw err;
     }
+    state.jobEpoch += 1;
+    clearEditorArtifactsDirty();
     state.jobId = snap.job_id;
     state.jobStatus = snap.status;
     state.maxStep = Math.max(state.maxStep, 3);
@@ -5141,6 +5463,15 @@
           }
         });
       }
+      const copyBtn = byId(`btn-${prefix}-copy-events`);
+      if (copyBtn) {
+        copyBtn.addEventListener("click", () => copyEventsLog(copyBtn));
+      }
+    });
+    document.querySelectorAll("[data-event-filter]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        applyEventFilter(btn.dataset.eventFilter || "all");
+      });
     });
 
     document.querySelectorAll(".step-pill").forEach((btn) => {
@@ -6195,6 +6526,9 @@
       if (!state.jobId || state.isResumingJob || isMutationLocked("resume")) {
         return;
       }
+      const reqEpoch = state.jobEpoch;
+      const reqJobId = state.jobId;
+      const opSeq = ++resumeOpSeq;
       hideAlert();
       setResumeBusy(true);
       try {
@@ -6271,18 +6605,34 @@
           opts.headers = { "Content-Type": "application/json" };
           opts.body = JSON.stringify(reqPayload);
         }
-        const resp = await apiFetch(`/api/jobs/${encodeURIComponent(state.jobId)}/resume`, opts);
+        if (reqEpoch !== state.jobEpoch || state.jobId !== reqJobId) {
+          return;
+        }
+        const prevWasTerminal = isTerminalJobStatus(state.jobStatus);
+        const prevCompleted =
+          state.lastJobSnap && typeof state.lastJobSnap.completed_units === "number"
+            ? state.lastJobSnap.completed_units
+            : 0;
+        opts.reqEpoch = reqEpoch;
+        opts.reqJobId = reqJobId;
+        const resp = await apiFetch(`/api/jobs/${encodeURIComponent(reqJobId)}/resume`, opts);
         const snap = await resp.json();
+        if (reqEpoch !== state.jobEpoch || state.jobId !== reqJobId) {
+          return;
+        }
         if (pendingResumeKey && resumeKeyEl) {
           resumeKeyEl.value = "";
         }
         state.resumePausedJobId = null;
-        applyJobSnapshot(snap);
+        state.jobEpoch += 1;
+        applyJobSnapshot(snap, { allowReopen: true });
         if (!["completed", "cancelled", "failed"].includes(snap.status)) {
           if (state.currentStep !== 3) {
             goToStep(3);
           }
-          if (!state.sseController) {
+          const didResetOrReopen =
+            prevWasTerminal || (snap.completed_units || 0) < prevCompleted;
+          if (!state.sseController || didResetOrReopen) {
             connectJobStream(snap.job_id);
           }
         }
@@ -6290,10 +6640,15 @@
           runChromeBridgeLoop(snap.job_id);
         }
       } catch (err) {
+        if (reqEpoch !== state.jobEpoch || state.jobId !== reqJobId) {
+          return;
+        }
         destroyChromeTranslator();
         showErrorAlert(err);
       } finally {
-        setResumeBusy(false);
+        if (opSeq === resumeOpSeq) {
+          setResumeBusy(false);
+        }
       }
     }
 
@@ -6333,6 +6688,9 @@
       if (!state.jobId || state.isCancellingJob) {
         return;
       }
+      const cancelJobId = state.jobId;
+      state.jobEpoch += 1;
+      const cancelEpoch = state.jobEpoch;
       const cancelBtn = byId("btn-job-cancel");
       const pauseBtn = byId("btn-job-pause");
       const statusLabelEl = byId("live-status-label");
@@ -6352,15 +6710,23 @@
       }
       try {
         destroyChromeTranslator();
-        const resp = await apiFetch(`/api/jobs/${encodeURIComponent(state.jobId)}/cancel`, {
+        const resp = await apiFetch(`/api/jobs/${encodeURIComponent(cancelJobId)}/cancel`, {
           method: "POST",
+          reqEpoch: cancelEpoch,
+          reqJobId: cancelJobId,
         });
         const snap = await resp.json();
+        if (cancelEpoch !== state.jobEpoch || state.jobId !== cancelJobId) {
+          return;
+        }
         if (["completed", "cancelled", "failed"].includes(snap.status)) {
           state.isCancellingJob = false;
         }
         applyJobSnapshot(snap);
       } catch (err) {
+        if (cancelEpoch !== state.jobEpoch || state.jobId !== cancelJobId) {
+          return;
+        }
         state.isCancellingJob = false;
         cancelBtn.disabled = false;
         cancelBtn.textContent = "Batalkan";
@@ -6531,29 +6897,104 @@
 
     async function attachJob(jobId, options = {}) {
       const seq = ++attachJobSeq;
+      let reqEpoch = state.jobEpoch;
       const fromRestore = Boolean(options && options.fromRestore);
+      const guardEditor = Boolean(options && options.guardEditor);
+      const confirmDirtyOnSwitch = Boolean(options && options.confirmDirtyOnSwitch);
+      const wasDirtyBefore = Boolean(options && options.wasDirtyBefore);
+      const confirmedDraftSnapshot =
+        options && typeof options.confirmedDraftSnapshot === "string"
+          ? options.confirmedDraftSnapshot
+          : null;
       const resp = await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}`);
-      if (seq !== attachJobSeq) return;
+      if (seq !== attachJobSeq || reqEpoch !== state.jobEpoch) return;
       let snap = await resp.json();
-      if (seq !== attachJobSeq) return;
+      if (seq !== attachJobSeq || reqEpoch !== state.jobEpoch) return;
+      if (guardEditor && snap.job_id !== state.jobId && hasActiveEditorGuardState()) {
+        if (state.pendingBroadcastJobId !== snap.job_id) {
+          state.pendingBroadcastJobId = snap.job_id;
+          showBroadcastJobSwitchBanner(snap.job_id);
+        }
+        return;
+      }
+      let scanData = null;
+      try {
+        const scanResp = await apiFetch(`/api/scans/${encodeURIComponent(snap.scan_id)}`);
+        if (seq !== attachJobSeq || reqEpoch !== state.jobEpoch) return;
+        scanData = await scanResp.json();
+        if (seq !== attachJobSeq || reqEpoch !== state.jobEpoch) return;
+      } catch (_err) {
+        if (seq !== attachJobSeq || reqEpoch !== state.jobEpoch) return;
+        // Scan summary may not exist across process boundaries; job UI still renders cleanly.
+      }
+      if (guardEditor && snap.job_id !== state.jobId && hasActiveEditorGuardState()) {
+        if (state.pendingBroadcastJobId !== snap.job_id) {
+          state.pendingBroadcastJobId = snap.job_id;
+          showBroadcastJobSwitchBanner(snap.job_id);
+        }
+        return;
+      }
+      if (
+        confirmDirtyOnSwitch &&
+        snap.job_id !== state.jobId &&
+        typeof window !== "undefined" &&
+        window.LokaEditor &&
+        typeof window.LokaEditor.hasDirtyTextareaDraft === "function" &&
+        window.LokaEditor.hasDirtyTextareaDraft()
+      ) {
+        const curDraftText = readEditorTextareaDraft();
+        const editedDuringFetch =
+          !wasDirtyBefore ||
+          (confirmedDraftSnapshot !== null && curDraftText !== confirmedDraftSnapshot);
+        if (editedDuringFetch) {
+          let confirmed = false;
+          if (typeof window.LokaEditor.confirmDiscardDraftIfNeeded === "function") {
+            confirmed = await window.LokaEditor.confirmDiscardDraftIfNeeded();
+          }
+          if (seq !== attachJobSeq || reqEpoch !== state.jobEpoch) return;
+          if (!confirmed) {
+            state.pendingBroadcastJobId = snap.job_id;
+            showBroadcastJobSwitchBanner(snap.job_id);
+            return;
+          }
+        }
+      }
+      const prevJobId = state.jobId;
+      if (prevJobId && snap.job_id !== prevJobId) {
+        state.jobEpoch += 1;
+        reqEpoch = state.jobEpoch;
+        resumeOpSeq += 1;
+        setResumeBusy(false);
+        clearSseReconnectTimer();
+        clearSseFallbackPollTimer();
+        if (state.sseController) {
+          state.sseController.abort();
+          state.sseController = null;
+        }
+        if (typeof window !== "undefined" && window.LokaEditor) {
+          if (typeof window.LokaEditor.closeForNavigation === "function") {
+            window.LokaEditor.closeForNavigation();
+          }
+          clearEditorArtifactsDirty();
+        }
+        const edView = byId("result-editor-view");
+        if (edView) edView.classList.add("hidden");
+        const sumView = byId("result-summary-view");
+        if (sumView) sumView.classList.remove("hidden");
+        state.lastJobSnap = null;
+        resetEventsLog(snap.job_id);
+      }
       state.jobId = snap.job_id;
       state.scanId = snap.scan_id;
       state.jobStatus = snap.status;
       state.maxStep = snap.status === "completed" ? 4 : Math.max(state.maxStep, 3);
       persistSessionState();
-      try {
-        const scanResp = await apiFetch(`/api/scans/${encodeURIComponent(snap.scan_id)}`);
-        if (seq !== attachJobSeq) return;
-        const scanData = await scanResp.json();
-        if (seq !== attachJobSeq) return;
+      if (scanData) {
         renderScanSummary(scanData, {
           preserveJob: true,
           skipStepChange: true,
           silent: true,
         });
-      } catch (_err) {
-        if (seq !== attachJobSeq) return;
-        // Scan summary may not exist across process boundaries; job UI still renders cleanly.
       }
       const snapLang = snap.resolved_source_lang || snap.source_lang;
       if (snapLang === "ja" || snapLang === "en") {
@@ -6578,15 +7019,15 @@
           const pauseResp = await apiFetch(`/api/jobs/${encodeURIComponent(snap.job_id)}/pause`, {
             method: "POST",
           });
-          if (seq !== attachJobSeq) return;
+          if (seq !== attachJobSeq || reqEpoch !== state.jobEpoch) return;
           snap = await pauseResp.json();
-          if (seq !== attachJobSeq) return;
+          if (seq !== attachJobSeq || reqEpoch !== state.jobEpoch) return;
           showAlert(
             "Halaman dimuat ulang. Klik Lanjutkan untuk mengaktifkan kembali Chrome Built-in Translator.",
             "info"
           );
         } catch (_pauseErr) {
-          if (seq !== attachJobSeq) return;
+          if (seq !== attachJobSeq || reqEpoch !== state.jobEpoch) return;
           // Best-effort pause when restoring a reloaded bridge job.
         }
       }
@@ -6624,6 +7065,12 @@
       applyJobSnapshot(snap);
       goToStep(snap.status === "completed" ? 4 : 3);
       if (["completed", "cancelled", "failed"].includes(snap.status)) {
+        clearSseReconnectTimer();
+        clearSseFallbackPollTimer();
+        if (state.sseController) {
+          state.sseController.abort();
+          state.sseController = null;
+        }
         setConnectionStatus("Selesai", "ok");
       } else {
         connectJobStream(snap.job_id);
@@ -6631,20 +7078,57 @@
     }
 
     async function resyncActiveJobFromServer() {
+      const reqEpoch = state.jobEpoch;
+      const reqJobId = state.jobId;
       try {
         const jobsResp = await fetch("/api/jobs", { headers: apiHeaders() });
+        if (reqEpoch !== state.jobEpoch || state.jobId !== reqJobId) {
+          return;
+        }
         if (!jobsResp.ok) {
           return;
         }
         const jobs = await jobsResp.json();
+        if (reqEpoch !== state.jobEpoch || state.jobId !== reqJobId) {
+          return;
+        }
         const active = Array.isArray(jobs)
           ? jobs.find((j) => ["queued", "running", "paused"].includes(j.status))
           : null;
         if (active) {
-          await attachJob(active.job_id);
+          if (active.job_id !== state.jobId && hasActiveEditorGuardState()) {
+            if (state.pendingBroadcastJobId !== active.job_id) {
+              state.pendingBroadcastJobId = active.job_id;
+              showBroadcastJobSwitchBanner(active.job_id);
+            }
+            return;
+          }
+          await attachJob(active.job_id, { guardEditor: true });
         } else {
-          state.jobStatus = null;
-          applyUiLockState();
+          const matching =
+            state.jobId && Array.isArray(jobs)
+              ? jobs.find((j) => j && j.job_id === state.jobId)
+              : null;
+          if (matching && matching.status) {
+            if (isTerminalJobStatus(matching.status)) {
+              clearSseReconnectTimer();
+              clearSseFallbackPollTimer();
+              if (state.sseController) {
+                state.sseController.abort();
+                state.sseController = null;
+              }
+            }
+            const mergedSnap =
+              state.lastJobSnap && state.lastJobSnap.job_id === matching.job_id
+                ? Object.assign({}, state.lastJobSnap, matching)
+                : matching;
+            applyJobSnapshot(mergedSnap);
+          } else if (!isTerminalJobStatus(state.jobStatus)) {
+            state.jobStatus = null;
+            applyUiLockState();
+          } else {
+            applyUiLockState();
+          }
         }
       } catch (_err) {
         // Ignore resync errors if backend is unreachable.
@@ -6734,6 +7218,14 @@
       return Boolean(unsaved || dirty);
     }
 
+    function hasActiveEditorGuardState() {
+      if (hasActiveEditorDirtyState()) {
+        return true;
+      }
+      const ed = typeof window !== "undefined" ? window.LokaEditor : null;
+      return Boolean(ed && typeof ed.isOpen === "function" && ed.isOpen());
+    }
+
     function hideBroadcastJobSwitchBanner() {
       const banner = byId("bc-sync-banner");
       if (banner) {
@@ -6761,14 +7253,36 @@
         loadBtn.textContent = "Muat Tugas Baru";
         loadBtn.addEventListener("click", async () => {
           const targetId = state.pendingBroadcastJobId;
+          if (!targetId) {
+            hideBroadcastJobSwitchBanner();
+            return;
+          }
+          const wasDirtyBefore = Boolean(
+            typeof window !== "undefined" &&
+              window.LokaEditor &&
+              typeof window.LokaEditor.hasDirtyTextareaDraft === "function" &&
+              window.LokaEditor.hasDirtyTextareaDraft()
+          );
+          if (
+            wasDirtyBefore &&
+            typeof window.LokaEditor.confirmDiscardDraftIfNeeded === "function"
+          ) {
+            const confirmed = await window.LokaEditor.confirmDiscardDraftIfNeeded();
+            if (!confirmed) {
+              return;
+            }
+          }
+          const confirmedDraftSnapshot = wasDirtyBefore ? readEditorTextareaDraft() : null;
           state.pendingBroadcastJobId = null;
           hideBroadcastJobSwitchBanner();
-          if (targetId) {
-            try {
-              await attachJob(targetId);
-            } catch (_err) {
-              // Ignore stale cross-tab job references.
-            }
+          try {
+            await attachJob(targetId, {
+              confirmDirtyOnSwitch: true,
+              wasDirtyBefore,
+              confirmedDraftSnapshot,
+            });
+          } catch (_err) {
+            // Ignore stale cross-tab job references.
           }
         });
         const dismissBtn = document.createElement("button");
@@ -6789,7 +7303,9 @@
       }
       const msgEl = byId("bc-sync-banner-text");
       if (msgEl) {
-        msgEl.textContent = "Tab lain memulai tugas terjemahan baru. Draft editor Anda belum disimpan.";
+        msgEl.textContent = hasActiveEditorDirtyState()
+          ? "Tab lain memulai tugas terjemahan baru. Draft editor Anda belum disimpan."
+          : "Tab lain memulai tugas terjemahan baru. Panel editor sedang terbuka.";
       }
       banner.dataset.jobId = nextJobId;
       banner.classList.remove("hidden");
@@ -6808,7 +7324,7 @@
           return;
         }
         if ((msg.type === "job" || msg.type === "sync") && msg.jobId && msg.jobId !== state.jobId) {
-          if (hasActiveEditorDirtyState()) {
+          if (hasActiveEditorGuardState()) {
             if (state.pendingBroadcastJobId === msg.jobId) {
               return;
             }
@@ -6817,7 +7333,7 @@
             return;
           }
           try {
-            await attachJob(msg.jobId);
+            await attachJob(msg.jobId, { guardEditor: true });
           } catch (_err) {
             // Ignore stale cross-tab job references.
           }
@@ -6829,9 +7345,16 @@
           msg.scanId !== state.scanId &&
           !state.jobId
         ) {
+          if (hasActiveEditorGuardState()) {
+            return;
+          }
           try {
             const scanResp = await apiFetch(`/api/scans/${encodeURIComponent(msg.scanId)}`);
-            renderScanSummary(await scanResp.json(), { silent: true });
+            const scanPayload = await scanResp.json();
+            if (hasActiveEditorGuardState() || state.jobId) {
+              return;
+            }
+            renderScanSummary(scanPayload, { silent: true });
           } catch (_err) {
             // Ignore stale scan references.
           }
@@ -6840,20 +7363,30 @@
       bc.postMessage({ type: "ping" });
     }
     async function syncActiveJob() {
-      if (!state.jobId) {
+      const requestedJobId = state.jobId;
+      if (!requestedJobId) {
         return;
       }
-      const isTerminal = ["completed", "cancelled", "failed"].includes(state.jobStatus);
-      if (isTerminal) {
+      if (isTerminalJobStatus(state.jobStatus)) {
         return;
       }
+      const reqEpoch = state.jobEpoch;
       updateLiveDurationDisplay();
       try {
-        const resp = await apiFetch(`/api/jobs/${encodeURIComponent(state.jobId)}`);
+        const resp = await apiFetch(`/api/jobs/${encodeURIComponent(requestedJobId)}`);
         const snap = await resp.json();
-        applyJobSnapshot(snap);
-        if (!["completed", "cancelled", "failed"].includes(snap.status) && !state.sseController) {
-          connectJobStream(state.jobId);
+        if (
+          reqEpoch !== state.jobEpoch ||
+          state.jobId !== requestedJobId ||
+          isTerminalJobStatus(state.jobStatus)
+        ) {
+          return;
+        }
+        if (applyJobSnapshot(snap) === false) {
+          return;
+        }
+        if (!isTerminalJobStatus(state.jobStatus) && !state.sseController) {
+          connectJobStream(requestedJobId);
         }
       } catch (_err) {
         // Ignore transient resync failure; active SSE reconnects automatically.

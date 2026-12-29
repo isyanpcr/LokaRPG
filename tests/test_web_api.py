@@ -1201,11 +1201,11 @@ async def test_web_job_post_translation_phases_never_show_100_early_and_fail_cle
         observed: list[tuple[str, str, str, int | None]] = []
         orig_broadcast = jm._broadcast
 
-        def spy_broadcast(job: Any, event_name: str, snapshot: Any) -> None:
+        def spy_broadcast(job: Any, event_name: str, snapshot: Any, **kwargs: Any) -> None:
             observed.append(
                 (snapshot.status, snapshot.phase, snapshot.phase_detail, snapshot.progress_percent)
             )
-            orig_broadcast(job, event_name, snapshot)
+            orig_broadcast(job, event_name, snapshot, **kwargs)
 
         monkeypatch.setattr(jm, "_broadcast", spy_broadcast)
 
@@ -1325,10 +1325,10 @@ async def test_post_jobs_non_blocking_preparing_phase_and_failure_transition(
     observed_phases: list[str] = []
     orig_broadcast = jm._broadcast
 
-    def spy_broadcast(job: Any, event_name: str, snapshot: Any) -> None:
+    def spy_broadcast(job: Any, event_name: str, snapshot: Any, **kwargs: Any) -> None:
         if snapshot.phase and (not observed_phases or observed_phases[-1] != snapshot.phase):
             observed_phases.append(snapshot.phase)
-        orig_broadcast(job, event_name, snapshot)
+        orig_broadcast(job, event_name, snapshot, **kwargs)
 
     monkeypatch.setattr(jm, "_broadcast", spy_broadcast)
 
@@ -1478,8 +1478,12 @@ async def test_sse_generator_and_daemon_worker_close_cleanly_on_shutdown(
         snapshot_sent = asyncio.Event()
         orig_subscribe = jm.subscribe
 
-        async def _signaling_subscribe(sub_job_id: str) -> AsyncIterator[tuple[str, str]]:
-            async for event_name, payload in orig_subscribe(sub_job_id):
+        async def _signaling_subscribe(
+            sub_job_id: str,
+            *,
+            after_seq: int = 0,
+        ) -> AsyncIterator[tuple[str, str]]:
+            async for event_name, payload in orig_subscribe(sub_job_id, after_seq=after_seq):
                 yield event_name, payload
                 if event_name == "snapshot":
                     # Resumes after server.py receives and emits the initial snapshot event.

@@ -27,6 +27,7 @@ from typing import Any, Literal
 from urllib.parse import quote
 
 import httpx
+import yaml
 
 from lokarpg import __version__ as _LOKARPG_VERSION
 from lokarpg._paths import (
@@ -193,8 +194,9 @@ logger = logging.getLogger(__name__)
 _TERMINAL_STATUSES: frozenset[WebJobStatus] = frozenset({"completed", "cancelled", "failed"})
 _ACTIVE_STATUSES: frozenset[WebJobStatus] = frozenset({"queued", "running", "paused"})
 _MAX_JOB_SUBSCRIBERS = 32
-_RESERVED_SUB_QUEUE: contextvars.ContextVar[asyncio.Queue[tuple[str, str]] | None] = (
-    contextvars.ContextVar("lokarpg_reserved_sub_queue", default=None)
+_SubscriberQueue = asyncio.Queue[tuple[str, int, JobSnapshot | None]]
+_RESERVED_SUB_QUEUE: contextvars.ContextVar[_SubscriberQueue | None] = contextvars.ContextVar(
+    "lokarpg_reserved_sub_queue", default=None
 )
 MAX_CACHED_SCANS = 12
 MAX_RETAINED_TERMINAL_JOBS = 64
@@ -489,6 +491,583 @@ def _resolve_detected_source_lang(summary: WebScanSummary | None) -> Literal["en
     return "ja" if lang == "ja" else "en"
 
 
+_POSIX_REDACT_ROOTS: tuple[str, ...] = (
+    "/private/var/",
+    "/private/tmp/",
+    "/home/",
+    "/Users/",
+    "/var/",
+    "/tmp/",
+    "/opt/",
+    "/etc/",
+    "/mnt/",
+    "/media/",
+    "/Volumes/",
+    "/root/",
+)
+_PATH_HARD_STOP_CHARS: frozenset[str] = frozenset('\r\n"<>|;,:()\\/')
+_PATH_LEAF_EXT_RE = re.compile(r"^[^.\s\\/:][^\\/:]*\.([A-Za-z][A-Za-z0-9]{1,9})$")
+_KNOWN_FILE_EXTS: frozenset[str] = frozenset(
+    {
+        "json",
+        "js",
+        "mjs",
+        "cjs",
+        "ts",
+        "py",
+        "db",
+        "sqlite",
+        "sqlite3",
+        "rpgmvp",
+        "rpgmvo",
+        "rpgmvm",
+        "rpgproject",
+        "rmmzproject",
+        "rvdata2",
+        "yaml",
+        "yml",
+        "toml",
+        "xml",
+        "txt",
+        "log",
+        "xlsx",
+        "xls",
+        "zip",
+        "png",
+        "jpg",
+        "jpeg",
+        "webp",
+        "gif",
+        "ogg",
+        "m4a",
+        "wav",
+        "mp3",
+        "css",
+        "html",
+        "htm",
+        "md",
+        "po",
+        "csv",
+        "tmp",
+        "bak",
+        "lock",
+        "ini",
+        "cfg",
+        "conf",
+        "exe",
+        "dll",
+        "cmd",
+        "bat",
+        "ps1",
+        "sh",
+        "ttf",
+        "otf",
+        "woff",
+        "woff2",
+        "map",
+    }
+)
+_MAX_PATH_SEG_SPACE_WORDS = 6
+_PATH_EXT_HARD_PROSE_STOP_WORDS: frozenset[str] = frozenset(
+    {
+        "failed",
+        "error",
+        "fallback",
+        "retry",
+        "attempt",
+        "gagal",
+        "saat",
+    }
+)
+
+
+def _match_path_root_at(text: str, pos: int, n: int) -> tuple[int, bool, bool, bool] | None:
+    """Return `(body_start, allow_bs, escaped_bs, fwd_rooted)` for a local/UNC/`file://` root."""
+    ch = text[pos]
+    prev = text[pos - 1] if pos > 0 else ""
+
+    # 1. file:// URI (file://fileserver/..., file:////fileserver/..., file://localhost/..., file:///C:/...)
+    if (ch in ("f", "F")) and text[pos : pos + 7].lower() == "file://":
+        if prev.isalnum() or prev == "_":
+            return None
+
+        def _consume_file_host_sep(sep_pos: int) -> tuple[int, bool, bool]:
+            if text[sep_pos] == "\\":
+                if sep_pos + 1 < n and text[sep_pos + 1] == "\\":
+                    return sep_pos + 2, True, False
+                return sep_pos + 1, False, False
+            return sep_pos + 1, False, True
+
+        def _consume_file_drive_prefix(p_drive: int) -> tuple[int, bool, bool, bool]:
+            fwd_rooted = text[p_drive + 2] == "/"
+            escaped_bs = text[p_drive + 2] == "\\" and p_drive + 3 < n and text[p_drive + 3] == "\\"
+            p_end = p_drive + (4 if escaped_bs else 3)
+            if escaped_bs:
+                while p_end + 1 < n and text[p_end] == "\\" and text[p_end + 1] == "\\":
+                    p_end += 2
+            else:
+                while p_end < n and text[p_end] == "\\":
+                    p_end += 1
+            return p_end, True, escaped_bs, fwd_rooted
+
+        p = pos + 7
+        if text[p : p + 9].lower() == "localhost" and p + 9 < n and text[p + 9] in ("/", "\\"):
+            if text[p + 9] == "/":
+                p += 9  # keep leading '/' for drive/POSIX checks below
+            elif p + 10 < n and text[p + 10] == "\\":
+                p += 11  # skip JSON-escaped 'localhost\\' before drive check
+            else:
+                p += 10  # skip 'localhost\' before drive check
+        if p + 1 < n and text[p] == "/" and text[p + 1] == "/":
+            # file:////host/share/... (UNC) or file://///C:/...
+            while p < n and text[p] == "/":
+                p += 1
+            if p >= n or text[p] in " \t\r\n\"'<>|;,":
+                return None
+            if (
+                p + 2 < n
+                and text[p].isascii()
+                and text[p].isalpha()
+                and text[p + 1] == ":"
+                and text[p + 2] in ("/", "\\")
+            ):
+                return _consume_file_drive_prefix(p)
+            h = p
+            while (
+                h < n
+                and text[h] not in "/\\"
+                and not text[h].isspace()
+                and text[h] not in "\"'<>|;,"
+            ):
+                h += 1
+            if h == p or h >= n or text[h] not in ("/", "\\"):
+                return None
+            next_p, esc_bs, fwd_r = _consume_file_host_sep(h)
+            return next_p, True, esc_bs, fwd_r
+        if (
+            p + 3 < n
+            and text[p] == "/"
+            and text[p + 1].isascii()
+            and text[p + 1].isalpha()
+            and text[p + 2] == ":"
+            and text[p + 3] in ("/", "\\")
+        ):
+            p += 1
+        if p >= n or text[p] in " \t\r\n\"'<>|;,":
+            return None
+        # Consume drive prefix or POSIX/UNC root inside file://
+        if (
+            p + 2 < n
+            and text[p].isascii()
+            and text[p].isalpha()
+            and text[p + 1] == ":"
+            and text[p + 2] in ("/", "\\")
+        ):
+            return _consume_file_drive_prefix(p)
+        if text[p] == "/":
+            for root in _POSIX_REDACT_ROOTS:
+                if text.startswith(root, p):
+                    return p + len(root), False, False, True
+            return p + 1, False, False, True
+        # file://host/share/...
+        h = p
+        while (
+            h < n and text[h] not in "/\\" and not text[h].isspace() and text[h] not in "\"'<>|;,"
+        ):
+            h += 1
+        if h == p or h >= n or text[h] not in ("/", "\\"):
+            return None
+        next_p, esc_bs, fwd_r = _consume_file_host_sep(h)
+        return next_p, True, esc_bs, fwd_r
+
+    # 2. Windows drive path (C:\..., C:\\..., C:/...) — checked before UNC so C:\\ never leaks C:
+    if (
+        ch.isascii()
+        and ch.isalpha()
+        and pos + 2 < n
+        and text[pos + 1] == ":"
+        and text[pos + 2] in ("\\", "/")
+        and not (prev.isalnum() or prev == "_")
+    ):
+        fwd_rooted = text[pos + 2] == "/"
+        escaped_bs = text[pos + 2] == "\\" and pos + 3 < n and text[pos + 3] == "\\"
+        p = pos + (4 if escaped_bs else 3)
+        return p, True, escaped_bs, fwd_rooted
+
+    # 3. Extended-length Windows (\\?\C:\..., \\?\UNC\..., \\.\...) & UNC backslash path
+    if (
+        ch == "\\"
+        and pos + 2 < n
+        and text[pos + 1] == "\\"
+        and not (prev.isalnum() or prev in ("_", "\\", ":"))
+    ):
+        p = pos + 2
+        while p < n and p - pos < 4 and text[p] == "\\":
+            p += 1
+        escaped_bs = (p - pos) >= 4
+        if p < n and text[p] in ("?", "."):
+            ext_sep = _is_path_sep_at(text, p + 1, n, True, escaped_bs=escaped_bs)
+            if ext_sep:
+                q = p + 1 + ext_sep
+                if text[q : q + 3].lower() == "unc":
+                    unc_sep = _is_path_sep_at(text, q + 3, n, True, escaped_bs=escaped_bs)
+                    if unc_sep:
+                        h = q + 3 + unc_sep
+                        host_start = h
+                        while (
+                            h < n
+                            and not text[h].isspace()
+                            and text[h] not in _PATH_HARD_STOP_CHARS
+                            and text[h] != "'"
+                        ):
+                            h += 1
+                        h_sep = _is_path_sep_at(text, h, n, True, escaped_bs=escaped_bs)
+                        if h > host_start and h_sep:
+                            return h + h_sep, True, escaped_bs, False
+                if q + 2 < n and text[q].isascii() and text[q].isalpha() and text[q + 1] == ":":
+                    d_sep = _is_path_sep_at(text, q + 2, n, True, escaped_bs=escaped_bs)
+                    if d_sep:
+                        return q + 2 + d_sep, True, escaped_bs, False
+                return q, True, escaped_bs, False
+        host_start = p
+        while (
+            p < n
+            and not text[p].isspace()
+            and text[p] not in _PATH_HARD_STOP_CHARS
+            and text[p] != "'"
+        ):
+            p += 1
+        sep_len = _is_path_sep_at(text, p, n, True, escaped_bs=escaped_bs)
+        if p > host_start and sep_len:
+            return p + sep_len, True, escaped_bs, False
+        return None
+
+    # 4. UNC forward-slash path (//host/share/...)
+    if (
+        ch == "/"
+        and pos + 2 < n
+        and text[pos + 1] == "/"
+        and not (prev.isalnum() or prev in ("_", ":", "/"))
+    ):
+        p = pos + 2
+        host_start = p
+        while (
+            p < n
+            and not text[p].isspace()
+            and text[p] not in _PATH_HARD_STOP_CHARS
+            and text[p] != "'"
+        ):
+            p += 1
+        if p > host_start and p < n and text[p] in ("/", "\\"):
+            fwd_r = text[p] == "/"
+            p += 1
+            return p, True, False, fwd_r
+        return None
+
+    # 5. POSIX absolute path (/private/var/..., /home/..., /Volumes/..., /root/...)
+    if ch == "/" and not (prev.isalnum() or prev == "_"):
+        for root in _POSIX_REDACT_ROOTS:
+            if text.startswith(root, pos):
+                return pos + len(root), False, False, True
+
+    return None
+
+
+def _scan_path_atom(text: str, pos: int, n: int) -> int:
+    """Scan one non-space path atom supporting word-internal apostrophes and nested `(...)`."""
+    p = pos
+    while p < n:
+        c = text[p]
+        if c.isspace() or c in _PATH_HARD_STOP_CHARS:
+            if c == "(":
+                # Consume balanced nested parens like `(x86)` or `(EN (US))` only if no '/' inside.
+                depth = 1
+                q = p + 1
+                valid_paren = True
+                while q < n and depth > 0:
+                    cq = text[q]
+                    if cq in ("\r", "\n", '"', "<", ">", "|", ";", ",", "\\", "/"):
+                        valid_paren = False
+                        break
+                    if cq == "(":
+                        depth += 1
+                    elif cq == ")":
+                        depth -= 1
+                    q += 1
+                if valid_paren and depth == 0:
+                    p = q
+                    continue
+            break
+        if c == "'":
+            if p > pos and text[p - 1].isalnum() and p + 1 < n and text[p + 1].isalnum():
+                p += 1
+                continue
+            break
+        p += 1
+    return p
+
+
+def _fwd_bs_looks_like_path_sep(text: str, pos: int, n: int) -> bool:
+    """Return True when `\\n`/`\\r`/`\\t` after a `/` root is a mixed-sep path segment."""
+    cur = pos
+    for _ in range(4):
+        nxt_end = _scan_path_atom(text, cur + 1, n)
+        nxt_seg = text[cur + 1 : nxt_end]
+        if not nxt_seg:
+            return False
+        clean_nxt = nxt_seg.rstrip(".!?")
+        if clean_nxt:
+            nxt_ext = _PATH_LEAF_EXT_RE.fullmatch(clean_nxt)
+            if nxt_ext is not None and nxt_ext.group(1).lower() in _KNOWN_FILE_EXTS:
+                return True
+        if nxt_end >= n:
+            return False
+        after = text[nxt_end]
+        if after == "/":
+            return len(nxt_seg) >= 2
+        if after == "\\":
+            if nxt_end + 1 < n and text[nxt_end + 1] == '"':
+                return False
+            if nxt_end + 1 < n and text[nxt_end + 1] in ("n", "r", "t"):
+                if len(nxt_seg) == 1:
+                    return False
+                cur = nxt_end
+                continue
+            return True
+        return False
+    return False
+
+
+def _is_path_sep_at(
+    text: str,
+    pos: int,
+    n: int,
+    allow_backslash: bool,
+    *,
+    escaped_bs: bool = False,
+    fwd_rooted: bool = False,
+    prev_has_known_ext: bool = False,
+) -> int:
+    """Return length of path separator at `pos` (1 or 2 for `\\\\`), or 0."""
+    if pos >= n:
+        return 0
+    c = text[pos]
+    if c == "/":
+        return 1
+    if allow_backslash and c == "\\":
+        if pos + 1 < n and text[pos + 1] == "\\":
+            return 2
+        if escaped_bs:
+            return 0
+        if pos + 1 < n and text[pos + 1] == '"':
+            return 0
+        if fwd_rooted and pos + 1 < n and text[pos + 1] in ("n", "r", "t"):
+            if prev_has_known_ext:
+                return 0
+            return 1 if _fwd_bs_looks_like_path_sep(text, pos, n) else 0
+        return 1
+    return 0
+
+
+def _redact_local_paths(text: str) -> str:
+    """Linear single-pass local/UNC/`file://` path redactor preserving URLs and prose."""
+    if not text or ("/" not in text and "\\" not in text):
+        return text
+    n = len(text)
+    out: list[str] = []
+    i = 0
+    while i < n:
+        # Preserve http:// and https:// URLs verbatim.
+        if text[i] in ("h", "H") and (
+            text[i : i + 8].lower() == "https://" or text[i : i + 7].lower() == "http://"
+        ):
+            j = i + (8 if text[i : i + 8].lower() == "https://" else 7)
+            while j < n and not text[j].isspace() and text[j] not in "\"'<>|;,)":
+                j += 1
+            out.append(text[i:j])
+            i = j
+            continue
+
+        root_hit = _match_path_root_at(text, i, n)
+        if root_hit is None:
+            out.append(text[i])
+            i += 1
+            continue
+
+        body_start, allow_bs, escaped_bs, fwd_rooted = root_hit
+        p = body_start
+        last_leaf = ""
+        last_end = body_start
+        trailing_sep = False
+        has_any_segment = False
+
+        while p < n:
+            seg_start = p
+            atom_end = _scan_path_atom(text, p, n)
+            if atom_end == seg_start:
+                break
+            has_any_segment = True
+            seg_text = text[seg_start:atom_end]
+            last_leaf = seg_text
+            last_end = atom_end
+            trailing_sep = False
+            ext_m = _PATH_LEAF_EXT_RE.fullmatch(seg_text)
+            seg_has_known_ext = ext_m is not None and ext_m.group(1).lower() in _KNOWN_FILE_EXTS
+
+            sep_len = _is_path_sep_at(
+                text,
+                atom_end,
+                n,
+                allow_bs,
+                escaped_bs=escaped_bs,
+                fwd_rooted=fwd_rooted,
+                prev_has_known_ext=seg_has_known_ext,
+            )
+            if sep_len:
+                p = atom_end + sep_len
+                last_end = p
+                last_leaf = ""
+                trailing_sep = True
+                continue
+
+            # Strip trailing sentence punctuation (.!?) from terminal file segments.
+            trail_end = atom_end
+            while trail_end > seg_start and text[trail_end - 1] in ".!?":
+                trail_end -= 1
+            if trail_end < atom_end and trail_end > seg_start:
+                stripped_seg = text[seg_start:trail_end]
+                if _PATH_LEAF_EXT_RE.fullmatch(stripped_seg) is not None:
+                    last_leaf = stripped_seg
+                    last_end = trail_end
+                    break
+
+            # Stop before spaces/prose once a known file extension is reached,
+            # unless immediately bridged by a non-prose directory name to a separator.
+            if seg_has_known_ext and not (atom_end < n and text[atom_end] == " "):
+                break
+
+            # Allow bounded spaces inside directory names ONLY if followed by a path separator.
+            if atom_end < n and text[atom_end] == " ":
+                look = atom_end
+                words_seen = 0
+                found_sep_after = 0
+                while look < n and text[look] == " " and words_seen < _MAX_PATH_SEG_SPACE_WORDS:
+                    while look < n and text[look] == " ":
+                        look += 1
+                    if look >= n or text[look] in _PATH_HARD_STOP_CHARS and text[look] != "(":
+                        break
+                    w_end = _scan_path_atom(text, look, n)
+                    if w_end == look:
+                        break
+                    words_seen += 1
+                    word_text = text[look:w_end]
+                    if seg_has_known_ext and word_text.lower() in _PATH_EXT_HARD_PROSE_STOP_WORDS:
+                        break
+                    w_ext = _PATH_LEAF_EXT_RE.fullmatch(word_text)
+                    w_has_known_ext = (
+                        w_ext is not None and w_ext.group(1).lower() in _KNOWN_FILE_EXTS
+                    )
+                    w_sep = _is_path_sep_at(
+                        text,
+                        w_end,
+                        n,
+                        allow_bs,
+                        escaped_bs=escaped_bs,
+                        fwd_rooted=fwd_rooted,
+                        prev_has_known_ext=w_has_known_ext,
+                    )
+                    if w_sep and text[w_end] == "/" and word_text.isdigit():
+                        after_start = w_end + w_sep
+                        after_end = _scan_path_atom(text, after_start, n)
+                        after_tok = text[after_start:after_end].rstrip(".!?")
+                        if after_tok.isdigit() and (
+                            after_end >= n or text[after_end] not in ("/", "\\")
+                        ):
+                            w_sep = 0
+                    if w_sep and seg_has_known_ext and text[w_end] == "/":
+                        next_start = w_end + w_sep
+                        next_end = _scan_path_atom(text, next_start, n)
+                        next_tok = text[next_start:next_end]
+                        has_next_sep = (
+                            next_end < n
+                            and _is_path_sep_at(
+                                text,
+                                next_end,
+                                n,
+                                allow_bs,
+                                escaped_bs=escaped_bs,
+                                fwd_rooted=fwd_rooted,
+                            )
+                            > 0
+                        )
+                        next_clean = next_tok.rstrip(".!?")
+                        next_ext_m = _PATH_LEAF_EXT_RE.fullmatch(next_clean) if next_clean else None
+                        next_has_known_ext = (
+                            next_ext_m is not None
+                            and next_ext_m.group(1).lower() in _KNOWN_FILE_EXTS
+                        )
+                        if not (next_end == next_start or has_next_sep or next_has_known_ext):
+                            w_sep = 0
+                    if w_sep:
+                        found_sep_after = w_end + w_sep
+                        break
+                    if word_text[-1] in ".!?":
+                        break
+                    w_ext = _PATH_LEAF_EXT_RE.fullmatch(word_text)
+                    if w_ext is not None and w_ext.group(1).lower() in _KNOWN_FILE_EXTS:
+                        break
+                    look = w_end
+                if found_sep_after:
+                    p = found_sep_after
+                    last_end = p
+                    last_leaf = ""
+                    trailing_sep = True
+                    continue
+            break
+
+        if not has_any_segment:
+            out.append(text[i])
+            i += 1
+            continue
+
+        if trailing_sep or not last_leaf:
+            out.append("[path-lokal]/")
+        else:
+            out.append(f"[path-lokal]/{last_leaf}")
+        i = last_end
+    return "".join(out)
+
+
+_EN_EVENT_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\brate limit exceeded\b", re.IGNORECASE), "batas laju permintaan terlampaui"),
+    (re.compile(r"\btoo many requests\b", re.IGNORECASE), "terlalu banyak permintaan"),
+    (re.compile(r"\brequest timed out\b", re.IGNORECASE), "waktu permintaan habis"),
+    (re.compile(r"\bconnection timed out\b", re.IGNORECASE), "waktu koneksi habis"),
+    (re.compile(r"\btimed out\b", re.IGNORECASE), "waktu habis"),
+    (re.compile(r"\bservice unavailable\b", re.IGNORECASE), "layanan sedang tidak tersedia"),
+    (re.compile(r"\binsufficient quota\b", re.IGNORECASE), "kuota API habis"),
+    (re.compile(r"\bquota exceeded\b", re.IGNORECASE), "kuota terlampaui"),
+    (re.compile(r"\binvalid api key\b", re.IGNORECASE), "kunci API tidak valid"),
+    (re.compile(r"\bincorrect api key\b", re.IGNORECASE), "kunci API salah"),
+    (re.compile(r"\bunauthorized\b", re.IGNORECASE), "akses tidak sah"),
+    (re.compile(r"\bconnection refused\b", re.IGNORECASE), "koneksi ditolak"),
+    (re.compile(r"\bconnection reset\b", re.IGNORECASE), "koneksi terputus"),
+)
+
+
+def _sanitize_and_localize_event_text(
+    message: str,
+    *,
+    extra_secrets: Sequence[str] = (),
+) -> str:
+    """Redact credentials & absolute local paths and translate common English errors to ID."""
+    cleaned = sanitize_error_text(str(message or ""), extra_secrets=extra_secrets)
+    cleaned = _redact_local_paths(cleaned)
+    for pattern, repl in _EN_EVENT_REPLACEMENTS:
+        cleaned = pattern.sub(repl, cleaned)
+    return cleaned
+
+
 @dataclass
 class _JobTelemetry:
     started_at: float | None = None
@@ -505,7 +1084,8 @@ class _JobTelemetry:
             pid: _PhaseStepState(id=pid, label=label) for pid, label in _PHASE_STEP_LABELS
         }
     )
-    events: deque[JobEventEntry] = field(default_factory=lambda: deque(maxlen=30))
+    events: deque[JobEventEntry] = field(default_factory=lambda: deque(maxlen=150))
+    event_seq: int = 0
 
 
 _MAX_UNDO_SNAPSHOT_ENTRIES = 5_000
@@ -589,7 +1169,9 @@ class _ManagedJob:
     pause_event: asyncio.Event = field(default_factory=asyncio.Event)
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
     cancel_flag: threading.Event = field(default_factory=threading.Event)
-    subscribers: set[asyncio.Queue[tuple[str, str]]] = field(default_factory=set)
+    subscribers: set[_SubscriberQueue] = field(default_factory=set)
+    subscriber_last_seq: dict[_SubscriberQueue, int] = field(default_factory=dict)
+    snapshot_rev: int = 0
     artifact_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     artifact_paths: dict[str, Path] = field(default_factory=dict)
     summary: WebJobSummary | None = None
@@ -1232,7 +1814,7 @@ class JobManager:
                         with suppress(asyncio.QueueEmpty):
                             sub_q.get_nowait()
                     with suppress(asyncio.QueueFull):
-                        sub_q.put_nowait(("shutdown", ""))
+                        sub_q.put_nowait(("shutdown", 0, None))
 
         if loops:
             scheduled = False
@@ -1267,16 +1849,25 @@ class JobManager:
         lock = getattr(job, "_snapshot_lock", None)
         return lock if lock is not None else self._lifecycle_lock
 
-    def _broadcast(self, job: _ManagedJob, event_name: str, snapshot: JobSnapshot) -> None:
-        payload = snapshot.model_dump_json()
-        for queue in tuple(job.subscribers):
+    def _broadcast(
+        self,
+        job: _ManagedJob,
+        event_name: str,
+        snapshot: JobSnapshot,
+        *,
+        snapshot_rev: int | None = None,
+    ) -> None:
+        with self._lifecycle_lock:
+            subs = tuple(job.subscribers)
+        eff_rev = snapshot_rev if snapshot_rev is not None else getattr(job, "snapshot_rev", 0)
+        for queue in subs:
             if queue.full():
                 try:
                     queue.get_nowait()
                 except asyncio.QueueEmpty:
                     pass
             try:
-                queue.put_nowait((event_name, payload))
+                queue.put_nowait((event_name, eff_rev, snapshot))
             except asyncio.QueueFull:
                 pass
 
@@ -1300,14 +1891,31 @@ class JobManager:
         message: str,
         *,
         level: Literal["info", "warn", "error"] = "info",
+        category: str = "",
     ) -> None:
         offset, _ = self._active_elapsed(job)
-        job.telemetry.events.append(
-            JobEventEntry(offset_seconds=offset, level=level, message=message)
+        clean_msg = _sanitize_and_localize_event_text(
+            message,
+            extra_secrets=tuple(self.credential_store.iter_active_secrets()),
         )
         with self._snapshot_lock_for(job):
+            job.telemetry.event_seq += 1
+            job.snapshot_rev = getattr(job, "snapshot_rev", 0) + 1
+            seq = job.telemetry.event_seq
+            job.telemetry.events.append(
+                JobEventEntry(
+                    seq=seq,
+                    offset_seconds=offset,
+                    level=level,
+                    category=category,
+                    message=clean_msg,
+                )
+            )
             job.snapshot = job.snapshot.model_copy(
-                update={"recent_events": list(job.telemetry.events)}
+                update={
+                    "event_seq": seq,
+                    "recent_events": list(job.telemetry.events),
+                }
             )
 
     def _record_lane_chunk_progress(
@@ -1438,15 +2046,16 @@ class JobManager:
             "eta_seconds": eta_seconds,
             "phase_steps": [t.phases[pid].snapshot(cur) for pid, _ in _PHASE_STEP_LABELS],
             "timing_breakdown": breakdown,
+            "event_seq": t.event_seq,
             "recent_events": list(t.events),
         }
 
     def _format_pause_error(self, exc: BaseException, reason: PauseReason) -> str | None:
         if reason == "user":
             return None
-        return sanitize_error_text(
+        return _sanitize_and_localize_event_text(
             str(exc),
-            extra_secrets=self.credential_store.iter_active_secrets(),
+            extra_secrets=tuple(self.credential_store.iter_active_secrets()),
         )
 
     def _mark_job_paused(
@@ -1501,6 +2110,12 @@ class JobManager:
         event_name: str = "snapshot",
         **changes: Any,
     ) -> None:
+        raw_err = changes.get("error")
+        if isinstance(raw_err, str) and raw_err.strip():
+            changes["error"] = _sanitize_and_localize_event_text(
+                raw_err,
+                extra_secrets=tuple(self.credential_store.iter_active_secrets()),
+            )
         with self._snapshot_lock_for(job):
             telemetry_fields = self._build_telemetry_fields(
                 job,
@@ -1517,8 +2132,10 @@ class JobManager:
                     job.finished_at = time.monotonic()
             else:
                 job.finished_at = None
+            job.snapshot_rev = getattr(job, "snapshot_rev", 0) + 1
+            rev = job.snapshot_rev
             job.snapshot = updated
-        self._broadcast(job, event_name, updated)
+        self._broadcast(job, event_name, updated, snapshot_rev=rev)
 
     def has_running_job(self) -> _ManagedJob | None:
         """Return the active job in `queued` or `running` status, if any."""
@@ -2083,7 +2700,7 @@ class JobManager:
             if profile_yaml is not None and profile_yaml.strip():
                 try:
                     loc_profile = GameStyleProfile.from_yaml(profile_yaml)
-                except (ValueError, TypeError) as exc:
+                except (yaml.YAMLError, ValueError, TypeError) as exc:
                     raise InputValidationError(f"Invalid GameStyleProfile YAML: {exc}") from exc
                 if sfx_mode is not None:
                     loc_profile = loc_profile.model_copy(update={"sfx_mode": sfx_mode})
@@ -2579,10 +3196,23 @@ class JobManager:
                     d_cache_hits=d_cache_hits,
                     d_instant_hits=d_instant_hits,
                 )
+                cur_file = target_chunk[-1].file_name
+                if d_qa > 0 or d_retries > 0 or (d_cache_hits > 0 and d_tr == d_cache_hits):
+                    lane_label = "Gratis" if is_free else "AI"
+                    ev_level: Literal["info", "warn"] = (
+                        "warn" if (d_qa > 0 or d_retries > 0) else "info"
+                    )
+                    self._append_job_event(
+                        job,
+                        f"Jalur {lane_label} ({cur_file}): {d_tr} ok, {d_cache_hits} cache hit, "
+                        f"{d_qa} karantina, {d_retries} retry",
+                        level=ev_level,
+                        category="chunk",
+                    )
                 self._emit_translating_progress(
                     job,
                     state,
-                    current_file=target_chunk[-1].file_name,
+                    current_file=cur_file,
                 )
 
     async def _hybrid_free_worker(
@@ -2855,9 +3485,16 @@ class JobManager:
                         job.snapshot.job_id,
                         exc,
                     )
+                    self._append_job_event(
+                        job,
+                        f"Fallback AI->Gratis ({chunk[-1].file_name}) gagal: {exc}",
+                        level="warn",
+                        category="fallback",
+                    )
                     fb_batch = None
                 if fb_batch is not None:
                     fb_map = {r.unit_id: r for r in fb_batch.results}
+                    rescued = 0
                     for it in quarantined_fb:
                         fb_res = fb_map.get(it.unit_id)
                         if (
@@ -2867,6 +3504,15 @@ class JobManager:
                         ):
                             chunk_results[it.unit_id] = fb_res
                             key_updates[it.unit_id] = free_tr._build_key(it, free_shield_mode)
+                            rescued += 1
+                    if rescued > 0:
+                        self._append_job_event(
+                            job,
+                            f"Fallback AI->Gratis ({chunk[-1].file_name}): "
+                            f"{rescued}/{len(quarantined_fb)} unit diselamatkan",
+                            level="warn",
+                            category="fallback",
+                        )
 
             await self._commit_hybrid_chunk(
                 job,
@@ -3121,6 +3767,15 @@ class JobManager:
                 d_cache_hits=chunk_cache_hits,
                 d_instant_hits=chunk_instant_hits,
             )
+            if d_qa > 0 or (chunk_cache_hits > 0 and d_tr == chunk_cache_hits):
+                seq_label = "Gratis" if job.mode == "free" else "AI"
+                self._append_job_event(
+                    job,
+                    f"Jalur {seq_label} ({chunk[-1].file_name}): {d_tr} ok, "
+                    f"{chunk_cache_hits} cache hit, {d_qa} karantina",
+                    level="warn" if d_qa > 0 else "info",
+                    category="chunk",
+                )
             self._emit_translating_progress(job, state, current_file=chunk[-1].file_name)
 
             if await self._await_pause_gate(job, cache):
@@ -3745,6 +4400,7 @@ class JobManager:
         with self._artifact_rev_lock:
             still_dirty = self._current_artifact_rev(job) != start_rev
             with self._snapshot_lock_for(job):
+                job.snapshot_rev = getattr(job, "snapshot_rev", 0) + 1
                 job.snapshot = job.snapshot.model_copy(
                     update={
                         "qa_flagged_units": qa_report.total_flagged,
@@ -4405,6 +5061,8 @@ class JobManager:
                                 on_cooldown_wait=_on_ai_cooldown_wait,
                                 custom_tags=ws.parsed.profile.plugins.custom_text_macros,
                                 enable_mz_slug_macros=(getattr(ws.profile, "engine", "mv") != "mv"),
+                                work_dir=ws.work_dir,
+                                job_id=job_id,
                                 source_lang=job.resolved_source_lang,
                                 jp_entity_mode=job.jp_entity_mode,  # type: ignore[arg-type]
                                 script_leak_exempt_terms=build_script_leak_exempt_terms(
@@ -4734,7 +5392,7 @@ class JobManager:
                     status="failed",
                     phase="failed",
                     phase_detail="",
-                    error=f"All {non_skipped} translatable units quarantined",
+                    error=f"Semua {non_skipped} unit yang dapat diterjemahkan dikarantina",
                 )
                 return
 
@@ -4798,13 +5456,20 @@ class JobManager:
                             f"{job.repair_summary.attempted} dicoba",
                         )
                 except Exception as exc:  # noqa: BLE001
+                    safe_repair_err = sanitize_error_text(
+                        str(exc).strip() or type(exc).__name__,
+                        extra_secrets=self.credential_store.iter_active_secrets(),
+                    )
                     logger.warning(
                         "Auto-repair QA failed non-fatally for job %s: %s",
                         job_id,
-                        sanitize_error_text(
-                            str(exc).strip() or type(exc).__name__,
-                            extra_secrets=self.credential_store.iter_active_secrets(),
-                        ),
+                        safe_repair_err,
+                    )
+                    self._append_job_event(
+                        job,
+                        f"Auto-repair QA dilewati (error non-fatal): {safe_repair_err}",
+                        level="warn",
+                        category="repair",
                     )
 
             loop = asyncio.get_running_loop()
@@ -4884,9 +5549,9 @@ class JobManager:
                     logger.warning("Failed to persist cancelled status for job %s", job_id)
             self._update_snapshot(job, status="cancelled", phase="cancelled", phase_detail="")
         except Exception as exc:  # noqa: BLE001
-            err_msg = sanitize_error_text(
+            err_msg = _sanitize_and_localize_event_text(
                 str(exc).strip() or type(exc).__name__,
-                extra_secrets=self.credential_store.iter_active_secrets(),
+                extra_secrets=tuple(self.credential_store.iter_active_secrets()),
             )
             err_now = time.monotonic()
             for step in job.telemetry.phases.values():
@@ -5468,40 +6133,65 @@ class JobManager:
             return job.snapshot.model_copy(update=self._build_telemetry_fields(job))
         return job.snapshot
 
-    def reserve_subscriber(self, job_id: str) -> asyncio.Queue[tuple[str, str]] | None:
+    def reserve_subscriber(
+        self,
+        job_id: str,
+        *,
+        after_seq: int = 0,
+    ) -> _SubscriberQueue | None:
         """Atomically reserve an SSE subscriber slot before sending response headers."""
         self._loop = asyncio.get_running_loop()
         if self.is_shutting_down:
             return None
+        eff_after = max(0, int(after_seq)) if isinstance(after_seq, int) else 0
         with self._lifecycle_lock:
             job = self._get_job(job_id)
             if len(job.subscribers) >= _MAX_JOB_SUBSCRIBERS:
                 raise JobConflictError("Batas koneksi pemantauan status tugas telah tercapai.")
-            queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue(maxsize=64)
+            queue: _SubscriberQueue = asyncio.Queue(maxsize=64)
+            init_seq = job.snapshot.event_seq
+            job.subscriber_last_seq[queue] = 0 if eff_after > init_seq else eff_after
             job.subscribers.add(queue)
             return queue
 
     def release_subscriber(
         self,
         job_id: str,
-        queue: asyncio.Queue[tuple[str, str]],
+        queue: _SubscriberQueue,
     ) -> None:
         """Idempotently release a previously reserved SSE subscriber slot."""
         with self._lifecycle_lock:
             job = self._jobs.get(job_id)
             if job is not None:
                 job.subscribers.discard(queue)
+                job.subscriber_last_seq.pop(queue, None)
 
-    async def subscribe(self, job_id: str) -> AsyncIterator[tuple[str, str]]:
-        """Yield initial snapshot, incremental updates, and keepalive pings for SSE."""
+    @staticmethod
+    def _serialize_delta_snapshot(snapshot: JobSnapshot, last_seq: int) -> str:
+        delta_events = [ev for ev in snapshot.recent_events if ev.seq > last_seq]
+        delta_snap = (
+            snapshot
+            if len(delta_events) == len(snapshot.recent_events)
+            else snapshot.model_copy(update={"recent_events": delta_events})
+        )
+        return delta_snap.model_dump_json()
+
+    async def subscribe(
+        self,
+        job_id: str,
+        *,
+        after_seq: int = 0,
+    ) -> AsyncIterator[tuple[str, str]]:
+        """Yield initial snapshot (filtered by after_seq), delta updates, and keepalives."""
         self._loop = asyncio.get_running_loop()
         reserved = _RESERVED_SUB_QUEUE.get()
+        eff_after = max(0, int(after_seq)) if isinstance(after_seq, int) else 0
         if self.is_shutting_down:
             if reserved is not None:
                 self.release_subscriber(job_id, reserved)
             return
         if reserved is None:
-            queue = self.reserve_subscriber(job_id)
+            queue = self.reserve_subscriber(job_id, after_seq=eff_after)
             if queue is None:
                 return
         else:
@@ -5510,28 +6200,60 @@ class JobManager:
             job = self._get_job(job_id)
             if self.is_shutting_down:
                 return
-            initial_snap = self.get_snapshot(job_id)
-            yield ("snapshot", initial_snap.model_dump_json())
+            with self._snapshot_lock_for(job):
+                initial_rev = getattr(job, "snapshot_rev", 0)
+                base_snap = job.snapshot
+                initial_snap = (
+                    base_snap.model_copy(update=self._build_telemetry_fields(job))
+                    if base_snap.status in ("running", "paused")
+                    else base_snap
+                )
+            if eff_after > initial_snap.event_seq:
+                eff_after = 0
+            initial_payload = self._serialize_delta_snapshot(initial_snap, eff_after)
+            last_seq = initial_snap.event_seq
+            last_rev = initial_rev
+            with self._lifecycle_lock:
+                if queue in job.subscribers:
+                    job.subscriber_last_seq[queue] = last_seq
+            yield ("snapshot", initial_payload)
             if initial_snap.status in _TERMINAL_STATUSES or self.is_shutting_down:
                 return
 
+            sent_terminal = False
             while not self.is_shutting_down:
                 try:
-                    event_name, payload = await asyncio.wait_for(
+                    event_name, snap_rev, snap = await asyncio.wait_for(
                         queue.get(),
                         timeout=self.keepalive_interval,
                     )
-                    if event_name == "shutdown" or self.is_shutting_down:
+                    if event_name == "shutdown" or snap is None or self.is_shutting_down:
                         return
+                    if snap_rev <= last_rev and snap.event_seq <= last_seq:
+                        if sent_terminal and queue.empty():
+                            return
+                        continue
+                    payload = self._serialize_delta_snapshot(snap, last_seq)
+                    last_seq = max(last_seq, snap.event_seq)
+                    last_rev = max(last_rev, snap_rev)
+                    with self._lifecycle_lock:
+                        if queue in job.subscribers:
+                            job.subscriber_last_seq[queue] = last_seq
                     yield (event_name, payload)
-                    if job.snapshot.status in _TERMINAL_STATUSES and queue.empty():
+                    if snap.status in _TERMINAL_STATUSES:
+                        sent_terminal = True
+                    if sent_terminal and queue.empty():
                         return
                 except TimeoutError:
                     if self.is_shutting_down:
                         return
                     yield ("keepalive", "")
-                    if job.snapshot.status in _TERMINAL_STATUSES:
-                        yield ("snapshot", job.snapshot.model_dump_json())
+                    with self._snapshot_lock_for(job):
+                        final_snap = job.snapshot
+                    if final_snap.status in _TERMINAL_STATUSES:
+                        final_payload = self._serialize_delta_snapshot(final_snap, last_seq)
+                        last_seq = max(last_seq, final_snap.event_seq)
+                        yield ("snapshot", final_payload)
                         return
         finally:
             self.release_subscriber(job_id, queue)
@@ -5703,7 +6425,10 @@ class JobManager:
                     raise JobConflictError("Artefak Excel tidak dapat disusun saat ini.") from exc
                 job.artifact_paths["xlsx_collapsed"] = collapsed_path
             if rebuilt_base:
-                self._broadcast(job, "snapshot", job.snapshot)
+                with self._snapshot_lock_for(job):
+                    snap_to_send = job.snapshot
+                    rev_to_send = getattr(job, "snapshot_rev", 0)
+                self._broadcast(job, "snapshot", snap_to_send, snapshot_rev=rev_to_send)
             return _pin_locked()
 
     async def get_artifact_path(
@@ -5759,7 +6484,10 @@ class JobManager:
                     )
                 except _JobCancelledError as exc:
                     raise JobConflictError("Ringkasan tugas tidak dapat disusun saat ini.") from exc
-                self._broadcast(job, "snapshot", job.snapshot)
+                with self._snapshot_lock_for(job):
+                    snap_to_send = job.snapshot
+                    rev_to_send = getattr(job, "snapshot_rev", 0)
+                self._broadcast(job, "snapshot", snap_to_send, snapshot_rev=rev_to_send)
             assert job.summary is not None
             return job.summary
 
@@ -7379,7 +8107,10 @@ class JobManager:
                     )
                 except _JobCancelledError as exc:
                     raise JobConflictError("Output tidak dapat disusun ulang saat ini.") from exc
-                self._broadcast(job, "snapshot", job.snapshot)
+                with self._snapshot_lock_for(job):
+                    snap_to_send = job.snapshot
+                    rev_to_send = getattr(job, "snapshot_rev", 0)
+                self._broadcast(job, "snapshot", snap_to_send, snapshot_rev=rev_to_send)
             job.editor_state_cache = None
             job.editor_map_names_cache = None
             job.editor_summary_cache = None

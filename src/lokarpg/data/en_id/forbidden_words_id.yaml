@@ -1,15 +1,19 @@
 replacements:
-  - pattern: "ponsel cerdas"
-    replacement: "HP"
+  - pattern: '\bponsel\s+cerdas(ku|mu|nya)?\b'
+    replacement: 'HP\1'
+    regex: true
     preserve_initial_case: false
-  - pattern: "telepon pintar"
-    replacement: "HP"
+  - pattern: '\btelepon\s+pintar(ku|mu|nya)?\b'
+    replacement: 'HP\1'
+    regex: true
     preserve_initial_case: false
-  - pattern: "telepon genggam"
-    replacement: "HP"
+  - pattern: '\btelepon\s+genggam(ku|mu|nya)?\b'
+    replacement: 'HP\1'
+    regex: true
     preserve_initial_case: false
-  - pattern: "telepon seluler"
-    replacement: "HP"
+  - pattern: '\btelepon\s+seluler(ku|mu|nya)?\b'
+    replacement: 'HP\1'
+    regex: true
     preserve_initial_case: false
   - pattern: "papan ketik"
     replacement: "keyboard"
@@ -17,15 +21,17 @@ replacements:
   - pattern: "papan tombol"
     replacement: "keyboard"
     preserve_initial_case: true
-  - pattern: "swafoto"
-    replacement: "selfie"
+  - pattern: '\bswafoto(ku|mu|nya)?\b'
+    replacement: 'selfie\1'
+    regex: true
     preserve_initial_case: true
   - pattern: '\bgawai\b(?!\s+(?:sihir|kuno|mistis|ajaib|suci|terkutuk|arca|relik|pusaka)\b)'
     replacement: "HP"
     regex: true
     preserve_initial_case: false
-  - pattern: "surel"
-    replacement: "email"
+  - pattern: '\bsurel(ku|mu|nya)?\b'
+    replacement: 'email\1'
+    regex: true
     preserve_initial_case: true
   - pattern: "pos-el"
     replacement: "email"
@@ -246,13 +252,13 @@ qa_forbidden_words:
   - '\bkedunguan\b'
   - '\bbakal\s+sudi\b'
   - '\b(?:ya|oh)\s+tuhanku\b'
-  - '\bswafoto\b'
+  - '\bswafoto(?:ku|mu|nya)?\b'
   - '\bgawai\b(?!\s+(?:sihir|kuno|mistis|ajaib|suci|terkutuk|arca|relik|pusaka)\b)'
-  - '\bponsel\s+cerdas\b'
-  - '\btelepon\s+pintar\b'
-  - '\btelepon\s+genggam\b'
-  - '\btelepon\s+seluler\b'
-  - '\bsurel\b'
+  - '\bponsel\s+cerdas(?:ku|mu|nya)?\b'
+  - '\btelepon\s+pintar(?:ku|mu|nya)?\b'
+  - '\btelepon\s+genggam(?:ku|mu|nya)?\b'
+  - '\btelepon\s+seluler(?:ku|mu|nya)?\b'
+  - '\bsurel(?:ku|mu|nya)?\b'
   - '\bpos-?el\b'
   - '\baplikasi\s+percakapan\b'
   - '\bluring\b'
@@ -309,7 +315,7 @@ qa_forbidden_formats:
     - name: hyphen_decade
       regex: '(?<!-)\b(?:(?:tahun|era)\s+(?:19|20)?\d0|(?:19|20)\d0)-an\b'
     - name: hyphen_prefixed_loanword
-      regex: '\b(di|nge|ku|me|ke)-(?!\1)[A-Za-z]{2,}\b'
+      regex: '\b(di|nge|ku|me|ke)-(?!\1)(?!(?-i:II|III|IV|V|VI|VII|VIII|IX|X|XI|XII|XIII|XIV|XV|XVI|XVII|XVIII|XIX|XX)\b)[A-Za-z]{2,}\b'
     - name: hyphen_suffixed_loanword
       regex: '\b[A-Za-z]{2,}-(?:[Nn]ya|ku|mu)\b'
     - name: hyphen_an_loanword

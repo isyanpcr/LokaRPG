@@ -30,6 +30,8 @@ def _compute_chrf_pp(hypotheses: Sequence[str], references: Sequence[str]) -> fl
 def _evaluate_group(
     rows: Sequence[Mapping[str, Any]],
     predictions: Mapping[str, str],
+    *,
+    force_no_lingua: bool = True,
 ) -> dict[str, Any]:
     hyps: list[str] = []
     refs: list[str] = []
@@ -66,7 +68,7 @@ def _evaluate_group(
             hyp,
             source_lang=lang,
             register=register,
-            force_no_lingua=True,
+            force_no_lingua=force_no_lingua,
         )
         if val.valid and not qa_issues:
             passed += 1
@@ -85,6 +87,8 @@ def _evaluate_group(
 def evaluate_lokabench_lite(
     dataset_path: str | Path,
     predictions: Mapping[str, str],
+    *,
+    no_lingua: bool = True,
 ) -> dict[str, Any]:
     """Score EN/JA -> ID predictions against LokaBench-ID Lite using chrF++ and QA checks."""
     path = Path(dataset_path)
@@ -92,19 +96,23 @@ def evaluate_lokabench_lite(
     if not isinstance(dataset, list):
         raise TypeError(f"Expected list dataset in {path}")
 
-    overall = _evaluate_group(dataset, predictions)
+    overall = _evaluate_group(dataset, predictions, force_no_lingua=no_lingua)
     by_lang: dict[str, dict[str, Any]] = {}
     for lang in sorted({str(row["source_lang"]) for row in dataset}):
         lang_rows = [row for row in dataset if str(row["source_lang"]) == lang]
-        by_lang[lang] = _evaluate_group(lang_rows, predictions)
+        by_lang[lang] = _evaluate_group(lang_rows, predictions, force_no_lingua=no_lingua)
 
     by_category: dict[str, dict[str, Any]] = {}
     for cat in sorted({str(row["category"]) for row in dataset}):
         cat_rows = [row for row in dataset if str(row["category"]) == cat]
-        by_category[cat] = _evaluate_group(cat_rows, predictions)
+        by_category[cat] = _evaluate_group(cat_rows, predictions, force_no_lingua=no_lingua)
 
     return {
         "dataset": path.name,
+        "dataset_version": path.name,
+        "scoring_policy_version": "2.0.0",
+        "lingua_enabled": not no_lingua,
+        "qa_mode": "deterministic_no_lingua" if no_lingua else "full_with_lingua",
         "metric": "chrF++ (sacrebleu word_order=2)",
         **overall,
         "by_lang": by_lang,
@@ -133,11 +141,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="Optional output path to write JSON evaluation report.",
     )
+    parser.add_argument(
+        "--no-lingua",
+        action="store_true",
+        help="Disable lingua language detection for deterministic QA scoring.",
+    )
     args = parser.parse_args(argv)
     preds = json.loads(args.predictions.read_text(encoding="utf-8"))
     if not isinstance(preds, dict):
         raise TypeError("Predictions JSON must be an object mapping id -> translation.")
-    report = evaluate_lokabench_lite(args.dataset, preds)
+    report = evaluate_lokabench_lite(args.dataset, preds, no_lingua=bool(args.no_lingua))
     rendered = json.dumps(report, ensure_ascii=False, indent=2)
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)

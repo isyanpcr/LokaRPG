@@ -292,7 +292,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
 
     req_source_lang = str(getattr(args, "source", "auto") or "auto")
     profile = inspect_project(Path(args.game_dir), source_lang=req_source_lang)
-    parsed = extract_project(profile, source_lang="auto")
+    parsed = extract_project(profile, source_lang=req_source_lang)
     provider: AIProviderKind = args.provider
     model_id = args.model or DEFAULT_MODEL_BY_PROVIDER[provider]
     items = translation_items_from_parsed(parsed)
@@ -602,6 +602,15 @@ async def _run_translate_async_impl(
     custom_qa_rules = (
         load_custom_qa_rules(Path(custom_qa_rules_arg)) if custom_qa_rules_arg else None
     )
+    if getattr(args, "layout_profile", "default") != "default" or bool(
+        getattr(args, "save_safe", False)
+    ):
+        console.status(
+            "warn",
+            "Catatan: --layout-profile dan --save-safe diabaikan pada perintah 'translate' "
+            "(no-op); gunakan flag tersebut saat menjalankan 'lokarpg export'.",
+            to_stderr=True,
+        )
 
     game_dir = Path(args.game_dir)
     work_dir = _default_work_dir(game_dir)
@@ -629,7 +638,7 @@ async def _run_translate_async_impl(
         progress.start_stage(1, "Pindai Game")
         req_source_lang = str(getattr(args, "source", "auto") or "auto")
         project_profile = inspect_project(game_dir, source_lang=req_source_lang)
-        parsed = extract_project(project_profile, source_lang="auto")
+        parsed = extract_project(project_profile, source_lang=req_source_lang)
         items = translation_items_from_parsed(parsed)
         resume_job_id: str | None = getattr(args, "resume", None)
 
@@ -791,7 +800,15 @@ async def _run_translate_async_impl(
                 resolved_source_lang = "ja" if det_lang == "ja" else "en"
             else:
                 resolved_source_lang = req_source_lang if req_source_lang in ("en", "ja") else "en"
-            if resolved_source_lang != "en":
+            if (
+                resume_job_id
+                and not source_explicit
+                and prev_source_lang in ("en", "ja")
+                and resolved_source_lang != req_source_lang
+            ):
+                parsed = extract_project(project_profile, source_lang=resolved_source_lang)
+                items = translation_items_from_parsed(parsed, source_lang=resolved_source_lang)
+            elif resolved_source_lang != "en":
                 items = translation_items_from_parsed(parsed, source_lang=resolved_source_lang)
 
             mismatch = evaluate_source_lang_mismatch(resolved_source_lang, det_lang, det_counts)
@@ -915,6 +932,13 @@ async def _run_translate_async_impl(
                     expected = ", ".join(ENV_KEY_BY_PROVIDER.get(provider, ()))
                     raise _MissingApiKeyError(provider, expected)
                 eff_temp_value = 0.2 if eff_temperature is None else eff_temperature
+                req_batch_api = getattr(args, "batch_api", None)
+                if isinstance(req_batch_api, bool):
+                    eff_use_batch_api = req_batch_api
+                elif resume_job_id and isinstance(prev_cfg.get("use_batch_api"), bool):
+                    eff_use_batch_api = bool(prev_cfg["use_batch_api"])
+                else:
+                    eff_use_batch_api = False
                 ai_cfg = AIProviderConfig(
                     provider=provider,
                     model_id=model_id,
@@ -924,7 +948,7 @@ async def _run_translate_async_impl(
                     billing_tier=billing_tier,
                     temperature=eff_temp_value,
                     extra_params=eff_extra_params,
-                    use_batch_api=bool(getattr(args, "batch_api", False)),
+                    use_batch_api=eff_use_batch_api,
                 )
                 from lokarpg.core.models import MAX_FALLBACK_CHAIN
 
@@ -1261,6 +1285,8 @@ async def _run_translate_async_impl(
                                     style_profile=style_profile,
                                     cache=cache,
                                     transport=transport,
+                                    work_dir=work_dir,
+                                    job_id=job_id,
                                     pacer=shared_pacer,
                                     key_pool=shared_key_pool,
                                     max_batch_items=sizing.max_batch_items,
@@ -1422,6 +1448,8 @@ async def _run_translate_async_impl(
                                         style_profile=style_profile,
                                         cache=cache,
                                         transport=transport,
+                                        work_dir=work_dir,
+                                        job_id=job_id,
                                         pacer=shared_pacer,
                                         key_pool=shared_key_pool,
                                         max_batch_items=sizing.max_batch_items,
@@ -1510,18 +1538,51 @@ async def _run_translate_async_impl(
 
                                     async def _run_free_lane(
                                         cur_free: Sequence[Any] = free_sub,
+                                        cur_cfg: AIProviderConfig = active_cfg,
                                     ) -> None:
+                                        if cancel_event is not None and cancel_event.is_set():
+                                            raise asyncio.CancelledError("CLI free lane cancelled")
                                         if not cur_free:
                                             return
                                         for chunk_start in range(
                                             0, len(cur_free), _CLI_FREE_CHUNK_SIZE
                                         ):
                                             if cancel_event is not None and cancel_event.is_set():
-                                                break
+                                                raise asyncio.CancelledError(
+                                                    "CLI free lane cancelled"
+                                                )
                                             free_chunk = cur_free[
                                                 chunk_start : chunk_start + _CLI_FREE_CHUNK_SIZE
                                             ]
-                                            free_res = await _invoke_free(free_tr, free_chunk)
+                                            try:
+                                                free_res = await _invoke_free(free_tr, free_chunk)
+                                            except asyncio.CancelledError:
+                                                raise
+                                            except Exception as free_exc:  # noqa: BLE001
+                                                remaining = cur_free[chunk_start:]
+                                                safe_exc = sanitize_error_text(
+                                                    str(free_exc),
+                                                    extra_secrets=_collect_cli_secrets(cur_cfg),
+                                                )
+                                                progress.notify(
+                                                    f"Jalur gratis gagal, {len(remaining)} teks "
+                                                    f"dikarantina: {safe_exc}",
+                                                    kind="warn",
+                                                )
+                                                for it in remaining:
+                                                    if it.unit_id not in results_by_unit:
+                                                        results_by_unit[it.unit_id] = (
+                                                            TranslatedItemResult(
+                                                                unit_id=it.unit_id,
+                                                                source_text=it.source_text,
+                                                                translated_text=it.source_text,
+                                                                origin="draft_mt",
+                                                                qa_flags=("free_lane_error",),
+                                                                quarantined=True,
+                                                            )
+                                                        )
+                                                _mark_chunk_progress(remaining)
+                                                break
                                             for r in free_res.results:
                                                 results_by_unit[r.unit_id] = r
                                             _mark_chunk_progress(free_chunk)
@@ -1794,6 +1855,10 @@ async def _run_translate_async_impl(
                         f'Lanjutkan nanti: lokarpg translate "{game_dir}" --resume {job_id}',
                         to_stderr=True,
                     )
+                if isinstance(kb_exc, asyncio.CancelledError) and not (
+                    cancel_event is not None and cancel_event.is_set()
+                ):
+                    raise
                 raise KeyboardInterrupt() from kb_exc
             except BaseException:
                 if created_job:
@@ -1827,6 +1892,7 @@ def _cmd_export(
     _job_id: str | None = None,
     _repair_summary: Any = None,
 ) -> int:
+    import contextlib
     import json
     import tempfile
 
@@ -1897,7 +1963,7 @@ def _cmd_export(
             tpl_source_lang = "en"
             try:
                 _cached_project_profile = inspect_project(game_dir, source_lang="auto")
-                _cached_parsed = extract_project(_cached_project_profile, source_lang="auto")
+                _cached_parsed = extract_project(_cached_project_profile, source_lang=req_tpl_lang)
                 detected_tpl = _resolve_project_source_lang(_cached_parsed, "auto")
                 if detected_tpl in ("en", "ja"):
                     tpl_source_lang = detected_tpl
@@ -1918,17 +1984,25 @@ def _cmd_export(
             dir=str(template_path.parent),
         )
         tmp_tpl = Path(tmp_name)
+        fd_owned = False
         try:
             with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                fd_owned = True
                 fh.write(template_yaml)
                 fh.flush()
                 os.fsync(fh.fileno())
             _replace_with_retry(tmp_tpl, template_path)
         except BaseException:
-            tmp_tpl.unlink(missing_ok=True)
+            if not fd_owned:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+            with contextlib.suppress(OSError):
+                tmp_tpl.unlink(missing_ok=True)
             raise
         written_template = ("Templat Kamus", str(template_path))
-        if not any((args.zip, args.delta, args.xlsx, args.report, args.mtool)):
+        if not any(
+            (args.zip, args.delta, args.xlsx, args.report, args.mtool, getattr(args, "po", None))
+        ):
             console.rule("Templat Kamus Kustom")
             console.kv_grid(
                 [
@@ -1947,7 +2021,7 @@ def _cmd_export(
             parsed = _cached_parsed
         else:
             project_profile = inspect_project(game_dir, source_lang=req_source_lang)
-            parsed = extract_project(project_profile, source_lang="auto")
+            parsed = extract_project(project_profile, source_lang=req_source_lang)
         export_source_lang = _resolve_project_source_lang(parsed, req_source_lang)
         style_profile = _load_style_profile(profile_path)
 
@@ -2111,14 +2185,20 @@ def _cmd_export(
                 dir=str(report_out.parent),
             )
             tmp_path = Path(tmp_name)
+            fd_owned = False
             try:
                 with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                    fd_owned = True
                     fh.write(payload)
                     fh.flush()
                     os.fsync(fh.fileno())
                 _replace_with_retry(tmp_path, report_out)
             except BaseException:
-                tmp_path.unlink(missing_ok=True)
+                if not fd_owned:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink(missing_ok=True)
                 raise
             written_files.append(("Laporan JSON", str(report_out)))
 
@@ -2209,7 +2289,7 @@ def _cmd_import_xlsx(args: argparse.Namespace) -> int:
         )
     req_source_lang = str(getattr(args, "source", "auto") or "auto")
     profile = inspect_project(game_dir, source_lang=req_source_lang)
-    parsed = extract_project(profile, source_lang="auto")
+    parsed = extract_project(profile, source_lang=req_source_lang)
     resolved_lang = _resolve_project_source_lang(parsed, req_source_lang)
     with TranslationCache(db_path) as cache:
         count = import_review_xlsx(
@@ -2254,7 +2334,7 @@ def _cmd_import_mtool(args: argparse.Namespace) -> int:
         )
     req_source_lang = str(getattr(args, "source", "auto") or "auto")
     profile = inspect_project(game_dir, source_lang=req_source_lang)
-    parsed = extract_project(profile, source_lang="auto")
+    parsed = extract_project(profile, source_lang=req_source_lang)
     resolved_lang = _resolve_project_source_lang(parsed, req_source_lang)
     with TranslationCache(db_path) as cache:
         mapped = import_mtool_json(
@@ -2297,7 +2377,7 @@ def _cmd_import_po(args: argparse.Namespace) -> int:
         )
     req_source_lang = str(getattr(args, "source", "auto") or "auto")
     profile = inspect_project(game_dir, source_lang=req_source_lang)
-    parsed = extract_project(profile, source_lang="auto")
+    parsed = extract_project(profile, source_lang=req_source_lang)
     resolved_lang = _resolve_project_source_lang(parsed, req_source_lang)
     with TranslationCache(db_path) as cache:
         imported = import_gettext_po(
@@ -2332,7 +2412,7 @@ def _cmd_apply_delta(args: argparse.Namespace) -> int:
     req_source_lang = str(getattr(args, "source", "auto") or "auto")
     if req_source_lang == "auto":
         profile = inspect_project(game_dir, source_lang=req_source_lang)
-        parsed = extract_project(profile, source_lang="auto")
+        parsed = extract_project(profile, source_lang=req_source_lang)
         resolved_lang = _resolve_project_source_lang(parsed, req_source_lang)
     else:
         resolved_lang = _resolve_project_source_lang(None, req_source_lang)
@@ -2725,8 +2805,14 @@ def build_parser() -> argparse.ArgumentParser:
     tr_adv.add_argument(
         "--batch-api",
         action="store_true",
-        default=False,
+        default=None,
         help="Gunakan Native Batch API Gemini/OpenAI (diskon 50%%, asinkron dengan resume state)",
+    )
+    tr_adv.add_argument(
+        "--no-batch-api",
+        action="store_false",
+        dest="batch_api",
+        help="Nonaktifkan Native Batch API (menimpa konfigurasi tugas saat --resume)",
     )
     _add_global_flags(tr_adv, suppress_defaults=True)
 

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import bisect
 import re
 import unicodedata
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from functools import lru_cache
@@ -55,6 +56,8 @@ from lokarpg.core.shield import (
 from lokarpg.core.validator import find_tag_leak_issues
 from lokarpg.engines.rm_json.external_l10n import has_csv_formula_prefix
 from lokarpg.l10n.en_id.postedit import (
+    _JP_FORMAL_SPEAKERS,  # noqa: F401
+    _JP_FORMAL_SUFFIXES,  # noqa: F401
     DEFAULT_AMBIGUOUS_DEITY_NYA_STEMS,
     DEFAULT_DEITY_NYA_WHITELIST,
     KAOMOJI_BARE_RE,
@@ -62,6 +65,7 @@ from lokarpg.l10n.en_id.postedit import (
     RegisterKind,
     has_deity_context_in_text,
     is_non_latin_script_char,
+    resolve_effective_register,
 )
 
 DEFAULT_FORBIDDEN_WORDS_PATH = EN_ID_DATA_DIR / "forbidden_words_id.yaml"
@@ -193,6 +197,25 @@ _END_PUNCT_RE = re.compile(r"(?:[.!?]+|(?<!-)-{1,2}|\u2014|\u2015|~|\uff5e|\u301
 _JP_LEAK_RE = CJK_SCRIPT_RE
 _JP_KATAKANA_BOUNDARY = r"[\u30A1-\u30FA\u30FC-\u30FF\u31F0-\u31FF\uFF66-\uFF9F]"
 _JP_KANJI_BOUNDARY = r"[\u3005\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]"
+_JP_KATAKANA_BOUNDARY_RE = re.compile(_JP_KATAKANA_BOUNDARY)
+_JP_KANJI_BOUNDARY_RE = re.compile(_JP_KANJI_BOUNDARY)
+_CANONICAL_EN_UI_LABELS_CF: frozenset[str] = frozenset(
+    {
+        "new game",
+        "game over",
+        "save game",
+        "load game",
+        "key item",
+        "attack",
+        "options",
+        "continue",
+        "equip",
+        "formation",
+        "skill",
+        "item",
+        "quit",
+    }
+)
 _ACTOR_KANJI_SUFFIX_CLASS = "".join(_ACTOR_KANJI_SUFFIXES)
 _JP_KATA_SHORT_RIGHT_BOUND = (
     rf"(?!{_JP_KATAKANA_BOUNDARY})(?!(?![{_ACTOR_KANJI_SUFFIX_CLASS}]){_JP_KANJI_BOUNDARY})"
@@ -476,13 +499,161 @@ _NARRATOR_SLANG_RE = re.compile(
     re.IGNORECASE,
 )
 _QUOTED_SPAN_RE = re.compile(r'"[^"\r\n]*"|“[^”\r\n]*”')
-_SINGLE_QUOTED_SPAN_RE = re.compile(
-    r"(?<![A-Za-z])(?:"
-    r"'(?!n'\s+[A-Za-z])(?:[^'\r\n]|(?<=[A-Za-z])'(?=[A-Za-z])|(?<=\s)'[nN]'(?=\s))*'"
-    r"|‘(?!n’\s+[A-Za-z])(?:[^’\r\n]|(?<=[A-Za-z])’(?=[A-Za-z])|(?<=\s)\u2019[nN]\u2019(?=\s))*’"
-    r")(?![A-Za-z])",
-    re.IGNORECASE,
-)
+_DOUBLE_QUOTE_PAIRS: tuple[tuple[str, str], ...] = (('"', '"'), ("\u201c", "\u201d"))
+_JP_QUOTE_PAIRS: tuple[tuple[str, str], ...] = (("\u300c", "\u300d"), ("\u300e", "\u300f"))
+
+
+def _mask_quote_pairs_linear(text: str, pairs: tuple[tuple[str, str], ...]) -> str:
+    """Mask same-line paired quote spans in strict O(n) time without unclosed backtracking."""
+    if not text:
+        return text
+    openers = dict(pairs)
+    if not any(op in text for op in openers):
+        return text
+    n = len(text)
+    dead_eol: dict[str, int] = dict.fromkeys(openers, -1)
+    out: list[str] = []
+    i = 0
+    while i < n:
+        ch = text[i]
+        closer = openers.get(ch)
+        if closer is not None:
+            if dead_eol[ch] > i:
+                out.append(ch)
+                i += 1
+                continue
+            j = i + 1
+            found = -1
+            while j < n:
+                cj = text[j]
+                if cj in ("\r", "\n"):
+                    break
+                if cj == closer:
+                    found = j
+                    break
+                j += 1
+            if found != -1:
+                out.append(" ")
+                i = found + 1
+                continue
+            dead_eol[ch] = j
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+class _SortedSpanSet:
+    """Sorted non-overlapping half-open span set with O(log k) coverage checks."""
+
+    __slots__ = ("_ends", "_starts")
+
+    def __init__(self) -> None:
+        self._starts: list[int] = []
+        self._ends: list[int] = []
+
+    def is_covered(self, start: int, end: int) -> bool:
+        idx = bisect.bisect_right(self._starts, start) - 1
+        return idx >= 0 and self._ends[idx] >= end
+
+    def add(self, start: int, end: int) -> None:
+        if end <= start:
+            return
+        starts = self._starts
+        ends = self._ends
+        idx = bisect.bisect_right(starts, start)
+        if idx > 0 and ends[idx - 1] >= start:
+            idx -= 1
+            if ends[idx] >= end:
+                return
+            starts[idx] = min(starts[idx], start)
+            ends[idx] = max(ends[idx], end)
+        else:
+            starts.insert(idx, start)
+            ends.insert(idx, end)
+        nxt = idx + 1
+        while nxt < len(starts) and starts[nxt] <= ends[idx]:
+            ends[idx] = max(ends[idx], ends[nxt])
+            del starts[nxt]
+            del ends[nxt]
+
+
+def mask_single_quoted_spans(text: str) -> str:
+    """Single-pass strict O(n) masker for single-quoted spans preserving contractions & unclosed."""
+    if not text or ("'" not in text and "\u2018" not in text):
+        return text
+    n = len(text)
+    out: list[str] = []
+    # Track line end beyond which no closing quote exists for each opener kind.
+    dead_eol: dict[str, int] = {"'": -1, "\u2018": -1}
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch in ("'", "\u2018"):
+            prev_is_alpha = i > 0 and text[i - 1].isascii() and text[i - 1].isalpha()
+            closer = "'" if ch == "'" else "\u2019"
+            if prev_is_alpha or dead_eol[ch] > i:
+                out.append(ch)
+                i += 1
+                continue
+            # Preserve standalone `'n'` / `‘n’` contraction idioms outside outer quotes.
+            if (
+                i + 3 < n
+                and text[i + 1] in ("n", "N")
+                and text[i + 2] == closer
+                and text[i + 3].isspace()
+            ):
+                out.append(text[i : i + 4])
+                i += 4
+                continue
+            j = i + 1
+            found_end = -1
+            while j < n:
+                cj = text[j]
+                if cj in ("\r", "\n"):
+                    break
+                if cj == closer or (ch == "\u2018" and cj == "\u2018"):
+                    # Keep contractions like O'Brien / Jum'at inside outer quotes.
+                    if (
+                        cj in ("'", "\u2019")
+                        and j > i + 1
+                        and text[j - 1].isascii()
+                        and text[j - 1].isalpha()
+                        and j + 1 < n
+                        and text[j + 1].isascii()
+                        and text[j + 1].isalpha()
+                    ):
+                        j += 1
+                        continue
+                    # Skip `'n'` / `‘n’` / `’n’` inside an enclosing quote span.
+                    if (
+                        j > i + 1
+                        and text[j - 1].isspace()
+                        and j + 3 < n
+                        and text[j + 1] in ("n", "N")
+                        and text[j + 2] == closer
+                        and text[j + 3].isspace()
+                    ):
+                        j += 4
+                        continue
+                    if cj == closer and (
+                        j + 1 >= n or not (text[j + 1].isascii() and text[j + 1].isalpha())
+                    ):
+                        found_end = j
+                        break
+                j += 1
+            if found_end != -1:
+                out.append(" ")
+                i = found_end + 1
+                continue
+            dead_eol[ch] = j
+            out.append(ch)
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 _JP_QUOTED_SPAN_RE = re.compile(r"「[^」\r\n]*」|『[^』\r\n]*』")
 _CAVE_GUA_PREV_WORDS: frozenset[str] = frozenset(
     {
@@ -623,23 +794,6 @@ _VOICE_DRIFT_STREET_SLANG_RE = re.compile(
     re.IGNORECASE,
 )
 _DEFAULT_SLANG_ALLOWLIST: frozenset[str] = frozenset({"ngechat", "vibesnya", "lho"})
-_JP_FORMAL_SPEAKERS: frozenset[str] = frozenset(
-    {
-        "王",
-        "国王",
-        "女王",
-        "姫",
-        "王子",
-        "将軍",
-        "騎士団長",
-        "長老",
-        "執事",
-        "司祭",
-        "先生",
-        "様",
-    }
-)
-_JP_FORMAL_SUFFIXES: tuple[str, ...] = ("様", "先生", "殿")
 _MU_NON_CLITIC_ENDINGS: tuple[str, ...] = (
     "ilmu",
     "tamu",
@@ -799,7 +953,7 @@ def split_match_jp(text: str, glossary_terms: Sequence[str]) -> list[str]:
         if norm_term:
             candidates.append((norm_term, term))
     candidates.sort(key=lambda pair: (-len(pair[0]), pair[0]))
-    consumed: list[tuple[int, int]] = []
+    consumed = _SortedSpanSet()
     matched: list[str] = []
     n = len(norm_text)
     for norm_term, orig_term in candidates:
@@ -814,24 +968,19 @@ def split_match_jp(text: str, glossary_terms: Sequence[str]) -> list[str]:
                 break
             end = pos + t_len
             start = pos + 1
-            if any(cs <= pos and end <= ce for cs, ce in consumed):
+            if consumed.is_covered(pos, end):
                 continue
             if pure_kata:
-                if pos > 0 and (
-                    "\u30a1" <= norm_text[pos - 1] <= "\u30fa"
-                    or "\u30fc" <= norm_text[pos - 1] <= "\u30ff"
-                ):
+                if pos > 0 and _JP_KATAKANA_BOUNDARY_RE.match(norm_text[pos - 1]) is not None:
                     continue
-                if end < n and (
-                    "\u30a1" <= norm_text[end] <= "\u30fa" or "\u30fc" <= norm_text[end] <= "\u30ff"
-                ):
+                if end < n and _JP_KATAKANA_BOUNDARY_RE.match(norm_text[end]) is not None:
                     continue
             elif short_kanji:
-                if pos > 0 and "\u4e00" <= norm_text[pos - 1] <= "\u9fff":
+                if pos > 0 and _JP_KANJI_BOUNDARY_RE.match(norm_text[pos - 1]) is not None:
                     continue
-                if end < n and "\u4e00" <= norm_text[end] <= "\u9fff":
+                if end < n and _JP_KANJI_BOUNDARY_RE.match(norm_text[end]) is not None:
                     continue
-            consumed.append((pos, end))
+            consumed.add(pos, end)
             found_unconsumed = True
         if found_unconsumed:
             matched.append(orig_term)
@@ -846,9 +995,9 @@ def _detect_pronoun_mix(
     """Detect 2-tier pronoun collisions outside quoted speech (suppress aku+Anda on netral)."""
     if not dst_body_clean:
         return None
-    unquoted = _QUOTED_SPAN_RE.sub(" ", dst_body_clean)
-    unquoted = _JP_QUOTED_SPAN_RE.sub(" ", unquoted)
-    unquoted = _SINGLE_QUOTED_SPAN_RE.sub(" ", unquoted)
+    unquoted = _mask_quote_pairs_linear(dst_body_clean, _DOUBLE_QUOTE_PAIRS)
+    unquoted = _mask_quote_pairs_linear(unquoted, _JP_QUOTE_PAIRS)
+    unquoted = mask_single_quoted_spans(unquoted)
     unquoted_no_cave = _mask_cave_gua_nouns(unquoted)
 
     # Hard Error Tier: contrasting register pairs within a single utterance.
@@ -1500,31 +1649,16 @@ def _resolve_qa_register(
         if narrator_tier == "tier_1_sopan_santai":
             return "netral"
         return default_reg
-    if speaker_lower:
-        if style_profile is not None:
-            sp_rule = style_profile.resolve_speaker_rule(speaker)
-            if sp_rule is not None:
-                if sp_rule.voice_archetype in ("noble_formal", "elder_archaic"):
-                    return "formal"
-                if sp_rule.casualness_tier == "tier_1_sopan_santai":
-                    return "netral"
-        formal, formal_faces, _, _ = _load_postedit_qa_meta()
-        sp_clean = speaker.strip()
-        if sp_clean in _JP_FORMAL_SPEAKERS or sp_clean.endswith(_JP_FORMAL_SUFFIXES):
-            return "formal"
-        if style_profile is not None and style_profile.formal_speakers:
-            profile_formal = {s.strip().lower() for s in style_profile.formal_speakers if s.strip()}
-            if speaker_lower in profile_formal or sp_clean in style_profile.formal_speakers:
-                return "formal"
-        if speaker_lower.startswith("face:"):
-            raw_face = speaker_lower[5:]
-            base_face = raw_face.rsplit("_", 1)[0]
-            if raw_face in formal_faces or base_face in formal_faces:
-                return "formal"
-        speaker_words = set(re.findall(r"[a-z]+", speaker_lower))
-        if speaker_lower in formal or bool(speaker_words & formal):
-            return "formal"
-    return default_reg
+    formal, formal_faces, _, _ = _load_postedit_qa_meta()
+    resolved = resolve_effective_register(
+        speaker=speaker,
+        bucket=bucket_key,
+        style_profile=style_profile,
+        default_register=default_reg,
+        formal_speakers=formal,
+        formal_face_names=formal_faces,
+    )
+    return resolved if resolved is not None else default_reg
 
 
 def _extract_end_punctuation_from_tokens(
@@ -2628,23 +2762,32 @@ class _ProtectedPhraseIndex:
                 key = min(safe_toks, key=lambda t: (token_freq[t], -len(t)))
                 self._by_word.setdefault(key, []).append((neg_len, idx, phrase.lower(), phrase))
             else:
-                self._fallback_rules.append((neg_len, idx, phrase.casefold(), phrase))
+                cf_phrase = (
+                    unicodedata.normalize("NFKC", phrase).casefold()
+                    if self._source_lang == "ja"
+                    else phrase.casefold()
+                )
+                self._fallback_rules.append((neg_len, idx, cf_phrase, phrase))
 
     def _get_patterns(self, phrase: str) -> tuple[re.Pattern[str], ...]:
         pats = self._pattern_cache.get(phrase)
         if pats is None:
-            pats = _compile_phrase_patterns(phrase, source_lang=self._source_lang)
+            compile_phrase = (
+                unicodedata.normalize("NFKC", phrase) if self._source_lang == "ja" else phrase
+            )
+            pats = _compile_phrase_patterns(compile_phrase, source_lang=self._source_lang)
             self._pattern_cache[phrase] = pats
         return pats
 
     def _apply_phrase_mask(self, text: str, phrase: str) -> str:
-        if phrase.isascii():
+        eff_phrase = unicodedata.normalize("NFKC", phrase) if self._source_lang == "ja" else phrase
+        if eff_phrase.isascii():
             ascii_only = self._source_lang == "ja"
-            ignore_case = (" " in phrase) or (phrase == phrase.lower())
+            ignore_case = (" " in eff_phrase) or (eff_phrase == eff_phrase.lower())
             if ignore_case:
                 fast = _sub_ascii_bounded(
                     text,
-                    phrase,
+                    eff_phrase,
                     ignore_case=True,
                     ascii_boundary_only=ascii_only,
                 )
@@ -2653,13 +2796,13 @@ class _ProtectedPhraseIndex:
             else:
                 fast = _sub_ascii_bounded(
                     text,
-                    phrase,
+                    eff_phrase,
                     ignore_case=False,
                     ascii_boundary_only=ascii_only,
                 )
                 if fast is not None:
-                    upper_phrase = phrase.upper()
-                    if upper_phrase != phrase:
+                    upper_phrase = eff_phrase.upper()
+                    if upper_phrase != eff_phrase:
                         fast = _sub_ascii_bounded(
                             fast,
                             upper_phrase,
@@ -2682,8 +2825,9 @@ class _ProtectedPhraseIndex:
     ) -> str:
         if not text:
             return ""
+        work_text = unicodedata.normalize("NFKC", text) if self._source_lang == "ja" else text
         candidates: list[tuple[int, int, str | None, tuple[re.Pattern[str], ...] | None]] = []
-        text_lower = text.lower()
+        text_lower = work_text.lower()
         if self._by_word:
             words = set(self._token_re.findall(text_lower))
             for word in words:
@@ -2692,25 +2836,30 @@ class _ProtectedPhraseIndex:
                     for neg_len, idx, phrase_lower, phrase in bucket:
                         if phrase_lower in text_lower:
                             candidates.append((neg_len, idx, phrase, None))
+        folded = work_text.casefold()
         if self._fallback_rules:
-            folded = text.casefold()
             for neg_len, idx, cf_phrase, phrase in self._fallback_rules:
                 if cf_phrase in folded:
                     candidates.append((neg_len, idx, phrase, None))
+        eff_extra = (
+            unicodedata.normalize("NFKC", extra_phrase)
+            if (extra_phrase and self._source_lang == "ja")
+            else extra_phrase
+        )
         if (
-            extra_phrase
+            eff_extra
             and extra_patterns
             and extra_phrase not in self._phrase_set
-            and extra_phrase.casefold() in text.casefold()
+            and eff_extra.casefold() in folded
         ):
-            candidates.append((-len(extra_phrase), -1, None, extra_patterns))
+            candidates.append((-len(eff_extra), -1, None, extra_patterns))
 
         if not candidates:
-            return _WHITESPACE_RE.sub(" ", text).strip()
+            return _WHITESPACE_RE.sub(" ", work_text).strip()
 
         if len(candidates) > 1:
             candidates.sort(key=lambda item: (item[0], item[1]))
-        masked = text
+        masked = work_text
         for _, _, phrase, patterns in candidates:
             if phrase is not None:
                 masked = self._apply_phrase_mask(masked, phrase)
@@ -2858,7 +3007,7 @@ def build_script_leak_exempt_terms(
     return tuple(
         actor
         for actor in terms_by_table.get("Actors", ())
-        if actor.strip().casefold() not in translated_actor_terms_cf
+        if unicodedata.normalize("NFKC", actor.strip()).casefold() not in translated_actor_terms_cf
     )
 
 
@@ -2877,7 +3026,7 @@ def _collect_translated_glossary_terms_cf(
             and cleaned_target
             and cleaned_target != cleaned_term
         ):
-            terms_cf.add(cleaned_term.casefold())
+            terms_cf.add(unicodedata.normalize("NFKC", cleaned_term).casefold())
     return frozenset(terms_cf)
 
 
@@ -2985,7 +3134,12 @@ class _QAContext:
                     if anchor is not None:
                         self._keep_by_word.setdefault(anchor, []).append(term)
                     else:
-                        self._keep_fallback.append((term, term.strip().casefold()))
+                        term_cf = (
+                            unicodedata.normalize("NFKC", term.strip()).casefold()
+                            if source_lang == "ja"
+                            else term.strip().casefold()
+                        )
+                        self._keep_fallback.append((term, term_cf))
                 else:
                     self._tr_targets[term] = entry.target
                     self._tr_buckets[term] = entry.buckets
@@ -2994,7 +3148,12 @@ class _QAContext:
                     if anchor is not None:
                         self._tr_by_word.setdefault(anchor, []).append(term)
                     else:
-                        self._tr_fallback.append((term, term.strip().casefold()))
+                        term_cf = (
+                            unicodedata.normalize("NFKC", term.strip()).casefold()
+                            if source_lang == "ja"
+                            else term.strip().casefold()
+                        )
+                        self._tr_fallback.append((term, term_cf))
 
     @property
     def phrase_index(self) -> _ProtectedPhraseIndex:
@@ -3022,10 +3181,13 @@ class _QAContext:
             self._glued_entity_index = _GluedEntityIndex(self._ordered_phrases)
         return self._glued_entity_index
 
+    def _norm_term(self, raw: str) -> str:
+        return unicodedata.normalize("NFKC", raw) if self.source_lang == "ja" else raw
+
     def _compile_keep_dst(self, term: str) -> re.Pattern[str] | None:
         if term in self._keep_dst_cache:
             return self._keep_dst_cache[term]
-        cleaned_t = term.strip()
+        cleaned_t = self._norm_term(term).strip()
         dst_re: re.Pattern[str] | None = None
         if cleaned_t:
             if _JP_LEAK_RE.search(cleaned_t):
@@ -3044,30 +3206,35 @@ class _QAContext:
     def _compile_keep_rule(self, term: str) -> _GlossaryKeepRule | None:
         if term in self._keep_rule_cache:
             return self._keep_rule_cache[term]
+        compile_term = self._norm_term(term)
         # Avoid redundant case-sensitive compile for uncased scripts (e.g. Japanese).
-        is_uncased = term.casefold() == term and term.upper() == term
+        is_uncased = (
+            compile_term.casefold() == compile_term and compile_term.upper() == compile_term
+        )
         src_ci = _compile_word_boundary_re(
-            term,
+            compile_term,
             ignore_case=not is_uncased,
             source_lang=self.source_lang,
         )
         src_cs = (
             src_ci
             if is_uncased
-            else _compile_word_boundary_re(term, ignore_case=False, source_lang=self.source_lang)
+            else _compile_word_boundary_re(
+                compile_term, ignore_case=False, source_lang=self.source_lang
+            )
         )
         if src_ci is None or src_cs is None:
             self._keep_rule_cache[term] = None
             return None
-        upper_term = term.upper()
+        upper_term = compile_term.upper()
         src_upper = (
             _compile_word_boundary_re(upper_term, ignore_case=False, source_lang=self.source_lang)
-            if upper_term != term
+            if upper_term != compile_term
             else None
         )
         rule = _GlossaryKeepRule(
             term=term,
-            always_ci=is_uncased or (term == term.lower()),
+            always_ci=is_uncased or (compile_term == compile_term.lower()),
             src_ci_re=src_ci,
             src_cs_re=src_cs,
             src_upper_re=src_upper,
@@ -3079,9 +3246,12 @@ class _QAContext:
     def _compile_translate_src(self, term: str) -> re.Pattern[str] | None:
         if term in self._tr_src_cache:
             return self._tr_src_cache[term]
-        is_uncased = term.casefold() == term and term.upper() == term
+        compile_term = self._norm_term(term)
+        is_uncased = (
+            compile_term.casefold() == compile_term and compile_term.upper() == compile_term
+        )
         src_ci = _compile_word_boundary_re(
-            term,
+            compile_term,
             ignore_case=not is_uncased,
             source_lang=self.source_lang,
         )
@@ -3091,7 +3261,7 @@ class _QAContext:
     def _compile_translate_dst_main(self, term: str) -> re.Pattern[str] | None:
         if term in self._tr_dst_main_cache:
             return self._tr_dst_main_cache[term]
-        cleaned_tgt = self._tr_targets[term].strip()
+        cleaned_tgt = self._norm_term(self._tr_targets[term]).strip()
         dst_main: re.Pattern[str] | None = None
         if cleaned_tgt:
             if _JP_LEAK_RE.search(cleaned_tgt):
@@ -3123,7 +3293,7 @@ class _QAContext:
             self._tr_rule_cache[term] = None
             return None
         target = self._tr_targets[term]
-        cleaned_tgt = target.strip()
+        cleaned_tgt = self._norm_term(target).strip()
         dst_main = self._compile_translate_dst_main(term)
         dst_nasal: re.Pattern[str] | None = None
         if cleaned_tgt:
@@ -3164,7 +3334,11 @@ class _QAContext:
                             seen.add(term)
                             terms.append(term)
         if self._keep_fallback:
-            text_cf = text.casefold()
+            text_cf = (
+                unicodedata.normalize("NFKC", text).casefold()
+                if self.source_lang == "ja"
+                else text.casefold()
+            )
             for term, term_cf in self._keep_fallback:
                 if term_cf and term_cf in text_cf:
                     terms.append(term)
@@ -3185,7 +3359,11 @@ class _QAContext:
                             seen.add(term)
                             terms.append(term)
         if self._tr_fallback:
-            text_cf = text.casefold()
+            text_cf = (
+                unicodedata.normalize("NFKC", text).casefold()
+                if self.source_lang == "ja"
+                else text.casefold()
+            )
             for term, term_cf in self._tr_fallback:
                 if term_cf and term_cf in text_cf:
                     terms.append(term)
@@ -3194,7 +3372,10 @@ class _QAContext:
     def speaker_patterns(self, speaker: str) -> tuple[re.Pattern[str], ...]:
         pats = self._speaker_patterns.get(speaker)
         if pats is None:
-            pats = _compile_phrase_patterns(speaker, source_lang=self.source_lang)
+            compile_speaker = (
+                unicodedata.normalize("NFKC", speaker) if self.source_lang == "ja" else speaker
+            )
+            pats = _compile_phrase_patterns(compile_speaker, source_lang=self.source_lang)
             self._speaker_patterns[speaker] = pats
         return pats
 
@@ -3363,34 +3544,38 @@ def _word_boundary_search(
 
 
 def _keep_term_in_source(term: str, plain_src: str, *, source_lang: str = "en") -> bool:
-    if plain_src.isupper() or term == term.lower():
-        return _word_boundary_search(term, plain_src, ignore_case=True, source_lang=source_lang)
+    eff_term = unicodedata.normalize("NFKC", term) if source_lang == "ja" else term
+    eff_src = unicodedata.normalize("NFKC", plain_src) if source_lang == "ja" else plain_src
+    if eff_src.isupper() or eff_term == eff_term.lower():
+        return _word_boundary_search(eff_term, eff_src, ignore_case=True, source_lang=source_lang)
     return _word_boundary_search(
-        term,
-        plain_src,
+        eff_term,
+        eff_src,
         ignore_case=False,
         source_lang=source_lang,
     ) or _word_boundary_search(
-        term.upper(),
-        plain_src,
+        eff_term.upper(),
+        eff_src,
         ignore_case=False,
         source_lang=source_lang,
     )
 
 
-def _keep_term_in_target(term: str, plain_dst: str) -> bool:
-    cleaned = term.strip()
+def _keep_term_in_target(term: str, plain_dst: str, *, source_lang: str = "en") -> bool:
+    eff_term = unicodedata.normalize("NFKC", term) if source_lang == "ja" else term
+    eff_dst = unicodedata.normalize("NFKC", plain_dst) if source_lang == "ja" else plain_dst
+    cleaned = eff_term.strip()
     if not cleaned:
         return True
     if _JP_LEAK_RE.search(cleaned):
-        return re.search(_jp_term_pattern_str(cleaned), plain_dst, re.IGNORECASE) is not None
+        return re.search(_jp_term_pattern_str(cleaned), eff_dst, re.IGNORECASE) is not None
     left = r"(?<!\w)" if cleaned[0].isalnum() or cleaned[0] == "_" else ""
     right = (
         r"(?:-(?:ku|mu|nya|lah|kah|pun)|ku|mu|nya)?(?!\w)"
         if cleaned[-1].isalnum() or cleaned[-1] == "_"
         else ""
     )
-    return re.search(f"{left}{re.escape(cleaned)}{right}", plain_dst, re.IGNORECASE) is not None
+    return re.search(f"{left}{re.escape(cleaned)}{right}", eff_dst, re.IGNORECASE) is not None
 
 
 _KTSP_NASAL: dict[str, str] = {"k": "ng", "t": "n", "s": "ny", "p": "m"}
@@ -3699,6 +3884,8 @@ def is_truncated_translation(
     target_text: str,
     *,
     source_lang: str = "en",
+    bucket: str | None = None,
+    location: str | None = None,
 ) -> bool:
     """Detect mid-word hyphen cutoffs or severely shortened bare-ending outputs."""
     src_eval = source_text.replace("\ufeff", "")
@@ -3708,17 +3895,32 @@ def is_truncated_translation(
     dst_tokens = tokenize_mv_escapes(target_text)
     if _detect_midword_truncation(src_tokens, dst_tokens) is not None:
         return True
+    bucket_key = (bucket or "DIALOGUE").strip().upper()
+    loc_low = (location or "").strip().lower()
     src_plain = _mask_kaomoji(_strip_escapes_from_tokens(src_tokens)).strip()
     dst_plain = _mask_kaomoji(_strip_escapes_from_tokens(dst_tokens)).strip()
-    if len(src_plain) < 25 or (len(dst_plain) / len(src_plain)) >= 0.65:
-        return False
     src_clean = _strip_trailing_escapes_and_closers(src_tokens)
-    if src_clean.endswith(_MIDWORD_TRUNC_SRC_ALLOW_TAILS):
-        return False
     norm_jp = source_lang == "ja"
     src_punct = _extract_end_punctuation_from_tokens(src_tokens, normalize_jp=norm_jp)
     dst_punct = _extract_end_punctuation_from_tokens(dst_tokens, normalize_jp=norm_jp)
-    return src_punct in _TRUNC_COMPLETE_SRC_PUNCTS and dst_punct == "bare"
+    is_complete_src = src_punct in _TRUNC_COMPLETE_SRC_PUNCTS or src_clean.endswith(
+        (".", "!", "?", "\u3002", "\uff01", "\uff1f")
+    )
+    if bucket_key == "CHOICE":
+        min_src_len = 35
+        min_ratio = 0.65 if (len(src_plain) >= 60 and is_complete_src) else 0.50
+    elif bucket_key == "UI_MENU":
+        if "desc" in loc_low:
+            min_src_len, min_ratio = 30, 0.55
+        else:
+            min_src_len, min_ratio = 40, 0.45
+    else:
+        min_src_len, min_ratio = 25, 0.65
+    if len(src_plain) < min_src_len or (len(dst_plain) / len(src_plain)) >= min_ratio:
+        return False
+    if src_clean.endswith(_MIDWORD_TRUNC_SRC_ALLOW_TAILS):
+        return False
+    return is_complete_src and dst_punct == "bare"
 
 
 def _detect_midword_truncation(
@@ -3749,6 +3951,7 @@ def check_unit_qa(
     source_lang: str = "en",
     custom_tags: Sequence[str] = (),
     enable_mz_slug_macros: bool = True,
+    keep_exact: Collection[str] | None = None,
 ) -> list[QAIssue]:
     """Run deterministic EN->ID QA checks on one unit and return any issues."""
     if source_lang == "auto":
@@ -4040,7 +4243,35 @@ def check_unit_qa(
                 elif _matches_strict_en_passthrough(src_check_eval, dst_check_eval, raw_src_words):
                     add("qa_untranslated_exact", "Translation matches English source verbatim")
     elif want_lang and not is_nonverbal:
-        if _matches_strict_en_passthrough(src_body_eval, dst_body_clean, raw_src_words):
+        src_ui_cf = _WHITESPACE_RE.sub(" ", src_body_eval).strip().casefold()
+        dst_ui_cf = _WHITESPACE_RE.sub(" ", dst_body_clean).strip().casefold()
+        keep_exact_cf = {
+            s.strip().casefold() for s in (keep_exact or ()) if isinstance(s, str) and s.strip()
+        }
+        glossary_keep_cf = (
+            {
+                t.strip().casefold()
+                for t, entry in style_profile.glossary.items()
+                if entry.mode == "keep"
+                and t.strip()
+                and (not entry.buckets or unit.bucket in entry.buckets)
+            }
+            if style_profile is not None
+            else set()
+        )
+        protected_cf = {t.strip().casefold() for t in protected_terms if t and t.strip()}
+        if (
+            src_ui_cf in _CANONICAL_EN_UI_LABELS_CF
+            and src_ui_cf == dst_ui_cf
+            and src_ui_cf not in keep_exact_cf
+            and src_ui_cf not in glossary_keep_cf
+            and src_ui_cf not in protected_cf
+        ):
+            add(
+                "qa_untranslated_exact",
+                f"UI label {src_body_eval.strip()!r} left untranslated verbatim",
+            )
+        elif _matches_strict_en_passthrough(src_body_eval, dst_body_clean, raw_src_words):
             add("qa_untranslated_exact", "Translation matches English source verbatim")
         elif len(src_words) >= 3:
             src_set = set(src_words)
@@ -4226,12 +4457,18 @@ def check_unit_qa(
         pass
     elif _qa_context is not None:
         src_is_upper = src_body.isupper()
-        dst_body_lower = dst_body.lower()
-        for keep_term in _qa_context.candidate_keep_terms(src_body):
+        src_match_body = (
+            unicodedata.normalize("NFKC", src_body) if source_lang == "ja" else src_body
+        )
+        dst_match_body = (
+            unicodedata.normalize("NFKC", dst_body) if source_lang == "ja" else dst_body
+        )
+        dst_body_lower = dst_match_body.lower()
+        for keep_term in _qa_context.candidate_keep_terms(src_match_body):
             keep_buckets = _qa_context._keep_buckets.get(keep_term, ())
             if keep_buckets and unit.bucket not in keep_buckets:
                 continue
-            cleaned_keep = keep_term.strip()
+            cleaned_keep = _qa_context._norm_term(keep_term).strip()
             if (
                 cleaned_keep
                 and cleaned_keep.isascii()
@@ -4242,27 +4479,39 @@ def check_unit_qa(
             if keep_rule is None:
                 continue
             if src_is_upper or keep_rule.always_ci:
-                in_src = keep_rule.src_ci_re.search(src_body) is not None
+                in_src = keep_rule.src_ci_re.search(src_match_body) is not None
             else:
-                in_src = keep_rule.src_cs_re.search(src_body) is not None or (
+                in_src = keep_rule.src_cs_re.search(src_match_body) is not None or (
                     keep_rule.src_upper_re is not None
-                    and keep_rule.src_upper_re.search(src_body) is not None
+                    and keep_rule.src_upper_re.search(src_match_body) is not None
                 )
             if not in_src:
                 continue
             dst_re = _qa_context._compile_keep_dst(keep_term)
-            if dst_re is None or dst_re.search(dst_body) is not None:
+            if dst_re is None or dst_re.search(dst_match_body) is not None:
                 continue
             add(
                 "qa_glossary_mismatch",
                 f"Keep-term {keep_rule.term!r} missing from translation",
             )
-        tr_candidates = _qa_context.candidate_translate_terms(src_body)
+        tr_candidates = _qa_context.candidate_translate_terms(src_match_body)
         if tr_candidates:
-            lazy_src_masked: str | None = src_check_masked if need_src_mask else None
-            # Span-consuming longest-match-first so compound terms suppress shadowed sub-terms.
-            ordered_tr_candidates = sorted(tr_candidates, key=lambda t: (-len(t.strip()), t))
-            consumed_tr_spans: list[tuple[int, int]] = []
+            lazy_src_masked: str | None = (
+                (
+                    unicodedata.normalize("NFKC", src_check_masked)
+                    if source_lang == "ja"
+                    else src_check_masked
+                )
+                if need_src_mask
+                else None
+            )
+            # Span-consuming longest-match-first (by NFKC length on JA) so compound terms
+            # suppress shadowed sub-terms even when halfwidth katakana has more raw code points.
+            ordered_tr_candidates = sorted(
+                tr_candidates,
+                key=lambda t: (-len(_qa_context._norm_term(t).strip()), -len(t.strip()), t),
+            )
+            consumed_tr_spans = _SortedSpanSet()
             for tr_term in ordered_tr_candidates:
                 tr_buckets = _qa_context._tr_buckets.get(tr_term, ())
                 if tr_buckets and unit.bucket not in tr_buckets:
@@ -4279,20 +4528,20 @@ def check_unit_qa(
                             extra_sp_lazy = cleaned_sp
                             extra_pats_lazy = _qa_context.speaker_patterns(cleaned_sp)
                     lazy_src_masked = _qa_context.phrase_index.mask(
-                        src_body,
+                        src_match_body,
                         extra_phrase=extra_sp_lazy,
                         extra_patterns=extra_pats_lazy,
                     )
                 unconsumed_match = False
                 for m in src_re.finditer(lazy_src_masked):
                     s, e = m.start(), m.end()
-                    if any(cs <= s and e <= ce for cs, ce in consumed_tr_spans):
+                    if consumed_tr_spans.is_covered(s, e):
                         continue
-                    consumed_tr_spans.append((s, e))
+                    consumed_tr_spans.add(s, e)
                     unconsumed_match = True
                 if not unconsumed_match:
                     continue
-                cleaned_tgt = _qa_context._tr_targets[tr_term].strip()
+                cleaned_tgt = _qa_context._norm_term(_qa_context._tr_targets[tr_term]).strip()
                 if (
                     cleaned_tgt
                     and cleaned_tgt.isascii()
@@ -4304,7 +4553,7 @@ def check_unit_qa(
                     and unit.bucket in ("DIALOGUE", "CHOICE", "SCROLL")
                     and not _is_stat_mechanic_context(
                         tr_term,
-                        src_body,
+                        src_match_body,
                         src_tokens,
                         src_re,
                         source_lang=source_lang,
@@ -4312,12 +4561,12 @@ def check_unit_qa(
                 ):
                     continue
                 dst_main = _qa_context._compile_translate_dst_main(tr_term)
-                if dst_main is None or dst_main.search(dst_body) is not None:
+                if dst_main is None or dst_main.search(dst_match_body) is not None:
                     continue
                 tr_rule = _qa_context._compile_translate_rule(tr_term)
                 if tr_rule is None:
                     continue
-                if tr_rule.dst_nasal_re is not None and tr_rule.dst_nasal_re.search(dst_body):
+                if tr_rule.dst_nasal_re is not None and tr_rule.dst_nasal_re.search(dst_match_body):
                     continue
                 add(
                     "qa_glossary_mismatch",
@@ -4340,7 +4589,10 @@ def check_unit_qa(
             jp_matched_terms = (
                 set(split_match_jp(src_check_masked, jp_tr_terms)) if jp_tr_terms else set()
             )
-        consumed_tr_spans: list[tuple[int, int]] = []
+        consumed_tr_spans_single = _SortedSpanSet()
+        dst_match_body_single = (
+            unicodedata.normalize("NFKC", dst_body) if source_lang == "ja" else dst_body
+        )
         for term, entry in ordered_glossary:
             if entry.buckets and unit.bucket not in entry.buckets:
                 continue
@@ -4353,7 +4605,7 @@ def check_unit_qa(
                     continue
                 if not _keep_term_in_source(term, src_body, source_lang=source_lang):
                     continue
-                if not _keep_term_in_target(term, dst_body):
+                if not _keep_term_in_target(term, dst_body, source_lang=source_lang):
                     add("qa_glossary_mismatch", f"Keep-term {term!r} missing from translation")
             else:
                 cleaned_term = term.strip()
@@ -4368,14 +4620,20 @@ def check_unit_qa(
                     unconsumed_match = False
                     for m in term_pat.finditer(src_check_masked):
                         s, e = m.start(), m.end()
-                        if any(cs <= s and e <= ce for cs, ce in consumed_tr_spans):
+                        if consumed_tr_spans_single.is_covered(s, e):
                             continue
                         matched_spans.append((s, e))
                         unconsumed_match = True
                     if not unconsumed_match:
                         continue
-                    consumed_tr_spans.extend(matched_spans)
-                if _glossary_target_present(entry.target, dst_body):
+                    for s, e in matched_spans:
+                        consumed_tr_spans_single.add(s, e)
+                eff_target = (
+                    unicodedata.normalize("NFKC", entry.target)
+                    if source_lang == "ja"
+                    else entry.target
+                )
+                if _glossary_target_present(eff_target, dst_match_body_single):
                     continue
                 if (
                     _is_polysemous_stat_entry(term, entry)
@@ -4536,7 +4794,7 @@ def check_unit_qa(
     if want_narrator_slang and is_standard_narrator:
         unquoted_narr = _QUOTED_SPAN_RE.sub(" ", dst_body_clean)
         unquoted_narr = _JP_QUOTED_SPAN_RE.sub(" ", unquoted_narr)
-        unquoted_narr = _SINGLE_QUOTED_SPAN_RE.sub(" ", unquoted_narr)
+        unquoted_narr = mask_single_quoted_spans(unquoted_narr)
         narr_hit = _NARRATOR_SLANG_RE.search(_mask_cave_gua_nouns(unquoted_narr))
         if narr_hit is not None and narr_hit.group(0).strip().lower() not in slang_allow:
             add(
@@ -4559,7 +4817,7 @@ def check_unit_qa(
         ):
             unquoted_arch = _QUOTED_SPAN_RE.sub(" ", dst_body_clean)
             unquoted_arch = _JP_QUOTED_SPAN_RE.sub(" ", unquoted_arch)
-            unquoted_arch = _SINGLE_QUOTED_SPAN_RE.sub(" ", unquoted_arch)
+            unquoted_arch = mask_single_quoted_spans(unquoted_arch)
             drift_hit = _VOICE_DRIFT_STREET_SLANG_RE.search(_mask_cave_gua_nouns(unquoted_arch))
             if drift_hit is not None:
                 add(
@@ -4676,20 +4934,51 @@ def check_unit_qa(
     ) and not is_skipped_ja_scroll_credit
     if need_script_eval:
         if source_lang in ("ja", "zh"):
-            sl_extra_sp = (
-                None
-                if (
-                    extra_sp
-                    and _qa_context is not None
-                    and extra_sp.strip().casefold() in _qa_context.translated_actor_terms_cf
-                )
-                else extra_sp
+            raw_sp = (
+                unit.speaker.strip()
+                if (unit.speaker and unit.speaker != "NARRATOR" and unit.speaker.strip())
+                else None
             )
+            translated_cf = (
+                _qa_context.translated_actor_terms_cf
+                if _qa_context is not None
+                else (
+                    _collect_translated_glossary_terms_cf(style_profile)
+                    if source_lang == "ja"
+                    else frozenset()
+                )
+            )
+            raw_sp_cf = (
+                (
+                    unicodedata.normalize("NFKC", raw_sp).casefold()
+                    if source_lang == "ja"
+                    else raw_sp.casefold()
+                )
+                if raw_sp is not None
+                else None
+            )
+            sl_extra_sp = None if (raw_sp is None or raw_sp_cf in translated_cf) else raw_sp
+            if sl_extra_sp:
+                if _qa_context is not None:
+                    sl_extra_pats = (
+                        extra_pats
+                        if (extra_sp == sl_extra_sp and extra_pats)
+                        else _qa_context.speaker_patterns(sl_extra_sp)
+                    )
+                else:
+                    compile_sp = (
+                        unicodedata.normalize("NFKC", sl_extra_sp)
+                        if source_lang == "ja"
+                        else sl_extra_sp
+                    )
+                    sl_extra_pats = _compile_phrase_patterns(compile_sp, source_lang=source_lang)
+            else:
+                sl_extra_pats = ()
             if _qa_context is not None and _qa_context._script_leak_ordered_phrases is not None:
                 dst_sl_masked = _qa_context.script_leak_phrase_index.mask(
                     plain_dst,
                     extra_phrase=sl_extra_sp,
-                    extra_patterns=extra_pats if sl_extra_sp else (),
+                    extra_patterns=sl_extra_pats,
                 )
             else:
                 sl_fallback_terms = [t.strip() for t in protected_terms if t.strip()]
@@ -4710,7 +4999,7 @@ def check_unit_qa(
                 ).mask(
                     plain_dst,
                     extra_phrase=sl_extra_sp,
-                    extra_patterns=extra_pats if sl_extra_sp else (),
+                    extra_patterns=sl_extra_pats,
                 )
             dst_script_eval = _mask_kaomoji(dst_sl_masked)
         else:

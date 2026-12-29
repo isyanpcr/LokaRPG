@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal, cast, get_args
 
 import yaml
 
@@ -29,10 +29,12 @@ from lokarpg.translators.ai_client import (
     estimate_translation_cost,
 )
 from lokarpg.translators.ai_translator import translation_items_from_parsed
-from lokarpg.web.security import read_bounded_workspace_text
+from lokarpg.web.security import InputValidationError, read_bounded_workspace_text
 
-_VALID_BUCKETS: frozenset[str] = frozenset({"DIALOGUE", "CHOICE", "UI_MENU", "BATTLE_LOG"})
+_VALID_BUCKETS: frozenset[str] = frozenset(get_args(UnitBucket))
 _VALID_MODES: frozenset[str] = frozenset({"free", "hybrid", "ai"})
+_MAX_TEXT_CHARS = 65_536
+_MAX_MODEL_ID_CHARS = 256
 
 
 def _is_unc_or_device_path(raw: str) -> bool:
@@ -96,10 +98,15 @@ def _load_style_profile_readonly(project_root: Path) -> GameStyleProfile | None:
         project_root,
         label="style_profile.yaml",
     )
-    raw = yaml.safe_load(text)
-    if not isinstance(raw, dict):
+    if not text.strip():
         return None
-    return sanitize_style_profile(GameStyleProfile.model_validate(raw))
+    try:
+        profile = GameStyleProfile.from_yaml(text)
+    except InputValidationError:
+        raise
+    except (yaml.YAMLError, TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid style_profile.yaml: {exc}") from exc
+    return sanitize_style_profile(profile)
 
 
 def mcp_scan_project(game_dir: str, *, source_lang: str = "auto") -> dict[str, Any]:
@@ -205,6 +212,8 @@ def mcp_check_qa_unit(
         raise ValueError(f"Unsupported bucket: {bucket!r}")
     typed_bucket = cast(UnitBucket, norm_bucket)
     eff_lang = _normalize_source_lang(source_lang)
+    if len(source_text) > _MAX_TEXT_CHARS or len(translated_text) > _MAX_TEXT_CHARS:
+        raise ValueError(f"Unit text exceeds maximum length of {_MAX_TEXT_CHARS} characters.")
 
     validation = validate_translation(
         source_text,
@@ -258,7 +267,15 @@ def mcp_estimate_cost(
 
     typed_provider = cast(AIProviderKind, norm_provider)
     typed_mode = cast(TranslationMode, eff_mode)
-    eff_model = model_id or DEFAULT_MODEL_BY_PROVIDER[typed_provider]
+    if model_id is None:
+        eff_model = DEFAULT_MODEL_BY_PROVIDER[typed_provider]
+    else:
+        cleaned_model = model_id.strip()
+        if not cleaned_model or len(cleaned_model) > _MAX_MODEL_ID_CHARS:
+            raise ValueError(
+                f"model_id must be 1..{_MAX_MODEL_ID_CHARS} non-whitespace characters."
+            )
+        eff_model = cleaned_model
 
     eff_lang = _normalize_source_lang(source_lang)
     profile = inspect_project(root, source_lang=eff_lang)

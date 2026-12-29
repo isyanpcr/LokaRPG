@@ -87,10 +87,15 @@ def test_publish_workflow_portable_release_and_butler_contracts() -> None:
 
     doc = yaml.safe_load(text)
     jobs = doc["jobs"]
+    assert "windows-portable-build" in jobs
     assert "windows-portable-release" in jobs
 
+    portable_build = jobs["windows-portable-build"]
+    assert {"pre-publish-gate", "build"}.issubset(set(portable_build["needs"]))
+    assert portable_build["runs-on"] == "windows-latest"
+
     portable = jobs["windows-portable-release"]
-    assert {"pre-publish-gate", "build"}.issubset(set(portable["needs"]))
+    assert portable["needs"] == ["windows-portable-build"]
     assert portable["permissions"] == {"contents": "write"}
     assert portable["runs-on"] == "windows-latest"
 
@@ -110,7 +115,12 @@ def test_publish_workflow_portable_release_and_butler_contracts() -> None:
 
     # Existing pypi-publish contract must remain untouched.
     pypi_job = jobs["pypi-publish"]
-    assert set(pypi_job["needs"]) == {"pre-publish-gate", "build", "windows-wheel-smoke"}
+    assert set(pypi_job["needs"]) == {
+        "pre-publish-gate",
+        "build",
+        "windows-wheel-smoke",
+        "windows-portable-build",
+    }
     assert pypi_job["permissions"] == {"id-token": "write", "contents": "read"}
 
 

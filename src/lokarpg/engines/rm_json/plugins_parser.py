@@ -100,8 +100,8 @@ _RM_ESCAPE_STRIP_RE = re.compile(
 _PATH_LIKE_RE = re.compile(
     r"(?:https?://|^[./]|^\\\\|^\.\.\\|[A-Za-z]:\\|"
     r"^(?:img|audio|data|js|css|fonts|movies|icon)[/\\]|"
-    r"[A-Za-z0-9_-]+/[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+|"
-    r"[A-Za-z0-9_-]+\\[A-Za-z0-9_-]+)",
+    r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]++/[A-Za-z0-9_-]++/[A-Za-z0-9_.-]++|"
+    r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]++\\[A-Za-z0-9_-]++)",
     re.IGNORECASE,
 )
 _JS_CODE_RE = re.compile(
@@ -470,6 +470,9 @@ def inject_plugins_js_translations(
     if not changed_any:
         return raw_js
     encoded = json.dumps(new_entries, ensure_ascii=False, indent=2)
+    arr_slice = raw_js[arr_start:arr_end]
+    if "\r\n" in arr_slice or ("\n" not in arr_slice and "\r\n" in raw_js):
+        encoded = encoded.replace("\n", "\r\n")
     return raw_js[:arr_start] + encoded + raw_js[arr_end:]
 
 

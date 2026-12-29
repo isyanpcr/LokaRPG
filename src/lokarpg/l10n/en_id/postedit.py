@@ -473,11 +473,73 @@ _DEITY_CONTEXT_RE = re.compile(
 )
 _MISUSED_DEITY_NYA_RE = re.compile(r"\b([A-Za-z]{2,})-Nya\b")
 _CLITIC_HYPHEN_RE = re.compile(r"(?<!\w)([A-Za-z]{2,})-(ku|mu|nya|Ku|Mu|Nya|KU|MU|NYA)(?!\w)")
-_CLITIC_HYPHEN_STOP_STEMS: frozenset[str] = frozenset({"ku", "mu", "nya", "di", "ke", "se"})
-_HP_GLUED_CLITIC_RE = re.compile(r"(?<!\w)(HP|MP|EP|SP)(ku|mu|nya)(?!\w)", re.IGNORECASE)
-_HP_PRONOUN_CLITIC_RE = re.compile(
-    r"(?<!\w)(HP|MP|EP|SP)[ \t]+(saya|aku|anda|kamu|dia)(?!\w)", re.IGNORECASE
+_CLITIC_HYPHEN_CHAIN_RE = re.compile(
+    r"(?<!\w)([A-Za-z]{2,})((?:-(?:ku|mu|nya|Ku|Mu|Nya|KU|MU|NYA))+)(?!\w)"
 )
+_CLITIC_HYPHEN_STOP_STEMS: frozenset[str] = frozenset({"ku", "mu", "nya", "di", "ke", "se"})
+_HP_GLUED_CLITIC_RE = re.compile(r"(?<!\w)(HP)(ku|mu|nya)(?!\w)", re.IGNORECASE)
+_NON_HP_CLITIC_ACRONYMS: frozenset[str] = (STAT_ACRONYMS - {"HP"}) | frozenset(
+    {
+        "NPC",
+        "KTP",
+        "SIM",
+        "ATM",
+        "PIN",
+        "PC",
+        "TV",
+        "AC",
+        "ID",
+        "VIP",
+        "MVP",
+        "RPG",
+        "DLC",
+        "GPS",
+        "USB",
+        "CPU",
+        "GPU",
+        "RAM",
+        "SMS",
+        "URL",
+        "PDF",
+        "CD",
+        "DVD",
+        "PVP",
+        "PVE",
+        "FPS",
+    }
+)
+_NON_HP_SPACED_CLITIC_RE = re.compile(
+    r"(?<!\w)("
+    + "|".join(sorted(_NON_HP_CLITIC_ACRONYMS, key=len, reverse=True))
+    + r")[ \t]+(ku|mu|nya|Ku|Mu|Nya|KU|MU|NYA)(?!\w)"
+)
+_HP_PRONOUN_CLITIC_RE = re.compile(
+    r"(?<!\w)(HP)[ \t]+(saya|aku|anda|kamu|dia)(?!\w)", re.IGNORECASE
+)
+_DI_HP_HYPHEN_RE = re.compile(r"(?<!\w)(di)-(HP)(?!\w)", re.IGNORECASE)
+_GENERAL_STORE_SPEAKER_RE = re.compile(
+    r"\bgeneral[ \t]+(?:store|shop|goods|market|items?|supplies?)\b",
+    re.IGNORECASE,
+)
+_JP_FORMAL_SPEAKERS: frozenset[str] = frozenset(
+    {
+        "王",
+        "国王",
+        "女王",
+        "姫",
+        "王子",
+        "将軍",
+        "騎士団長",
+        "長老",
+        "執事",
+        "司祭",
+        "先生",
+        "様",
+    }
+)
+_JP_FORMAL_SUFFIXES: tuple[str, ...] = ("様", "先生", "殿")
+_DEFAULT_FORMAL_SPEAKERS: frozenset[str] | None = None
+_DEFAULT_FORMAL_FACE_NAMES: frozenset[str] | None = None
 _HP_PRONOUN_SUFFIX: dict[str, str] = {
     "saya": "ku",
     "aku": "ku",
@@ -490,11 +552,19 @@ _DUP_NEGATION_RE = re.compile(
     re.IGNORECASE,
 )
 _DUP_CLITIC_HYPHEN_RE = re.compile(
-    r"(?<!\w)([A-Za-z]{2,})-(ku|mu|nya)-\2(?!\w)",
+    r"(?<!\w)([A-Za-z]{2,})-(ku|mu|nya)(?:-\2)+(?!\w)",
+    re.IGNORECASE,
+)
+_DUP_CLITIC_HYPHEN_NYA_RE = re.compile(
+    r"(?<!\w)([A-Za-z]{2,})-(nya)(?:nya)+(?!\w)",
     re.IGNORECASE,
 )
 _DUP_CLITIC_ATTACHED_RE = re.compile(
-    r"(?<!\w)([A-Za-z]{2,})(ku|mu|nya)-\2(?!\w)",
+    r"(?<!\w)([A-Za-z]{2,})(ku|mu|nya)(?:-\2)+(?!\w)",
+    re.IGNORECASE,
+)
+_DUP_HP_SPACED_CLITIC_RE = re.compile(
+    r"(?<!\w)(HP)[ \t]+(?:(ku|mu|nya)(?:-\2)+|(nya)(?:nya)+)(?!\w)",
     re.IGNORECASE,
 )
 _DOUBLE_CLITIC_SAFE_BASES: frozenset[str] = frozenset(
@@ -557,7 +627,7 @@ _DOUBLE_NYA_SAFE_NAMES: frozenset[str] = frozenset(
         "senya",
     }
 )
-_DOUBLE_NYA_RE = re.compile(r"\b([A-Za-z]+?)(nya)nya\b", re.IGNORECASE)
+_DOUBLE_NYA_RE = re.compile(r"\b([A-Za-z]+?)(nya)((?:nya)+)\b", re.IGNORECASE)
 _ACRONYM_TOKENS_SORTED: tuple[str, ...] = tuple(sorted(STAT_ACRONYMS, key=len, reverse=True))
 _ACRONYM_ALT = "|".join(_ACRONYM_TOKENS_SORTED)
 _ACRONYM_RE = re.compile(rf"\b(?:{_ACRONYM_ALT})\b")
@@ -843,6 +913,7 @@ class _CompiledRule:
     registers: frozenset[str] | None = None
     replace_group: int | None = None
     is_regex: bool = False
+    not_preceded_by_re: re.Pattern[str] | None = None
 
 
 @dataclass(frozen=True)
@@ -888,6 +959,11 @@ def _compile_rule(entry: dict[str, Any]) -> _CompiledRule:
             right = ""
         regex = re.compile(f"{left}{re.escape(pattern)}{right}", flags)
 
+    raw_not_preceded_by = entry.get("not_preceded_by")
+    not_preceded_by_re = (
+        re.compile(str(raw_not_preceded_by), flags) if raw_not_preceded_by else None
+    )
+
     return _CompiledRule(
         regex=regex,
         replacement=replacement,
@@ -897,6 +973,7 @@ def _compile_rule(entry: dict[str, Any]) -> _CompiledRule:
         registers=registers,
         replace_group=replace_group,
         is_regex=is_regex,
+        not_preceded_by_re=not_preceded_by_re,
     )
 
 
@@ -1064,9 +1141,8 @@ def _apply_possessive_clitics(
 
 
 def _normalize_hp_clitic_spacing(text: str) -> str:
-    # Always split glued HP/MP/EP/SP clitics ("HPmu" -> "HP mu", "EPmu" -> "EP mu").
-    lower = text.lower()
-    if not any(tok in lower for tok in ("hp", "mp", "ep", "sp")):
+    # Always split glued HP clitics ("HPmu" -> "HP mu"); MP/TP/EP/SP stay glued.
+    if "hp" not in text.lower():
         return text
 
     def repl(match: re.Match[str]) -> str:
@@ -1079,11 +1155,29 @@ def _normalize_hp_clitic_spacing(text: str) -> str:
     return _HP_GLUED_CLITIC_RE.sub(repl, text)
 
 
+def _normalize_non_hp_clitic_spacing(text: str) -> str:
+    """Glue spaced clitics after curated non-HP uppercase acronyms ('MP ku' -> 'MPku')."""
+    if not text or (" " not in text and "\t" not in text):
+        return text
+
+    def repl(match: re.Match[str]) -> str:
+        stem, clitic = match.group(1), match.group(2)
+        out_clitic = clitic if clitic.isupper() else clitic.lower()
+        return f"{stem}{out_clitic}"
+
+    return _NON_HP_SPACED_CLITIC_RE.sub(repl, text)
+
+
+def _normalize_di_hp_hyphen(text: str) -> str:
+    if "-" not in text or "hp" not in text.lower():
+        return text
+    return _DI_HP_HYPHEN_RE.sub(r"\1 \2", text)
+
+
 def _normalize_hp_possessives(text: str, *, register: RegisterKind | None = None) -> str:
-    # Convert pronouns ("HP kamu" -> "HP mu") only when possessive clitics apply.
+    # Convert pronouns ("HP kamu" -> "HP mu") only for HP; keep MP/TP/EP/SP glued.
     # Keep "HP Anda" and "HP saya" intact on netral register to preserve polite consistency.
-    lower = text.lower()
-    if not any(tok in lower for tok in ("hp", "mp", "ep", "sp")):
+    if "hp" not in text.lower():
         return text
 
     def repl(match: re.Match[str]) -> str:
@@ -1140,6 +1234,8 @@ def _normalize_cross_letter_stutters(text: str) -> str:
         full = match.group(0)
         prefix, stem = match.group(1), match.group(2)
         if prefix.lower() == stem[0].lower():
+            return full
+        if prefix == "X" and stem[0].isupper():
             return full
         lower_full = full.lower()
         lower_stem = stem.lower()
@@ -1258,10 +1354,23 @@ def strip_unrequested_markdown_emphasis(dst: str, src: str | None) -> str:
 
 
 def _fix_duplicate_clitics(text: str) -> str:
-    """Collapse doubled -ku/-mu/-nya clitics in 2 passes while protecting ID base words."""
-    if "-" not in text:
-        return text
-    out = _DUP_CLITIC_HYPHEN_RE.sub(r"\1-\2", text)
+    """Collapse doubled/repeated -ku/-mu/-nya clitics while protecting ID base words."""
+    out = text
+    if (" " in out or "\t" in out) and "hp" in out.lower():
+
+        def repl_hp_spaced(match: re.Match[str]) -> str:
+            stem = match.group(1)
+            clitic = match.group(2) or match.group(3)
+            assert clitic is not None
+            if match.group(0).isupper() and len(match.group(0)) > 1:
+                return f"{stem.upper()} {clitic.upper()}"
+            return f"{stem} {clitic.lower()}"
+
+        out = _DUP_HP_SPACED_CLITIC_RE.sub(repl_hp_spaced, out)
+    if "-" not in out:
+        return out
+    out = _DUP_CLITIC_HYPHEN_RE.sub(r"\1-\2", out)
+    out = _DUP_CLITIC_HYPHEN_NYA_RE.sub(r"\1-\2", out)
 
     def repl_attached(match: re.Match[str]) -> str:
         stem, clitic = match.group(1), match.group(2)
@@ -1282,11 +1391,14 @@ def _fix_clitic_hyphens(text: str) -> str:
         stem, clitic = match.group(1), match.group(2)
         if stem.lower() in _CLITIC_HYPHEN_STOP_STEMS:
             return match.group(0)
-        if stem.upper() in ("HP", "MP", "EP", "SP"):
+        if stem.upper() == "HP":
             out_clitic = clitic if (stem.isupper() and clitic.isupper()) else clitic.lower()
             return f"{stem} {out_clitic}"
-        if stem.isupper() and (clitic.isupper() or clitic.islower()):
-            return f"{stem}{clitic}"
+        if stem.isupper():
+            if clitic == "Nya" and stem.lower() in DEFAULT_DEITY_NYA_WHITELIST:
+                return match.group(0)
+            out_clitic = clitic if clitic.isupper() else clitic.lower()
+            return f"{stem}{out_clitic}"
         if clitic.islower() and (stem.islower() or (stem[0].isupper() and stem[1:].islower())):
             return f"{stem}{clitic}"
         return match.group(0)
@@ -1299,7 +1411,7 @@ def _fix_double_nya(text: str) -> str:
         return text
 
     def repl(match: re.Match[str]) -> str:
-        prefix, nya = match.group(1), match.group(2)
+        prefix, nya, extra = match.group(1), match.group(2), match.group(3)
         base = f"{prefix}{nya}"
         low_base = base.lower()
         if (
@@ -1307,10 +1419,144 @@ def _fix_double_nya(text: str) -> str:
             or low_base in _DOUBLE_NYA_SAFE_NAMES
             or low_base.endswith(_DOUBLE_NYA_SAFE_STEMS)
         ):
+            if len(extra) > 3:
+                return f"{base}{extra[:3]}"
             return match.group(0)
         return base
 
     return _DOUBLE_NYA_RE.sub(repl, text)
+
+
+def _dedup_clitic_tail(first: str, rest: list[str]) -> str:
+    """Collapse consecutive duplicate clitics in an unattached hyphenated tail linearly."""
+    out: list[str] = [first]
+    prev_low = first.lower()
+    for item in rest:
+        low = item.lower()
+        if low != prev_low:
+            out.append(item)
+            prev_low = low
+    return "-" + "-".join(out)
+
+
+def _fold_clitic_hyphen_chains(
+    text: str,
+    *,
+    deity_nya_whitelist: frozenset[str],
+    ambiguous_deity_nya_stems: frozenset[str],
+    has_deity_context: bool,
+) -> str:
+    """Fold arbitrarily long hyphenated -ku/-mu/-nya chains in a single O(n) pass."""
+    if "-" not in text:
+        return text
+
+    def repl(match: re.Match[str]) -> str:
+        stem = match.group(1)
+        clitics = match.group(2)[1:].split("-")
+        stem_parts: list[str] = [stem]
+        total_len = len(stem)
+        is_upper = stem.isupper()
+        is_lower = stem.islower()
+        is_title = stem[0].isupper() and stem[1:].islower()
+        tail_lower = stem[-3:].lower()
+
+        i = 0
+        m = len(clitics)
+        while i < m:
+            c = clitics[i]
+            c_low = c.lower()
+            nxt_i = i + 1
+            while nxt_i < m and clitics[nxt_i].lower() == c_low:
+                nxt_i += 1
+
+            # Drop attached duplicate (e.g. HPku-ku -> HPku), preserving safe bases (e.g. buku-ku).
+            if (
+                total_len >= len(c) + 2
+                and tail_lower.endswith(c_low)
+                and not (
+                    total_len <= 6 and "".join(stem_parts).lower() in _DOUBLE_CLITIC_SAFE_BASES
+                )
+            ):
+                i = nxt_i
+                continue
+
+            if total_len <= 3 and "".join(stem_parts).lower() in _CLITIC_HYPHEN_STOP_STEMS:
+                return "".join(stem_parts) + _dedup_clitic_tail(c, clitics[nxt_i:])
+
+            if c == "Nya":
+                cur_low = "".join(stem_parts).lower()
+                if cur_low in deity_nya_whitelist or (
+                    has_deity_context and cur_low in ambiguous_deity_nya_stems
+                ):
+                    return "".join(stem_parts) + _dedup_clitic_tail(c, clitics[nxt_i:])
+                if total_len == 2 and cur_low == "hp":
+                    tail = ("-" + "-".join(clitics[nxt_i:])) if nxt_i < m else ""
+                    return f"{''.join(stem_parts)} nya{tail}"
+                stem_parts.append("nya")
+                total_len += 3
+                is_upper = False
+                is_lower = is_lower or is_title
+                tail_lower = "nya"
+                i = nxt_i
+                continue
+
+            if total_len == 2 and stem_parts[0].upper() == "HP":
+                out_c = c if (is_upper and c.isupper()) else c_low
+                tail = ("-" + "-".join(clitics[nxt_i:])) if nxt_i < m else ""
+                return f"{''.join(stem_parts)} {out_c}{tail}"
+
+            if is_upper:
+                out_c = c if c.isupper() else c_low
+                stem_parts.append(out_c)
+                total_len += len(out_c)
+                is_upper = out_c.isupper()
+                is_lower = False
+                is_title = False
+                tail_lower = (tail_lower + c_low)[-3:]
+                i = nxt_i
+                continue
+
+            if c.islower() and (is_lower or is_title):
+                stem_parts.append(c)
+                total_len += len(c)
+                tail_lower = (tail_lower + c_low)[-3:]
+                i = nxt_i
+                continue
+
+            return "".join(stem_parts) + _dedup_clitic_tail(c, clitics[nxt_i:])
+
+        return "".join(stem_parts)
+
+    return _CLITIC_HYPHEN_CHAIN_RE.sub(repl, text)
+
+
+def normalize_clitic_chains_in_span(
+    span: str,
+    *,
+    deity_nya_whitelist: frozenset[str],
+    ambiguous_deity_nya_stems: frozenset[str],
+    has_deity_context: bool,
+) -> str:
+    """Normalize clitic typos, hyphens, spacing, and duplicates idempotently in O(n)."""
+    cur = _fix_clitic_typos(span)
+    for _ in range(4):
+        nxt = _fix_duplicate_clitics(cur)
+        nxt = _fold_clitic_hyphen_chains(
+            nxt,
+            deity_nya_whitelist=deity_nya_whitelist,
+            ambiguous_deity_nya_stems=ambiguous_deity_nya_stems,
+            has_deity_context=has_deity_context,
+        )
+        nxt = _fix_double_nya(nxt)
+        nxt = _normalize_non_hp_clitic_spacing(nxt)
+        nxt = _fix_duplicate_clitics(nxt)
+        nxt = _fix_double_nya(nxt)
+        nxt = _normalize_hp_clitic_spacing(nxt)
+        nxt = _normalize_di_hp_hyphen(nxt)
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
 
 
 def _preserve_replacement_case(matched: str, rep: str) -> str:
@@ -1323,7 +1569,14 @@ def _preserve_replacement_case(matched: str, rep: str) -> str:
     return rep[0].lower() + rep[1:]
 
 
-def _rule_group_repl(rep: str, grp: int, preserve: bool, match: re.Match[str]) -> str:
+def _rule_group_repl(
+    rep: str,
+    grp: int,
+    preserve: bool,
+    match: re.Match[str],
+    *,
+    is_regex: bool = False,
+) -> str:
     g_start, g_end = match.span(grp)
     target_tok = match.group(grp)
     if g_start < 0 or target_tok is None:
@@ -1332,7 +1585,8 @@ def _rule_group_repl(rep: str, grp: int, preserve: bool, match: re.Match[str]) -
     rel_start = g_start - m_start
     rel_end = g_end - m_start
     full = match.group(0)
-    rep_val = _preserve_replacement_case(target_tok, rep) if preserve else rep
+    expanded = match.expand(rep) if is_regex else rep
+    rep_val = _preserve_replacement_case(target_tok, expanded) if preserve else expanded
     return f"{full[:rel_start]}{rep_val}{full[rel_end:]}"
 
 
@@ -1342,8 +1596,13 @@ def _rule_sent_repl(
     span_starts_sentence: bool,
     source_all_caps: bool | None,
     match: re.Match[str],
+    *,
+    is_regex: bool = False,
 ) -> str:
     matched = match.group(0)
+    expanded = match.expand(rep) if is_regex else rep
+    if not expanded:
+        return ""
     if _keep_upper_sentence_pronoun(
         src,
         match.start(),
@@ -1351,14 +1610,53 @@ def _rule_sent_repl(
         matched,
         source_all_caps,
     ):
-        return rep.upper()
+        return expanded.upper()
     if _is_match_at_sentence_start(src, match.start(), span_starts_sentence):
-        return rep[0].upper() + rep[1:]
-    return rep[0].lower() + rep[1:]
+        return expanded[0].upper() + expanded[1:]
+    return expanded[0].lower() + expanded[1:]
 
 
-def _rule_case_repl(rep: str, match: re.Match[str]) -> str:
-    return _preserve_replacement_case(match.group(0), rep)
+def _rule_case_repl(rep: str, match: re.Match[str], *, is_regex: bool = False) -> str:
+    expanded = match.expand(rep) if is_regex else rep
+    return _preserve_replacement_case(match.group(0), expanded)
+
+
+def _extract_not_preceded_by_prefix(
+    src: str,
+    pos: int,
+    preceding_text: str = "",
+    *,
+    limit: int = 64,
+) -> str:
+    """Collect up to `limit` horizontal-space-collapsed chars preceding `pos`."""
+    buf: list[str] = []
+    prev_ws = False
+    for seg, idx in ((src, pos - 1), (preceding_text, len(preceding_text) - 1)):
+        while idx >= 0 and len(buf) < limit:
+            ch = seg[idx]
+            if ch in ("\r", "\n"):
+                buf.reverse()
+                return "".join(buf)
+            if ch in (" ", "\t"):
+                if not prev_ws:
+                    buf.append(" ")
+                    prev_ws = True
+            else:
+                buf.append(ch)
+                prev_ws = False
+            idx -= 1
+        if len(buf) >= limit:
+            break
+    buf.reverse()
+    return "".join(buf)
+
+
+def _append_collapsed_tail(tail: str, chunk: str, *, max_len: int = 128) -> str:
+    if not chunk:
+        return tail
+    collapsed = re.sub(r"[ \t]{2,}", " ", chunk)
+    combined = tail + collapsed
+    return combined[-max_len:] if len(combined) > max_len else combined
 
 
 def _apply_compiled_rules(
@@ -1369,6 +1667,7 @@ def _apply_compiled_rules(
     register: str | None = None,
     span_starts_sentence: bool = True,
     source_all_caps: bool | None = None,
+    preceding_text: str = "",
 ) -> str:
     bucket_key = bucket.strip().upper()
     register_key = register.strip().lower() if register is not None else None
@@ -1380,7 +1679,50 @@ def _apply_compiled_rules(
             register_key is None or register_key not in rule.registers
         ):
             continue
-        if rule.replace_group is not None:
+        if rule.not_preceded_by_re is not None:
+            if rule.regex.search(out) is None:
+                continue
+            neg_prev = rule.not_preceded_by_re
+            cur_out = out
+            if rule.replace_group is not None:
+                inner_fn: Any = partial(
+                    _rule_group_repl,
+                    rule.replacement,
+                    rule.replace_group,
+                    rule.preserve_initial_case,
+                    is_regex=rule.is_regex,
+                )
+            elif rule.sentence_start_case:
+                inner_fn = partial(
+                    _rule_sent_repl,
+                    rule.replacement,
+                    cur_out,
+                    span_starts_sentence,
+                    source_all_caps,
+                    is_regex=rule.is_regex,
+                )
+            elif rule.preserve_initial_case:
+                inner_fn = partial(_rule_case_repl, rule.replacement, is_regex=rule.is_regex)
+            elif rule.is_regex:
+                inner_fn = lambda m, r=rule.replacement: m.expand(r)
+            else:
+                inner_fn = lambda _, r=rule.replacement: r
+
+            def _guarded_repl(
+                match: re.Match[str],
+                *,
+                _src: str = cur_out,
+                _neg: re.Pattern[str] = neg_prev,
+                _fn: Any = inner_fn,
+                _prev: str = preceding_text,
+            ) -> str:
+                prefix = _extract_not_preceded_by_prefix(_src, match.start(), _prev)
+                if _neg.search(prefix) is not None:
+                    return match.group(0)
+                return str(_fn(match))
+
+            out = rule.regex.sub(_guarded_repl, out)
+        elif rule.replace_group is not None:
             if rule.regex.search(out) is None:
                 continue
             out = rule.regex.sub(
@@ -1389,6 +1731,7 @@ def _apply_compiled_rules(
                     rule.replacement,
                     rule.replace_group,
                     rule.preserve_initial_case,
+                    is_regex=rule.is_regex,
                 ),
                 out,
             )
@@ -1397,14 +1740,22 @@ def _apply_compiled_rules(
                 continue
             out = rule.regex.sub(
                 partial(
-                    _rule_sent_repl, rule.replacement, out, span_starts_sentence, source_all_caps
+                    _rule_sent_repl,
+                    rule.replacement,
+                    out,
+                    span_starts_sentence,
+                    source_all_caps,
+                    is_regex=rule.is_regex,
                 ),
                 out,
             )
         elif rule.preserve_initial_case:
             if rule.regex.search(out) is None:
                 continue
-            out = rule.regex.sub(partial(_rule_case_repl, rule.replacement), out)
+            out = rule.regex.sub(
+                partial(_rule_case_repl, rule.replacement, is_regex=rule.is_regex),
+                out,
+            )
         else:
             # Literal rules must bypass re.sub template parsing so backslashes survive verbatim.
             if rule.is_regex:
@@ -1622,12 +1973,23 @@ def repair_unclosed_jp_quote(text: str, source_text: str) -> str:
 
 
 def collapse_duplicate_furigana_parens(text: str, source_text: str | None) -> str:
-    """Collapse repeated ``X (X)`` furigana echoes when source contains ``(`` or ``（``."""
-    if not text or not source_text or ("(" not in source_text and "\uff08" not in source_text):
+    """Collapse repeated ``X (X)`` furigana echoes on prose spans only."""
+    if not text or not source_text:
+        return text
+    src_low = source_text.lower()
+    if (
+        "(" not in source_text
+        and "\uff08" not in source_text
+        and "\\rb[" not in src_low
+        and "\\ruby[" not in src_low
+    ):
         return text
     if "(" not in text and "\uff08" not in text:
         return text
-    return _DUP_FURIGANA_PAREN_RE.sub(r"\1", text)
+    return "".join(
+        _DUP_FURIGANA_PAREN_RE.sub(r"\1", tok.raw) if tok.kind == "TEXT" else tok.raw
+        for tok in tokenize_mv_escapes(text)
+    )
 
 
 def _normalize_jp_text_preserving_margins(
@@ -2714,13 +3076,21 @@ def _extract_hybrid_fantasy_candidates(
 def _recover_hybrid_fantasy_span(
     span: str,
     candidates: Sequence[tuple[str, str, str]],
+    *,
+    source_words_lower: frozenset[str] = frozenset(),
 ) -> str:
     if not candidates or not span:
         return span
 
     def _repl(match: re.Match[str]) -> str:
         tok = match.group(1)
-        if tok in _COMMON_ID_WORD_GUARDS or tok.endswith(_NON_HYBRID_ENDINGS):
+        if (
+            tok in _COMMON_ID_WORD_GUARDS
+            or tok in COMMON_ENGLISH_TERMS
+            or tok in _NON_FANTASY_ENGLISH_WORDS
+            or tok in source_words_lower
+            or tok.endswith(_NON_HYBRID_ENDINGS)
+        ):
             return tok
         for bad_suf in _NON_HYBRID_SUFFIXES:
             if tok.endswith(bad_suf):
@@ -2731,6 +3101,17 @@ def _recover_hybrid_fantasy_span(
             if tok == orig_word.lower() or tok.endswith(orig_word.lower()):
                 return tok
             target_prefix = tok[: -len(suf)]
+            if len(suf) < 5 and target_prefix in (
+                "ber",
+                "ter",
+                "mem",
+                "men",
+                "meng",
+                "pen",
+                "peng",
+                "per",
+            ):
+                continue
             if (
                 len(target_prefix) >= 2
                 and len(src_prefix) >= 3
@@ -2753,6 +3134,7 @@ def recover_hybrid_fantasy_words(
     candidates = _extract_hybrid_fantasy_candidates(source_text)
     if not text or not candidates:
         return text
+    src_words_lower = frozenset(re.findall(r"[a-z]+", (source_text or "").lower()))
     items = split_text_with_terms(
         tokenize_mv_escapes(text),
         _sorted_non_stat_terms(protected_terms),
@@ -2765,18 +3147,29 @@ def recover_hybrid_fantasy_words(
         else:
             assert isinstance(payload, EscapeToken)
             out.append(
-                _recover_hybrid_fantasy_span(payload.raw, candidates)
+                _recover_hybrid_fantasy_span(
+                    payload.raw,
+                    candidates,
+                    source_words_lower=src_words_lower,
+                )
                 if payload.kind == "TEXT"
                 else payload.raw
             )
     return "".join(out)
 
 
+_CLITIC_EXEMPT_ACRONYMS: frozenset[str] = STAT_ACRONYMS | _NON_HP_CLITIC_ACRONYMS
+
+
 @lru_cache(maxsize=512)
 def _sorted_non_stat_terms_cached(terms: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(
         sorted(
-            {t.strip() for t in terms if t.strip() and t.strip().upper() not in STAT_ACRONYMS},
+            {
+                t.strip()
+                for t in terms
+                if t.strip() and t.strip().upper() not in _CLITIC_EXEMPT_ACRONYMS
+            },
             key=lambda t: (-len(t), t),
         )
     )
@@ -2985,6 +3378,119 @@ def _load_postedit_base_rules(
     )
 
 
+def _load_default_formal_meta() -> tuple[frozenset[str], frozenset[str]]:
+    global _DEFAULT_FORMAL_SPEAKERS, _DEFAULT_FORMAL_FACE_NAMES
+    if _DEFAULT_FORMAL_SPEAKERS is None or _DEFAULT_FORMAL_FACE_NAMES is None:
+        path = DEFAULT_POSTEDIT_RULES_PATH.resolve()
+        path_stat = path.stat()
+        fw_path = DEFAULT_FORBIDDEN_WORDS_PATH.resolve()
+        fw_stat = fw_path.stat()
+        base = _load_postedit_base_rules(
+            str(path),
+            path_stat.st_mtime_ns,
+            path_stat.st_size,
+            str(fw_path),
+            fw_stat.st_mtime_ns,
+            fw_stat.st_size,
+            None,
+        )
+        _DEFAULT_FORMAL_SPEAKERS = base.formal_speakers
+        _DEFAULT_FORMAL_FACE_NAMES = base.formal_face_names
+    return _DEFAULT_FORMAL_SPEAKERS, _DEFAULT_FORMAL_FACE_NAMES
+
+
+def resolve_effective_register(
+    *,
+    speaker: str = "",
+    speaker_style: str | None = None,
+    bucket: UnitBucket | str = "DIALOGUE",
+    style_profile: Any | None = None,
+    default_register: RegisterKind | None = None,
+    formal_speakers: frozenset[str] | None = None,
+    formal_face_names: frozenset[str] | None = None,
+) -> RegisterKind | None:
+    """Central 8-tier Indonesian register resolver shared by PostEditor, QA, and AITranslator."""
+    cand_style = (speaker_style or "").strip().lower()
+    if cand_style in ("santai", "netral", "formal"):
+        return cand_style  # type: ignore[return-value]
+
+    eff_default_reg: RegisterKind | None
+    if default_register is not None:
+        eff_default_reg = (
+            "netral"
+            if default_register == "santai"
+            and style_profile is not None
+            and getattr(style_profile, "default_casualness_tier", None) == "tier_1_sopan_santai"
+            else default_register
+        )
+    elif style_profile is not None:
+        prof_tier = getattr(style_profile, "default_casualness_tier", None)
+        if prof_tier == "tier_1_sopan_santai":
+            eff_default_reg = "netral"
+        elif prof_tier in ("tier_2_santai_natural", "tier_3_sangat_gaul"):
+            eff_default_reg = "santai"
+        else:
+            eff_default_reg = None
+    else:
+        eff_default_reg = None
+
+    bucket_key = (bucket or "DIALOGUE").strip().upper()
+    sp_clean = (speaker or "").strip()
+    speaker_lower = sp_clean.lower()
+
+    if speaker_lower == "narrator":
+        narrator_tier = _resolve_narrator_tier(style_profile)
+        if bucket_key in ("SCROLL", "UI_MENU", "BATTLE_LOG"):
+            if narrator_tier == "tier_3_sangat_gaul":
+                return eff_default_reg if eff_default_reg is not None else "santai"
+            return "netral"
+        if narrator_tier == "tier_1_sopan_santai":
+            return "netral"
+        return eff_default_reg
+
+    if sp_clean:
+        if style_profile is not None and hasattr(style_profile, "resolve_speaker_rule"):
+            sp_rule = style_profile.resolve_speaker_rule(sp_clean)
+            if sp_rule is not None:
+                if getattr(sp_rule, "voice_archetype", None) in ("noble_formal", "elder_archaic"):
+                    return "formal"
+                if getattr(sp_rule, "casualness_tier", None) == "tier_1_sopan_santai":
+                    return "netral"
+
+        if style_profile is not None and getattr(style_profile, "formal_speakers", ()):
+            profile_formal_raw = style_profile.formal_speakers
+            profile_formal = {s.strip().lower() for s in profile_formal_raw if s.strip()}
+            if speaker_lower in profile_formal or sp_clean in profile_formal_raw:
+                return "formal"
+
+        if sp_clean in _JP_FORMAL_SPEAKERS or sp_clean.endswith(_JP_FORMAL_SUFFIXES):
+            return "formal"
+
+        if formal_speakers is None or formal_face_names is None:
+            def_formal, def_faces = _load_default_formal_meta()
+            eff_formal = def_formal if formal_speakers is None else formal_speakers
+            eff_faces = def_faces if formal_face_names is None else formal_face_names
+        else:
+            eff_formal = formal_speakers
+            eff_faces = formal_face_names
+
+        if speaker_lower.startswith("face:"):
+            raw_face = speaker_lower[5:]
+            base_face = raw_face.rsplit("_", 1)[0]
+            if raw_face in eff_faces or base_face in eff_faces:
+                return "formal"
+
+        if speaker_lower in eff_formal:
+            return "formal"
+        speaker_words = set(re.findall(r"[a-z]+", speaker_lower))
+        if _GENERAL_STORE_SPEAKER_RE.search(speaker_lower) is not None:
+            speaker_words.discard("general")
+        if speaker_words & eff_formal:
+            return "formal"
+
+    return eff_default_reg
+
+
 class PostEditor:
     """Applies register pronouns, RPG calque fixes, and punctuation polish safely."""
 
@@ -3053,61 +3559,16 @@ class PostEditor:
         style_profile: Any | None = None,
     ) -> RegisterKind:
         """Choose Indonesian register from explicit style or formal speaker titles."""
-        if speaker_style in ("santai", "netral", "formal"):
-            return speaker_style
-
-        eff_default_reg: RegisterKind = (
-            "netral"
-            if self.default_register == "santai"
-            and style_profile is not None
-            and getattr(style_profile, "default_casualness_tier", None) == "tier_1_sopan_santai"
-            else self.default_register
+        resolved = resolve_effective_register(
+            speaker=speaker,
+            speaker_style=speaker_style,
+            bucket=bucket,
+            style_profile=style_profile,
+            default_register=self.default_register,
+            formal_speakers=self.formal_speakers,
+            formal_face_names=self.formal_face_names,
         )
-
-        bucket_key = bucket.strip().upper()
-        speaker_lower = speaker.strip().lower()
-        if speaker_lower == "narrator":
-            narrator_tier = _resolve_narrator_tier(style_profile)
-            if bucket_key in ("SCROLL", "UI_MENU", "BATTLE_LOG"):
-                if narrator_tier == "tier_3_sangat_gaul":
-                    return eff_default_reg
-                return "netral"
-            if narrator_tier == "tier_1_sopan_santai":
-                return "netral"
-            return eff_default_reg
-
-        if (
-            speaker_lower
-            and style_profile is not None
-            and hasattr(style_profile, "resolve_speaker_rule")
-        ):
-            sp_rule = style_profile.resolve_speaker_rule(speaker)
-            if sp_rule is not None:
-                if getattr(sp_rule, "voice_archetype", None) in ("noble_formal", "elder_archaic"):
-                    return "formal"
-                if getattr(sp_rule, "casualness_tier", None) == "tier_1_sopan_santai":
-                    return "netral"
-
-        if speaker_lower.startswith("face:"):
-            raw_face = speaker_lower[5:]
-            base_face = raw_face.rsplit("_", 1)[0]
-            if raw_face in self.formal_face_names or base_face in self.formal_face_names:
-                return "formal"
-
-        sp_clean = speaker.strip()
-        if sp_clean.endswith(("様", "先生", "殿")):
-            return "formal"
-        if style_profile is not None and getattr(style_profile, "formal_speakers", ()):
-            profile_formal_raw = style_profile.formal_speakers
-            profile_formal = {s.strip().lower() for s in profile_formal_raw if s.strip()}
-            if speaker_lower in profile_formal or sp_clean in profile_formal_raw:
-                return "formal"
-
-        speaker_words = set(re.findall(r"[a-z]+", speaker_lower))
-        if speaker_lower in self.formal_speakers or (speaker_words & self.formal_speakers):
-            return "formal"
-
-        return eff_default_reg
+        return resolved if resolved is not None else self.default_register
 
     def postedit(
         self,
@@ -3237,6 +3698,11 @@ class PostEditor:
             if is_en_source
             else ()
         )
+        src_words_lower = (
+            frozenset(re.findall(r"[a-z]+", (source_text or "").lower()))
+            if hybrid_fantasy_candidates
+            else frozenset()
+        )
 
         at_sentence_start = True
         cap_next_text = False
@@ -3264,10 +3730,12 @@ class PostEditor:
             source_lang=eff_source_lang,
             source_tokens=src_tokens,
         )
+        prev_plain_tail = ""
         for is_term, payload in items:
             if is_term:
                 assert isinstance(payload, str)
                 out.append(payload)
+                prev_plain_tail = _append_collapsed_tail(prev_plain_tail, payload)
                 at_sentence_start = False
                 cap_next_text = False
                 cap_unit_start = False
@@ -3302,6 +3770,7 @@ class PostEditor:
                     cap_next_text = True
                     continue
                 if payload.kind in _PRINTING_ESCAPE_KINDS:
+                    prev_plain_tail = ""
                     at_sentence_start = False
                     cap_next_text = False
                     cap_unit_start = False
@@ -3327,6 +3796,7 @@ class PostEditor:
                 bucket=bucket,
                 span_starts_sentence=at_sentence_start,
                 source_all_caps=source_all_caps,
+                preceding_text=prev_plain_tail,
             )
             if bucket_key in _STUTTER_PRONOUN_BUCKETS:
                 span = _normalize_cross_letter_stutters(span)
@@ -3348,6 +3818,7 @@ class PostEditor:
                 bucket=bucket,
                 span_starts_sentence=at_sentence_start,
                 source_all_caps=source_all_caps,
+                preceding_text=prev_plain_tail,
             )
             span = _apply_compiled_rules(
                 span,
@@ -3355,12 +3826,14 @@ class PostEditor:
                 bucket=bucket,
                 span_starts_sentence=at_sentence_start,
                 source_all_caps=source_all_caps,
+                preceding_text=prev_plain_tail,
             )
             span = _apply_compiled_rules(
                 span,
                 self._interjections,
                 bucket=bucket,
                 span_starts_sentence=at_sentence_start,
+                preceding_text=prev_plain_tail,
             )
             span = _apply_compiled_rules(
                 span,
@@ -3368,6 +3841,7 @@ class PostEditor:
                 bucket=bucket,
                 register=forbidden_register,
                 span_starts_sentence=at_sentence_start,
+                preceding_text=prev_plain_tail,
             )
             if (
                 self._possessive_clitics is not None
@@ -3376,7 +3850,11 @@ class PostEditor:
             ):
                 span = _apply_possessive_clitics(span, self._possessive_clitics, register=register)
                 span = _normalize_hp_possessives(span, register=register)
+            span = _fix_duplicate_clitics(span)
+            span = _fix_double_nya(span)
             span = _normalize_hp_clitic_spacing(span)
+            span = _normalize_non_hp_clitic_spacing(span)
+            span = _normalize_di_hp_hyphen(span)
             span = _fix_duplicate_negations(span)
             if narrator_cleanup_active:
                 span, in_quote = _cleanup_narrator_nggak_with_quotes(span, in_quote)
@@ -3387,17 +3865,17 @@ class PostEditor:
             if spaced_stat_pairs:
                 span = _split_glued_stat_acronyms_span(span, spaced_stat_pairs)
             if hybrid_fantasy_candidates:
-                span = _recover_hybrid_fantasy_span(span, hybrid_fantasy_candidates)
-            span = _fix_duplicate_clitics(span)
-            span = _fix_clitic_typos(span)
-            span = _fix_misused_deity_nya(
+                span = _recover_hybrid_fantasy_span(
+                    span,
+                    hybrid_fantasy_candidates,
+                    source_words_lower=src_words_lower,
+                )
+            span = normalize_clitic_chains_in_span(
                 span,
-                self.deity_nya_whitelist,
-                ambiguous_stems=self.ambiguous_deity_nya_stems,
+                deity_nya_whitelist=self.deity_nya_whitelist,
+                ambiguous_deity_nya_stems=self.ambiguous_deity_nya_stems,
                 has_deity_context=has_deity_context,
             )
-            span = _fix_clitic_hyphens(span)
-            span = _fix_double_nya(span)
             if self._decade_fix_enabled and "-an" in span.lower():
 
                 def _replace_decade(match: re.Match[str], src: str = span) -> str:
@@ -3507,6 +3985,7 @@ class PostEditor:
                 else:
                     span = stripped_span
             out.append(span)
+            prev_plain_tail = _append_collapsed_tail(prev_plain_tail, span)
 
         edited = "".join(out)
         edited_tokens: tuple[EscapeToken, ...] | None = None
@@ -3578,14 +4057,39 @@ def build_free_style_guide_hash(
     free_register: RegisterKind,
     style_profile: GameStyleProfile | None,
 ) -> str:
-    """Return cache-compatible style_guide_hash preserving zero invalidation on tier_2."""
+    """Return cache-compatible style_guide_hash preserving zero invalidation on defaults."""
     narrator_rule = (
         style_profile.resolve_speaker_rule("NARRATOR") if style_profile is not None else None
     )
     narrator_tier = narrator_rule.casualness_tier if narrator_rule is not None else ""
+    parts = [f"register={free_register}"]
     if narrator_tier in ("tier_1_sopan_santai", "tier_3_sangat_gaul"):
-        return hash_source_text(f"register={free_register}:narrator={narrator_tier}")
-    return hash_source_text(f"register={free_register}")
+        parts.append(f"narrator={narrator_tier}")
+    if style_profile is not None:
+        if (
+            free_register == "santai"
+            and style_profile.default_casualness_tier == "tier_1_sopan_santai"
+        ):
+            parts.append(f"default_tier={style_profile.default_casualness_tier}")
+        pm_entries = sorted(
+            (
+                f"{spk.strip()}={rule.self_pronoun}/{rule.other_pronoun}/"
+                f"{rule.casualness_tier}/{rule.voice_archetype}"
+            )
+            for spk, rule in style_profile.pronoun_matrix.items()
+            if spk.strip() and spk.strip().upper() != "NARRATOR"
+        )
+        if pm_entries:
+            parts.append("pm=" + ";".join(pm_entries))
+        formal = sorted({s.strip() for s in style_profile.formal_speakers if s.strip()})
+        if formal:
+            parts.append("formal=" + ",".join(formal))
+        if style_profile.sfx_mode != "localize":
+            parts.append(f"sfx={style_profile.sfx_mode}")
+        slang = sorted({s.strip() for s in style_profile.slang_allowlist if s.strip()})
+        if slang:
+            parts.append("slang=" + ",".join(slang))
+    return hash_source_text(":".join(parts))
 
 
 def postedit_indonesian(

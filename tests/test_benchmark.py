@@ -145,9 +145,12 @@ def test_offline_benchmark_runner_and_cli_artifacts(
     regex = pipelines["regex_shield"]
     raw = pipelines["raw_google"]
 
-    for p in pipelines.values():
+    for key, p in pipelines.items():
         assert 0.0 <= p["escape_preservation_pct"] <= 100.0
-        assert 0.0 <= p["layout_safety_pct"] <= 100.0
+        if key == "raw_google":
+            assert p["layout_safety_pct"] is None
+        else:
+            assert 0.0 <= p["layout_safety_pct"] <= 100.0
         assert 0.0 <= p["forbidden_free_pct"] <= 100.0
         assert 0.0 <= p["parity_pct"] <= 100.0
         assert 0.0 <= p["chrf"] <= 100.0

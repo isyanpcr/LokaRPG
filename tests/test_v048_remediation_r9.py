@@ -762,9 +762,9 @@ def test_r9_p3_qa_hyphenated_mu_and_postedit_refinements() -> None:
     pe = PostEditor(default_register="netral")
     assert pe.postedit("Saya tahu Anda membawa tas saya.") == "Saya tahu Anda membawa tas saya."
     assert pe.postedit("HP saya penuh.") == "HP saya penuh."
-    # MPmu -> MP mu
+    # MPmu stays glued (HP-only spacing invariant)
     pe_santai = PostEditor(default_register="santai")
-    assert pe_santai.postedit("MPmu tinggal 10!") == "MP mu tinggal 10!"
+    assert pe_santai.postedit("MPmu tinggal 10!") == "MPmu tinggal 10!"
     # _HTML_TRAILING_TAG_RE must NOT match arbitrary '<not a tag>'
     assert repair_unclosed_jp_quote('"Halo <not a tag>', "「こんにちは」") == '"Halo <not a tag>"'
     # _cleanup_narrator_nggak_with_quotes skips single quotes & handles 'enggak'
@@ -939,7 +939,7 @@ def test_r9_p3_preview_assets_logic_scanner_ci_packaging_docs_and_r7() -> None:
     attest_if = str(pub["jobs"]["attest-build"].get("if", ""))
     assert "refs/tags/v" in attest_if and "prerelease" in attest_if
     win_rel_runs = "\n".join(
-        str(s.get("run", "")) for s in pub["jobs"]["windows-portable-release"]["steps"]
+        str(s.get("run", "")) for s in pub["jobs"]["windows-portable-build"]["steps"]
     )
     assert "pip-audit" in win_rel_runs and "CVE-2026-137940" in win_rel_runs
 

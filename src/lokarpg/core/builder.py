@@ -725,7 +725,11 @@ def build_patch_zip(
                                 enable_mz_slug_macros=parsed.profile.engine != "mv",
                             )
                             if patched_p_text != orig_p_text:
-                                patched_p_bytes = patched_p_text.encode("utf-8")
+                                patched_p_bytes = patched_p_text.encode(
+                                    "utf-8-sig"
+                                    if orig_p_bytes.startswith(b"\xef\xbb\xbf")
+                                    else "utf-8"
+                                )
                                 try:
                                     app_rel = (
                                         parsed.profile.app_root.resolve()
@@ -812,14 +816,20 @@ def _atomic_write_text(path: Path, text: str) -> Path:
     out.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".lokarpg-", suffix=".tmp", dir=out.parent)
     tmp_path = Path(tmp_name)
+    fd_owned = False
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+            fd_owned = True
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
         _replace_with_retry(tmp_path, out)
     except BaseException:
-        tmp_path.unlink(missing_ok=True)
+        if not fd_owned:
+            with suppress(OSError):
+                os.close(fd)
+        with suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
         raise
     return out
 
@@ -1479,13 +1489,18 @@ def export_review_xlsx(
         out.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp_name = tempfile.mkstemp(prefix=".lokarpg-", suffix=".tmp", dir=out.parent)
         tmp_path = Path(tmp_name)
+        fd_owned = False
         try:
             with os.fdopen(fd, "wb") as handle:
+                fd_owned = True
                 wb.save(handle)
                 handle.flush()
                 os.fsync(handle.fileno())
             _replace_with_retry(tmp_path, out)
         finally:
+            if not fd_owned:
+                with suppress(OSError):
+                    os.close(fd)
             with suppress(OSError):
                 tmp_path.unlink(missing_ok=True)
         return out
@@ -1570,9 +1585,10 @@ def import_review_xlsx(
 
     wb = openpyxl.load_workbook(xlsx_path, read_only=True, data_only=False)
     wb_values = None
-    canonical_source_by_uid: dict[str, str] = (
-        {u.unit_id: u.source_text for u in parsed.units} if parsed is not None else {}
+    unit_by_uid: dict[str, TextUnit] = (
+        {u.unit_id: u for u in parsed.units} if parsed is not None else {}
     )
+    missing_uids: list[str] = []
     try:
         if "Review" in wb.sheetnames or "Quarantined" in wb.sheetnames:
             sheets = [wb[name] for name in ("Review", "Quarantined") if name in wb.sheetnames]
@@ -1734,10 +1750,22 @@ def import_review_xlsx(
             if uid_str in conflicted_uids:
                 continue
             uid_str, bucket_str, speaker_str, src_str, dst_str = row_tuple
+            if parsed is not None:
+                unit = unit_by_uid.get(uid_str)
+                if unit is None:
+                    missing_uids.append(uid_str)
+                    continue
+                canonical_src = unit.source_text
+                canonical_speaker = unit.speaker
+                canonical_bucket = unit.bucket
+            else:
+                canonical_src = src_str
+                canonical_speaker = speaker_str
+                canonical_bucket = bucket_str
             validation = validate_translation(
-                src_str,
+                canonical_src,
                 dst_str,
-                bucket=_coerce_bucket(bucket_str),
+                bucket=_coerce_bucket(canonical_bucket),
                 source_lang=source_lang,
                 custom_tags=custom_tags,
                 enable_mz_slug_macros=enable_mz_slug,
@@ -1750,11 +1778,10 @@ def import_review_xlsx(
                 )
                 continue
 
-            canonical_src = canonical_source_by_uid.get(uid_str, src_str)
             unit_manual_key = _build_unit_manual_xlsx_key(
                 uid_str,
-                speaker_str,
-                bucket_str,
+                canonical_speaker,
+                canonical_bucket,
                 canonical_src,
                 source_lang=source_lang,
             )
@@ -1766,8 +1793,8 @@ def import_review_xlsx(
                 glossary_hash="none",
                 pronoun_matrix_hash="none",
                 style_guide_hash="none",
-                speaker_id=speaker_str,
-                context_bucket=bucket_str,
+                speaker_id=canonical_speaker,
+                context_bucket=canonical_bucket,
                 normalized_source=canonical_src,
                 source_lang=source_lang,
             )
@@ -1780,18 +1807,27 @@ def import_review_xlsx(
             lookup_keys.append(manual_key)
             if job_key is not None and job_key not in (unit_manual_key, manual_key):
                 lookup_keys.append(job_key)
-            sig_distinct_dsts[(speaker_str, bucket_str, canonical_src)].add(dst_str)
+            sig_distinct_dsts[(canonical_speaker, canonical_bucket, canonical_src)].add(dst_str)
             candidates.append(
                 (
                     uid_str,
-                    bucket_str,
-                    speaker_str,
+                    canonical_bucket,
+                    canonical_speaker,
                     canonical_src,
                     dst_str,
                     unit_manual_key,
                     manual_key,
                     job_key,
                 )
+            )
+        if missing_uids:
+            sample = ", ".join(missing_uids[:10])
+            suffix = " ..." if len(missing_uids) > 10 else ""
+            logger.warning(
+                "Skipping %d XLSX unit_id(s) not found in project: %s%s",
+                len(missing_uids),
+                sample,
+                suffix,
             )
     finally:
         try:
@@ -1805,8 +1841,8 @@ def import_review_xlsx(
 
     existing_entries = cache.get_translations_batch(lookup_keys)
     tm_keys = [
-        (hash_source_text(canonical_source_by_uid.get(uid_str, src_str)), bucket_str)
-        for uid_str, bucket_str, _, src_str, *_ in candidates
+        (hash_source_text(src_str), bucket_str)
+        for _uid_str, bucket_str, _, src_str, *_ in candidates
     ]
     human_tm = cache.lookup_human_tm_batch(tm_keys, source_lang=source_lang)
     non_human_texts = cache.lookup_non_human_texts_batch(tm_keys, source_lang=source_lang)
@@ -1814,10 +1850,7 @@ def import_review_xlsx(
         cache.get_unit_repairs_batch(
             effective_job_id,
             source_lang,
-            [
-                (uid_str, hash_source_text(canonical_source_by_uid.get(uid_str, src_str)))
-                for uid_str, _, _, src_str, *_ in candidates
-            ],
+            [(uid_str, hash_source_text(src_str)) for uid_str, _, _, src_str, *_ in candidates],
         )
         if effective_job_id is not None
         else {}
@@ -1837,7 +1870,7 @@ def import_review_xlsx(
     ) in candidates:
         prog_record = prog_map.get(uid_str)
         is_quarantined = prog_record is not None and prog_record.status == "quarantined"
-        src_hash = hash_source_text(canonical_source_by_uid.get(uid_str, src_str))
+        src_hash = hash_source_text(src_str)
         repair_rec = accepted_repairs.get((uid_str, src_hash))
         accepted_repair_text = (
             repair_rec.repaired_text

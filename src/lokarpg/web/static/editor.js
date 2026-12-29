@@ -591,16 +591,24 @@
     }
   }
 
+  function getTextareaDraftText() {
+    if (!editorState.isOpen) {
+      return null;
+    }
+    const listEl = byId("editor-unit-list");
+    if (!listEl || typeof listEl.querySelector !== "function") {
+      return null;
+    }
+    const ta = listEl.querySelector("textarea.editor-textarea");
+    return ta && typeof ta.value === "string" ? ta.value : null;
+  }
+
   function hasDirtyTextareaDraft() {
     if (!editorState.isOpen || !editorState.activeUnitId) {
       return false;
     }
-    const listEl = byId("editor-unit-list");
-    if (!listEl || typeof listEl.querySelector !== "function") {
-      return false;
-    }
-    const ta = listEl.querySelector("textarea.editor-textarea");
-    if (!ta) {
+    const draftText = getTextareaDraftText();
+    if (draftText === null) {
       return false;
     }
     const unit = editorState.units.find((u) => u.unit_id === editorState.activeUnitId);
@@ -608,7 +616,7 @@
       return false;
     }
     const saved = unit.translated_text ?? unit.machine_text ?? "";
-    return ta.value !== saved;
+    return draftText !== saved;
   }
 
   function hasDirtyArtifacts() {
@@ -1904,8 +1912,13 @@
     if (edView) {
       edView.classList.remove("hidden");
     }
+    const prevEditorJobId = editorState.jobId;
     editorState.isOpen = true;
     editorState.jobId = jobId;
+    if (prevEditorJobId && prevEditorJobId !== jobId) {
+      editorState.artifactsDirty = false;
+      updateDirtyBadge();
+    }
     editorState.file = null;
     editorState.fileQuery = "";
     editorState.status = "all";
@@ -3344,9 +3357,15 @@
     }
   }
 
+  function isOpen() {
+    return Boolean(editorState.isOpen);
+  }
+
   if (typeof window !== "undefined") {
     window.LokaEditor = {
+      isOpen,
       hasUnsavedChanges,
+      getTextareaDraftText,
       hasDirtyTextareaDraft,
       hasDirtyArtifacts,
       markArtifactsClean,

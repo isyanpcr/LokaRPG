@@ -261,7 +261,7 @@
             </button>
             <button type="button" class="preset-card" data-preset="value" aria-pressed="false">
               <span class="preset-card-head">
-                <strong class="preset-card-title">Campuran (Hybrid)</strong>
+                <strong class="preset-card-title">Campuran Pintar</strong>
               </span>
               <span class="preset-card-desc">Cerita AI · Menu gratis</span>
             </button>
@@ -318,7 +318,7 @@
 
             <div class="field-block hidden" id="hybrid-register-group">
               <span class="field-label">Gaya Sapaan Jalur Gratis (Opsional)</span>
-              <div class="pill-group" role="group" aria-label="Pilih Gaya Sapaan Mode Hybrid">
+              <div class="pill-group" role="group" aria-label="Pilih Gaya Sapaan Campuran Pintar">
                 <button type="button" class="choice-pill hybrid-register-pill" data-hybrid-register="" aria-pressed="true">Ikuti Profil</button>
                 <button type="button" class="choice-pill hybrid-register-pill" data-hybrid-register="santai" aria-pressed="false">Santai</button>
                 <button type="button" class="choice-pill hybrid-register-pill" data-hybrid-register="netral" aria-pressed="false">Netral</button>
@@ -670,6 +670,13 @@
               <details id="live-events-disclosure" class="disclosure disclosure-nested">
                 <summary id="live-events-summary">Catatan Aktivitas Terbaru</summary>
                 <div class="disclosure-body telemetry-events-body">
+                  <div class="telemetry-events-toolbar">
+                    <div class="event-filter-group" role="group" aria-label="Filter aktivitas">
+                      <button type="button" class="choice-pill event-filter-pill" data-event-filter="all" aria-pressed="true">Semua</button>
+                      <button type="button" class="choice-pill event-filter-pill" data-event-filter="warn_error" aria-pressed="false">Peringatan &amp; Error</button>
+                    </div>
+                    <button id="btn-live-copy-events" type="button" class="btn btn-soft btn-compact btn-copy-events">Salin Log</button>
+                  </div>
                   <ul id="live-events-list" class="telemetry-events"></ul>
                 </div>
               </details>
@@ -832,6 +839,13 @@
               <details id="result-events-disclosure" class="disclosure disclosure-nested">
                 <summary id="result-events-summary">Catatan Aktivitas Terbaru</summary>
                 <div class="disclosure-body telemetry-events-body">
+                  <div class="telemetry-events-toolbar">
+                    <div class="event-filter-group" role="group" aria-label="Filter aktivitas">
+                      <button type="button" class="choice-pill event-filter-pill" data-event-filter="all" aria-pressed="true">Semua</button>
+                      <button type="button" class="choice-pill event-filter-pill" data-event-filter="warn_error" aria-pressed="false">Peringatan &amp; Error</button>
+                    </div>
+                    <button id="btn-result-copy-events" type="button" class="btn btn-soft btn-compact btn-copy-events">Salin Log</button>
+                  </div>
                   <ul id="result-events-list" class="telemetry-events"></ul>
                 </div>
               </details>

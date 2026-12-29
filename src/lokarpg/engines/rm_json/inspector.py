@@ -7,6 +7,8 @@ import os
 import re
 import stat
 import tempfile
+import time
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, NoReturn
 from urllib.parse import unquote
@@ -209,7 +211,43 @@ def read_mv_json(path: Path, *, allowed_base: Path | None = None) -> Any:
     return decode_mv_json_bytes(path.read_bytes(), path)
 
 
-def write_mv_json(path: Path, data: Any) -> bytes:
+def _replace_with_retry(
+    src: Path,
+    dst: Path,
+    *,
+    attempts: int = 5,
+    base_delay: float = 0.02,
+) -> None:
+    for attempt in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            is_retryable = isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (
+                5,
+                32,
+            )
+            if not is_retryable or attempt == attempts - 1:
+                raise
+            time.sleep(base_delay * (attempt + 1))
+
+
+def _fsync_parent_dir(dir_path: Path) -> None:
+    if os.name == "nt":
+        return
+    dir_fd = -1
+    try:
+        dir_fd = os.open(dir_path, os.O_RDONLY)
+        os.fsync(dir_fd)
+    except OSError:
+        return
+    finally:
+        if dir_fd >= 0:
+            with suppress(OSError):
+                os.close(dir_fd)
+
+
+def write_mv_json(path: Path, data: Any, *, fsync: bool = True) -> bytes:
     """Write MV JSON as single-line compact UTF-8 without BOM."""
     serialized = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     payload = serialized.encode("utf-8")
@@ -219,12 +257,23 @@ def write_mv_json(path: Path, data: Any) -> bytes:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     tmp_path = Path(tmp_name)
+    fd_owned = False
     try:
         with os.fdopen(fd, "wb") as handle:
+            fd_owned = True
             handle.write(payload)
-        os.replace(tmp_path, path)
+            handle.flush()
+            if fsync:
+                os.fsync(handle.fileno())
+        _replace_with_retry(tmp_path, path)
+        if fsync and os.name != "nt":
+            _fsync_parent_dir(path.parent)
     except BaseException:
-        tmp_path.unlink(missing_ok=True)
+        if not fd_owned:
+            with suppress(OSError):
+                os.close(fd)
+        with suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
         raise
     return payload
 
@@ -529,14 +578,30 @@ def _is_js_ident_char(ch: str) -> bool:
     return ch.isalnum() or ch in ("_", "$")
 
 
+def _find_js_line_end(text: str, start: int) -> int:
+    """Return index of the next JS line terminator (`\\n`, `\\r`, `\\u2028`, `\\u2029`) or EOF."""
+    length = len(text)
+    pos = start
+    while pos < length:
+        if text[pos] in ("\n", "\r", "\u2028", "\u2029"):
+            return pos
+        pos += 1
+    return length
+
+
 def _skip_js_ws_and_comments(text: str, pos: int) -> int:
     length = len(text)
     while pos < length:
         if text[pos].isspace():
             pos += 1
         elif text.startswith("//", pos):
-            newline = text.find("\n", pos + 2)
-            pos = length if newline == -1 else newline + 1
+            nl = _find_js_line_end(text, pos + 2)
+            if nl >= length:
+                pos = length
+            elif text.startswith("\r\n", nl):
+                pos = nl + 2
+            else:
+                pos = nl + 1
         elif text.startswith("/*", pos):
             end = text.find("*/", pos + 2)
             pos = length if end == -1 else end + 2
@@ -545,18 +610,115 @@ def _skip_js_ws_and_comments(text: str, pos: int) -> int:
     return pos
 
 
-def _skip_js_string(text: str, pos: int) -> int:
+def _skip_js_string(
+    text: str,
+    pos: int,
+    *,
+    dead_bt_starts: set[int] | None = None,
+) -> int:
     quote = text[pos]
-    pos += 1
     length = len(text)
-    while pos < length:
-        ch = text[pos]
-        if ch == "\\":
-            pos += 2
-        elif ch == quote:
-            return pos + 1
-        else:
-            pos += 1
+    if quote in ("'", '"'):
+        pos += 1
+        while pos < length:
+            ch = text[pos]
+            if ch == "\\":
+                pos += 3 if text.startswith("\r\n", pos + 1) else 2
+            elif ch in ("\r", "\n", "\u2028", "\u2029"):
+                return pos
+            elif ch == quote:
+                return pos + 1
+            else:
+                pos += 1
+        return length
+
+    if dead_bt_starts is not None and pos in dead_bt_starts:
+        return length
+
+    bt_stack: list[int] = [pos]
+    expr_stack: list[list[Any]] = []
+    cur = pos + 1
+    while bt_stack and cur < length:
+        if len(expr_stack) < len(bt_stack):
+            ch = text[cur]
+            if ch == "\\":
+                cur += 3 if text.startswith("\r\n", cur + 1) else 2
+                continue
+            if ch == "$" and cur + 1 < length and text[cur + 1] == "{":
+                expr_stack.append([cur + 2, -1, -1, 1, [], -1])
+                cur += 2
+                continue
+            if ch == "`":
+                bt_stack.pop()
+                cur += 1
+                if not bt_stack:
+                    return cur
+                expr_stack[-1][1] = cur - 1
+                continue
+            cur += 1
+            continue
+
+        es = expr_stack[-1]
+        ich = text[cur]
+        if text.startswith("//", cur):
+            nl = _find_js_line_end(text, cur + 2)
+            if nl >= length:
+                cur = length
+            elif text.startswith("\r\n", nl):
+                cur = nl + 2
+            else:
+                cur = nl + 1
+            continue
+        if text.startswith("/*", cur):
+            end_c = text.find("*/", cur + 2)
+            cur = length if end_c == -1 else end_c + 2
+            continue
+        if ich == "/" and _can_start_js_regex(
+            text,
+            cur,
+            after_cond_paren=(es[1] >= 0 and es[1] == es[5]),
+            eff_prev_idx=es[1],
+            prev_was_regex=(es[1] >= 0 and es[1] == es[2]),
+        ):
+            end_rx = _skip_js_regex(text, cur)
+            es[1] = end_rx - 1
+            es[2] = end_rx - 1
+            cur = end_rx
+            continue
+        if ich in ("'", '"'):
+            q_end = _skip_js_string(text, cur)
+            es[1] = q_end - 1 if q_end > cur else cur
+            cur = q_end
+            continue
+        if ich == "`":
+            if dead_bt_starts is not None and cur in dead_bt_starts:
+                return length
+            bt_stack.append(cur)
+            cur += 1
+            continue
+        if ich == "(":
+            es[4].append(_is_preceded_by_cond_kw(text, cur, es[1]))
+            es[1] = cur
+        elif ich == ")":
+            if es[4] and es[4].pop():
+                es[5] = cur
+            es[1] = cur
+        elif ich == "{":
+            es[3] += 1
+            es[1] = cur
+        elif ich == "}":
+            es[3] -= 1
+            if es[3] == 0:
+                expr_stack.pop()
+                cur += 1
+                continue
+            es[1] = cur
+        elif not ich.isspace():
+            es[1] = cur
+        cur += 1
+
+    if bt_stack and dead_bt_starts is not None:
+        dead_bt_starts.update(bt_stack)
     return length
 
 
@@ -569,7 +731,6 @@ _JS_REGEX_PREFIX_KEYWORDS: frozenset[str] = frozenset(
         "void",
         "delete",
         "in",
-        "of",
         "instanceof",
         "new",
         "yield",
@@ -580,16 +741,218 @@ _JS_REGEX_PREFIX_KEYWORDS: frozenset[str] = frozenset(
 )
 
 
-def _can_start_js_regex(text: str, slash_pos: int) -> bool:
-    prev = slash_pos - 1
-    while prev >= 0 and text[prev].isspace():
-        prev -= 1
+def _is_member_access_dot(text: str, floor: int, dot_idx: int) -> bool:
+    """Return True when `text[dot_idx]` is a property-access `.` (not `...` spread)."""
+    if dot_idx < floor or text[dot_idx] != ".":
+        return False
+    return not (dot_idx - 2 >= floor and text[dot_idx - 1] == "." and text[dot_idx - 2] == ".")
+
+
+def _prev_js_line_start(text: str, floor: int, idx: int) -> int:
+    nl_n = text.rfind("\n", floor, idx + 1)
+    nl_r = text.rfind("\r", floor, idx + 1)
+    start = max(floor, nl_n + 1, nl_r + 1)
+    if not text.isascii():
+        nl_ls = text.rfind("\u2028", start, idx + 1)
+        nl_ps = text.rfind("\u2029", start, idx + 1)
+        start = max(start, nl_ls + 1, nl_ps + 1)
+    return start
+
+
+def _find_js_block_comment_open(text: str, floor: int, close_star_idx: int) -> int:
+    """Find the outermost `/*` matching `*/` at `close_star_idx` linearly."""
+    last_open = text.rfind("/*", floor, close_star_idx)
+    if last_open == -1:
+        return -1
+    prev_close = text.rfind("*/", floor, last_open)
+    if prev_close != -1:
+        if prev_close > floor and text[prev_close - 1] == "/":
+            prev_prev_close = text.rfind("*/", floor, prev_close - 1)
+            earlier_from = floor if prev_prev_close == -1 else prev_prev_close + 2
+            bound = (
+                prev_close - 1
+                if text.find("/*", earlier_from, prev_close - 1) == -1
+                else prev_close + 2
+            )
+        else:
+            bound = prev_close + 2
+    else:
+        bound = floor
+
+    search_pos = bound
+    while True:
+        cand = text.find("/*", search_pos, last_open)
+        if cand == -1:
+            return last_open
+        line_start = _prev_js_line_start(text, floor, cand)
+        q: str | None = None
+        in_lc = False
+        k = line_start
+        while k < cand:
+            c = text[k]
+            if q is not None:
+                if c == "\\" and k + 1 < cand:
+                    k += 2
+                    continue
+                if c == q:
+                    q = None
+                k += 1
+                continue
+            if c == "/" and k + 1 < cand and text[k + 1] == "/":
+                in_lc = True
+                break
+            if c in ("'", '"', "`"):
+                q = c
+            k += 1
+        if not in_lc and q is None:
+            return cand
+        if in_lc:
+            nl_n = text.find("\n", cand + 2, last_open)
+            nl_r = text.find("\r", cand + 2, last_open)
+            if nl_n != -1 and nl_r != -1:
+                search_pos = min(nl_n, nl_r) + 1
+            elif nl_n != -1 or nl_r != -1:
+                search_pos = (nl_n if nl_n != -1 else nl_r) + 1
+            else:
+                return last_open
+        else:
+            j = cand + 2
+            while j < last_open:
+                cj = text[j]
+                if cj in ("\n", "\r"):
+                    j += 1
+                    break
+                if cj == "\\" and j + 1 < last_open:
+                    j += 2
+                    continue
+                if cj == q:
+                    j += 1
+                    break
+                j += 1
+            search_pos = j
+
+
+def _strip_js_line_comment_on_line(text: str, floor: int, idx: int) -> int | None:
+    """If `idx` lies inside a trailing `// ...` comment on its line, return index before `//`."""
+    line_start = _prev_js_line_start(text, floor, idx)
+    line_end = idx + 1
+    if text.find("//", line_start, line_end) == -1:
+        return None
+    k = line_start
+    first_close = text.find("*/", line_start, line_end)
+    if first_close != -1:
+        open_before = _find_js_block_comment_open(text, floor, first_close)
+        if open_before != -1 and open_before < line_start:
+            k = first_close + 2
+    q: str | None = None
+    in_bc = False
+    while k < line_end:
+        c = text[k]
+        if in_bc:
+            if c == "*" and k + 1 < line_end and text[k + 1] == "/":
+                in_bc = False
+                k += 2
+                continue
+            k += 1
+            continue
+        if q is not None:
+            if c == "\\" and k + 1 < line_end:
+                k += 2
+                continue
+            if c == q:
+                q = None
+            k += 1
+            continue
+        if c == "/" and k + 1 < line_end:
+            nxt = text[k + 1]
+            if nxt == "/":
+                return k - 1
+            if nxt == "*":
+                in_bc = True
+                k += 2
+                continue
+        elif c in ("'", '"', "`"):
+            q = c
+        k += 1
+    return None
+
+
+def _skip_ws_and_block_comments_back(text: str, floor: int, idx: int) -> int:
+    while idx >= floor:
+        crossed_nl = False
+        while idx >= floor and text[idx].isspace():
+            if text[idx] in ("\n", "\r", "\u2028", "\u2029"):
+                crossed_nl = True
+            idx -= 1
+        if idx < floor:
+            break
+        if crossed_nl:
+            lc_before = _strip_js_line_comment_on_line(text, floor, idx)
+            if lc_before is not None:
+                idx = lc_before
+                continue
+        if idx - 1 >= floor and text[idx] == "/" and text[idx - 1] == "*":
+            open_c = _find_js_block_comment_open(text, floor, idx - 1)
+            if open_c == -1:
+                break
+            idx = open_c - 1
+            continue
+        break
+    return idx
+
+
+def _is_preceded_by_cond_kw(
+    text: str, open_paren_pos: int, eff_prev_idx: int | None = None
+) -> bool:
+    if eff_prev_idx is not None:
+        scan = eff_prev_idx
+    else:
+        scan = open_paren_pos - 1
+        if scan >= 0 and (text[scan] == "/" or text[scan].isspace()):
+            scan = _skip_ws_and_block_comments_back(text, 0, scan)
+    if scan < 0 or not _is_js_ident_char(text[scan]):
+        return False
+    kw_end = scan + 1
+    kw_start = scan
+    while kw_start >= 0 and _is_js_ident_char(text[kw_start]):
+        kw_start -= 1
+    if text[kw_start + 1 : kw_end] not in ("if", "while", "for", "with"):
+        return False
+    p = kw_start
+    if p >= 0 and (text[p] == "/" or text[p].isspace()):
+        p = _skip_ws_and_block_comments_back(text, 0, p)
+    return not _is_member_access_dot(text, 0, p)
+
+
+def _can_start_js_regex(
+    text: str,
+    slash_pos: int,
+    *,
+    after_cond_paren: bool | None = None,
+    eff_prev_idx: int | None = None,
+    prev_was_regex: bool = False,
+) -> bool:
+    if eff_prev_idx is not None:
+        prev = eff_prev_idx
+    else:
+        prev = slash_pos - 1
+        if prev >= 0 and (text[prev] == "/" or text[prev].isspace()):
+            prev = _skip_ws_and_block_comments_back(text, 0, prev)
     if prev < 0:
         return True
     ch = text[prev]
+    if ch == "/":
+        return not prev_was_regex
+    if ch in ("+", "-"):
+        k = prev
+        while k >= 0 and text[k] == ch:
+            k -= 1
+        return ((prev - k) % 2) == 1
     if ch in "=(,[!?:;{}&|^~+-%*/<>":
         return True
     if ch == ")":
+        if after_cond_paren is not None:
+            return after_cond_paren
         depth = 1
         scan = prev - 1
         while scan >= 0 and depth > 0:
@@ -600,22 +963,19 @@ def _can_start_js_regex(text: str, slash_pos: int) -> bool:
                 depth -= 1
             scan -= 1
         if depth == 0:
-            while scan >= 0 and text[scan].isspace():
-                scan -= 1
-            if scan >= 0 and _is_js_ident_char(text[scan]):
-                kw_end = scan + 1
-                kw_start = scan
-                while kw_start >= 0 and _is_js_ident_char(text[kw_start]):
-                    kw_start -= 1
-                if text[kw_start + 1 : kw_end] in ("if", "while", "for", "with"):
-                    return True
+            return _is_preceded_by_cond_kw(text, scan + 1)
         return False
     if _is_js_ident_char(ch):
         end = prev + 1
         start = prev
         while start >= 0 and _is_js_ident_char(text[start]):
             start -= 1
-        return text[start + 1 : end] in _JS_REGEX_PREFIX_KEYWORDS
+        if text[start + 1 : end] not in _JS_REGEX_PREFIX_KEYWORDS:
+            return False
+        p = start
+        if p >= 0 and (text[p] == "/" or text[p].isspace()):
+            p = _skip_ws_and_block_comments_back(text, 0, p)
+        return not _is_member_access_dot(text, 0, p)
     return False
 
 
@@ -648,18 +1008,35 @@ def _find_plugins_array_start(text: str) -> int | None:
     length = len(text)
     target = "$plugins"
     target_len = len(target)
+    cond_paren_stack: list[bool] = []
+    last_closed_cond_paren_end = -1
+    eff_prev_idx = -1
+    last_regex_end_idx = -1
+    dead_bt_starts: set[int] = set()
 
     while pos < length:
         pos = _skip_js_ws_and_comments(text, pos)
         if pos >= length:
             return None
 
-        if text[pos] in ("'", '"', "`"):
-            pos = _skip_js_string(text, pos)
+        ch = text[pos]
+        if ch in ("'", '"', "`"):
+            end_pos = _skip_js_string(text, pos, dead_bt_starts=dead_bt_starts)
+            eff_prev_idx = end_pos - 1
+            pos = end_pos
             continue
 
-        if text[pos] == "/" and _can_start_js_regex(text, pos):
-            pos = _skip_js_regex(text, pos)
+        if ch == "/" and _can_start_js_regex(
+            text,
+            pos,
+            after_cond_paren=(eff_prev_idx >= 0 and eff_prev_idx == last_closed_cond_paren_end),
+            eff_prev_idx=eff_prev_idx,
+            prev_was_regex=(eff_prev_idx >= 0 and eff_prev_idx == last_regex_end_idx),
+        ):
+            end_pos = _skip_js_regex(text, pos)
+            eff_prev_idx = end_pos - 1
+            last_regex_end_idx = end_pos - 1
+            pos = end_pos
             continue
 
         if text.startswith(target, pos):
@@ -674,6 +1051,11 @@ def _find_plugins_array_start(text: str) -> int | None:
                         return arr_pos
                     return None
 
+        if ch == "(":
+            cond_paren_stack.append(_is_preceded_by_cond_kw(text, pos, eff_prev_idx))
+        elif ch == ")" and cond_paren_stack and cond_paren_stack.pop():
+            last_closed_cond_paren_end = pos
+        eff_prev_idx = pos
         pos += 1
 
     return None

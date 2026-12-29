@@ -609,6 +609,8 @@ def _evaluate_pipeline(
     elapsed_sec: float,
     config: LayoutConfig,
     measurer: TextWidthMeasurer,
+    force_no_lingua: bool = True,
+    layout_applicable: bool = True,
 ) -> dict[str, Any]:
     units_by_id = {u.unit_id: u for u in parsed.units}
     escape_ok = 0
@@ -643,7 +645,9 @@ def _evaluate_pipeline(
             layout_ok += 1
 
         if pre_vis:
-            qa_codes = {iss.code for iss in check_unit_qa(unit, pre_vis, force_no_lingua=True)}
+            qa_codes = {
+                iss.code for iss in check_unit_qa(unit, pre_vis, force_no_lingua=force_no_lingua)
+            }
             if not (qa_codes & {"qa_forbidden_word", "qa_forbidden_format"}):
                 forbidden_free += 1
             if not (qa_codes & {"qa_end_punctuation_mismatch", "qa_emoji_parity"}):
@@ -659,7 +663,7 @@ def _evaluate_pipeline(
         "label": _PIPELINE_LABELS[key],
         "total_items": total,
         "escape_preservation_pct": round((escape_ok / total) * 100.0, 1),
-        "layout_safety_pct": round((layout_ok / total) * 100.0, 1),
+        "layout_safety_pct": (round((layout_ok / total) * 100.0, 1) if layout_applicable else None),
         "forbidden_free_pct": round((forbidden_free / total) * 100.0, 1),
         "parity_pct": round((parity_ok / total) * 100.0, 1),
         "chrf": round(sum(chrf_scores) / total, 2),
@@ -711,9 +715,14 @@ def _format_report_md(results: dict[str, Any]) -> str:
         "|---|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for p in rows:
+        layout_cell = (
+            f"{p['layout_safety_pct']:.1f}%"
+            if p["layout_safety_pct"] is not None
+            else "N/A (`text-only`)"
+        )
         lines.append(
             f"| {p['label']} | {p['escape_preservation_pct']:.1f}% | "
-            f"{p['layout_safety_pct']:.1f}% | {p['forbidden_free_pct']:.1f}% | "
+            f"{layout_cell} | {p['forbidden_free_pct']:.1f}% | "
             f"{p['parity_pct']:.1f}% | {p['chrf']:.2f} | "
             f"{p['throughput_lps']:.1f} lines/s | ${p['api_cost_usd']:.2f} |"
         )
@@ -742,8 +751,10 @@ async def run_benchmark_async(
     dataset_path: Path = DEFAULT_DATASET_PATH,
     offline: bool = False,
     output_dir: Path | None = None,
+    no_lingua: bool | None = None,
 ) -> dict[str, Any]:
     """Run all 3 translation pipelines against the benchmark dataset and write reports."""
+    eff_no_lingua = True if (offline or no_lingua is None) else bool(no_lingua)
     dataset = json.loads(dataset_path.read_text(encoding="utf-8"))
     parsed = _build_benchmark_project(dataset)
     config = resolve_layout_config(parsed.profile)
@@ -781,6 +792,8 @@ async def run_benchmark_async(
         elapsed_sec=raw_time,
         config=config,
         measurer=measurer,
+        force_no_lingua=eff_no_lingua,
+        layout_applicable=False,
     )
     regex_eval = _evaluate_pipeline(
         "regex_shield",
@@ -792,6 +805,7 @@ async def run_benchmark_async(
         elapsed_sec=regex_time,
         config=config,
         measurer=measurer,
+        force_no_lingua=eff_no_lingua,
     )
     loka_eval = _evaluate_pipeline(
         "lokarpg",
@@ -803,6 +817,7 @@ async def run_benchmark_async(
         elapsed_sec=loka_time,
         config=config,
         measurer=measurer,
+        force_no_lingua=eff_no_lingua,
     )
 
     sample_ids = ("bm_001", "bm_015", "bm_037", "bm_051", "bm_061", "bm_074")
@@ -822,6 +837,12 @@ async def run_benchmark_async(
 
     payload: dict[str, Any] = {
         "version": "0.2.0",
+        "scoring_policy_version": "2.0.0",
+        "dataset_version": dataset_path.name,
+        "lingua_enabled": not eff_no_lingua,
+        "qa_mode": "deterministic_no_lingua" if eff_no_lingua else "full_with_lingua",
+        "layout_evaluation_scope": "structured_pipelines_only",
+        "baseline_prompt_policy": "direct_unshielded_mt_no_postedit",
         "generated_utc": datetime.now(UTC).isoformat(timespec="seconds"),
         "mode": "offline" if offline else "live",
         "total_items": len(dataset),
@@ -848,6 +869,7 @@ def run_benchmark(
     dataset_path: Path = DEFAULT_DATASET_PATH,
     offline: bool = False,
     output_dir: Path | None = None,
+    no_lingua: bool | None = None,
 ) -> dict[str, Any]:
     """Synchronous wrapper executing the EN->ID comparative benchmark suite."""
     return asyncio.run(
@@ -855,6 +877,7 @@ def run_benchmark(
             dataset_path=dataset_path,
             offline=offline,
             output_dir=output_dir,
+            no_lingua=no_lingua,
         )
     )
 
@@ -866,6 +889,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--offline",
         action="store_true",
         help="Run deterministic offline simulation instead of live clients5 requests.",
+    )
+    parser.add_argument(
+        "--no-lingua",
+        action="store_true",
+        help="Disable lingua language detection for deterministic QA scoring.",
     )
     parser.add_argument(
         "--dataset",
@@ -884,6 +912,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         dataset_path=args.dataset,
         offline=args.offline,
         output_dir=args.output_dir,
+        no_lingua=bool(args.offline or args.no_lingua),
     )
     print(_format_report_md(payload))
     return 0
