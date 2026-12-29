@@ -574,13 +574,95 @@ def _open_job_lock_fd(
             raise
         return fd, created_new
 
+    import errno
+
+    from lokarpg.web.security import InputValidationError
+
     nofollow = getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_RDWR | nofollow, 0o600)
-        created_new = True
-    except FileExistsError:
-        fd = os.open(str(lock_path), os.O_RDWR | nofollow)
-        created_new = False
+    symlink_errnos = tuple(
+        err for err in (errno.ELOOP, getattr(errno, "EMLINK", None)) if err is not None
+    )
+    dir_symlink_errnos = (*symlink_errnos, errno.ENOTDIR)
+
+    if project_root is not None:
+        root_resolved = project_root.resolve()
+        rel: Path | None = None
+        for base in (project_root, root_resolved):
+            try:
+                rel = lock_path.relative_to(base)
+                break
+            except ValueError:
+                continue
+        if rel is None or not rel.parts or ".." in rel.parts:
+            raise InputValidationError(f"File .job.lock keluar dari root proyek: {lock_path}")
+        o_directory = getattr(os, "O_DIRECTORY", 0)
+        cur_fd = os.open(str(root_resolved), os.O_RDONLY | o_directory)
+        try:
+            for part in rel.parts[:-1]:
+                if part in ("", "."):
+                    continue
+                try:
+                    next_fd = os.open(
+                        part,
+                        os.O_RDONLY | o_directory | nofollow,
+                        dir_fd=cur_fd,
+                    )
+                except OSError as exc:
+                    if exc.errno in dir_symlink_errnos:
+                        raise InputValidationError(
+                            f"File .job.lock keluar dari root proyek melalui symlink: {lock_path}"
+                        ) from None
+                    raise
+                os.close(cur_fd)
+                cur_fd = next_fd
+            lock_name = rel.parts[-1]
+            try:
+                fd = os.open(
+                    lock_name,
+                    os.O_CREAT | os.O_EXCL | os.O_RDWR | nofollow,
+                    0o600,
+                    dir_fd=cur_fd,
+                )
+                created_new = True
+            except FileExistsError:
+                try:
+                    fd = os.open(lock_name, os.O_RDWR | nofollow, dir_fd=cur_fd)
+                except OSError as exc:
+                    if exc.errno in dir_symlink_errnos:
+                        raise InputValidationError(
+                            f"File .job.lock tidak aman (symlink): {lock_path}"
+                        ) from None
+                    raise
+                created_new = False
+            except OSError as exc:
+                if exc.errno in dir_symlink_errnos:
+                    raise InputValidationError(
+                        f"File .job.lock tidak aman (symlink): {lock_path}"
+                    ) from None
+                raise
+        finally:
+            with suppress(OSError):
+                os.close(cur_fd)
+    else:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_RDWR | nofollow, 0o600)
+            created_new = True
+        except FileExistsError:
+            try:
+                fd = os.open(str(lock_path), os.O_RDWR | nofollow)
+            except OSError as exc:
+                if exc.errno in symlink_errnos:
+                    raise InputValidationError(
+                        f"File .job.lock tidak aman (symlink): {lock_path}"
+                    ) from None
+                raise
+            created_new = False
+        except OSError as exc:
+            if exc.errno in symlink_errnos:
+                raise InputValidationError(
+                    f"File .job.lock tidak aman (symlink): {lock_path}"
+                ) from None
+            raise
     try:
         os.set_inheritable(fd, False)
     except BaseException:
@@ -771,6 +853,15 @@ class WorkspaceJobLock:
                         _unlock_and_close_fd(fd, locked=True)
                         fd = -1
                         continue
+                    try:
+                        assert_safe_workspace_path(
+                            self.lock_path,
+                            self.project_root,
+                            label=".job.lock",
+                        )
+                    except InputValidationError:
+                        is_hardlink = True
+                        raise
                 if not created_new:
                     meta = self._wait_for_fresh_empty_metadata()
                     holder_pid = meta.get("pid") if meta else None

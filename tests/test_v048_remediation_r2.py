@@ -21,13 +21,15 @@ from __future__ import annotations
 
 import json
 import sqlite3
-import time
 import zipfile
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import parse_qs
 
+import httpx
 import polib
 import pytest
+from conftest import wait_until
 from fastapi.testclient import TestClient
 from PIL import Image
 
@@ -274,7 +276,17 @@ def test_r2_p1_sqlite_editor_unit_index_paging_and_fuzzy_tm_recall(tmp_path: Pat
             ],
         },
     )
-    jm = JobManager(credential_store=CredentialStore(environ={}))
+
+    def _free_handler(request: httpx.Request) -> httpx.Response:
+        queries = parse_qs(request.content.decode("utf-8")).get("q") or request.url.params.get_list(
+            "q"
+        )
+        return httpx.Response(200, json=[f"Terjemahan: {q}" for q in queries])
+
+    jm = JobManager(
+        credential_store=CredentialStore(environ={}),
+        transport=httpx.MockTransport(_free_handler),
+    )
     app = create_app(port=18470, session_token="r2-tok", job_manager=jm)
     with TestClient(app, base_url="http://127.0.0.1:18470") as client:
         scan_id = client.post(
@@ -283,11 +295,23 @@ def test_r2_p1_sqlite_editor_unit_index_paging_and_fuzzy_tm_recall(tmp_path: Pat
         job_id = client.post(
             "/api/jobs", headers=HEADERS, json={"scan_id": scan_id, "mode": "free"}
         ).json()["job_id"]
-        for _ in range(60):
-            st = client.get(f"/api/jobs/{job_id}", headers=HEADERS).json()
-            if st.get("status") in ("completed", "failed", "cancelled", "paused"):
-                break
-            time.sleep(0.05)
+
+        def _terminal_snapshot() -> dict[str, object] | None:
+            st = client.get(f"/api/jobs/{job_id}", headers=HEADERS)
+            if st.status_code != 200:
+                return None
+            data = st.json()
+            if data.get("status") in ("completed", "failed", "cancelled", "paused"):
+                return data
+            return None
+
+        final_snap = wait_until(
+            _terminal_snapshot,
+            timeout=15.0,
+            interval=0.05,
+            message=f"job {job_id} did not reach terminal status",
+        )
+        assert final_snap["status"] == "completed"
 
         job = jm._get_job(job_id)
         # Mark first dialogue unit quarantined with empty cache_key to verify LEFT JOIN coverage.

@@ -723,6 +723,134 @@ def test_d1_workspace_job_lock_toctou_junction_and_posix_nofollow_lstat(tmp_path
     assert stat_called["lstat"] >= 2
 
 
+def test_d1_posix_open_job_lock_fd_dir_fd_traversal_and_eloop_to_input_validation_error(
+    tmp_path: Path,
+) -> None:
+    import errno as errno_mod
+    from types import SimpleNamespace
+
+    from lokarpg.core import cache as cache_mod
+    from lokarpg.web.security import InputValidationError
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    lock_path = proj / ".lokarpg" / ".job.lock"
+
+    # (a) Traversal with project_root uses dir_fd + O_DIRECTORY | O_NOFOLLOW on intermediate dirs.
+    fake_rdonly = 0x00
+    fake_rdwr = 0x02
+    fake_creat = 0x40
+    fake_excl = 0x80
+    fake_directory = 0x10000
+    fake_nofollow = 0x20000
+    open_calls: list[tuple[str, int, int | None]] = []
+    closed_fds: list[int] = []
+    next_fd = {"val": 100}
+
+    def _fake_open(
+        path: str,
+        flags: int,
+        mode: int = 0o777,
+        *,
+        dir_fd: int | None = None,
+    ) -> int:
+        open_calls.append((path, flags, dir_fd))
+        fd = next_fd["val"]
+        next_fd["val"] += 1
+        return fd
+
+    fake_os = SimpleNamespace(
+        name="posix",
+        O_RDONLY=fake_rdonly,
+        O_RDWR=fake_rdwr,
+        O_CREAT=fake_creat,
+        O_EXCL=fake_excl,
+        O_DIRECTORY=fake_directory,
+        O_NOFOLLOW=fake_nofollow,
+        open=_fake_open,
+        set_inheritable=lambda _fd, _val: None,
+        close=lambda fd: closed_fds.append(fd),
+    )
+    with patch.object(cache_mod, "os", fake_os):
+        fd, created_new = cache_mod._open_job_lock_fd(lock_path, project_root=proj)
+
+    assert fd == 102
+    assert created_new is True
+    assert len(open_calls) == 3
+    assert open_calls[0][1] & fake_directory
+    assert open_calls[0][2] is None
+    assert open_calls[1][0] == ".lokarpg"
+    assert (open_calls[1][1] & fake_directory) and (open_calls[1][1] & fake_nofollow)
+    assert open_calls[1][2] == 100
+    assert open_calls[2][0] == ".job.lock"
+    assert open_calls[2][1] & fake_nofollow
+    assert open_calls[2][2] == 101
+    assert 100 in closed_fds and 101 in closed_fds and 102 not in closed_fds
+
+    # (b) errno.ELOOP on intermediate parent directory ('.lokarpg' symlink) -> InputValidationError.
+    closed_eloop: list[int] = []
+
+    def _fake_open_eloop(
+        path: str,
+        flags: int,
+        mode: int = 0o777,
+        *,
+        dir_fd: int | None = None,
+    ) -> int:
+        if path == ".lokarpg":
+            raise OSError(errno_mod.ELOOP, "Too many levels of symbolic links", path)
+        return 200
+
+    fake_os_eloop = SimpleNamespace(
+        name="posix",
+        O_RDONLY=fake_rdonly,
+        O_RDWR=fake_rdwr,
+        O_CREAT=fake_creat,
+        O_EXCL=fake_excl,
+        O_DIRECTORY=fake_directory,
+        O_NOFOLLOW=fake_nofollow,
+        open=_fake_open_eloop,
+        set_inheritable=lambda _fd, _val: None,
+        close=lambda fd: closed_eloop.append(fd),
+    )
+    with (
+        patch.object(cache_mod, "os", fake_os_eloop),
+        pytest.raises(InputValidationError),
+    ):
+        cache_mod._open_job_lock_fd(lock_path, project_root=proj)
+    assert 200 in closed_eloop
+
+    # (c) ENOENT on intermediate dir propagates FileNotFoundError (for acquire() retry loop).
+    def _fake_open_enoent(
+        path: str,
+        flags: int,
+        mode: int = 0o777,
+        *,
+        dir_fd: int | None = None,
+    ) -> int:
+        if path == ".lokarpg":
+            raise FileNotFoundError(errno_mod.ENOENT, "No such file or directory", path)
+        return 300
+
+    fake_os_enoent = SimpleNamespace(
+        name="posix",
+        O_RDONLY=fake_rdonly,
+        O_RDWR=fake_rdwr,
+        O_CREAT=fake_creat,
+        O_EXCL=fake_excl,
+        O_DIRECTORY=fake_directory,
+        O_NOFOLLOW=fake_nofollow,
+        open=_fake_open_enoent,
+        set_inheritable=lambda _fd, _val: None,
+        close=lambda _fd: None,
+    )
+    with (
+        patch.object(cache_mod, "os", fake_os_enoent),
+        pytest.raises(FileNotFoundError),
+    ):
+        cache_mod._open_job_lock_fd(lock_path, project_root=proj)
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows CreateFileW error mapping test")
 def test_d1_open_job_lock_fd_win32_error_mapping(tmp_path: Path) -> None:
     from lokarpg.core.cache import _open_job_lock_fd

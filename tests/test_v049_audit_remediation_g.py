@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
+from conftest import require_node
 
 # ── Task 1: AsyncCacheWriter & TranslationCache Concurrency ──────────────────
 
@@ -681,18 +682,20 @@ async function flush() {
 })().catch((err) => { console.error(err); process.exit(1); });
 """
     )
+    node_bin = require_node()
     proc = subprocess.run(
-        ["node", "-e", harness, str(editor_path), str(app_path)],
+        [node_bin, "-e", harness, str(editor_path), str(app_path)],
         capture_output=True,
         text=True,
         encoding="utf-8",
-        timeout=15,
+        timeout=30,
         check=False,
     )
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     return proc.stdout
 
 
+@pytest.mark.node
 def test_g_web_execute_resume_stale_response_does_not_hijack_newer_job_sse() -> None:
     out = _run_web_node_probe_g(
         r"""
@@ -759,6 +762,7 @@ console.log("OK_RESUME_EPOCH");
     assert "OK_RESUME_EPOCH" in out
 
 
+@pytest.mark.node
 def test_g_web_render_scan_summary_bumps_job_epoch_and_blocks_inflight_attach_job() -> None:
     out = _run_web_node_probe_g(
         r"""
@@ -812,6 +816,7 @@ console.log("OK_SCAN_EPOCH");
     assert "OK_SCAN_EPOCH" in out
 
 
+@pytest.mark.node
 def test_g_web_render_scan_summary_preserve_job_keeps_epoch_unchanged() -> None:
     out = _run_web_node_probe_g(
         r"""

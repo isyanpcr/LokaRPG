@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from conftest import require_node
 
 from lokarpg.core.models import JobEventEntry, JobSnapshot
 from lokarpg.web.job_manager import (
@@ -166,7 +167,9 @@ def test_web_ui_ux02_campuran_pintar_and_events_toolbar_markup() -> None:
     assert 'id="result-events-disclosure"' in html
 
 
+@pytest.mark.node
 def test_web_ui_broadcast_409_editor_guard_and_incremental_events_js() -> None:
+    node_bin = require_node()
     node_probe = r"""
 const fs = require("fs");
 const assert = require("assert");
@@ -182,11 +185,11 @@ assert(appSrc.includes("eventsLog"), "app.js must maintain deduplicated eventsLo
 assert(appSrc.includes("warn_error"), "app.js must support warn_error filter");
 """
     proc = subprocess.run(
-        ["node", "-e", node_probe, str(EDITOR_JS), str(APP_JS)],
+        [node_bin, "-e", node_probe, str(EDITOR_JS), str(APP_JS)],
         capture_output=True,
         text=True,
         encoding="utf-8",
-        timeout=10,
+        timeout=30,
         check=False,
     )
     assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"

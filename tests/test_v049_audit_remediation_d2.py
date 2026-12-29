@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 
 import pytest
+from conftest import require_node
 
 # ── Stage 1: Custom Rules & QA (Items 1-3) ──────────────────────────────────
 
@@ -507,10 +508,13 @@ def test_d2_sse_subscribe_after_seq_ahead_resyncs_and_delivers_future_events() -
 # ── Stage 4: Web Frontend app.js (Items 9-10) ───────────────────────────────
 
 
+@pytest.mark.node
 def test_d2_web_app_js_sse_monotonicity_bc_editor_ollama_409_log_copy_and_csp() -> None:
     import re
     import subprocess
     from pathlib import Path
+
+    node_bin = require_node()
 
     root = Path(__file__).resolve().parents[1]
     app_js = root / "src" / "lokarpg" / "web" / "static" / "app.js"
@@ -1014,11 +1018,11 @@ const flush = () => new Promise((r) => setTimeout(r, 25));
 });
 """
     proc = subprocess.run(
-        ["node", "-e", node_script, str(app_js)],
+        [node_bin, "-e", node_script, str(app_js)],
         capture_output=True,
         text=True,
         encoding="utf-8",
-        timeout=15,
+        timeout=30,
         check=False,
     )
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"

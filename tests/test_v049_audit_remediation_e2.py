@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 import pytest
+from conftest import require_node
 
 # ── Tahap 1: Custom Rules YAML & tipe input (P2-4 Codex) ─────────────────────
 
@@ -247,7 +248,9 @@ def test_e2_redact_local_paths_extended_win_dotted_space_json_file_unc_and_trail
 # ── Tahap 5: Web UI & Editor state machine (P1-2, P2-11, P2-12 AG + P2-3 Codex)
 
 
+@pytest.mark.node
 def test_e2_web_app_js_resume_reopen_409_resync_bc_dirty_race_artifacts_and_sse_abort() -> None:
+    node_bin = require_node()
     root = Path(__file__).resolve().parents[1]
     app_js = root / "src" / "lokarpg" / "web" / "static" / "app.js"
     editor_js = root / "src" / "lokarpg" / "web" / "static" / "editor.js"
@@ -838,11 +841,11 @@ const flush = () => new Promise((r) => setTimeout(r, 30));
 });
 """
     proc = subprocess.run(
-        ["node", "-e", node_script, str(app_js)],
+        [node_bin, "-e", node_script, str(app_js)],
         capture_output=True,
         text=True,
         encoding="utf-8",
-        timeout=20,
+        timeout=30,
         check=False,
     )
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"

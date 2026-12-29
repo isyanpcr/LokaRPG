@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import re
+import shutil
 import subprocess
 import uuid
 from pathlib import Path
@@ -239,22 +241,26 @@ def test_build_portable_zip_ps1_contracts_and_ast_parse() -> None:
     assert "Remove-Item -Path " not in ps1
     assert "Remove-Item -LiteralPath $tmpZip -Force -ErrorAction SilentlyContinue" in ps1
 
-    ps_exe = "powershell"
-    cmd = (
-        "$errors = $null; "
-        f"[System.Management.Automation.Language.Parser]::ParseFile('{BUILD_PS1}', "
-        "[ref]$null, [ref]$errors) | Out-Null; "
-        "if ($errors) { $errors | ForEach-Object { $_.Message }; exit 1 } "
-        "else { Write-Output 'PS1_PARSE_OK' }"
-    )
-    proc = subprocess.run(
-        [ps_exe, "-NoProfile", "-Command", cmd],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert "PS1_PARSE_OK" in proc.stdout
+    ps_exe = shutil.which("powershell") or shutil.which("pwsh")
+    if os.name == "nt":
+        assert ps_exe is not None, "PowerShell executable not found on Windows"
+    if ps_exe is not None:
+        ps1_escaped = str(BUILD_PS1).replace("'", "''")
+        cmd = (
+            "$errors = $null; "
+            f"[System.Management.Automation.Language.Parser]::ParseFile('{ps1_escaped}', "
+            "[ref]$null, [ref]$errors) | Out-Null; "
+            "if ($errors) { $errors | ForEach-Object { $_.Message }; exit 1 } "
+            "else { Write-Output 'PS1_PARSE_OK' }"
+        )
+        proc = subprocess.run(
+            [ps_exe, "-NoProfile", "-Command", cmd],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "PS1_PARSE_OK" in proc.stdout
 
 
 # ── Task 3: batch_api.py & ai_translator.py ──────────────────────────────────

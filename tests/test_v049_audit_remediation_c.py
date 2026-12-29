@@ -6,6 +6,9 @@ import inspect
 import time
 import tracemalloc
 
+import pytest
+from conftest import require_node
+
 from lokarpg.core.shield import (
     _is_word_internal_apostrophe,
     strip_ruby_tags,
@@ -532,9 +535,12 @@ def test_ag_p12_sse_broadcast_uses_captured_rev_and_closes_on_yielded_terminal()
     asyncio.run(_run())
 
 
+@pytest.mark.node
 def test_c07_22_app_js_late_get_snapshot_merges_sorted_without_dropping_seq2() -> None:
     import subprocess
     from pathlib import Path
+
+    node_bin = require_node()
 
     app_js = Path(__file__).resolve().parents[1] / "src" / "lokarpg" / "web" / "static" / "app.js"
     node_script = r"""
@@ -633,10 +639,12 @@ const mkEvents = (from, to) => {
 }
 """
     proc = subprocess.run(
-        ["node", "-e", node_script, str(app_js)],
+        [node_bin, "-e", node_script, str(app_js)],
         check=False,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        timeout=30,
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
 

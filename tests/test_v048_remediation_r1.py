@@ -22,12 +22,13 @@ import re
 import shutil
 import subprocess
 import tempfile
-import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs
 
 import httpx
 import pytest
+from conftest import wait_until
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
@@ -491,9 +492,15 @@ def test_r1_p1_wysiwyg_face_apifetch_data_url_escape_expansion_and_modal_a11y(
 def test_r1_p1_sfx_mode_preserves_glossary_and_local_preset_uses_ai_mode(
     tmp_path: Path,
 ) -> None:
+    def _free_handler(request: httpx.Request) -> httpx.Response:
+        queries = parse_qs(request.content.decode("utf-8")).get("q") or request.url.params.get_list(
+            "q"
+        )
+        return httpx.Response(200, json=[f"Terjemahan: {q}" for q in queries])
+
     game_root = _make_minimal_mz_project(tmp_path / "game")
     store = CredentialStore(environ={})
-    jm = JobManager(credential_store=store)
+    jm = JobManager(credential_store=store, transport=httpx.MockTransport(_free_handler))
     app = create_app(port=18470, session_token="r1-tok", credential_store=store, job_manager=jm)
 
     base_profile = GameStyleProfile(
@@ -541,16 +548,23 @@ def test_r1_p1_sfx_mode_preserves_glossary_and_local_preset_uses_ai_mode(
         )
         assert start_resp.status_code in (200, 201, 202)
         job_id = start_resp.json()["job_id"]
-        for _ in range(60):
+
+        def _terminal_snapshot() -> dict[str, Any] | None:
             st = client.get(f"/api/jobs/{job_id}", headers=HEADERS)
-            if st.status_code == 200 and st.json().get("status") in (
-                "completed",
-                "failed",
-                "cancelled",
-                "paused",
-            ):
-                break
-            time.sleep(0.05)
+            if st.status_code != 200:
+                return None
+            data = st.json()
+            if data.get("status") in ("completed", "failed", "cancelled", "paused"):
+                return data
+            return None
+
+        final_snap = wait_until(
+            _terminal_snapshot,
+            timeout=15.0,
+            interval=0.05,
+            message=f"job {job_id} did not reach terminal status",
+        )
+        assert final_snap["status"] == "completed"
         job = jm._get_job(job_id)
         assert job.sfx_mode == "keep"
         assert job.style_profile is not None

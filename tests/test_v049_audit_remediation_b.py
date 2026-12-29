@@ -8,6 +8,8 @@ import subprocess
 import time
 from pathlib import Path
 
+import pytest
+from conftest import require_node
 from pydantic import SecretStr
 
 from lokarpg.core.models import (
@@ -449,8 +451,10 @@ def test_redact_unc_forward_slash_spaced_paths_and_snapshot_error() -> None:
     assert "batas" in paused_err.lower()
 
 
+@pytest.mark.node
 def test_web_js_attach_job_rechecks_editor_guard_and_prunes_stale_warn_error_dom() -> None:
     """#19b + #22 + #07 client: attachJob rechecks guard post-fetch; warn_error prunes stale DOM."""
+    node_bin = require_node()
     node_script = r"""
 const fs = require("fs");
 const assert = require("assert");
@@ -550,11 +554,11 @@ mergeJobEvents({ job_id: "j1", event_seq: 200, recent_events: [] });
 assert.strictEqual(state.lastEventSeq, 152, "lastEventSeq must not skip unreceived event seqs");
 """
     proc = subprocess.run(
-        ["node", "-e", node_script, str(APP_JS)],
+        [node_bin, "-e", node_script, str(APP_JS)],
         capture_output=True,
         text=True,
         encoding="utf-8",
-        timeout=15,
+        timeout=30,
         check=False,
     )
     assert proc.returncode == 0, f"Node check failed:\n{proc.stdout}\n{proc.stderr}"

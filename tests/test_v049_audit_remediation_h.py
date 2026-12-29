@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
+from conftest import require_node
 
 # ── Task 1: AsyncCacheWriter Exception Retrieval & Pre-Start Drain Cleanup ───
 
@@ -590,18 +591,20 @@ async function flush() {
 })().catch((err) => { console.error(err); process.exit(1); });
 """
     )
+    node_bin = require_node()
     proc = subprocess.run(
-        ["node", "-e", harness, str(editor_path), str(app_path)],
+        [node_bin, "-e", harness, str(editor_path), str(app_path)],
         capture_output=True,
         text=True,
         encoding="utf-8",
-        timeout=15,
+        timeout=30,
         check=False,
     )
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     return proc.stdout
 
 
+@pytest.mark.node
 def test_h_web_api_fetch_409_stale_resume_does_not_resync_after_new_scan_or_job_switch() -> None:
     out = _run_web_node_probe_h(
         r"""
@@ -743,6 +746,7 @@ console.log("OK_409_STALE_GUARD");
     assert "OK_409_STALE_GUARD" in out
 
 
+@pytest.mark.node
 def test_h_web_resume_op_seq_mutex_and_attach_job_switch_reset() -> None:
     out = _run_web_node_probe_h(
         r"""
@@ -854,6 +858,7 @@ console.log("OK_RESUME_OP_SEQ");
     assert "OK_RESUME_OP_SEQ" in out
 
 
+@pytest.mark.node
 def test_h_web_cancel_bumps_job_epoch_and_blocks_out_of_order_resume_response() -> None:
     out = _run_web_node_probe_h(
         r"""

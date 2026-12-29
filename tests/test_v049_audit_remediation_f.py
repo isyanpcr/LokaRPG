@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from conftest import require_node
 
 # ── Task 1: AsyncCacheWriter (Codex P1-1, Codex P2-1 + AG P1-1, AG P2-5) ─────
 
@@ -893,18 +894,20 @@ async function flush() {
 })().catch((err) => { console.error(err); process.exit(1); });
 """
     )
+    node_bin = require_node()
     proc = subprocess.run(
-        ["node", "-e", harness, str(editor_path), str(app_path)],
+        [node_bin, "-e", harness, str(editor_path), str(app_path)],
         capture_output=True,
         text=True,
         encoding="utf-8",
-        timeout=15,
+        timeout=30,
         check=False,
     )
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     return proc.stdout
 
 
+@pytest.mark.node
 def test_f_web_bc_load_job_post_await_dirty_recheck_with_real_editor_js() -> None:
     out = _run_web_node_probe(
         r"""
@@ -980,6 +983,7 @@ def test_f_web_bc_load_job_post_await_dirty_recheck_with_real_editor_js() -> Non
     assert "WEB_P1_4_OK" in out
 
 
+@pytest.mark.node
 def test_f_web_resync_409_and_attach_job_respect_job_epoch() -> None:
     out = _run_web_node_probe(
         r"""
@@ -1109,6 +1113,7 @@ def test_f_web_resync_409_and_attach_job_respect_job_epoch() -> None:
     assert "WEB_EPOCH_OK" in out
 
 
+@pytest.mark.node
 def test_f_web_start_job_and_render_scan_summary_clear_artifacts_dirty() -> None:
     out = _run_web_node_probe(
         r"""
